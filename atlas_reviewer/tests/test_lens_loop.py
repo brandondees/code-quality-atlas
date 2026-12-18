@@ -155,7 +155,7 @@ def job(body=BODY, digest=DIGEST):
 
 def attempt(tmp_path, script, *, limits=LIMITS, clock=None, spend=None, deadline=None,
             the_job=None, session_limits=None, tool_limits=None, model=None,
-            source=None, pytest_candidates=None, **kw):  # fmt: skip
+            source=None, pytest_candidates=None, changed=CHANGED, **kw):  # fmt: skip
     model = model or ScriptedLensModel(list(script))
     clock = clock or FakeClock()
     spend = spend or Spend(limits.resolve())
@@ -180,7 +180,7 @@ def attempt(tmp_path, script, *, limits=LIMITS, clock=None, spend=None, deadline
         extra["pytest_candidates"] = pytest_candidates
     report = run_bridge(
         LocalSprites(), MemoryLedger(), source or trees(), body, redactor=Redactor(),
-        changed=CHANGED, name="cqa-lens-test", deadline_s=900, clock=clock,
+        changed=changed, name="cqa-lens-test", deadline_s=900, clock=clock,
         root=str(tmp_path / "bridge"), **extra,
     )  # fmt: skip
     assert report.status is RunnerStatus.COMPLETED, report.note
@@ -6787,3 +6787,65 @@ def test_no_unread_nudge_is_due_once_a_finalize_reserve_has_fired():
     assert _unread_nudge_due(p, outcome)
     p.stall_nudged = True
     assert not _unread_nudge_due(p, outcome)
+
+
+def _many_files_job(count):
+    """A job over `count` new files, one small page each, so each reply
+    can read one more file and leave the rest unread."""
+    paths = [f"m{n}.py" for n in range(count)]
+    diff = "".join(
+        f"diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n"
+        "@@ -0,0 +1,1 @@\n+x = 1\n"
+        for p in paths
+    )
+    changed = frozenset(paths)
+    the_job = LensJob(
+        LENS, BODY, DIGEST, CONTRACT,
+        "Review target (from the operator): example-org/example-app#7",
+        changed, read_sources(HEAD_TARBALL, diff, changed), NONCE,
+    )  # fmt: skip
+    return the_job, changed, paths
+
+
+def _read(path):
+    return tools(("diff_file", {"path": path}))
+
+
+def test_the_unread_nudge_repeats_while_each_reply_reads_further_up_to_the_cap(
+    tmp_path,
+):
+    """D1302: a lens that keeps reading after each nudge is nudged again,
+    but never more than MAX_UNREAD_NUDGES times; the reply after the last
+    nudge is accepted with the rest still unread."""
+    from atlas_reviewer.lens_loop import MAX_UNREAD_NUDGES
+
+    the_job, changed, paths = _many_files_job(8)
+    script = [_read(paths[0]), final()]
+    for path in paths[1 : MAX_UNREAD_NUDGES + 1]:
+        script += [_read(path), final()]
+    limits = replace(LIMITS, max_turns=30, max_calls=40)
+    outcome, model, _ = attempt(
+        tmp_path, script, limits=limits, the_job=the_job, changed=changed
+    )
+    assert (
+        outcome.nudges == ("unread-files",) * MAX_UNREAD_NUDGES == ("unread-files",) * 4
+    )
+    assert Cause.FILES_UNREAD in outcome.causes
+    assert set(outcome.unread) == set(paths[MAX_UNREAD_NUDGES + 1 :])
+    # Every nudge went back in the same conversation, and the last
+    # request's final reply was accepted, not nudged a fifth time.
+    assert len(model.requests) == len(script)
+
+
+def test_the_unread_nudge_does_not_repeat_when_the_reply_read_nothing_more(tmp_path):
+    """A reply that read further earns a second nudge; one that only
+    finalizes again is accepted as before."""
+    the_job, changed, paths = _many_files_job(5)
+    script = [_read(paths[0]), final(), _read(paths[1]), final(), final()]
+    limits = replace(LIMITS, max_turns=30, max_calls=40)
+    outcome, model, _ = attempt(
+        tmp_path, script, limits=limits, the_job=the_job, changed=changed
+    )
+    assert outcome.nudges == ("unread-files", "unread-files")
+    assert len(model.requests) == len(script)
+    assert set(outcome.unread) == set(paths[2:])

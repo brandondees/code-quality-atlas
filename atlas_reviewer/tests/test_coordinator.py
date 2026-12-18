@@ -10205,3 +10205,52 @@ def test_every_lens_reads_a_huge_diff_in_bounded_passes():
     assert lens_pass_bytes({LENS_PASS_ENV: "5000"}) == 5000
     assert lens_pass_bytes({LENS_PASS_ENV: "0"}) == 0
     assert lens_pass_bytes({LENS_PASS_ENV: "many"}) == 0
+
+
+def test_continuation_rounds_hand_each_lens_bounded_whole_file_passes(
+    tmp_path, monkeypatch
+):
+    """D1302: with ATLAS_LENS_PASS_BYTES set, a lens's first pass and every
+    continuation round carry only whole files up to the bound (here two of
+    six), and the rounds run until every file is read."""
+    paths = [f"f{n}.py" for n in range(6)]
+    diff = "".join(_file_section(path, 40) for path in paths)
+    one = len(_file_section("f0.py", 40).encode())
+    monkeypatch.setenv("ATLAS_LENS_PASS_BYTES", str(one * 2))
+    the_trees = trees()
+    model = ScriptedLensModel(
+        [
+            tools(*(("diff_file", {"path": p}) for p in paths[0:2])),
+            final(),
+            tools(*(("diff_file", {"path": p}) for p in paths[2:4])),
+            final(),
+            tools(*(("diff_file", {"path": p}) for p in paths[4:6])),
+            final(),
+        ]
+    )
+    result, _ = _lenses(tmp_path, [LENS], model, diff=diff, the_trees=the_trees)
+    assert [lens.lens for lens in result.lenses] == [LENS] * 3
+    assert [set(lens.scope) for lens in result.lenses] == [
+        set(paths[0:2]),
+        set(paths[2:4]),
+        set(paths[4:6]),
+    ]
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    assert result.coverage_complete
+
+
+def test_continuation_rounds_stop_after_a_bounded_round_that_read_nothing(
+    tmp_path, monkeypatch
+):
+    """A bounded continuation that moves no file's offset ends the rounds
+    even though files remain, so a stuck lens costs one round, not the cap."""
+    paths = [f"f{n}.py" for n in range(4)]
+    diff = "".join(_file_section(path, 40) for path in paths)
+    one = len(_file_section("f0.py", 40).encode())
+    monkeypatch.setenv("ATLAS_LENS_PASS_BYTES", str(one))
+    model = ScriptedLensModel(
+        [tools(("diff_file", {"path": "f0.py"})), final(), final(), final()]
+    )
+    result, _ = _lenses(tmp_path, [LENS], model, diff=diff, the_trees=trees())
+    assert not result.coverage_complete
+    assert len(result.lenses) <= 3
