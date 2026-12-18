@@ -245,9 +245,10 @@ STRONG_PATHS_LINE = re.compile(
 FAST_PATHS_LINE = re.compile(r"^review_fast_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The review-mode lines (D1303): the mode the repo's reviews start from,
 # and the path patterns whose changes run in the deep mode.
-SIBLING_LINE = re.compile(r"^review_sibling_search:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 MODE_LINE = re.compile(r"^review_mode:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 DEEP_PATHS_LINE = re.compile(r"^review_deep_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+# The sibling-search line (D1308): on or off.
+SIBLING_LINE = re.compile(r"^review_sibling_search:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The risk-policy lines (D1301): extra sensitive path patterns, and the
 # repo owner's opt-in to the expedited-process recommendation.
 RISK_PATHS_LINE = re.compile(r"^review_risk_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")

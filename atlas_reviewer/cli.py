@@ -2417,6 +2417,7 @@ def _model_tier(
             return (
                 replace(
                     base,
+                    mode=mode.mode,
                     note="; ".join(
                         note
                         for note in (

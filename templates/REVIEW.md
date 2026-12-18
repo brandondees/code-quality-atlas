@@ -295,6 +295,12 @@ operator's maximum and the installation's own cap clip it, nothing lowers
 it, and the review's notes name the mode that ran and any cap that held
 it back. Both lines are read from the same merge base.
 
+A line starting `review_sibling_search:` followed by `on` or `off` sets
+whether this repo's reviews search the tree for the same defect shape at
+other sites and report each hit as a finding of its own (D1308). It is off
+when absent, and a review that runs in the `deep` mode turns it on unless
+the line says `off`. Read from the same merge base.
+
 ```text
 # review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
 ```

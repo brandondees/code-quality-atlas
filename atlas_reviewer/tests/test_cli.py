@@ -3759,6 +3759,11 @@ def test_a_mode_raised_strong_tier_falls_back_to_standard_when_unserved():
     assert tier.tier == "standard" and tier.model is None
     assert "ran on the standard model" in tier.note
     assert routes[-1] is original and scale.usd == Decimal(1)
+    # D1308: the fallback still ran in the deep mode, so the sibling search
+    # that mode turns on is not lost with the strong model.
+    assert tier.mode == "deep"
+    limits, _ = cli._sibling_search(*_sibling_inputs(sibling=None, mode="")[:2], tier)
+    assert limits.lens_framing == "routine-sibling-findings"
     # A repo that asked for strong itself is not silently downgraded.
     routes.clear()
     asked = RepoConfig(
