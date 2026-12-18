@@ -390,6 +390,9 @@ def doc_claims_pass_bytes(env: Mapping[str, str]) -> int:
 MERGE_TOOL_TURNS = 6
 MERGE_TOOL_TURNS_ENV = "ATLAS_MERGE_TOOL_TURNS"
 MERGE_TOOL_TURNS_MAX = 16
+MERGE_FALLBACK_SECONDS = 90.0
+"""The wall the tool loop leaves for the tool-less fallback call: a tool
+turn starts only while this much of the review's deadline remains."""
 
 
 def merge_tool_turns(env: Mapping[str, str]) -> int:
@@ -4987,9 +4990,11 @@ def _with_merge(
     )
     reply: FinalReply | None = None
     tree = HeadTree(head_tree, unpack) if head_tree and tool_turns > 0 else None
+    fallback = TurnRequest(merge_system(fence_nonce), (first_turn,), (), None)
     if tree is not None and tree.available:
         reply = _merge_tool_loop(
             first_turn,
+            fallback,
             tree,
             tool_turns,
             lens_trace.wrap_model(model),
@@ -5001,11 +5006,10 @@ def _with_merge(
     if reply is None:
         # The tool-less call: the merge as it was before the tools, and
         # the fallback when the tool loop could not produce a reply.
-        request = TurnRequest(merge_system(fence_nonce), (first_turn,), (), None)
         try:
             reply = _reserved_turn(
                 lens_trace.wrap_model(model),
-                request,
+                fallback,
                 spend,
                 clock,
                 deadline,
@@ -5043,6 +5047,7 @@ def _with_merge(
 
 def _merge_tool_loop(
     first_turn: UserText,
+    fallback: TurnRequest,
     tree: HeadTree,
     tool_turns: int,
     model: LensModel,
@@ -5061,8 +5066,13 @@ def _merge_tool_loop(
     -- a refused or failed call, a tool call past the budget, or a
     deadline -- and the caller falls back to the tool-less call, so the
     tools can only add checks, never fail a review that would have
-    merged without them. A key refusal still propagates: the review's
-    spend has halted, and the fallback would only be refused again."""
+    merged without them. The loop starts or continues a turn only while
+    the review's budgets still hold that turn AND the fallback call: a
+    call and its worst-case dollars beyond the turn's own, and
+    `MERGE_FALLBACK_SECONDS` of wall (`_merge_room`), so the fallback is
+    never starved by the loop it falls back from. A key refusal still
+    propagates: the review's spend has halted, and the fallback would
+    only be refused again."""
     messages: list[Message] = [first_turn]
     schemas = verify_schemas()
     for used in range(tool_turns + 1):
@@ -5076,6 +5086,8 @@ def _merge_tool_loop(
         request = TurnRequest(
             merge_system(fence_nonce, tools=True), tuple(messages), schemas, None
         )
+        if not _merge_room(model, request, fallback, spend, clock, deadline):
+            return None
         try:
             reply = _reserved_model_turn(
                 model,
@@ -5105,6 +5117,30 @@ def _merge_tool_loop(
         )
         messages.append(ToolResults(results))
     return None
+
+
+def _merge_room(
+    model: LensModel,
+    request: TurnRequest,
+    fallback: TurnRequest,
+    spend: Spend,
+    clock: Clock,
+    deadline: float,
+) -> bool:
+    """Whether the review's budgets hold `request` and, after it, the
+    tool-less `fallback`: two more counted calls, both worst cases in
+    the dollars left, and `MERGE_FALLBACK_SECONDS` of wall. False when
+    any is short or the estimate cannot be made; the caller then makes
+    the fallback call alone, which fits by this same test."""
+    if clock.monotonic() + MERGE_FALLBACK_SECONDS >= deadline:
+        return False
+    if spend.counted_calls + 2 > spend.limits.max_calls:
+        return False
+    try:
+        needed = model.worst_case_usd(request) + model.worst_case_usd(fallback)
+    except Exception:  # noqa: BLE001 -- no estimate, no tool turn
+        return False
+    return spend.left() >= needed
 
 
 def _merge_not_applied(

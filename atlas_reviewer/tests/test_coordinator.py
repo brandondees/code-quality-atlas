@@ -10123,3 +10123,60 @@ def test_merge_tools_are_off_at_zero_turns(tmp_path, monkeypatch):
     assert result.merge is not None and result.merge.applied
     assert model.merge_turns == 1
     assert _merge_requests(model)[-1].tools == ()
+
+
+def _merge_with_tools(*, spend_limits=None, seconds_left=600.0, worst="0.10"):
+    """`_with_merge` over a head tarball with a model that always asks for
+    a tool while it can: returns (result, spend, model)."""
+    from atlas_reviewer.coordinator import _with_merge
+    from atlas_reviewer.tests.test_verify_tools import tarball
+    from atlas_reviewer.tracing import trace_from_env
+
+    review = synthesize([lens_result(clean(checked(Severity.MINOR)))])
+    limits = (spend_limits or LIMITS).resolve(cross_limits=False)
+    spend = Spend(limits)
+    clock = FakeClock()
+    model = ToolMergeModel([], merge={}, asks=[[("list_files", {})]] * 10)
+    model.worst_usd = Decimal(worst)
+    result = _with_merge(
+        review,
+        EVENT,
+        (),
+        None,
+        model,
+        spend,
+        limits,
+        clock,
+        clock.monotonic() + seconds_left,
+        "f00dfeed",
+        trace_from_env({}, scrub=str),
+        Redactor(),
+        head_tree=tarball({"a.py": b"x = 1\n"}),
+        tool_turns=6,
+    )
+    return result, spend, model
+
+
+def test_the_tool_loop_never_starts_a_turn_the_fallback_could_not_follow():
+    """Review of #1300: a loop that spends the call cap, the dollars or the
+    wall starves the tool-less fallback and fails a review that would have
+    merged. Each budget short by one fallback call sends the review
+    straight to the tool-less call. Mutant: the room check dropped."""
+    for kwargs in (
+        {"spend_limits": replace(LIMITS, max_calls=1)},
+        {"spend_limits": replace(LIMITS, reservation_usd=Decimal("0.15"))},
+        {"seconds_left": 30.0},
+    ):
+        result, _spend, model = _merge_with_tools(**kwargs)
+        assert result.merge is not None and result.merge.applied, kwargs
+        assert model.merge_turns == 1, kwargs
+        assert _merge_requests(model)[0].tools == (), kwargs
+
+
+def test_the_tool_loop_stops_when_the_budget_runs_down_and_the_fallback_still_fits():
+    result, spend, model = _merge_with_tools(spend_limits=replace(LIMITS, max_calls=4))
+    assert result.merge is not None and result.merge.applied
+    with_tools = [r for r in _merge_requests(model) if r.tools]
+    assert len(with_tools) == 3  # calls 1-3, leaving the 4th for the fallback
+    assert _merge_requests(model)[-1].tools == ()
+    assert spend.counted_calls == 4
