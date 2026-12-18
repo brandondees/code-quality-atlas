@@ -3662,6 +3662,87 @@ def test_the_tier_switches_the_live_providers_model_and_nothing_else():
     assert "multiplied by 1.5 (ATLAS_MODEL_STRONG_WALL_FACTOR)" in tier.note
 
 
+def _mode_args():
+    import argparse
+
+    return argparse.Namespace(
+        model=None,
+        provider="openrouter",
+        providers=None,
+        allow_safety_retention=False,
+        no_require_zdr=False,
+    )
+
+
+def test_a_deep_review_mode_switches_to_the_strong_model_and_names_the_mode():
+    """D1303 end to end through `_model_tier`: the operator's cap read from
+    the environment lets the repo's `review_mode: deep` reach the strong
+    model, and the mode's note leads the tier note."""
+    from atlas_reviewer.repo_config import (
+        CeilingRead,
+        LensPreferencesRead,
+        ModelTierRead,
+        RepoConfig,
+    )
+
+    config = RepoConfig(
+        CeilingRead(None, ""),
+        LensPreferencesRead(None, ""),
+        model_tier=ModelTierRead(mode="deep"),
+    )
+    env = {
+        "ATLAS_MODEL_STRONG": "vendor/large-1",
+        "ATLAS_MODEL": "vendor/base-1",
+        "ATLAS_REVIEW_MODE_MAX": "deep",
+    }
+    tier, _ = cli._model_tier(_mode_args(), env, config, ("a.py",), None)
+    assert tier.tier == "strong" and tier.model == "vendor/large-1"
+    assert tier.note.startswith("the review ran in deep mode (")
+    # A risk assessment alone deepens a repo that asked for nothing.
+    plain = RepoConfig(CeilingRead(None, ""), LensPreferencesRead(None, ""))
+
+    class _Risk:
+        level = "critical"
+
+    tier, _ = cli._model_tier(_mode_args(), env, plain, ("a.py",), None, risk=_Risk())
+    assert tier.model == "vendor/large-1"
+    assert "rated the change critical" in tier.note
+
+
+def test_the_default_operator_cap_holds_a_deep_mode_back_and_says_so():
+    from atlas_reviewer.repo_config import (
+        CeilingRead,
+        LensPreferencesRead,
+        ModelTierRead,
+        RepoConfig,
+    )
+
+    config = RepoConfig(
+        CeilingRead(None, ""),
+        LensPreferencesRead(None, ""),
+        model_tier=ModelTierRead(mode="deep"),
+    )
+    env = {"ATLAS_MODEL_STRONG": "vendor/large-1"}
+    tier, _ = cli._model_tier(_mode_args(), env, config, ("a.py",), None)
+    assert tier.tier == "standard" and tier.model is None
+    assert "ATLAS_REVIEW_MODE_MAX caps reviews at quick" in tier.note
+    # An installation cap below a generous operator cap holds it too.
+    tier, _ = cli._model_tier(
+        _mode_args(),
+        {**env, "ATLAS_REVIEW_MODE_MAX": "deep"},
+        config,
+        ("a.py",),
+        None,
+        mode_cap="quick",
+    )
+    assert tier.model is None and "installation's review-mode cap" in tier.note
+    # A mistyped operator value is a usage error, not a traceback.
+    with pytest.raises(cli.UsageError, match="ATLAS_REVIEW_MODE_MAX"):
+        cli._model_tier(
+            _mode_args(), {"ATLAS_REVIEW_MODE_MAX": "turbo"}, config, ("a.py",), None
+        )
+
+
 def test_a_dry_run_applies_the_installations_tier_floor(tmp_path):
     """D1173 end to end: the floor reaches the review through its
     environment and raises a repo that set no tier of its own."""
