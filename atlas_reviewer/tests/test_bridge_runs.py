@@ -3585,6 +3585,10 @@ def test_a_failing_baseline_is_the_bar_a_mutant_must_beat():
     )
     unreadable = "atlas-sweep:0:1:" + tail("collected nothing") + "\n"
     assert parse_sweep_spec(unreadable, spec, 2).outcome == "inconclusive"
+    # The note names the line the count was read from.
+    assert (
+        "last line: 'collected nothing'" in parse_sweep_spec(unreadable, spec, 2).note
+    )
     assert parse_sweep_spec(unreadable, spec).outcome == "killed"
 
 

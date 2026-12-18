@@ -4831,7 +4831,7 @@ def sweep_baseline_script(
             _sweep_run_line(staged, group, scratch_work, run_limit, out, err),
             (
                 f'  echo "{_BASELINE_TAG}:{group.module.replace("/", "%")}:$?:'
-                f"$(cat {out} {err} 2>/dev/null "
+                f"$(cat {err} {out} 2>/dev/null "
                 '| tail -c 200 | base64 -w0)"'
             ),
             "fi",
@@ -4903,7 +4903,7 @@ def sweep_spec_script(
             _sweep_run_line(staged, group, scratch_work, run_limit, out, err),
             (
                 f'  echo "{SWEEP_TAG}:0:$?:'
-                f"$(cat {out} {err} 2>/dev/null "
+                f"$(cat {err} {out} 2>/dev/null "
                 '| tail -c 200 | base64 -w0)"'
             ),
             "  fi",
@@ -4936,6 +4936,17 @@ _FAILED_COUNT_RE = re.compile(r"(\d+) (?:failed|errors?)\b")
 # A pytest summary line ends "... in 1.23s" (or "in 0:00:01"); diagnostics
 # that merely mention a count do not.
 _SUMMARY_LINE_RE = re.compile(r"\bin \d[\d:.]*s?(?: \(\d+:\d+:\d+\))?\W*$")
+
+
+def _last_line(tail_b64: str) -> str:
+    """The last non-empty line of a sweep run's captured tail, cut to 80
+    characters, for a verdict note that says what the count was read from."""
+    try:
+        tail = base64.b64decode(tail_b64).decode("utf-8", errors="replace")
+    except ValueError:
+        return ""
+    lines = [line for line in tail.splitlines() if line.strip()]
+    return lines[-1].strip()[:80] if lines else ""
 
 
 def _failed_count(tail_b64: str) -> int | None:
@@ -5037,7 +5048,10 @@ def parse_sweep_spec(
                 spec,
                 "inconclusive",
                 exit=exit_value,
-                note="the run's failure count was unreadable against a failing baseline",
+                note=(
+                    "the run's failure count was unreadable against a failing "
+                    f"baseline (last line: {_last_line(tail)!r})"
+                ),
             )
         if failed <= baseline_failed:
             return SweepVerdict(
