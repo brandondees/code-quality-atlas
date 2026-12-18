@@ -9,11 +9,11 @@ description: 'Checks that what a change adds or leaves behind earns its place: t
   removes or replaces a code path, or adds helpers or flags. Test quality is #17''s,
   speculative design #11''s, comments #7''s.'
 provenance:
-  taxonomy_version: v0.15
+  taxonomy_version: v0.16
   built_from:
   - category: 47
     source: docs/research/cluster-5-verification.md#47
-    hash: c4e968d1d91762467b6ea0dc2ffb6ced6067219bda4991b8f635dbd2b1d7b1d8
+    hash: 6aa48a1d0163d5972563983ed59e849547f4213b3808e34a55a6fac8fab8afd3
 ---
 
 # checking-test-necessity-and-dead-code
@@ -43,7 +43,7 @@ This is the full checklist — nothing else to open for it:
 - **Orphaned by this diff.** For every symbol the diff stops calling (a removed call site, a replaced code path, a deleted branch), search the checkout for remaining references — by name, by string and config forms, in tests and docs. Zero remaining references is a finding: the definition, its tests, its config key, its flag, its docs go with it. This is the commonest real dead code and the diff points straight at it.
 - **Added but never referenced.** For each new function, class, method, parameter, option, config key, flag, constant, or export the diff adds, search for a caller outside its own definition and its own tests. A symbol referenced only by its own tests is dead code kept alive by tests. Exempt by construction: entry points, framework-registered handlers, published public API, reflection or serialization targets; say so when you exempt one rather than skipping silently.
 - **Unreachable branch.** A condition the types, an earlier guard, or a validator makes constant; code after an unconditional `return`/`raise`/`continue`; a `default`/`else` for a state the code upstream cannot produce; a `catch` for an exception the body cannot throw. Cite the guard that makes it unreachable. A defensive branch at a trust boundary (input from outside the process) is not dead.
-- **The test that cannot fail.** No assertion; an assertion on a value the test itself just set (`mock.return_value = x; assert f() == x` where `f` only forwards); an assertion inside a branch or loop the test's data never enters; `assert True`/truthy-on-an-object; an expected value computed by the same expression as the code under test. Name one plausible mutation of the code under test (flip the comparison, drop the branch, return a constant) that the test would still pass.
+- **The test that cannot fail.** No assertion; an assertion on a canned mock value the code under test never reads or returns (`svc.save(x); assert repo.save.return_value == 5`); an assertion inside a branch or loop the test's data never enters; `assert True`/truthy-on-an-object; an expected value computed by the same expression as the code under test. Name one plausible mutation of the code under test (flip the comparison, drop the branch, return a constant) that the test would still pass.
 - **The duplicate test.** A new test or parametrized row that drives the same branch with equivalent inputs as an existing one and asserts the same outcome; a copy-pasted test with a changed name. Name the existing test. Rows that cover a different boundary are not duplicates.
 - **A test of someone else's behaviour.** Tests that assert the framework, the language, the standard library, or a third-party client does what its documentation says; tests of trivial getters, constants, or generated code. Keep a test that pins how *this repo* configures the thing.
 - **Tests that keep dead code alive.** When the diff removes a code path, the tests of it must go in the same change (or fail to compile). A test left asserting removed behaviour is a finding; a deleted test while the behaviour it pinned stays is `#17`'s missing-coverage finding, not this lens's — route it.

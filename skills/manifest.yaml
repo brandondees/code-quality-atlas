@@ -1,4 +1,4 @@
-taxonomy_version: v0.15
+taxonomy_version: v0.16
 skills:
   - name: hunting-silent-failures
     description: >
@@ -2044,7 +2044,7 @@ router:
       run: [reviewing-test-quality, checking-test-necessity-and-dead-code,
             checking-idioms-and-consistency]
     - when: A change that removes or replaces a code path, or adds helpers,
-            options, flags or config keys, or adds tests alongside code
+            options, flags or config keys, or adds or edits tests alongside code
       run: [checking-test-necessity-and-dead-code, reviewing-test-quality]
       note: "the earns-its-place check — a symbol the diff leaves with no
             caller, a new one nothing references, a test that cannot fail or

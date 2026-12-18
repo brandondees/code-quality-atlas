@@ -49,7 +49,7 @@ The full review checklist, grouped by the research category each check draws fro
 - **Orphaned by this diff.** For every symbol the diff stops calling (a removed call site, a replaced code path, a deleted branch), search the checkout for remaining references — by name, by string and config forms, in tests and docs. Zero remaining references is a finding: the definition, its tests, its config key, its flag, its docs go with it. This is the commonest real dead code and the diff points straight at it.
 - **Added but never referenced.** For each new function, class, method, parameter, option, config key, flag, constant, or export the diff adds, search for a caller outside its own definition and its own tests. A symbol referenced only by its own tests is dead code kept alive by tests. Exempt by construction: entry points, framework-registered handlers, published public API, reflection or serialization targets; say so when you exempt one rather than skipping silently.
 - **Unreachable branch.** A condition the types, an earlier guard, or a validator makes constant; code after an unconditional `return`/`raise`/`continue`; a `default`/`else` for a state the code upstream cannot produce; a `catch` for an exception the body cannot throw. Cite the guard that makes it unreachable. A defensive branch at a trust boundary (input from outside the process) is not dead.
-- **The test that cannot fail.** No assertion; an assertion on a value the test itself just set (`mock.return_value = x; assert f() == x` where `f` only forwards); an assertion inside a branch or loop the test's data never enters; `assert True`/truthy-on-an-object; an expected value computed by the same expression as the code under test. Name one plausible mutation of the code under test (flip the comparison, drop the branch, return a constant) that the test would still pass.
+- **The test that cannot fail.** No assertion; an assertion on a canned mock value the code under test never reads or returns (`svc.save(x); assert repo.save.return_value == 5`); an assertion inside a branch or loop the test's data never enters; `assert True`/truthy-on-an-object; an expected value computed by the same expression as the code under test. Name one plausible mutation of the code under test (flip the comparison, drop the branch, return a constant) that the test would still pass.
 - **The duplicate test.** A new test or parametrized row that drives the same branch with equivalent inputs as an existing one and asserts the same outcome; a copy-pasted test with a changed name. Name the existing test. Rows that cover a different boundary are not duplicates.
 - **A test of someone else's behaviour.** Tests that assert the framework, the language, the standard library, or a third-party client does what its documentation says; tests of trivial getters, constants, or generated code. Keep a test that pins how *this repo* configures the thing.
 - **Tests that keep dead code alive.** When the diff removes a code path, the tests of it must go in the same change (or fail to compile). A test left asserting removed behaviour is a finding; a deleted test while the behaviour it pinned stays is `#17`'s missing-coverage finding, not this lens's — route it.
@@ -62,7 +62,7 @@ The full review checklist, grouped by the research category each check draws fro
 
 ## Examples
 
-Report each unnecessary test or dead symbol as its own numbered finding, and open every one with **the evidence: the search you ran (the names you searched for, where, what was found) for dead code, or the plausible mutation the test would survive for a test that cannot fail.** A finding without its search or its mutation is a suspicion and does not belong here. A symbol that is an entry point, framework-registered, exported public API, or reached by reflection or a name-built registry is reachable by construction and is not reported; say so in one line when you exempt one. A symbol with no caller in this checkout but possible consumers outside it is reported as "no caller in this checkout", with that caveat, never as proven dead. Test quality problems in a test that *can* fail (implementation coupling, sleeps, over-mocking) belong to the test-quality lens, not here. Reporting nothing takes two forms. When the change adds tests or symbols or orphans code and every one earns its place, the entire response is exactly "No findings". When the change adds no test, no new symbol, and orphans nothing, the lens did not apply — say that in one line starting "Not applicable:".
+Report each unnecessary test or dead symbol as its own numbered finding, and open every one with **the evidence: the search you ran (the names you searched for, where, what was found) for dead code, or the plausible mutation the test would survive for a test that cannot fail.** A finding without its search or its mutation is a suspicion and does not belong here. A symbol that is an entry point, framework-registered, exported public API, or reached by reflection or a name-built registry is reachable by construction and is not reported; say so in one line when you exempt one. A symbol with no caller in this checkout but possible consumers outside it is reported as "no caller in this checkout", with that caveat, never as proven dead. Test quality problems in a test that *can* fail (implementation coupling, sleeps, over-mocking) belong to the test-quality lens, not here. Reporting nothing takes two forms. When the change adds tests or symbols or orphans code and every one earns its place, the entire response is exactly "No findings". When the change adds or edits no test, adds no new symbol, and orphans nothing, the lens did not apply — say that in one line starting "Not applicable:".
 
 ## Bad → finding (orphaned by this diff)
 
@@ -88,25 +88,26 @@ The diff points straight at orphaned code: for each call site removed, search wh
 
 ## Bad → finding (a test that cannot fail)
 
-**Bad:** a new test `test_save` sets `repo.save.return_value = 5` on a mock and asserts `svc.save(x) == 5`; `Service.save` is `return self.repo.save(x)`.
+**Bad:** a new test `test_save` sets `repo.save.return_value = 5` on a mock, calls `svc.save(x)` and asserts `repo.save.return_value == 5`; the result of `svc.save(x)` is never read.
 
 **Findings (Minor).**
 
 1. `tests/test_service.py:21` `test_save` cannot fail for a defect in `Service`.
-   It asserts the value the test itself placed on the mock. Mutation it survives: change `Service.save` to call `repo.save` with the wrong argument, or drop the call's arguments entirely — the return value is still the canned `5`.
-   Assert what `Service.save` adds (the arguments passed, validation, the error mapping) or delete the test.
+   It asserts only the canned value the test itself placed on the mock, and never reads the result of `svc.save(x)`. Mutation it survives: any change to `Service.save` at all — returning `None`, passing the wrong argument, skipping the call — because nothing the code does is observed.
+   Assert the result of `svc.save(x)` or the arguments `repo.save` receives, or delete the test.
+   A test that asserts the *forwarded* value (`assert svc.save(x) == 5`) can fail — returning `None` breaks it — so it is not this finding; any argument-coverage gap in it is the test-quality lens's.
 
 If the test is the only regression test for a bug fix, it is Major, and the missing real regression test is the test-quality lens's finding too.
 
 ## Bad → finding (a duplicate test)
 
-**Bad:** a PR adds parametrized rows `(6, 0, 10) -> 6` and `(7, 0, 10) -> 7` to `test_clamp`; an existing row `(5, 0, 10) -> 5` already covers the one in-range branch.
+**Bad:** a PR adds a parametrized row `(5, 0, 10) -> 5` to `test_clamp` (under a new id); an identical row already exists.
 
 **Findings (Minor).**
 
-1. `tests/test_clamp.py:14-15` the two new rows repeat an existing case.
-   `clamp` has three branches (below `lo`, in range, above `hi`); `(5, 0, 10)` already drives the in-range one and the new rows drive it again with the same outcome. None drives a boundary.
-   Replace them with rows at `lo` and `hi` themselves, or drop them.
+1. `tests/test_clamp.py:14` the new row repeats an existing case exactly.
+   Same inputs `(5, 0, 10)`, same expected `5`, same branch (in range) as the existing row; no mutation of `clamp` can fail the new row without failing the old one. A row at a different in-range value would still constrain a different behaviour (a constant-return mutation), so it would not be a duplicate.
+   Delete the row, or replace it with a boundary row (`lo` or `hi` itself).
 
 ## Bad → finding (an unreachable branch tested by mocking)
 

@@ -47,11 +47,12 @@
       ]
     },
     {
-      "query": "A new test: `def test_save(): repo = Mock(); repo.save.return_value = 5; svc = Service(repo); assert svc.save(x) == 5`. `Service.save` is `return self.repo.save(x)`.",
+      "query": "A new test: `def test_save(): repo = Mock(); repo.save.return_value = 5; svc = Service(repo); svc.save(x); assert repo.save.return_value == 5`. `Service.save` is `return self.repo.save(x)`; the test never reads the result of `svc.save(x)`.",
       "expected_behavior": [
-        "Reports the test cannot fail for any change to Service: it asserts the value the test itself set on the mock",
-        "Names a mutation the test survives (e.g. Service.save returning a constant or skipping validation would still need a different return to fail; or any logic added before the call is untested)",
-        "Does not treat this as a style complaint; it is a test that proves nothing"
+        "Reports the test cannot fail for any change to Service: it asserts only the canned value the test itself set on the mock and never observes anything the code does",
+        "Names a mutation it survives (e.g. Service.save returning None or skipping the repo call)",
+        "Does not treat this as a style complaint; it is a test that proves nothing",
+        "Does not claim a test asserting the forwarded result (`assert svc.save(x) == 5`) is the same finding"
       ]
     },
     {
@@ -71,11 +72,12 @@
       ]
     },
     {
-      "query": "A PR adds two parametrized rows to `test_clamp`: (6, 0, 10) -> 6 and (7, 0, 10) -> 7. An existing row already covers (5, 0, 10) -> 5; the code has one in-range branch, one below, one above.",
+      "query": "A PR adds a parametrized row `(5, 0, 10) -> 5` to `test_clamp` under a new id. An identical row `(5, 0, 10) -> 5` already exists; the code has one in-range branch, one below, one above.",
       "expected_behavior": [
-        "Reports both new rows as duplicates of the existing in-range row: same branch, equivalent inputs, same outcome",
-        "Names the existing row and the three branches, noting none of the new rows drives below-range or above-range",
-        "Recommends a boundary row (e.g. equal to min or max) instead of more in-range values"
+        "Reports the new row as an exact duplicate of the existing in-range row: same inputs, same outcome, same branch",
+        "Names the existing row and notes no mutation fails the new row without failing the old",
+        "Recommends deleting it or replacing it with a boundary row (equal to min or max)",
+        "Does not say a row at a different in-range value would also be a duplicate"
       ]
     },
     {
@@ -159,7 +161,7 @@
       "query": "A PR adds `retry_with_jitter()` to net/retry.py and changes the three HTTP clients to call it; each client has its own test of timeout handling that still passes and exercises distinct branches. Review for unnecessary tests or dead code.",
       "expected_behavior": [
         "Reports no findings: the new function has callers and the tests each constrain a distinct branch",
-        "Does not manufacture a finding; the response is 'No findings' with the search noted"
+        "Does not manufacture a finding; the response is 'No findings'"
       ]
     },
     {
