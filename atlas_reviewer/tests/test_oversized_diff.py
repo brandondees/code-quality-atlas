@@ -217,16 +217,19 @@ def test_a_wide_window_is_masked_near_the_pricing_line_not_near_half_of_it(tmp_p
     of the model's room: on a million-token window a paged conversation
     used to grow to half a million tokens before the first mask, and the
     Haiku endpoint bills a call's every token at five times once its
-    prompt passes 100,000. The default cap masks at about 100,000, the
-    read still finishes, and turning the cap off (0) restores the old
-    peak."""
+    prompt passes 100,000. A 200,000-token cap masks at about 100,000
+    and the read still finishes; with no cap (the default) the peak is
+    the old one."""
     pr = diff_of(WIDE, 1.5)
-    capped, capped_model = read(tmp_path / "capped", pr, WIDE)
+    capped, capped_model = read(
+        tmp_path / "capped",
+        pr,
+        WIDE,
+        limits=AgenticLimits(page_mask_tokens=200_000),
+    )
     assert capped.attestation is Attestation.ATTESTED
     assert capped.unread == ()
-    uncapped, uncapped_model = read(
-        tmp_path / "uncapped", pr, WIDE, limits=AgenticLimits(page_mask_tokens=0)
-    )
+    uncapped, uncapped_model = read(tmp_path / "uncapped", pr, WIDE)
     assert uncapped.attestation is Attestation.ATTESTED
     assert capped_model.peak_bound < 0.5 * uncapped_model.peak_bound
     assert capped_model.peak_bound <= 250_000

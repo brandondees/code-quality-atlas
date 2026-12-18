@@ -267,16 +267,17 @@ DIFF_PREFIX_LABEL = "pull-request-diff"
 # the model itself names, so nothing here is sized for one model. 0
 # turns masking off and the conversation only grows, as before.
 DEFAULT_PAGE_MASK_SHARE = 0.5
-# The room masking measures itself against is at most this many tokens,
-# whatever the model's own cap (issue #1093 cost work). A paged conversation
-# on a million-token window used to grow to 500,000+ tokens before the first
-# mask, and the Haiku 5.5 endpoint bills every token of a call at five times
-# the rate once its prompt passes 100,000 tokens, so 85% of a huge diff's
-# spend was in calls over that line. With the share at 0.5, a 200,000-token
+# The room masking measures itself against is at most this many tokens
+# when it is set (issue #1093 cost work, D1302). The Haiku 5.5 endpoint
+# bills every token of a call at five times the rate once its prompt passes
+# 100,000 tokens, and a paged conversation on a million-token window grows
+# far past that before the first mask. With the share at 0.5, a 200,000
 # cap masks finished files' pages when the next request nears 100,000
-# tokens. A model whose own input cap is already smaller is unchanged;
-# 0 leaves the room as the model names it.
-DEFAULT_PAGE_MASK_TOKENS = 200_000
+# tokens. It is off by default: a paired live review of #1093 on the BYOK
+# Anthropic route found no saving, because every mask pass rewrites the
+# provider's cache from the first changed message and the review took
+# longer. 0 leaves the room as the model names it.
+DEFAULT_PAGE_MASK_TOKENS = 0
 # D1091: the room a further `diff_file` call in a turn must leave in the
 # next request before the controller runs it: one whole page, plus the
 # fence and header a result is wrapped in. A call that would not leave it

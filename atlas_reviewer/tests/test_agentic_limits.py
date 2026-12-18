@@ -1010,7 +1010,7 @@ def test_the_page_mask_token_cap_is_configurable_and_zero_leaves_the_room_alone(
     from atlas_reviewer.lens_loop import DEFAULT_PAGE_MASK_TOKENS
 
     default = load_agentic_limits({}).resolve()
-    assert default.page_mask_tokens == DEFAULT_PAGE_MASK_TOKENS == 200_000
+    assert default.page_mask_tokens == DEFAULT_PAGE_MASK_TOKENS == 0
     env = load_agentic_limits({"ATLAS_PAGE_MASK_TOKENS": "120000"}).resolve()
     assert env.page_mask_tokens == 120_000
     off = load_agentic_limits({"ATLAS_PAGE_MASK_TOKENS": "0"}).resolve()
