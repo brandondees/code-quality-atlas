@@ -6603,3 +6603,30 @@ def test_an_operators_gated_framing_is_never_overridden_by_sibling_search():
     gated = replace(limits, lens_framing="gated")
     new_limits, new_tier = cli._sibling_search(gated, config, tier)
     assert new_limits.lens_framing == "gated" and new_tier.note == ""
+
+
+def _eval_run_stderr(tmp_path, argv_tail, env):
+    err = io.StringIO()
+    cli.main(
+        [
+            "--state-dir",
+            str(tmp_path / "state"),
+            "eval-run",
+            "--fixture",
+            str(FIXTURE),
+            *argv_tail,
+        ],
+        env=env,
+        out=io.StringIO(),
+        err=err,
+    )
+    return err.getvalue()
+
+
+def test_live_eval_run_without_an_otel_endpoint_warns_it_is_untraced(tmp_path):
+    text = _eval_run_stderr(tmp_path, ["--allow-live-inference"], {})
+    assert "ATLAS_OTEL_ENDPOINT is not set" in text
+
+
+def test_offline_eval_run_does_not_warn_about_tracing(tmp_path):
+    assert "will not be traced" not in _eval_run_stderr(tmp_path, [], {})
