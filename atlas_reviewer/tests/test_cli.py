@@ -6630,3 +6630,17 @@ def test_live_eval_run_without_an_otel_endpoint_warns_it_is_untraced(tmp_path):
 
 def test_offline_eval_run_does_not_warn_about_tracing(tmp_path):
     assert "will not be traced" not in _eval_run_stderr(tmp_path, [], {})
+
+
+def test_live_eval_run_with_an_otel_endpoint_does_not_warn(tmp_path, monkeypatch):
+    from atlas_reviewer.tracing import ReviewTrace
+
+    monkeypatch.setattr(
+        cli, "shared_trace", lambda env, scrub: ReviewTrace.disabled(scrub)
+    )
+    text = _eval_run_stderr(
+        tmp_path,
+        ["--allow-live-inference"],
+        {"ATLAS_OTEL_ENDPOINT": "http://127.0.0.1:4318"},
+    )
+    assert "will not be traced" not in text
