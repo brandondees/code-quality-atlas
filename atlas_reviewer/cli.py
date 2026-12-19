@@ -5456,10 +5456,17 @@ def main(
         args.tenant_factory = tenant_factory
     env = os.environ if env is None else env
     try:
-        validate_export(env)
+        plan = validate_export(env)
     except ValueError as exc:
         (err or sys.stderr).write(f"atlas_reviewer: {exc}\n")
         return EXIT_USAGE
+    if plan is None and getattr(args, "allow_live_inference", False):
+        # A live command spends real money; without an endpoint its model
+        # calls never reach Phoenix.
+        (err or sys.stderr).write(
+            "atlas_reviewer: warning: ATLAS_OTEL_ENDPOINT is not set, so this "
+            "live run's model calls will not be traced\n"
+        )
     run = _Run(env, out or sys.stdout, err or sys.stderr, _Credentials(env))
     shared_trace(env, run.credentials.scrub)
     handler: Callable[[argparse.Namespace, _Run], int] = args.handler
