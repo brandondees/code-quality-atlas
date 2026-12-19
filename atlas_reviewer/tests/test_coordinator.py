@@ -9011,6 +9011,10 @@ def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
     sweep_creates = [name for name in created if name.startswith(sweep_base)]
     others = [name for name in created if not name.startswith(sweep_base)]
     assert len(sweep_creates) == 1, created
+    # A per-run nonce on the name: a leftover Sprite from an earlier run of
+    # the same commit holds the bare name and would refuse the create (409),
+    # silently dropping the review's mutation evidence.
+    assert re.fullmatch(re.escape(sweep_base) + r"-[0-9a-f]+", sweep_creates[0])
     assert others
     assert all(name.startswith(event_runner_name(EVENT)) for name in others), created
     assert any(name.startswith(sweep_base) for name in recorded("delete")), (
@@ -9859,6 +9863,11 @@ def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
     assert deleted(), sprites.calls
     created = [call[1] for call in sprites.calls if call[0] == "create"]
     assert len([name for name in created if name.startswith(base)]) == 1, created
+    assert all(
+        re.fullmatch(re.escape(base) + r"-[0-9a-f]+", name)
+        for name in created
+        if name.startswith(base)
+    )
     assert ran_on == ["background"]
     seen = "\n".join(
         message.text
