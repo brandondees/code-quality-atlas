@@ -158,6 +158,7 @@ from atlas_reviewer.source_archive import (
     measure,
 )
 from atlas_reviewer.sprite_hold import (
+    HOLD_REFRESH_GRACE_S,
     REFRESH_S,
     SOCKET_PATH,
     ExecTaskClient,
@@ -3849,9 +3850,19 @@ class _ExecHold:
         if now - self._refreshed_at < REFRESH_S:
             return
         client = self._client
-        self._run.telemetry.span_quiet(
-            "keepalive", "task hold refresh", lambda: client.refresh(self._name)
-        )
+        try:
+            self._run.telemetry.span_quiet(
+                "keepalive", "task hold refresh", lambda: client.refresh(self._name)
+            )
+        except BoundaryError:
+            # D1316: one refresh the control plane never answered is not a
+            # lapsed hold. The hold expires five minutes after its last
+            # refresh and the cadence is one a minute, so the next poll
+            # tries again; the exec fails closed only once the hold could
+            # have lapsed, with the refresh's own error.
+            if now - self._refreshed_at >= HOLD_REFRESH_GRACE_S:
+                raise
+            return
         self._refreshed_at = self._run.deadline.clock.monotonic()
 
     def release(self) -> None:

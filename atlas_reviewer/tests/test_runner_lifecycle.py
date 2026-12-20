@@ -106,7 +106,12 @@ from atlas_reviewer.runner import (
     sweep,
 )
 from atlas_reviewer.source_archive import DEFAULT_ARCHIVE_BYTES, UnpackLimits
-from atlas_reviewer.sprite_hold import HOLD_BUDGET_S, HOLD_SCRIPT_TAG, REFRESH_S
+from atlas_reviewer.sprite_hold import (
+    HOLD_BUDGET_S,
+    HOLD_REFRESH_GRACE_S,
+    HOLD_SCRIPT_TAG,
+    REFRESH_S,
+)
 from atlas_reviewer.sprites2 import Sprites2Client
 from atlas_reviewer.sprites_api import SpritesClient
 from atlas_reviewer.telemetry import ERROR, Telemetry
@@ -3755,6 +3760,45 @@ def test_a_released_hold_never_refreshes_again():
     hold.refresh_due()
     hold.refresh_due()
     assert calls == ["delete"]
+
+
+def test_a_refresh_that_fails_inside_the_grace_is_retried_not_fatal():
+    """D1316: a refresh the control plane never answered is not a lapsed
+    hold -- the exec carries on and the next poll refreshes again. Once
+    the hold has gone HOLD_REFRESH_GRACE_S without a landed refresh, the
+    failure is raised, as before."""
+    outcomes = [BoundaryError("silent"), BoundaryError("silent"), None]
+    calls: list[str] = []
+
+    class Flaky:
+        def create(self, name: str) -> None:
+            calls.append("create")
+
+        def refresh(self, name: str) -> None:
+            calls.append("refresh")
+            if (result := outcomes.pop(0)) is not None:
+                raise result
+
+        def delete(self, name: str) -> None:
+            calls.append("delete")
+
+    clock = FakeClock()
+    hold = _ExecHold(
+        _run_for_tests(api=FakeSprites(), name=NAME, clock=clock),
+        "atlas-exec-abc",
+    )
+    hold._client = Flaky()
+    hold._refreshed_at = clock.monotonic()
+    clock.advance(REFRESH_S + 1)
+    hold.refresh_due()  # fails, inside the grace: carried on
+    hold.refresh_due()  # retried at once, fails again: still inside
+    hold.refresh_due()  # lands
+    assert calls == ["refresh", "refresh", "refresh"]
+    clock.advance(REFRESH_S + 1)
+    outcomes[:] = [BoundaryError("silent")]
+    clock.advance(HOLD_REFRESH_GRACE_S)
+    with pytest.raises(BoundaryError, match="silent"):
+        hold.refresh_due()
 
 
 def test_the_long_poll_wait_clamps_to_the_window_and_to_zero_at_its_end():
