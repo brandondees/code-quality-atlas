@@ -6867,3 +6867,45 @@ def test_the_unread_nudge_does_not_repeat_when_the_reply_read_nothing_more(tmp_p
     assert outcome.nudges == ("unread-files", "unread-files")
     assert len(model.requests) == len(script)
     assert set(outcome.unread) == set(paths[2:])
+
+
+def test_the_evidence_landed_revision_names_the_survivors_no_finding_cites(tmp_path):
+    """D1305 follow-up: a second look that fires before the background
+    sweep lands has no survivors to name, so the revision turn that
+    carries the landed sweep names them instead."""
+    from atlas_reviewer.lens_loop import (
+        AssistantText,
+        _DeferredEvidence,
+        _Progress,
+        _revise_with_evidence,
+    )
+
+    done, _, _ = attempt(
+        tmp_path, [READ_ALL, final(finding(location="svc/q.py:204-205"))]
+    )
+    sweep = _evidence(
+        "svc/q.py:329 drop-operand keep 1: survived",
+        "svc/q.py:205 drop-operand keep 1: survived",  # cited
+    ).text
+    pending = [_DeferredEvidence("sweep", lambda: True, lambda wait: sweep)]
+    messages: list = []
+    _, revising = _revise_with_evidence(
+        done, set(), "answer", pending, _Progress(), messages,
+        10**12, FakeClock(), Spend(LIMITS.resolve()), ScriptedLensModel([]), NONCE,
+    )  # fmt: skip
+    assert revising
+    assert isinstance(messages[0], AssistantText)
+    ask = messages[-1].text
+    named = ask.split("left these survivors")[1]
+    assert "- svc/q.py:329 drop-operand keep 1\n" in named
+    assert "svc/q.py:205" not in named
+    # no uncited survivor, no ask
+    none = _evidence("svc/q.py:205 drop-operand keep 1: survived").text
+    quiet: list = []
+    _revise_with_evidence(
+        done, set(), "answer",
+        [_DeferredEvidence("sweep", lambda: True, lambda wait: none)],
+        _Progress(), quiet, 10**12, FakeClock(), Spend(LIMITS.resolve()),
+        ScriptedLensModel([]), NONCE,
+    )  # fmt: skip
+    assert "left these survivors" not in quiet[-1].text

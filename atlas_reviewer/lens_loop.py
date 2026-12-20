@@ -3650,6 +3650,7 @@ def _revise_with_evidence(
     clock: Clock,
     spend: Spend,
     model: LensModel,
+    nonce: str = "",
 ) -> tuple[float, bool]:
     """A final answer that came before the review's background evidence
     landed (D1242): wait for it, then hand it over with one turn to revise
@@ -3683,7 +3684,12 @@ def _revise_with_evidence(
     p.evidence_hold = done
     messages += [
         AssistantText(text),
-        UserText(_REVISE_WITH_EVIDENCE + "\n\n" + landed),
+        UserText(
+            _REVISE_WITH_EVIDENCE
+            + "\n\n"
+            + landed
+            + survivor_ask(_uncited_survivors([UserText(landed)], done, nonce))
+        ),
     ]
     return waited, True
 
@@ -3736,7 +3742,7 @@ def _judge_final(
         return done, 0.0
     waited, revising = _revise_with_evidence(
         done, before, text, deferred, p, messages, review_deadline, clock,
-        spend, model,
+        spend, model, job.nonce,
     )  # fmt: skip
     return (None if revising else done), waited
 
@@ -5571,6 +5577,26 @@ def _uncited_survivors(
     return labels
 
 
+def survivor_ask(survivors: Sequence[str]) -> str:
+    """The ask that names the sweep's uncited survivors (at most
+    `SURVIVOR_NUDGE_MAX`, then a count): empty when there are none."""
+    if not survivors:
+        return ""
+    shown = list(survivors[:SURVIVOR_NUDGE_MAX])
+    more = len(survivors) - len(shown)
+    tail = f"\n- ... and {more} more" if more > 0 else ""
+    return (
+        "\n\nThe controller's mutant sweep left these survivors at lines "
+        "none of your findings cites:\n"
+        + "\n".join(f"- {label}" for label in shown)
+        + tail
+        + "\nFor each, read the guard at that line and the tests that "
+        "should pin it. Report it as an unpinned-guard finding (cite the "
+        "line, name the mutant) unless the mutant is behaviourally "
+        "equivalent or another test pins it; then leave it out."
+    )
+
+
 def _second_look_nudge(outcome: AttemptOutcome, survivors: Sequence[str] = ()) -> str:
     """The second-look turn's ask (D1252). Controller text only: the
     count is the controller's own, and the model's findings are not
@@ -5593,19 +5619,7 @@ def _second_look_nudge(outcome: AttemptOutcome, survivors: Sequence[str] = ()) -
     )
     if not survivors:
         return ask
-    shown = list(survivors[:SURVIVOR_NUDGE_MAX])
-    more = len(survivors) - len(shown)
-    tail = f"\n- ... and {more} more" if more > 0 else ""
-    return (
-        ask + "\n\nThe controller's mutant sweep left these survivors at lines "
-        "none of your findings cites:\n"
-        + "\n".join(f"- {label}" for label in shown)
-        + tail
-        + "\nFor each, read the guard at that line and the tests that "
-        "should pin it. Report it as an unpinned-guard finding (cite the "
-        "line, name the mutant) unless the mutant is behaviourally "
-        "equivalent or another test pins it; then leave it out."
-    )
+    return ask + survivor_ask(survivors)
 
 
 def _zero_call_nudge() -> str:
