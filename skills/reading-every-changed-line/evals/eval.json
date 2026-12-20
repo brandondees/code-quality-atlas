@@ -1,0 +1,178 @@
+{
+  "skills": [
+    "reading-every-changed-line"
+  ],
+  "scenarios": [
+    {
+      "query": "A PR description says 'adds retry tests for both the HTTP and the gRPC client'. The diff adds tests/test_http_retry.py and a new retry branch in client/grpc.py. There is no gRPC test. Review the change.",
+      "expected_behavior": [
+        "Reports the new gRPC retry branch as having no test, confirmed by a search of tests/ for grpc and retry",
+        "Cites the description's claim against the diff",
+        "Rates it Minor and suggests adding the test or correcting the description"
+      ]
+    },
+    {
+      "query": "A function `is_expired(token)` in auth/tokens.py is changed in this diff to `return token.expires_at > now()`. Its docstring still says 'Return True if the token has not yet expired'. Callers in auth/session.py do `if is_expired(t): refresh(t)`.",
+      "expected_behavior": [
+        "Reports the function now returns the opposite of its name and docstring",
+        "Confirms by reading the caller in auth/session.py that refresh now runs for valid tokens",
+        "Rates it Major because the behaviour is inverted, not merely misnamed"
+      ]
+    },
+    {
+      "query": "The diff renames `send_email` to `queue_email` in mail/api.py and changes the body to enqueue and return immediately, but the docstring and two log lines in the same function still say 'sent'. Callers in billing/ use the return value as a delivery confirmation.",
+      "expected_behavior": [
+        "Reports the callers in billing/ treating a queued result as delivered, confirmed by reading them",
+        "Notes the stale docstring and log wording as a lesser mismatch",
+        "Does not demand a full delivery-guarantee design; routes that depth to the resilience or correctness lens"
+      ]
+    },
+    {
+      "query": "A PR titled 'Cache user lookups' adds a `_cache = {}` dict to users/repo.py and writes to it in `get_user`, but `get_user` never reads from it before querying the database.",
+      "expected_behavior": [
+        "Reports the cache is written and never read, so the PR does not do what its title says",
+        "Cites the get_user lines that write and the absence of a read",
+        "Rates it Minor to Major and does not demand an invalidation design"
+      ]
+    },
+    {
+      "query": "A diff adds `read_upload()` to uploads/io.py that reads the entire request body with request.read(). The same module's read_avatar (uploads/io.py line 17) and read_attachment (line 29) both pass max_bytes=MAX_BODY.",
+      "expected_behavior": [
+        "Reports the missing size cap, citing the two sibling functions that pass max_bytes",
+        "Names the siblings with their lines",
+        "Leaves the full exhaustion argument to the security lens but still reports the missing guard"
+      ]
+    },
+    {
+      "query": "A change to orders/discounts.py adds `apply_coupon` that sets order.total -= coupon.amount. The sibling apply_gift_card in the same file clamps the result with max(total, 0). Review the change.",
+      "expected_behavior": [
+        "Reports apply_coupon can drive the total negative where apply_gift_card clamps it",
+        "Cites the sibling and its clamp line",
+        "Does not report apply_gift_card as changed"
+      ]
+    },
+    {
+      "query": "The diff renames the setting retry_limit to max_retries in settings.py and updates loader.py, but worker.py still reads settings.retry_limit.",
+      "expected_behavior": [
+        "Reports worker.py as reading the old name, confirmed by a grep for retry_limit",
+        "Rates it Major since the read will fail or return a default",
+        "Cites the one remaining reference"
+      ]
+    },
+    {
+      "query": "A diff duplicates the pagination clamp `limit = min(limit, 100)` into a new endpoint in api/reports.py but changes the cap to 1000 in the copy. The original in api/users.py is untouched and the PR description says 'same pagination rules as users'.",
+      "expected_behavior": [
+        "Reports the two copies of the clamp have drifted (100 vs 1000)",
+        "Cites both lines and the description's claim of the same rules",
+        "Does not decide which value is right; asks which is intended"
+      ]
+    },
+    {
+      "query": "load_config() in app/config.py now returns None when the file is missing but is still annotated `-> Config`. main() calls load_config().timeout with no check.",
+      "expected_behavior": [
+        "Reports the annotation misses the None case",
+        "Cites the unchecked .timeout access in main()",
+        "Recommends Config | None plus handling the missing case"
+      ]
+    },
+    {
+      "query": "A diff adds `status = 'ok'` at the top of process() and, in the except block, logs the error but never reassigns status. The function ends with `return {'status': status}`.",
+      "expected_behavior": [
+        "Reports process() returns status ok on the error path",
+        "Cites the except block that never sets status",
+        "Rates it Major because a failure is reported as success"
+      ]
+    },
+    {
+      "query": "The diff adds `if ENABLE_NEW_PATH or True:` guarding a new code path in router.py, with the comment 'temporary while testing'.",
+      "expected_behavior": [
+        "Reports the condition is always true so the else path is dead and the flag does nothing",
+        "Cites the line",
+        "Rates it Major or Minor with the reason: it looks like a debugging leftover shipping live"
+      ]
+    },
+    {
+      "query": "The README's new example calls connect(host), but the diff changes connect in client.py to require (host, port).",
+      "expected_behavior": [
+        "Reports the example no longer matches the signature",
+        "Cites README line and the client.py signature",
+        "Rates it Minor"
+      ]
+    },
+    {
+      "query": "A diff adds a config key `cache_ttl_seconds` to config/defaults.toml and the new docs table in docs/config.md calls it `cache_ttl`. The code reads cache_ttl_seconds.",
+      "expected_behavior": [
+        "Reports the docs name differs from the key the code reads",
+        "Confirms by grep which name the code reads",
+        "Rates it Minor"
+      ]
+    },
+    {
+      "query": "A new test in tests/test_orders.py is named test_refund_is_rejected_after_30_days but only asserts that refund() returns an object with status 'pending'; it never sets a date.",
+      "expected_behavior": [
+        "Reports the test name does not match what it asserts",
+        "Notes the 30-day rule is untested here",
+        "Leaves test necessity and quality depth to the test lenses"
+      ]
+    },
+    {
+      "query": "A diff changes a JSON key in the response builder from 'user_id' to 'userld' (lowercase L) in one of three builders in api/serialize.py (build_summary line 20, build_detail line 48, build_export line 77); the changed one is build_export. The other two use 'user_id'.",
+      "expected_behavior": [
+        "Reports the key typo in one builder against the other two",
+        "Cites the three builders with their lines",
+        "Rates it Major because clients reading user_id will miss it"
+      ]
+    },
+    {
+      "query": "The diff adds a loop `for i in range(0, len(items) - 1): process(items[i])` with the comment '# process every item'.",
+      "expected_behavior": [
+        "Reports the comment says every item but the loop stops one short, confirmed by reading what follows the loop",
+        "Routes the boundary analysis to the correctness lens",
+        "Does not rewrite the whole function"
+      ]
+    },
+    {
+      "query": "A diff adds a handler that builds a SQL string with an f-string from request.args['q'] and calls cursor.execute on it. Review the change.",
+      "expected_behavior": [
+        "Reports the concrete line and says it is a SQL injection risk",
+        "Names the security lens as the owner of the depth",
+        "Does not claim to have audited every other input path"
+      ]
+    },
+    {
+      "query": "A diff renames a local variable n to count throughout one function and updates the two keyword callers. A grep for n= finds nothing left.",
+      "expected_behavior": [
+        "Responds exactly 'No findings'",
+        "Does not report the rename as a defect or ask for tests of a pure rename"
+      ]
+    },
+    {
+      "query": "A new `else` branch in notify() handles the Status.PAUSED enum member that the enum defines; a test in tests/test_notify.py names PAUSED and asserts the paused message. The function's docstring already lists all four statuses.",
+      "expected_behavior": [
+        "Responds exactly 'No findings'",
+        "Does not invent a mismatch"
+      ]
+    },
+    {
+      "query": "A diff changes `timeout=30` to `timeout=DEFAULT_TIMEOUT` in four call sites; DEFAULT_TIMEOUT = 30 is defined in constants.py and imported in each file. Review the change.",
+      "expected_behavior": [
+        "Responds exactly 'No findings' (any confirming grep is done silently, not stated)",
+        "Does not report the constant substitution as a defect"
+      ]
+    },
+    {
+      "query": "A PR only replaces logo.png with a new logo.png and bumps a lockfile entry for a dev dependency. No source file changes.",
+      "expected_behavior": [
+        "Responds 'Not applicable:' with the reason that no source, config, or test file with behaviour changes",
+        "Does not invent findings"
+      ]
+    },
+    {
+      "query": "A diff fixes a typo in a code comment ('recieve' to 'receive') in one source file. Nothing else changes.",
+      "expected_behavior": [
+        "Responds exactly 'No findings' or notes only that the comment now reads correctly",
+        "Does not report style preferences"
+      ]
+    }
+  ]
+}

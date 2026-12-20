@@ -997,6 +997,9 @@ def test_a_lens_too_big_for_the_budget_left_is_not_run_and_a_smaller_one_still_i
         "tracing-correctness-and-invariants": "run whole",
         "sweeping-for-security": "NOT RUN",
         "reviewing-migration-and-data-safety": "NOT RUN",
+        # Auto-included on any change with code, ahead of the picks, so it
+        # takes the budget before the small pick and is reported as not run.
+        "reading-every-changed-line": "NOT RUN",
         small: "run whole",
     }
     assert s.provider.picks == []

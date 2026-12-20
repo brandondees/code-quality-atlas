@@ -472,7 +472,11 @@ DOCS_HEALTH_LENS = "auditing-documentation-health"
 DOC_CLAIMS_LENS = "checking-doc-claims-against-code"
 MODULE_DESIGN_LENS = "reviewing-module-design"
 NAMING_LENS = "reviewing-naming-and-readability"
+# The checklist-free first read the routine gets by construction (one
+# context, every lens in view) and per-lens fan-out lacks (D-this PR).
+GENERALIST_LENS = "reading-every-changed-line"
 _AUTO_WHY = {
+    GENERALIST_LENS: "auto-included: the change touches more than documentation",
     DECISION_LENS: "auto-included: a decision record or the decisions log is touched",
     DECISION_CURRENCY_LENS: "auto-included: an existing decision record is edited",
     DOCS_HEALTH_LENS: "auto-included: every changed path is documentation",
@@ -545,7 +549,9 @@ def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str,
     shapes present, in the order the facts are stated: a decision record
     or the decisions log pulls in reviewing-decision-lifecycle, plus
     auditing-decision-record-currency when an existing record is edited
-    rather than a new one authored; any change touching documentation
+    rather than a new one authored; any change touching more than
+    documentation pulls in reading-every-changed-line, the checklist-free
+    first read; any change touching documentation
     other than legal texts pulls in checking-doc-claims-against-code; a
     docs-only change pulls in auditing-documentation-health; a rename pulls in the restructuring
     route's reviewing-module-design and reviewing-naming-and-readability.
@@ -553,6 +559,8 @@ def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str,
     told the facts), so the detection shares `guideline_shapes`'s own
     predicates and the two cannot disagree about what the shapes are."""
     names: list[str] = []
+    if paths and not all(_is_docs(p) for p in paths):
+        names.append(GENERALIST_LENS)
     decisions = tuple(p for p in paths if _is_decision_record(p))
     if decisions:
         names.append(DECISION_LENS)

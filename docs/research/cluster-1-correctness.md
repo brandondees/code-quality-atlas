@@ -160,6 +160,45 @@ Each taxonomy category gets three sections:
 
 ---
 
+## #48 First read of the whole change (diff-time)
+
+> **Promoted v0.17; lens built this phase.** Field-driven: on the 2026-12-13 ReviewBench dev A/B, adding one checklist-free "read every changed line" lens ahead of the category lenses lifted golden matches from 21 to 33 of 60 across 8 PRs (candidates 59 to 90), at about the same review cost. The Claude Code routine reaches the same place by construction: one context reads the whole change with every lens in view, so a defect that sits between two checklists still gets noticed. The service's per-lens fan-out has no such pass, and the Major findings the routine reports that the lenses miss are mostly of this kind (a value set under one name and read under another, a type that misses a returned case, a sibling that already guards where this one does not).
+>
+> **G1 single-owner & boundary.** `#48` owns one question: **reading each changed hunk at the head revision with its surrounding function, does anything in it disagree with its own name, comment, description, the rest of the change, or its sibling code?** It owns the *plain read*, not any category's depth. It does **not** own:
+>
+> - **`#1 tracing-correctness-and-invariants`**: invariants, boundaries and exhaustiveness traced per branch. `#48` notices that something looks off; when the question needs the trace, the finding is `#1`'s.
+> - **`#2`/`#4`/`#3`**: swallowed errors, resource and state handling, races. Those lenses own the checklists; `#48` reports a concrete slip it saw and leaves the category judgement to them.
+> - **`#46 checking-doc-claims-against-code`**: sentences in prose. `#48` checks the docs, examples and config lines in the change only against the code they name.
+> - **`#47`/`#17`**: whether tests earn their place or are well written. `#48` asks only whether a new code path has a test at all and whether a test's name matches what it asserts.
+> - **Style a formatter or linter owns.**
+>
+> **Recall first.** A concrete defect in a changed line is a finding at any severity, including a misleading name or a stale comment. A suspicion with no read or grep behind it is not.
+
+### Key references
+
+- **Alberto Bacchelli & Christian Bird, "Expectations, Outcomes, and Challenges of Modern Code Review" (ICSE 2013)** `(verify exact claims before quoting)` → mine: reviewers report that *understanding the change* is the main difficulty, and that finding defects is only one of the outcomes of review; a pass that reads the whole change for understanding is a different activity from a per-category checklist.
+- **Caitlin Sadowski et al., "Modern Code Review: A Case Study at Google" (ICSE-SEIP 2018)** `(verify exact claims before quoting)` → mine: review at scale is lightweight and reads the whole change in context; this is the activity the lens reproduces.
+- **Michael Fagan, "Design and Code Inspections to Reduce Errors in Program Development" (IBM Systems Journal, 1976)** `(verify)` → mine: inspection as a line-by-line read of the artifact against its stated intent, not a hunt for one defect class.
+- **This repository's own A/B (2026-12-13, ReviewBench dev PRs)** → mine: the evidence that a checklist-free first read adds matches the category lenses do not. One repetition on eight PRs; treat as promising, not proof.
+
+### Tooling rules worth lifting
+
+*(**Deterministic tools do not cover this category.** What a plain reader notices is by definition what no configured rule checks. The grounding pre-pass has nothing to feed it beyond the repo's type checker and linter output, which the other lenses already use. The lens confirms each suspicion with a read or a grep, not a tool.)*
+
+### Reviewable heuristics (skill-checklist seeds)
+
+- ★ **Does the hunk do what its name, docstring, comment, commit message, or PR description says?** Read the description's claims and check each against the code at the head revision.
+- ★ **Does the hunk agree with the rest of the change?** Two copies of the same logic that have drifted apart; a value set in one place and read under another name; a type annotation that misses a case the code returns (None, an error, an empty list); a renamed thing still used under its old name; an opening tag or bracket with a mismatched close.
+- ★ **Does the hunk agree with the rest of its file?** A sibling function in the same file that already guards, limits, escapes, closes, or logs where this one does not. Name the sibling.
+- ★ **Is every new branch reachable and every error path handled?** A flag that is always true, a result always reported as success, a status that is never set.
+- **Do the change's tests test what their names say, and does a new code path have a test at all?** Test necessity and quality in depth are `#47`/`#17`'s.
+- **Do the docs, examples, config, and changelog lines in the change match the code they describe?** Names, arguments, defaults, file names.
+- **Typos and copy-paste slips** in identifiers, strings, paths, keys, and user-facing text that change behavior or mislead a reader.
+- ★ **Confirm before reporting.** Find the caller, the sibling, or the definition that proves the mismatch with a read or a grep; a suspicion without one is not a finding.
+- **Report each concrete defect separately with its own location**, small ones included. Do not restate a finding another lens owns in more depth unless the first read can add the concrete line.
+
+---
+
 ## Open threads
 
 - **Leak ↔ error-handling intertwine:** resource leaks (#4) overwhelmingly occur on error paths (#2). A combined "fail-and-clean-up" review behavior may be worth more than two separate ones — note for phase-2 granularity.
