@@ -473,7 +473,7 @@ DOC_CLAIMS_LENS = "checking-doc-claims-against-code"
 MODULE_DESIGN_LENS = "reviewing-module-design"
 NAMING_LENS = "reviewing-naming-and-readability"
 # The checklist-free first read the routine gets by construction (one
-# context, every lens in view) and per-lens fan-out lacks (D-this PR).
+# context, every lens in view) and per-lens fan-out lacks (D1314).
 GENERALIST_LENS = "reading-every-changed-line"
 _AUTO_WHY = {
     GENERALIST_LENS: "auto-included: the change touches more than documentation",

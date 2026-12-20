@@ -8,9 +8,9 @@ import pytest
 
 from atlas_reviewer.lenses import LensLibrary, LensStatus, plan_lenses
 from atlas_reviewer.picker import (
-    GENERALIST_LENS,
     CRITICAL_TIER,
     FLOOR_TIER,
+    GENERALIST_LENS,
     PICKER_PATH,
     PR_HYGIENE,
     Depth,
