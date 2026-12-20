@@ -6410,7 +6410,7 @@ def test_no_revision_is_queued_without_a_call_left():
     p = _Progress(changed=CHANGED)
     waited, revising = _revise_with_evidence(
         AttemptOutcome(Attestation.ATTESTED), set(), "{}", pending, p, messages,
-        600.0, FakeClock(), spent, ScriptedLensModel([]),
+        600.0, FakeClock(), spent, ScriptedLensModel([]), NONCE,
     )  # fmt: skip
     assert (waited, revising) == (0.0, False)
     assert pending == [] and messages == []
@@ -6446,7 +6446,7 @@ def test_no_revision_is_queued_when_it_cannot_fit_before_the_deadline():
     _waited, revising = _revise_with_evidence(
         AttemptOutcome(Attestation.ATTESTED), set(), "{}", pending, p, messages,
         clock.monotonic() + EVIDENCE_REVISE_MARGIN_S / 2, clock, room,
-        ScriptedLensModel([]),
+        ScriptedLensModel([]), NONCE,
     )  # fmt: skip
     assert revising is False
     assert pending == [] and messages == []

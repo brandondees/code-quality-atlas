@@ -3650,7 +3650,7 @@ def _revise_with_evidence(
     clock: Clock,
     spend: Spend,
     model: LensModel,
-    nonce: str = "",
+    nonce: str,
 ) -> tuple[float, bool]:
     """A final answer that came before the review's background evidence
     landed (D1242): wait for it, then hand it over with one turn to revise
