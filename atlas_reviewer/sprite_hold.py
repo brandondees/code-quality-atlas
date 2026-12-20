@@ -50,7 +50,7 @@ HOST = "sprite"
 EXPIRE = "5m"
 REFRESH_S = 60.0
 # How long a detached exec's hold may go without a landed refresh before a
-# failed one fails the exec (D1316): half the expiry, so the hold cannot
+# failed one fails the exec (D1315): half the expiry, so the hold cannot
 # have lapsed and two more attempts still fit inside it.
 HOLD_REFRESH_GRACE_S = 150.0
 # Short enough that a stuck refresh, even while it holds the exec lock,
@@ -242,7 +242,7 @@ class ExecTaskClient:
             # carries to the telemetry and the trace -- never to a post.
             # The END of the output: a guest traceback's head is only the
             # launcher's own frames, and the exception line that names the
-            # status comes last (D1316).
+            # status comes last (D1315).
             tail = re.sub(r"[^\x20-\x7e]+", " ", text).strip()[-200:]
             detail = f": {tail}" if tail else ""
             error = BoundaryError(

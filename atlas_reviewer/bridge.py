@@ -746,7 +746,7 @@ class MutantOutcome(StrEnum):
     from the two runs' reported exits and its own parse of their summary
     lines (D80). Only a mutant whose baseline run passed and whose mutated
     run also passed -- or, against a baseline that already failed some
-    tests, whose mutated run failed no more of them (D1316) -- is
+    tests, whose mutated run failed no more of them (D1315) -- is
     `survived`, the finding a lens may report. An
     inconclusive mutant is never a survived one: it is a gap, whatever the
     lens wanted it to be."""
@@ -2046,7 +2046,7 @@ def mutation_refusal(payload: bytes, apply_exit: int) -> str | None:
 def _baseline_refusal(baseline: _RunBlock) -> str:
     """Why a baseline run cannot stand behind a verdict, from its exit
     alone; empty when it ran to a pass or a failure (a failing baseline
-    is read by its failure count, D1316)."""
+    is read by its failure count, D1315)."""
     if baseline.code in (_TIMED_OUT, _KILLED):
         return "the baseline run hit its wall clock"
     if baseline.code == 5:
@@ -2061,7 +2061,7 @@ def _baseline_refusal(baseline: _RunBlock) -> str:
 def _against_failing_baseline(
     summary_mutated: TestSummary, baseline_failed: int
 ) -> tuple[MutantOutcome, str]:
-    """D1316: against a failing baseline the bar is its failure count (the
+    """D1315: against a failing baseline the bar is its failure count (the
     sweep's own rule, D1295): the mutant lives when its run fails no more
     tests than the baseline did, and is killed only by a failure the
     baseline did not have."""
@@ -2089,7 +2089,7 @@ def mutant_outcome(
     Only a mutant whose baseline run passed -- and whose summary shows at
     least one test run -- and whose mutated run also passed with a
     summary that shows one is `survived`. A baseline that already fails
-    is read by its failure count (D1316): the mutant lives when its run
+    is read by its failure count (D1315): the mutant lives when its run
     fails no more tests, and is killed by a failure the baseline did not
     have; a count that cannot be read stays inconclusive. An empty or
     all-skipping baseline, a baseline that ended in another exit, a timed-out run, a run whose output carries no
@@ -2129,7 +2129,9 @@ def mutant_outcome(
     if mutated.code == 0:
         return (
             MutantOutcome.SURVIVED,
-            "the baseline run passed and the mutated run passed too",
+            "the mutated run passed where the baseline run failed"
+            if baseline.code
+            else "the baseline run passed and the mutated run passed too",
         )
     if baseline.code == 1 and mutated.code == 1:
         return _against_failing_baseline(summary_mutated, baseline_failed)

@@ -614,7 +614,7 @@ def test_an_already_failing_baseline_is_read_by_its_failure_count(tmp_path):
         tmp_path, "mutate",
         {"path": "calc.py", "line": 2, "operator": "remove-guard"}, source=source,
     )  # fmt: skip
-    # D1316: a failing baseline is read by its failure count; the mutant
+    # D1315: a failing baseline is read by its failure count; the mutant
     # fails no test beyond the baseline's one, so it survives.
     assert result.outcome is MutantOutcome.SURVIVED
     assert result.outcome_reason == "no failure beyond the baseline's 1"
@@ -1320,7 +1320,7 @@ class TestMutantOutcome:
         )
 
     def test_a_mutant_that_fails_no_more_than_a_failing_baseline_survives(self):
-        """D1316: the sweep's own rule (D1295) for the lens's `mutate`."""
+        """D1315: the sweep's own rule (D1295) for the lens's `mutate`."""
         outcome, reason = self.judged(
             baseline_code=1, baseline_text=b"1 failed, 16 passed in 0.5s\n",
             mutated_code=1, mutated_text=b"1 failed, 16 passed in 0.6s\n",
@@ -1339,6 +1339,21 @@ class TestMutantOutcome:
             MutantOutcome.KILLED,
             "the mutated run failed 7 tests against the baseline's 1",
         )
+
+    def test_a_mutant_that_passes_against_a_failing_baseline_survives(self):
+        outcome, reason = self.judged(
+            baseline_code=1, baseline_text=b"1 failed, 16 passed in 0.5s\n",
+            mutated_code=0, mutated_text=b"17 passed in 0.6s\n",
+        )  # fmt: skip
+        assert outcome is MutantOutcome.SURVIVED
+        assert reason == "the mutated run passed where the baseline run failed"
+
+    def test_a_mutant_that_is_interrupted_against_a_failing_baseline_is_killed(self):
+        outcome, _ = self.judged(
+            baseline_code=1, baseline_text=b"1 failed, 16 passed in 0.5s\n",
+            mutated_code=2, mutated_text=b"1 failed, 3 passed in 0.6s\n",
+        )  # fmt: skip
+        assert outcome is MutantOutcome.KILLED
 
     def test_a_failing_baseline_with_no_summary_stays_inconclusive(self):
         outcome, _ = self.judged(baseline_code=1, baseline_text=b"boom\n")

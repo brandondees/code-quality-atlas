@@ -3763,7 +3763,7 @@ def test_a_released_hold_never_refreshes_again():
 
 
 def test_a_refresh_that_fails_inside_the_grace_is_retried_not_fatal():
-    """D1316: a refresh the control plane never answered is not a lapsed
+    """D1315: a refresh the control plane never answered is not a lapsed
     hold -- the exec carries on and the next poll refreshes again. Once
     the hold has gone HOLD_REFRESH_GRACE_S without a landed refresh, the
     failure is raised, as before."""

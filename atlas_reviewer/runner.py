@@ -3855,7 +3855,7 @@ class _ExecHold:
                 "keepalive", "task hold refresh", lambda: client.refresh(self._name)
             )
         except BoundaryError:
-            # D1316: one refresh the control plane never answered is not a
+            # D1315: one refresh the control plane never answered is not a
             # lapsed hold. The hold expires five minutes after its last
             # refresh and the cadence is one a minute, so the next poll
             # tries again; the exec fails closed only once the hold could

@@ -4508,11 +4508,44 @@ def test_a_refused_mutant_is_not_a_gap_and_the_model_can_reaim(tmp_path):
     assert Cause.TOOL_GAP not in outcome.causes
 
 
+def test_a_mutant_against_a_failing_baseline_is_read_by_its_failure_count(tmp_path):
+    """D1315: a baseline that already fails one test is the bar, as in
+    the sweep (D1295): the mutant fails no more, so it survived, and no
+    tool gap holds the lens partial."""
+    failing = b"from calc import total\n\ndef test_total():\n    assert total([1, 2]) == 999\n"
+    head = {
+        "calc.py": CALC_GUARDED,
+        "config/keys.py": EXEC_TOKEN_LINE,
+        "test_calc.py": failing,
+    }
+    base = {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+    head_tarball = source_tarball(head, TOP)
+    the_job = LensJob(
+        LENS, BODY, DIGEST, CONTRACT,
+        "Review target (from the operator): example-org/example-app#7",
+        CHANGED, read_sources(head_tarball, DIFF, CHANGED), NONCE,
+        head_tree=head_tarball, diff=DIFF,
+    )  # fmt: skip
+    source = SourceTrees(source_tarball(base, TOP), head_tarball, OLD, HEAD)
+    outcome, _model, _ = attempt(
+        tmp_path,
+        [
+            tools(
+                ("mutate", {"path": "calc.py", "line": 2, "operator": "remove-guard"}),
+            ),
+            final(finding(evidence="return sum(round(x, 2) for x in xs)", location="calc.py:4")),
+        ],
+        the_job=the_job, source=source, pytest_candidates=(sys.executable,),
+    )  # fmt: skip
+    assert outcome.mutants_survived == 1
+    assert Cause.TOOL_GAP not in outcome.causes
+
+
 def test_an_inconclusive_mutant_is_a_tool_gap_and_never_a_survivor(tmp_path):
-    """A machinery inconclusive -- here a baseline that already fails --
+    """A machinery inconclusive -- here a baseline that collects no test --
     stays an execution gap: the run proved nothing either way, so a review
     with one open cannot approve (D80)."""
-    failing = b"from calc import total\n\ndef test_total():\n    assert total([1, 2]) == 999\n"
+    failing = b"from calc import total\n\ndef helper():\n    return total([1, 2])\n"
     head = {
         "calc.py": CALC_GUARDED,
         "config/keys.py": EXEC_TOKEN_LINE,
