@@ -603,7 +603,7 @@ def test_a_mutation_that_does_not_apply_is_refused_and_commits_nothing(tmp_path)
     assert Rev.MUTANT not in bridge.commits
 
 
-def test_an_already_failing_baseline_is_inconclusive(tmp_path):
+def test_an_already_failing_baseline_is_read_by_its_failure_count(tmp_path):
     source = trees(
         {
             "calc.py": CALC.encode(),
@@ -614,8 +614,10 @@ def test_an_already_failing_baseline_is_inconclusive(tmp_path):
         tmp_path, "mutate",
         {"path": "calc.py", "line": 2, "operator": "remove-guard"}, source=source,
     )  # fmt: skip
-    assert result.outcome is MutantOutcome.INCONCLUSIVE
-    assert result.outcome_reason == "the baseline run already fails (exit 1)"
+    # D1315: a failing baseline is read by its failure count; the mutant
+    # fails no test beyond the baseline's one, so it survives.
+    assert result.outcome is MutantOutcome.SURVIVED
+    assert result.outcome_reason == "no failure beyond the baseline's 1"
 
 
 def test_an_all_skipping_baseline_is_inconclusive(tmp_path):
@@ -1303,12 +1305,59 @@ class TestMutantOutcome:
             "the baseline run hit its wall clock",
         )
 
-    def test_a_baseline_that_already_fails(self):
+    def test_a_baseline_that_fails_with_an_unreadable_count(self):
         outcome, reason = self.judged(baseline_code=1)
         assert (outcome, reason) == (
             MutantOutcome.INCONCLUSIVE,
-            "the baseline run already fails (exit 1)",
+            "the baseline run already fails (exit 1) and its failure count is unreadable",
         )
+
+    def test_a_baseline_that_fails_with_another_exit(self):
+        outcome, reason = self.judged(baseline_code=3)
+        assert (outcome, reason) == (
+            MutantOutcome.INCONCLUSIVE,
+            "the baseline run already fails (exit 3)",
+        )
+
+    def test_a_mutant_that_fails_no_more_than_a_failing_baseline_survives(self):
+        """D1315: the sweep's own rule (D1295) for the lens's `mutate`."""
+        outcome, reason = self.judged(
+            baseline_code=1, baseline_text=b"1 failed, 16 passed in 0.5s\n",
+            mutated_code=1, mutated_text=b"1 failed, 16 passed in 0.6s\n",
+        )  # fmt: skip
+        assert (outcome, reason) == (
+            MutantOutcome.SURVIVED,
+            "no failure beyond the baseline's 1",
+        )
+
+    def test_a_mutant_that_fails_more_than_a_failing_baseline_is_killed(self):
+        outcome, reason = self.judged(
+            baseline_code=1, baseline_text=b"1 failed, 16 passed in 0.5s\n",
+            mutated_code=1, mutated_text=b"7 failed, 10 passed in 0.6s\n",
+        )  # fmt: skip
+        assert (outcome, reason) == (
+            MutantOutcome.KILLED,
+            "the mutated run failed 7 tests against the baseline's 1",
+        )
+
+    def test_a_mutant_that_passes_against_a_failing_baseline_survives(self):
+        outcome, reason = self.judged(
+            baseline_code=1, baseline_text=b"1 failed, 16 passed in 0.5s\n",
+            mutated_code=0, mutated_text=b"17 passed in 0.6s\n",
+        )  # fmt: skip
+        assert outcome is MutantOutcome.SURVIVED
+        assert reason == "the mutated run passed where the baseline run failed"
+
+    def test_a_mutant_that_is_interrupted_against_a_failing_baseline_is_killed(self):
+        outcome, _ = self.judged(
+            baseline_code=1, baseline_text=b"1 failed, 16 passed in 0.5s\n",
+            mutated_code=2, mutated_text=b"1 failed, 3 passed in 0.6s\n",
+        )  # fmt: skip
+        assert outcome is MutantOutcome.KILLED
+
+    def test_a_failing_baseline_with_no_summary_stays_inconclusive(self):
+        outcome, _ = self.judged(baseline_code=1, baseline_text=b"boom\n")
+        assert outcome is MutantOutcome.INCONCLUSIVE
 
     def test_a_baseline_that_collected_nothing(self):
         outcome, reason = self.judged(baseline_code=5)

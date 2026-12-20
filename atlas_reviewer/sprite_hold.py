@@ -49,6 +49,10 @@ HOLD_SCRIPT_TAG = "# atlas-task-hold"
 HOST = "sprite"
 EXPIRE = "5m"
 REFRESH_S = 60.0
+# How long a detached exec's hold may go without a landed refresh before a
+# failed one fails the exec (D1315): half the expiry, so the hold cannot
+# have lapsed and two more attempts still fit inside it.
+HOLD_REFRESH_GRACE_S = 150.0
 # Short enough that a stuck refresh, even while it holds the exec lock,
 # ends well inside the 5-minute expiry (the refresh itself is every 60s).
 HOLD_BUDGET_S = 15.0
@@ -236,7 +240,10 @@ class ExecTaskClient:
             # escapes collapsed to spaces, as `runner.guest_text` treats
             # runner output) and capped: this tail is what a hold failure
             # carries to the telemetry and the trace -- never to a post.
-            tail = re.sub(r"[^\x20-\x7e]+", " ", text).strip()[:200]
+            # The END of the output: a guest traceback's head is only the
+            # launcher's own frames, and the exception line that names the
+            # status comes last (D1315).
+            tail = re.sub(r"[^\x20-\x7e]+", " ", text).strip()[-200:]
             detail = f": {tail}" if tail else ""
             error = BoundaryError(
                 f"sprite task hold {method} failed (exit {code}){detail}"
