@@ -19,6 +19,7 @@ choosing-review-lenses
 finding-maintainability-hotspots
 grounding-review-in-tool-output
 hunting-silent-failures
+reading-every-changed-line
 reviewing-accessibility-and-i18n
 reviewing-agent-legibility
 reviewing-agentic-safety

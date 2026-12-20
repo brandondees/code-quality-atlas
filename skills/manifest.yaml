@@ -1,4 +1,4 @@
-taxonomy_version: v0.16
+taxonomy_version: v0.17
 skills:
   - name: hunting-silent-failures
     description: >
@@ -662,6 +662,33 @@ skills:
     eval_min: 20
     built_from:
       - { category: 47, source: docs/research/cluster-5-verification.md#47 }
+
+  - name: reading-every-changed-line
+    description: >
+      Reads every changed hunk at the head revision with its surrounding
+      function, with no category checklist, asking whether anything disagrees
+      with its own name, comment or description, the rest of the change, or its
+      sibling code: a value set under one name and read under another, a type
+      that misses a returned case, a sibling that already guards where this one
+      does not, a flag that is always true, tests and docs lines that do not
+      match the code, copy-paste slips. Each suspicion is confirmed with a read
+      or a grep. Use on any code change, as the first read; the category lenses
+      own the depth (#1 traces invariants, #2-#4 their checklists, #46 prose
+      claims, #47/#17 tests).
+    picker: >
+      What would a careful reader notice? A mismatch with its own name or
+      description, with the rest of the change, or with a guarding sibling.
+    shape: diff
+    wave: 8
+    # Parity work 2026-12-20 (Brandon, 2026-12-13: validate the generalist
+    # pass, then make it a real lens). Auto-included on every change that has
+    # code by the controller. Built with the Q21 A-E scenario groups: A
+    # name/description mismatch, B cross-hunk and sibling disagreement,
+    # C delegate/route, D adversarial (lookalike code that is right), E
+    # precision (no finding).
+    eval_min: 20
+    built_from:
+      - { category: 48, source: docs/research/cluster-1-correctness.md#48 }
 
   - name: finding-maintainability-hotspots
     description: >
@@ -2052,6 +2079,14 @@ router:
             to add on a refactor or a feature that ships new surface; #17 owns
             whether the tests that do constrain behaviour are good, #11 whether
             an abstraction was speculative"
+    - when: Any change that touches source code, whatever else it is
+      run: [reading-every-changed-line]
+      note: "the checklist-free first read, added to whatever else runs: every
+            changed hunk read at the head with its surrounding function, for a
+            mismatch with its own name or description, the rest of the change,
+            or a guarding sibling. The controller auto-includes it on every
+            change with code; #1 owns the trace of invariants, #46 prose claims,
+            #47/#17 tests"
     - when: Docs-only change (README, `docs/**`, comments) that is not itself a
             design doc, plan, spec, ADR, or RFC
       run: [checking-doc-claims-against-code, reviewing-pr-and-process-hygiene]

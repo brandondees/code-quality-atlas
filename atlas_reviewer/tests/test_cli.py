@@ -3321,7 +3321,7 @@ def test_a_dry_run_shows_the_full_plan_for_more_than_eight_picks(tmp_path, monke
     assert code == cli.EXIT_OK, err
     assert "ranked 10 lens name(s), 10 with a body" in out
     assert "- NOT RUN:" not in out
-    assert _status(out)["lenses"]["clean"] == 4 + len(TEN_REAL_LENSES)
+    assert _status(out)["lenses"]["clean"] == 5 + len(TEN_REAL_LENSES)
     # The picker was asked to follow the guideline uncapped (D69): the
     # instructions it received name no fixed cap and carry the
     # auto-includes.
@@ -3363,7 +3363,9 @@ def test_a_dry_run_honors_the_reviewed_repos_lens_preference(tmp_path, monkeypat
         "dropped from the picks: checking-restraint; "
         "added: reviewing-test-quality." in out
     )
-    assert _status(out)["lenses"]["clean"] == 5
+    assert (
+        _status(out)["lenses"]["clean"] == 6
+    )  # + the auto-included first-read lens (D1314)
     # The picker was told the override, so it does not fight it.
     assert (
         "The reviewed repo's merge-base REVIEW.md overrides the guideline: "
@@ -3401,7 +3403,7 @@ def test_a_dry_run_records_an_unusable_lens_preference_line(tmp_path, monkeypatc
         "picker's guideline stands" in out
     )
     # The guideline stood: the ranked pick ran.
-    assert _status(out)["lenses"]["clean"] == 5
+    assert _status(out)["lenses"]["clean"] == 6
 
 
 def test_a_dry_run_names_an_unsupported_config_key_without_its_value(
@@ -3435,7 +3437,7 @@ def test_a_dry_run_names_an_unsupported_config_key_without_its_value(
     assert "REJECTEDVALUE123" not in out
     assert "untrusted-data" not in out
     # The review ran clean: the unsupported key failed open.
-    assert _status(out)["lenses"]["clean"] == 5
+    assert _status(out)["lenses"]["clean"] == 6
 
 
 def test_a_dry_run_clamps_a_repo_ceiling_to_the_operator_max(tmp_path):
@@ -4721,7 +4723,7 @@ def test_a_dry_run_records_the_repos_path_rerank_in_the_draft(tmp_path, monkeypa
     assert "review_path_exclude: ranked" in out
     assert "no file was dropped from review" in out
     assert '"calc.py"' in out
-    assert _status(out)["lenses"]["clean"] == 5
+    assert _status(out)["lenses"]["clean"] == 6
 
 
 def test_a_dry_run_records_an_unusable_path_ranking_line(tmp_path, monkeypatch):
@@ -4751,7 +4753,7 @@ def test_a_dry_run_records_an_unusable_path_ranking_line(tmp_path, monkeypatch):
     assert "review_path_exclude:" in out
     assert "the risk order stands" in out
     assert "[not a pattern]" not in out
-    assert _status(out)["lenses"]["clean"] == 5
+    assert _status(out)["lenses"]["clean"] == 6
 
 
 def test_the_context_fit_is_measured_against_the_ranked_first_turn():

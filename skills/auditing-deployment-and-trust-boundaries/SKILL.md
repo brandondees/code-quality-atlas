@@ -14,7 +14,7 @@ description: 'Audits the deployment/execution wiring already committed in a repo
   units, service-trust config, or agent-triggerable hooks/scripts. Skip only with
   none of those present.'
 provenance:
-  taxonomy_version: v0.16
+  taxonomy_version: v0.17
   built_from:
   - category: 45
     source: docs/research/cluster-4-runtime.md#45

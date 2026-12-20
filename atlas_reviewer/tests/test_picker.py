@@ -10,6 +10,7 @@ from atlas_reviewer.lenses import LensLibrary, LensStatus, plan_lenses
 from atlas_reviewer.picker import (
     CRITICAL_TIER,
     FLOOR_TIER,
+    GENERALIST_LENS,
     PICKER_PATH,
     PR_HYGIENE,
     Depth,
@@ -1306,14 +1307,21 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
         DOC_CLAIMS_LENS,
         DOCS_HEALTH_LENS,
     )
-    assert shape_auto_includes(("README.md", "calc.py")) == (DOC_CLAIMS_LENS,)
-    assert shape_auto_includes(("LICENSE", "calc.py")) == ()
+    assert shape_auto_includes(("README.md", "calc.py")) == (
+        GENERALIST_LENS,
+        DOC_CLAIMS_LENS,
+    )
+    assert shape_auto_includes(("LICENSE", "calc.py")) == (GENERALIST_LENS,)
     renamed = "diff --git a/a.py b/b.py\nrename from a.py\nrename to b.py\n"
     assert shape_auto_includes(("b.py",), diff=renamed) == (
+        GENERALIST_LENS,
         MODULE_DESIGN_LENS,
         NAMING_LENS,
     )
-    assert shape_auto_includes(("calc.py",)) == ()
+    assert shape_auto_includes(("calc.py",)) == (GENERALIST_LENS,)
+    # A docs-only change gets the docs lenses, not the first read of code.
+    assert GENERALIST_LENS not in shape_auto_includes(("README.md", "docs/other.md"))
+    assert shape_auto_includes(()) == ()
 
 
 def test_a_rename_change_auto_includes_the_restructuring_route_lenses():

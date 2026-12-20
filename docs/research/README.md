@@ -85,7 +85,7 @@ File header template:
 
 | File | Cluster | Categories |
 |---|---|---|
-| [`cluster-1-correctness.md`](cluster-1-correctness.md) | I — Correctness & Robustness *(exemplar/template, extra-deep)* | #1–#4 |
+| [`cluster-1-correctness.md`](cluster-1-correctness.md) | I — Correctness & Robustness *(exemplar/template, extra-deep)* | #1–#4, #48 |
 | [`cluster-2-readability.md`](cluster-2-readability.md) | II — Readability & Clarity | #5–#8, #35 |
 | [`cluster-3-structure.md`](cluster-3-structure.md) | III — Structure & Architecture | #9–#13 |
 | [`cluster-4-runtime.md`](cluster-4-runtime.md) | IV — Cross-cutting runtime | #14–#16, #25, #28, #32, #34, #36–#38, #45 |
