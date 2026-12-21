@@ -129,8 +129,19 @@ def test_job_log_cap_reads_failing_jobs_first_and_notes_the_rest():
     gh = FixtureGitHub(FIXTURE)
     out = gather(gh, max_job_logs=1)
     assert [c[2] for c in calls(gh, "get_job_logs")] == ["7001"]
+    # The one left unread passed, so it is a note and not a coverage gap.
+    assert not [o for o in out.omissions if o.source == "job logs"]
+    assert any("1 passing job log(s) were not read" in n for n in out.notes)
+
+
+def test_a_failing_job_left_unread_by_the_cap_is_still_an_omission():
+    gh = FixtureGitHub(FIXTURE)
+    out = gather(gh, max_job_logs=0)
+    assert calls(gh, "get_job_logs") == []
     cap = next(o for o in out.omissions if o.source == "job logs")
-    assert (cap.limit, cap.detail) == ("per-review cap of 1", "1 of 2 not ingested")
+    # Only the failing job counts; the passing one is the note.
+    assert (cap.limit, cap.detail) == ("per-review cap of 0", "1 of 1 not ingested")
+    assert any("1 passing job log(s) were not read" in n for n in out.notes)
 
 
 def test_failing_jobs_first_across_the_whole_branch(tmp_path):

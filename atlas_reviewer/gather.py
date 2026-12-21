@@ -89,6 +89,8 @@ _FAILING = frozenset(
 # neither 404 is lost evidence (issue #926): the skipped job is no gap at
 # all, and the running one is "not finished", not a fetch failure.
 _NO_LOG = frozenset({Conclusion.SKIPPED, Conclusion.PENDING})
+# A job that passed: its unread log is a note, not an omission.
+_BENIGN = frozenset({Conclusion.SUCCESS, Conclusion.NEUTRAL})
 
 
 @dataclass(frozen=True)
@@ -474,9 +476,23 @@ def _gather_job_logs(ctx: _Ctx, jobs: list[Job]) -> None:
             "for a skipped job, so none was fetched and none is missing."
         )
     fetchable = [j for j in ordered if j.item.conclusion not in _NO_LOG]
-    taken = _capped(
-        ctx, "job logs", fetchable, ctx.left.job_logs, ctx.config.max_job_logs, _log_key
-    )
+    # The cap spends failing jobs first, so what it leaves is mostly jobs
+    # that passed. A passing job's conclusion is already in the evidence
+    # and its log holds no failure to read: those not ingested are a
+    # note, not an omission, so a branch with many green jobs does not
+    # make every review incomplete (D1330). A failing, cancelled or
+    # unknown job left unread stays an omission.
+    room = max(ctx.left.job_logs, 0)
+    benign = [j for j in fetchable[room:] if j.item.conclusion in _BENIGN]
+    benign_ids = {id(j) for j in benign}
+    counted = [j for j in fetchable if id(j) not in benign_ids]
+    taken = _capped(ctx, "job logs", counted, room, ctx.config.max_job_logs, _log_key)
+    if benign:
+        ctx.out.notes.append(
+            f"{len(benign)} passing job log(s) were not read (per-review cap of "
+            f"{ctx.config.max_job_logs}): each job's conclusion is in the "
+            "evidence above, and failing jobs are read first."
+        )
     ctx.left.job_logs -= len(taken)
     for job in taken:
         _gather_job_log(ctx, job)
