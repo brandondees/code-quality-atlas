@@ -16,8 +16,10 @@ version (`MAX_PACKAGES` at most), then one detail query per package the
 batch says is affected (`MAX_DETAILS` at most). Each call is held to
 `CALL_TIMEOUT_S` of wall-clock time, a reply that keeps trickling in
 included (the socket is shut down when it passes); no detail call starts
-once `DEADLINE_S` has passed, so the lookup ends within `DEADLINE_S` plus
-one call. `WALL_S` is the caller's backstop above that.
+once `DEADLINE_S` has passed, so once the host name resolves the lookup
+ends within `DEADLINE_S` plus one call. Name resolution itself cannot be
+cut short (`getaddrinfo` blocks with no timeout), so `WALL_S` is the
+caller's backstop: past it the review goes on without the lookup.
 
 It fails gracefully. A network error, an OSV error, a malformed reply or
 the deadline ends the lookup and returns a note naming what was not
@@ -420,9 +422,10 @@ def lookup_bounded(
 ) -> Lookup:
     """`lookup` held to `wall_s` of elapsed time, a backstop above what
     `transport_post` and `DEADLINE_S` already bound (`DEADLINE_S` plus one
-    call). The lookup runs on a daemon thread; if the wall passes anyway,
-    the review goes on with a note and the thread's result is discarded
-    when its own call windows end it."""
+    call, once the host name resolves). The lookup runs on a daemon
+    thread, because a stalled resolver blocks it with no timeout; if the
+    wall passes, the review goes on with a note, the thread's result is
+    discarded, and the thread ends with the review process at worst."""
     if not pins:
         return Lookup((), 0)
     result: list[Lookup] = []
