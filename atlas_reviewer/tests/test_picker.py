@@ -17,6 +17,7 @@ from atlas_reviewer.picker import (
     Depth,
     LensPreferences,
     PickerOutputError,
+    adds_regex,
     body_states_verification,
     guideline_shapes,
     load_picker,
@@ -1543,6 +1544,8 @@ def _added(path, *lines):
         's.matches("(a+)+");',
         's.replaceAll("(a|aa)+", "");',
         's.split("\\\\s+");',
+        's.split("\\\\.");',
+        's.split("[,;]");',
         # one line of a multi-line call
         '    r"^(a|a)+$"',
         '    r"^v[0-9]+$",',
@@ -1599,3 +1602,11 @@ def test_a_removed_regex_does_not_pull_in_the_regex_lens():
         '-X = re.compile(r"^a+$")\n+X = None\n'
     )
     assert REGEX_LENS not in shape_auto_includes(("m.py",), diff=diff)
+
+
+def test_a_long_grep_flag_run_does_not_backtrack_quadratically():
+    # The detector reads author-controlled diff lines. 200k characters took
+    # minutes with the earlier two-star form and takes milliseconds now.
+    started = time.perf_counter()
+    assert not adds_regex(_added("run.sh", "grep -" + "E" * 200_000 + "_"))
+    assert time.perf_counter() - started < 5

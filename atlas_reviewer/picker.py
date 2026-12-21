@@ -509,11 +509,14 @@ _REGEX_USE = re.compile(
     r"|\bRegex(?:Builder|Set)?::new\b|\bRegex::"
     r"|\bPattern\.compile\(|\bnew\s+Regex\(|\bRegex\.(?:IsMatch|Match|Replace)\("
     r"|\bpreg_\w+\("
-    r"|\bgrep\s+-[a-zA-Z]*[EP][a-zA-Z]*\b"
+    # the lookahead is not re-entered on backtracking, so a long flag run
+    # stays linear
+    r"|\bgrep\s+-(?=[a-zA-Z]*[EP])[a-zA-Z]+\b"
     # Java/Kotlin/Scala string methods that take a regex, with regex syntax
     # in the string (a plain `split(",")` is not one).
     r"|\.(?:matches|replaceAll|replaceFirst|split)\(\s*\"[^\"\n]*"
-    r"(?:\\\\[dwsbDWSB]|[)\]}][+*?]|\(\?[:=!<]|\||\^|\$)"
+    r"(?:\\\\[dwsbDWSB.|()\[\]{}+*?^$]|\[[^\[\]\"\n]+\]"
+    r"|[)\]}][+*?]|\(\?[:=!<]|\||\^|\$)"
     r"|\.(?:match|matchAll|replace|replaceAll|test|exec|search|split|scan|gsub|sub)"
     r"\(?\s*/(?![/*\s])[^/\n]+/"
     # a regex literal after an operator, a bracket, a line start, or a Ruby
