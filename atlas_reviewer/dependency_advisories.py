@@ -13,8 +13,11 @@ the versions that fix it.
 No model call. Most pull requests touch no manifest or lockfile and make
 no network call at all. When they do: one batch query for every pinned
 version (`MAX_PACKAGES` at most), then one detail query per package the
-batch says is affected (`MAX_DETAILS` at most), each call bounded by
-`CALL_TIMEOUT_S` and the whole lookup by `DEADLINE_S`.
+batch says is affected (`MAX_DETAILS` at most). Each call is held to
+`CALL_TIMEOUT_S` of wall-clock time, a reply that keeps trickling in
+included (the socket is shut down when it passes); no detail call starts
+once `DEADLINE_S` has passed, so the lookup ends within `DEADLINE_S` plus
+one call. `WALL_S` is the caller's backstop above that.
 
 It fails gracefully. A network error, an OSV error, a malformed reply or
 the deadline ends the lookup and returns a note naming what was not
@@ -44,7 +47,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from atlas_reviewer.diffs import split_files
-from atlas_reviewer.http import Transport
+from atlas_reviewer.http import StreamingTransport, StreamWindow
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 
@@ -334,17 +337,22 @@ def _go_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
 
 
 Post = Callable[[str, bytes, float], bytes]
-"""POST `body` to `url` within `timeout_s`; the reply body, or raise."""
+"""POST `body` to `url`, the whole exchange within `timeout_s` of wall-clock
+time; the reply body, or raise."""
 
 
-def transport_post(transport: Transport) -> Post:
+def transport_post(transport: StreamingTransport) -> Post:
+    """`stream` with a total window, not `request`: a socket timeout
+    restarts on every read, so a reply trickling in a byte at a time would
+    outlast it; the window shuts the socket down when it passes."""
+
     def post(url: str, body: bytes, timeout_s: float) -> bytes:
-        reply = transport.request(
+        reply = transport.stream(
             "POST",
             url,
             {"Content-Type": "application/json", "Accept": "application/json"},
             body,
-            timeout_s,
+            StreamWindow(timeout_s),
             MAX_REPLY_BYTES,
         )
         if reply.status != 200:
@@ -371,11 +379,11 @@ def lookup_bounded(
     monotonic: Callable[[], float],
     wall_s: float = WALL_S,
 ) -> Lookup:
-    """`lookup` held to `wall_s` of elapsed time. A socket timeout bounds
-    each read, not a reply that keeps trickling in, so the lookup runs on
-    a daemon thread; when the wall passes, the review goes on with a note
-    and the thread is left to end at its own socket timeouts, its result
-    discarded."""
+    """`lookup` held to `wall_s` of elapsed time, a backstop above what
+    `transport_post` and `DEADLINE_S` already bound (`DEADLINE_S` plus one
+    call). The lookup runs on a daemon thread; if the wall passes anyway,
+    the review goes on with a note and the thread's result is discarded
+    when its own call windows end it."""
     if not pins:
         return Lookup((), 0)
     result: list[Lookup] = []

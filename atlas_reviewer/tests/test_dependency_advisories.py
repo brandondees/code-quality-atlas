@@ -5,13 +5,15 @@ lookup failure turned into a note rather than an exception."""
 
 from __future__ import annotations
 
+import http.server
 import json
 import threading
+import time
 
 import pytest
 
 from atlas_reviewer import dependency_advisories as da
-from atlas_reviewer.http import HttpResponse
+from atlas_reviewer.http import HttpResponse, StreamWindow, UrllibStreamingTransport
 from atlas_reviewer.ports import BoundaryError
 
 
@@ -592,17 +594,68 @@ def test_transport_post_sends_json_and_refuses_a_non_200():
             self.status = status
             self.seen: list[tuple[object, ...]] = []
 
-        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
-            self.seen.append((method, url, headers["Content-Type"], body, max_bytes))
+        def request(self, *_args, **_kwargs):
+            raise AssertionError("a per-read socket timeout does not bound a reply")
+
+        def stream(self, method, url, headers, body, window, max_bytes=None):
+            self.seen.append(
+                (method, url, headers["Content-Type"], body, window, max_bytes)
+            )
             return HttpResponse(self.status, {}, b'{"ok": 1}')
 
     ok = Transport(200)
     assert da.transport_post(ok)(da.OSV_QUERY_URL, b"{}", 5.0) == b'{"ok": 1}'
     assert ok.seen == [
-        ("POST", da.OSV_QUERY_URL, "application/json", b"{}", da.MAX_REPLY_BYTES)
+        (
+            "POST",
+            da.OSV_QUERY_URL,
+            "application/json",
+            b"{}",
+            StreamWindow(5.0),
+            da.MAX_REPLY_BYTES,
+        )
     ]
     with pytest.raises(BoundaryError, match="OSV answered HTTP 429"):
         da.transport_post(Transport(429))(da.OSV_QUERY_URL, b"{}", 5.0)
+
+
+class _Trickle(http.server.BaseHTTPRequestHandler):
+    """Answers 200 and then sends one body byte every 50 ms for ~3 s, so
+    no single read ever waits long enough for a socket timeout."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Length", "60")
+        self.end_headers()
+        try:
+            for _ in range(60):
+                self.wfile.write(b" ")
+                self.wfile.flush()
+                time.sleep(0.05)
+        except OSError:
+            pass
+
+    def log_message(self, *_args):
+        pass
+
+
+def test_a_reply_that_keeps_trickling_is_cut_at_the_call_window():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Trickle)
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    try:
+        post = da.transport_post(
+            UrllibStreamingTransport(allowed_schemes=frozenset({"http"}))
+        )
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/querybatch"
+        started = time.monotonic()
+        with pytest.raises(BoundaryError):
+            post(url, b"{}", 0.5)
+        assert time.monotonic() - started < 2.0
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_on_unless_turned_off():

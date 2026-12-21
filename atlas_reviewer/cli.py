@@ -2239,7 +2239,7 @@ def _advisory_post(
     since the lookup sends the names and versions it pins to a third party."""
     if args.dry_run or not advisories_enabled(env) or repo_setting is False:
         return None
-    return advisory_transport(UrllibTransport())
+    return advisory_transport(UrllibStreamingTransport())
 
 
 def _advisories(
