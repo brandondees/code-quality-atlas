@@ -24,7 +24,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, Self
 
-from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    StreamTimeoutError,
+    TransportTimeoutError,
+)
 from atlas_reviewer.runner import DeadlineExceededError, Session
 from atlas_reviewer.sprite_hold import (
     EXPIRE,
@@ -35,6 +39,7 @@ from atlas_reviewer.sprite_hold import (
     ExecTaskClient,
     SocketTaskClient,
     TaskClient,
+    create_hold,
     exchange,
     hold_script,
     task_name,
@@ -60,6 +65,11 @@ __all__ = [
 
 Wait = Callable[[float], bool]
 
+# Two refreshes in a row may go unanswered (each bounded by HOLD_BUDGET_S)
+# before the lens's hold fails: 60s cadence x 3 beats stays well inside the
+# five-minute expiry.
+LENS_REFRESH_MISSES_TOLERATED = 2
+
 
 @dataclass
 class LensHold:
@@ -82,6 +92,8 @@ class LensHold:
     refresh_s: float = REFRESH_S
     wait: Wait | None = None
     join_s: float = JOIN_S
+    missed_refreshes_tolerated: int = 0
+    _misses: int = field(default=0, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _error: Exception | None = field(default=None, init=False)
@@ -89,7 +101,7 @@ class LensHold:
     _held: bool = field(default=False, init=False)
 
     def __enter__(self) -> Self:
-        self.client.create(self.name)
+        create_hold(self.client, self.name)
         self._held = True
         self._thread = threading.Thread(
             target=self._beat, name=f"atlas-task-{self.name}", daemon=True
@@ -140,7 +152,19 @@ class LensHold:
                 return
             try:
                 self.client.refresh(self.name)
+                self._misses = 0
             except (BoundaryError, DeadlineExceededError) as exc:
+                if (
+                    isinstance(exc, (StreamTimeoutError, TransportTimeoutError))
+                    and self._misses < self.missed_refreshes_tolerated
+                ):
+                    # D1316: one refresh the guest never answered is not
+                    # a lapsed hold -- the hold expires five minutes after
+                    # its last refresh and the cadence is one a minute, so
+                    # the next beat tries again. A run of misses past the
+                    # tolerance is stored and raised as before.
+                    self._misses += 1
+                    return
                 self._error = exc
                 self._stop.set()
                 raise
@@ -171,4 +195,8 @@ def lens_hold(
     session: Session, digest: str, socket_path: str = SOCKET_PATH
 ) -> LensHold:
     """The hold the controller keeps for the length of one lens."""
-    return LensHold(ExecTaskClient(session, socket_path), task_name(digest))
+    return LensHold(
+        ExecTaskClient(session, socket_path),
+        task_name(digest),
+        missed_refreshes_tolerated=LENS_REFRESH_MISSES_TOLERATED,
+    )

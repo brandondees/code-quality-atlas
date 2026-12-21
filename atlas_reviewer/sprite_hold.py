@@ -37,7 +37,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import quote
 
-from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    StreamTimeoutError,
+    TransportTimeoutError,
+)
 
 if TYPE_CHECKING:
     from atlas_reviewer.runner import Session
@@ -161,6 +165,23 @@ def hold_script(socket_path: str, method: str, target: str, body: str) -> str:
         + shlex.quote(encoded)
         + "\n"
     )
+
+
+def create_hold(client: TaskClient, name: str) -> None:
+    """The hold's create, with one fallback (D1316): a create whose answer
+    never came back (a silent or timed-out exec) may have landed, and
+    sending it again would meet a 409 for its own name, so the retry is
+    the Tasks API's upsert (the PUT of a refresh), which makes the hold
+    either way. A failure of both raises the create's own error."""
+    try:
+        client.create(name)
+    except (StreamTimeoutError, TransportTimeoutError) as exc:
+        # Only a create nothing answered: a refusal (an HTTP status) is
+        # final and is not upserted past.
+        try:
+            client.refresh(name)
+        except BoundaryError:
+            raise exc from None
 
 
 def _check_name(name: str) -> None:
