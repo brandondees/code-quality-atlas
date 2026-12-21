@@ -480,7 +480,7 @@ def _gather_job_logs(ctx: _Ctx, jobs: list[Job]) -> None:
     # that passed. A passing job's conclusion is already in the evidence
     # and its log holds no failure to read: those not ingested are a
     # note, not an omission, so a branch with many green jobs does not
-    # make every review incomplete (D1330). A failing, cancelled or
+    # make every review incomplete (D1322). A failing, cancelled or
     # unknown job left unread stays an omission.
     room = max(ctx.left.job_logs, 0)
     benign = [j for j in fetchable[room:] if j.item.conclusion in _BENIGN]

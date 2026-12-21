@@ -7,7 +7,7 @@ from 2026-12-04, `docs/decisions/d<n>.md`. A change that cites its own
 decision but forgets to add the fragment leaves a dangling pointer; this
 test turns that into a red `tests` job, which reviews (service and routine)
 read as CI evidence. It was added after a review of #1262 missed exactly
-this: the cite sat in a runbook, not in the PR body (D1330).
+this: the cite sat in a runbook, not in the PR body (D1322).
 
 Not scanned: the session logs and their archives, `.claude/` and `collapsed/`
 (generated mirrors) and this file. `ALLOWED` names cites that look like an id
