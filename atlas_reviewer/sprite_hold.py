@@ -172,8 +172,7 @@ def unanswered(exc: BaseException) -> bool:
     timeout, or a stalled stream whose status line did not already refuse
     the request (a 4xx other than 429 is an answer, D1316 follow-up)."""
     if isinstance(exc, StreamTimeoutError):
-        status = exc.response_status
-        return not (status is not None and 400 <= status < 500 and status != 429)
+        return not exc.refused
     return isinstance(exc, TransportTimeoutError)
 
 
