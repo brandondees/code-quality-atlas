@@ -272,17 +272,11 @@ jobs:
               # changed.
               - "docs/session-log*.md"
               # tests/test_decision_citations_resolve.py scans every
-              # tracked text file for a cited `D<n>` with no decision
-              # record -- a docs-, plans- or runbook-only PR (or a
-              # hooks/*.sh one) must still run the `tests` step so a cite
-              # it adds with no record is red on that PR, not the next.
-              - "docs/**"
-              - "**/*.md"
-              - "**/*.sh"
-              - "**/*.yaml"
-              - "**/*.yml"
-              - "**/*.toml"
-              - "**/*.json"
+              # tracked text file, whatever its suffix, for a cited `D<n>`
+              # with no decision record -- so any tracked path selects
+              # the `tests` step, and a cite added with no record is red
+              # on the PR that adds it, not on the next one.
+              - "**"
               # Read by 4 tests (test_ack_round_identity_binding.py,
               # test_pr_review_automation_runbook_accuracy.py,
               # test_review_protocol_markers_sync.py,

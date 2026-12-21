@@ -11,11 +11,11 @@ this: the cite sat in a runbook, not in the PR body (D1322).
 
 Scanned: every tracked text file (any suffix; a file with a NUL byte or over
 1 MiB is skipped as not prose). Not scanned: the session logs and their
-archives, `eval-hardening*` files, `.claude/` and `collapsed/` (generated
+archives, the eval-hardening campaign log, `.claude/` and `collapsed/` (generated
 mirrors), and this file and `test_decision_updates_are_appended.py` (their
 fixtures cite made-up ids). `ALLOWED` names cites that look like an id and
-are not one, each with its reason. The CI `python` path filter lists every
-suffix the scan can read, so a docs-only PR still runs this test.
+are not one, each with its reason. The CI `python` path filter selects every
+tracked path, so a docs-only PR still runs this test.
 """
 
 from __future__ import annotations
@@ -25,14 +25,16 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-_CITE = re.compile(r"(?<![\w.])D(\d{1,4})(?!\w|\.\w)")
+_CITE = re.compile(r"(?<![\w.])D(\d+)(?!\w|\.\w)")
 _LEGACY_ENTRY = re.compile(r"^- \*\*D(\d+) — ", re.MULTILINE)
 _MAX_BYTES = 1 << 20
 _SELF = {
     "tests/test_decision_citations_resolve.py",
     "tests/test_decision_updates_are_appended.py",
 }
-_SKIP = ("session-log", "eval-hardening", ".claude/", "collapsed/")
+_SKIP_PREFIXES = (".claude/", "collapsed/")
+# Log files by file name, not by any directory that shares a word with them.
+_SKIP_NAME = re.compile(r"(?:^|/)(?:session-log|eval-hardening-campaign-log)[^/]*$")
 # id -> why a cite of it is not a dangling pointer.
 ALLOWED = {
     72: "reserved id: D69 names D72 as held for #714, which landed elsewhere",
@@ -43,10 +45,15 @@ ALLOWED = {
 
 def _tracked() -> list[str]:
     out = subprocess.run(
-        ["git", "ls-files"], cwd=ROOT, check=True, capture_output=True, text=True
+        ["git", "ls-files", "-z"], cwd=ROOT, check=True, capture_output=True, text=True
     ).stdout
     return [
-        f for f in out.splitlines() if not any(s in f for s in _SKIP) and f not in _SELF
+        f
+        for f in out.split("\0")
+        if f
+        and not f.startswith(_SKIP_PREFIXES)
+        and not _SKIP_NAME.search(f)
+        and f not in _SELF
     ]
 
 
