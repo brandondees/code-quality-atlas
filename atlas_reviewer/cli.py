@@ -1645,7 +1645,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # those facts mandate are computed beside them and enforced by the
         # picker itself.
         shapes, auto_includes = shape_facts(diff_paths(diff), scrub=scrub, diff=diff)
-        # The dependency advisory lookup (D1318): no model call, and no
+        # The dependency advisory lookup (D1321): no model call, and no
         # network call unless the diff's added lines pin a package version.
         advisories = _advisories(diff, _advisory_post(args, env), telemetry)
 
@@ -1780,7 +1780,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 highlight_bytes = (
                     len(highlight.content.text.encode("utf-8")) if highlight else 0
                 )
-                # The dependency advisories (D1318) take the room the delta
+                # The dependency advisories (D1321) take the room the delta
                 # highlight left: they are controller facts about this
                 # change's own new dependency versions, ahead of the map
                 # and the guidelines. With no room the block is left out
@@ -2229,7 +2229,7 @@ def _toolchain_wiring(
 def _advisory_post(
     args: argparse.Namespace, env: Mapping[str, str]
 ) -> AdvisoryPost | None:
-    """The OSV call (D1318), or None: a dry run makes no network call, and
+    """The OSV call (D1321), or None: a dry run makes no network call, and
     `ATLAS_DEPENDENCY_ADVISORIES=0` turns the lookup off."""
     if args.dry_run or not advisories_enabled(env):
         return None

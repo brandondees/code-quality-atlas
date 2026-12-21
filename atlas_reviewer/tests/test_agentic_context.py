@@ -2025,7 +2025,7 @@ def test_an_unreadable_linked_issue_is_named_and_the_review_still_runs(tmp_path)
     assert any("linked issue #7" in line for line in _context_omission_lines(draft))
 
 
-# ------------------------------------------- the dependency advisories (D1318)
+# ------------------------------------------- the dependency advisories (D1321)
 
 
 _REQUIREMENTS_HUNK = """diff --git a/requirements.txt b/requirements.txt

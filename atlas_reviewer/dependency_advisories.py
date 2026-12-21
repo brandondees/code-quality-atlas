@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Known advisories for the package versions a pull request adds (D1318).
+"""Known advisories for the package versions a pull request adds (D1321).
 
 A change that adds or bumps a dependency can pull in a version with a
 published vulnerability. No lens can know that from the code alone, and a

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The dependency advisory lookup (D1318): pins read off the diff's added
+"""The dependency advisory lookup (D1321): pins read off the diff's added
 lines, the OSV replies folded into one line per pinned version, and every
 lookup failure turned into a note rather than an exception."""
 
