@@ -24,7 +24,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, Self
 
-from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    StreamTimeoutError,
+    TransportTimeoutError,
+)
 from atlas_reviewer.runner import DeadlineExceededError, Session
 from atlas_reviewer.sprite_hold import (
     EXPIRE,
@@ -151,7 +155,7 @@ class LensHold:
                 self._misses = 0
             except (BoundaryError, DeadlineExceededError) as exc:
                 if (
-                    isinstance(exc, BoundaryError)
+                    isinstance(exc, (StreamTimeoutError, TransportTimeoutError))
                     and self._misses < self.missed_refreshes_tolerated
                 ):
                     # D1316: one refresh the guest never answered is not

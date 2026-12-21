@@ -24,7 +24,11 @@ from atlas_reviewer.keepalive import (
     lens_hold,
     task_name,
 )
-from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    StreamTimeoutError,
+    TransportTimeoutError,
+)
 from atlas_reviewer.runner import (
     EXIT_MARKER,
     START_MARKER,
@@ -789,7 +793,7 @@ def test_a_lens_hold_tolerates_unanswered_refreshes_and_resets_on_a_landed_one()
     """D1316: the hold lives five minutes past its last refresh, so a miss
     is carried on; a refresh that lands clears the count, and a run past
     the tolerance fails the hold as before."""
-    miss = BoundaryError("silent")
+    miss = StreamTimeoutError("silent")
     client = _Flaky(refresh=[miss, miss, None, miss, miss, miss])
     hold = LensHold(client, NAME, missed_refreshes_tolerated=2)
     # The stored failure is raised at exit when the body returned; the
@@ -806,8 +810,9 @@ def test_a_lens_hold_tolerates_unanswered_refreshes_and_resets_on_a_landed_one()
     assert client.events[-1] == "delete"
 
 
-def test_a_silent_create_falls_back_to_the_upsert_but_a_refusal_does_not():
-    silent = _Flaky(create=[StreamTimeoutError("no frame")])
+@pytest.mark.parametrize("timeout", [StreamTimeoutError, TransportTimeoutError])
+def test_a_silent_create_falls_back_to_the_upsert_but_a_refusal_does_not(timeout):
+    silent = _Flaky(create=[timeout("no frame")])
     create_hold(silent, NAME)
     assert silent.events == ["create", "refresh"]
     refused = _Flaky(create=[BoundaryError("HTTP 409")])
@@ -815,8 +820,19 @@ def test_a_silent_create_falls_back_to_the_upsert_but_a_refusal_does_not():
         create_hold(refused, NAME)
     assert refused.events == ["create"]
     both = _Flaky(
-        create=[StreamTimeoutError("no frame")],
+        create=[timeout("no frame")],
         refresh=[BoundaryError("still nothing")],
     )
-    with pytest.raises(StreamTimeoutError, match="no frame"):
+    with pytest.raises(timeout, match="no frame"):
         create_hold(both, NAME)
+
+
+def test_a_refusal_or_a_deadline_is_never_tolerated_as_a_missed_refresh():
+    """Only a refresh nothing answered is carried on: a refusal (an error
+    status from the guest) and a spent deadline fail the hold at once."""
+    for error in (BoundaryError("HTTP 500"), DeadlineExceededError("deadline")):
+        client = _Flaky(refresh=[error])
+        hold = LensHold(client, NAME, missed_refreshes_tolerated=2)
+        with pytest.raises(type(error)), hold, pytest.raises(type(error)):
+            hold.refresh()
+        assert client.events[-1] == "delete"
