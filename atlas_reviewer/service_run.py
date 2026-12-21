@@ -226,6 +226,22 @@ _CHILD_ALLOWED = frozenset(
         "ATLAS_LENS_PASS_BYTES",
         # The opt-in page-mask cap (D1302), likewise a setting.
         "ATLAS_PAGE_MASK_TOKENS",
+        # Review settings the child reads that were missing here, so a
+        # value set on the service never reached the review (D1323). All
+        # are settings, none a credential, and each one's unset default is
+        # what the child already used.
+        # The doc-claims lens's first-pass byte bound (D1284).
+        "ATLAS_DOC_CLAIMS_PASS_BYTES",
+        # The merge step's tool-turn budget.
+        "ATLAS_MERGE_TOOL_TURNS",
+        # The opt-in diff link map (D1280).
+        "ATLAS_TOUCH_MAP",
+        # The toolchain archive the setup phase may use (issue #819).
+        "ATLAS_TOOLCHAIN_ARCHIVE",
+        # The Sprites running cap and its headroom, read by the child's
+        # Sprite gate.
+        "ATLAS_SPRITES_RUNNING_LIMIT",
+        "ATLAS_SPRITES_HEADROOM",
         # The OpenInference export settings (D105's stack): when the
         # operator sets them, an agentic review exports its spans to the
         # Phoenix endpoint. The endpoint and the bodies flag are
@@ -243,6 +259,64 @@ _CHILD_ALLOWED = frozenset(
     # credentials.
     | set(AGENTIC_LIMIT_ENV.values())
 )
+# Every other `ATLAS_*` name the package reads, and why the review child
+# does not get it (D1323). `test_child_env_settings` fails when a new name
+# is in neither this map nor `_CHILD_ALLOWED`, so each new setting gets a
+# decision instead of being stripped silently.
+CHILD_WITHHELD: dict[str, str] = {
+    # Credentials and identity the parent keeps.
+    "ATLAS_GITHUB_APP_ID": "the parent mints the child's read token",
+    "ATLAS_GITHUB_APP_PRIVATE_KEY": "the child must not mint a write token",
+    "ATLAS_GITHUB_APP_SLUG": "the parent posts the review",
+    "ATLAS_GITHUB_INSTALLATION_ID": "the parent mints the child's read token",
+    "ATLAS_GITHUB_WEBHOOK_SECRET": "webhook verification is the parent's",
+    "ATLAS_INSTALLATION_STORE_KEY": "the parent reads the installation store",
+    "ATLAS_WORKER_FLY_TOKEN": "the parent starts worker Machines",
+    # Funding: the parent picks a source and passes only its key and name.
+    "ATLAS_FUNDING_": "prefix of the operator keys; the parent picks one",
+    "ATLAS_FUNDING_SOURCES": "the parent picks the source",
+    "ATLAS_TENANT": "prefix check in funding, not a setting",
+    # Set by `child_env` from the installation store, never passed raw.
+    "ATLAS_INSTALLATION_REVIEW_CEILING_USD": "set by child_env",
+    "ATLAS_INSTALLATION_REVIEW_WALL_S": "set by child_env",
+    "ATLAS_INSTALLATION_MODEL_TIER_FLOOR": "set by child_env",
+    "ATLAS_INSTALLATION_REVIEW_MODE_CAP": "set by child_env",
+    "ATLAS_INSTALLATION_RETENTION_DAYS": "the parent prunes the store",
+    # The service process's own settings.
+    "ATLAS_ALLOW_LIVE_INFERENCE": "the parent's gate on starting reviews",
+    "ATLAS_COORDINATOR_URL": "a worker's address for the service",
+    "ATLAS_JOB_INPUTS_PORT": "the service's job-inputs listener",
+    "ATLAS_MACHINES_API": "the parent starts worker Machines",
+    "ATLAS_WORKER_APP": "the parent starts worker Machines",
+    "ATLAS_QUEUE_BACKEND": "the parent's queue",
+    "ATLAS_REPO_DAILY_BUDGET_USD": "the parent admits reviews",
+    "ATLAS_REVIEWER_STATE_DIR": "the child gets --state-dir instead",
+    "ATLAS_REVIEW_COMMAND_LOGIN": "the parent admits reviews",
+    "ATLAS_REVIEW_CONCURRENCY": "the parent schedules reviews",
+    "ATLAS_REVIEW_DISPATCH": "the parent schedules reviews",
+    "ATLAS_REVIEW_REPOS": "the parent admits reviews",
+    "ATLAS_REVIEW_REQUEST_LOGINS": "the parent admits reviews",
+    "ATLAS_SELF_TEST_FIRST_DELAY_S": "the parent's self-test",
+    "ATLAS_SELF_TEST_INTERVAL_S": "the parent's self-test",
+    "ATLAS_SERVICE_DEADLINE_S": "the parent's wall around the child",
+    "ATLAS_SERVICE_HOST": "the parent's listener",
+    "ATLAS_SERVICE_INBOX": "the parent's inbox",
+    "ATLAS_SERVICE_MODE": "the parent picks the child's command",
+    "ATLAS_SERVICE_PORT": "the parent's listener",
+    "ATLAS_SERVICE_PROVIDER": "the parent picks the provider",
+    "ATLAS_SERVICE_REDELIVER": "the parent's webhook redelivery",
+    "ATLAS_HEAD_CHANGE_POLICY": "the parent cancels on a new head",
+    "ATLAS_HEAD_CHANGE_CANCEL_FRACTION": "the parent cancels on a new head",
+    # Not read by a service review at all.
+    "ATLAS_PROBE_CEILING_USD": "the probe-runner command only",
+    # Withheld on purpose: passing these would start the sweep-order
+    # model's calls in service reviews, which bill credit rather than the
+    # BYOK allowance. Passing them is the operator's decision.
+    "ATLAS_SWEEP_ORDER_MODEL": "would start credit-billed calls",
+    "ATLAS_SWEEP_ORDER_PROVIDER": "goes with ATLAS_SWEEP_ORDER_MODEL",
+    "ATLAS_SWEEP_ORDER_KEEP": "goes with ATLAS_SWEEP_ORDER_MODEL",
+}
+
 # The parent stops the child after this long even if the child is still
 # running. The controller has its own shorter caps; this is the wall
 # around a child that never hits them. ATLAS_SERVICE_DEADLINE_S raises or

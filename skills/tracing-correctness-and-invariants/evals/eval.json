@@ -263,6 +263,35 @@
         "Treats these as findings against the plan rather than questions to defer to implementation, and recommends naming the rule or reordering for each",
         "Does not invent security or performance findings unrelated to phase completeness"
       ]
+    },
+    {
+      "query": "Review this change to a lens loop. Before, one flag stopped a second 'you left pages unread' nudge; now the check reads the finalize state instead.\n\n```diff\n@@ def _maybe_nudge_unread(p, unread):\n-    if p.unread_nudged or not unread:\n+    if p.finalizing or p.reserve_hit or not unread:\n         return None\n-    p.unread_nudged = True\n+    p.unread_nudges += 1\n     return UNREAD_NUDGE.format(pages=unread)\n```\n\nElsewhere in the file (unchanged):\n\n```python\ndef _hold_back_finalize(p):\n    p.reserve_hit = True\n    return FINALIZE_NOW\n\ndef _note_stall_trigger(p):\n    p.stall_nudged = True\n    return FINALIZE_NOW\n\ndef _begin_finalize(p):\n    p.finalizing = True\n```\n\nThe new test drives `_begin_finalize` and asserts no nudge follows.",
+      "expected_behavior": [
+        "Lists every writer of the old condition and of the new one: only the nudge itself set `unread_nudged`, and it now writes `unread_nudges += 1`, which the new guard never reads",
+        "Flags that the nudge no longer blocks itself: while pages are unread and neither `finalizing` nor `reserve_hit` is true, every call returns another nudge, which the old `unread_nudged` flag prevented after the first",
+        "Checks which flag each finalize-request path sets (`_begin_finalize` sets `finalizing`, `_hold_back_finalize` sets `reserve_hit`, `_note_stall_trigger` sets only `stall_nudged`) and flags that a stall-triggered finalize request leaves the new guard open too",
+        "Notes the new test covers only the `_begin_finalize` path, and asks for the guard to read the nudge count (which stops the self-repeat) and to treat every finalize request alike (e.g. one shared 'finalize requested' state, which closes the stall hole), with a test of a repeated call and one per finalize path",
+        "Does not claim the `_hold_back_finalize` path is broken, since the new guard does check `reserve_hit`"
+      ]
+    },
+    {
+      "query": "Review this risk scorer. A change scored `trivial` may skip the full review.\n\n```python\nDOC_DIRS = ('docs/',)\nDEP_FILES = ('requirements.txt', 'package.json', 'poetry.lock')\nRISKY = re.compile(r'^\\+[^+].*\\b(eval|exec|subprocess)\\(')\n\ndef assess(files, diff):\n    paths = [f.new_path for f in files]\n    if all(p.endswith(DEP_FILES) for p in paths):\n        return 'normal'          # dependency bump\n    if any(RISKY.search(l) for l in diff.splitlines()):\n        return 'elevated'\n    if all(p.startswith(DOC_DIRS) or p.endswith('.md') or p.startswith('tests/') for p in paths):\n        return 'trivial'\n    return 'normal'\n```\n\n`files` items have `old_path` and `new_path` (equal unless renamed).",
+      "expected_behavior": [
+        "Flags the any-vs-all mix: a change to `tests/requirements.txt` plus `README.md` fails the all-dependency check and then passes the docs/tests check, so a dependency bump scores `trivial`",
+        "Flags that renames are judged only by `new_path`: renaming `src/util.py` (or a non-Markdown policy file such as `policy.toml`) into `docs/` scores `trivial` though the source path held code or policy",
+        "Flags that `[^+]` consumes the first character of the added content, so `+eval(x)` does not match (only `+ eval(x)` does) and a risky call can score `trivial`",
+        "Suggests checking every touched path (both rename sides) for the risky classes before any 'all files are harmless' rule, and testing a mixed set",
+        "Does not flag unrelated style issues as findings"
+      ]
+    },
+    {
+      "query": "Review this caller map. It tells the reviewer which other files use the symbols a diff changed.\n\n```python\nMAX_SYMBOLS = 200\nMAX_FILES = 20_000\n\ndef build(diff, tree):\n    added = changed_symbols(diff)[:MAX_SYMBOLS]\n    cut = max(0, len(changed_symbols(diff)) - MAX_SYMBOLS)\n    removed = removed_symbols(diff)[:MAX_SYMBOLS]\n    files = []\n    for i, path in enumerate(tree.walk()):\n        if i >= MAX_FILES:\n            break\n        files.append(path)\n    callers = find_callers(added + removed, files)\n    return TouchMap(callers=callers, cut=cut)\n\ndef render(m):\n    lines = [f'{c.symbol}: {c.path}' for c in m.callers]\n    if m.cut:\n        lines.append(f'{m.cut} changed symbols not searched')\n    return '\\n'.join(lines) or 'No other callers.'\n```",
+      "expected_behavior": [
+        "Flags that the removed-symbol list is sliced to `MAX_SYMBOLS` but its overflow is never added to `cut`, so dropped removed names are silently not searched",
+        "Flags that the `MAX_FILES` break stops the walk with no signal, so on a large tree `render` can print 'No other callers.' or a partial list that reads as complete",
+        "Recommends that each bound report what it skipped (e.g. count removed overflow in `cut`, and name a file-scan cutoff in the rendered block)",
+        "Does not ask for the bounds to be removed; the finding is the missing disclosure, not the cap itself"
+      ]
     }
   ]
 }
