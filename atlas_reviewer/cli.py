@@ -153,7 +153,7 @@ from atlas_reviewer.dependency_advisories import Lookup as AdvisoryLookup
 from atlas_reviewer.dependency_advisories import Post as AdvisoryPost
 from atlas_reviewer.dependency_advisories import advisories_block, pinned_versions
 from atlas_reviewer.dependency_advisories import enabled as advisories_enabled
-from atlas_reviewer.dependency_advisories import lookup as advisory_lookup
+from atlas_reviewer.dependency_advisories import lookup_bounded as advisory_lookup
 from atlas_reviewer.dependency_advisories import transport_post as advisory_transport
 from atlas_reviewer.diffs import PathRanks, diff_file_paths, diff_paths
 from atlas_reviewer.domain import (

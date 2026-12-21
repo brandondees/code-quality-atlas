@@ -1757,7 +1757,13 @@ def read_repo_config(
             model_tier=ModelTierRead(
                 note=bound + "review_model_tier:, review_strong_paths: and "
                 "review_fast_paths: lines, if any, were not read; the standard "
-                "model tier stands",
+                "model tier stands. Its review_dependency_advisories: line, if "
+                "any, was not read either, so the advisory lookup is off for "
+                "this review and no package name leaves it",
+                # D1321: a repo's `off` may be in the unread file, so the
+                # lookup fails closed rather than sending names it may have
+                # refused.
+                dependency_advisories=False,
             ),
             grounding_budget=GroundingBudgetRead(
                 None,

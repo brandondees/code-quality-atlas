@@ -6,6 +6,7 @@ lookup failure turned into a note rather than an exception."""
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
@@ -45,9 +46,18 @@ def test_a_lockfile_bump_takes_its_name_from_a_context_line():
     diff = _diff(
         "uv.lock",
         '@@ -40,4 +40,4 @@\n [[package]]\n name = "requests"\n'
-        '-version = "2.32.5"\n+version = "2.19.0"\n source = { registry = "x" }\n',
+        '-version = "2.32.5"\n+version = "2.19.0"\n source = { registry = "https://pypi.org/simple" }\n',
     )
     assert _pins(diff) == [("PyPI", "requests", "2.19.0", "uv.lock", 42)]
+
+
+def test_uv_lock_skips_a_package_from_another_index():
+    diff = _diff(
+        "uv.lock",
+        '@@ -40,4 +40,4 @@\n [[package]]\n name = "internal"\n'
+        '+version = "1.0"\n source = { registry = "https://pypi.corp.example/simple" }\n',
+    )
+    assert _pins(diff) == []
 
 
 def test_a_wildcard_pin_pins_nothing():
@@ -92,15 +102,20 @@ def test_cargo_lock_skips_a_crate_with_no_registry_source():
     assert _pins(diff) == [("crates.io", "serde", "1.0.0", "Cargo.lock", 7)]
 
 
-def test_poetry_lock_skips_a_directory_source():
+def test_poetry_lock_needs_a_hashed_distribution_file():
+    """A directory or git package lists no files; a registry one lists
+    hashed wheels and sdists. Only the latter is sent, whether or not its
+    `[package.source]` table is in the hunk."""
     diff = _diff(
         "poetry.lock",
-        "@@ -1,9 +1,9 @@\n"
-        ' [[package]]\n name = "mylib"\n+version = "0.2.0"\n'
-        ' [package.source]\n type = "directory"\n url = "libs/mylib"\n'
-        ' [[package]]\n name = "requests"\n+version = "2.19.0"\n',
+        "@@ -1,12 +1,12 @@\n"
+        ' [[package]]\n name = "mylib"\n+version = "0.2.0"\n files = []\n'
+        ' [[package]]\n name = "requests"\n+version = "2.19.0"\n'
+        " files = [\n"
+        '+    {file = "requests-2.19.0.whl", hash = "sha256:ab"},\n'
+        " ]\n",
     )
-    assert _pins(diff) == [("PyPI", "requests", "2.19.0", "poetry.lock", 9)]
+    assert _pins(diff) == [("PyPI", "requests", "2.19.0", "poetry.lock", 7)]
 
 
 def test_a_toml_table_header_ends_the_current_package():
@@ -129,12 +144,20 @@ def test_package_lock_reads_scoped_and_nested_packages():
         '     "node_modules/@babel/core": {\n'
         '-      "version": "7.0.0",\n'
         '+      "version": "7.1.0",\n'
+        '+      "resolved": "https://registry.npmjs.org/@babel/core/-/core-7.1.0.tgz",\n'
         '     "node_modules/a/node_modules/lodash": {\n'
-        '+      "version": "4.17.15",\n',
+        '+      "version": "4.17.15",\n'
+        '+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.15.tgz",\n'
+        '     "node_modules/@corp/secret": {\n'
+        '+      "version": "1.0.0",\n'
+        '+      "resolved": "https://npm.corp.example/@corp/secret-1.0.0.tgz",\n'
+        '     "node_modules/fromgit": {\n'
+        '+      "version": "2.0.0",\n'
+        '+      "resolved": "git+ssh://git@github.com/a/fromgit.git#abc",\n',
     )
     assert _pins(diff) == [
         ("npm", "@babel/core", "7.1.0", "web/package-lock.json", 11),
-        ("npm", "lodash", "4.17.15", "web/package-lock.json", 13),
+        ("npm", "lodash", "4.17.15", "web/package-lock.json", 14),
     ]
 
 
@@ -177,11 +200,17 @@ def test_package_lock_any_other_key_ends_the_current_package():
     assert _pins(diff) == []
 
 
-def test_gemfile_lock_reads_specs():
+def test_gemfile_lock_reads_specs_under_gem_only():
+    """The section comes from git's hunk heading or a visible column-0
+    heading; PATH and GIT specs are local and never sent, and a hunk with
+    no known section sends nothing."""
     diff = _diff(
         "Gemfile.lock",
-        "@@ -3,3 +3,3 @@\n   specs:\n-    rack (2.2.3)\n+    rack (2.0.0)\n"
-        "+      rack-test (>= 1.0)\n",
+        "@@ -3,3 +3,3 @@ GEM\n   specs:\n-    rack (2.2.3)\n+    rack (2.0.0)\n"
+        "+      rack-test (>= 1.0)\n"
+        " \n PATH\n   remote: engines/billing\n   specs:\n+    billing (0.2.0)\n"
+        "@@ -40,2 +44,2 @@ PATH\n   specs:\n+    mylocal (1.0.0)\n"
+        "@@ -60,2 +64,2 @@\n   specs:\n+    unknown (1.0.0)\n",
     )
     assert _pins(diff) == [("RubyGems", "rack", "2.0.0", "Gemfile.lock", 4)]
 
@@ -423,6 +452,47 @@ def test_a_failed_batch_is_a_note_naming_what_went_unchecked(batch, cause):
     )
 
 
+@pytest.mark.parametrize("batch", [[], {"results": ["x"]}])
+def test_a_malformed_batch_leaves_every_pin_unchecked(batch):
+    """A non-object reply, or a result that is not an object, is not a
+    clean answer for that pin: the whole batch is named unchecked."""
+    found = da.lookup((PIN,), FakeOsv(batch), _clock())
+    assert found.advisories == ()
+    assert found.note.startswith("Dependency advisory lookup (OSV) failed (TypeError)")
+
+
+def test_a_non_object_detail_reply_is_a_note():
+    osv = FakeOsv({"results": [{"vulns": [{"id": "x"}]}]}, {"requests": []})
+    found = da.lookup((PIN,), osv, _clock())
+    assert found.note == (
+        "Dependency advisory lookup (OSV): the advisory details for requests "
+        "2.19.0 could not be read (TypeError); OSV lists advisories for it."
+    )
+
+
+def test_a_lookup_past_its_wall_is_a_note_and_the_review_goes_on():
+    release = threading.Event()
+
+    def stuck(url: str, body: bytes, timeout_s: float) -> bytes:
+        release.wait(5)
+        return b'{"results": [{}]}'
+
+    found = da.lookup_bounded((PIN,), stuck, _clock(), wall_s=0.05)
+    release.set()
+    assert found == da.Lookup(
+        (),
+        0,
+        "Dependency advisory lookup (OSV) did not finish within 0 seconds; the 1 "
+        "package version(s) this change pins were not checked for known advisories.",
+    )
+    assert da.lookup_bounded((), stuck, _clock()) == da.Lookup((), 0)
+
+
+def test_a_lookup_within_its_wall_returns_its_result():
+    found = da.lookup_bounded((PIN,), FakeOsv({"results": [{}]}), _clock())
+    assert found == da.Lookup((), 1)
+
+
 def test_a_failed_detail_names_the_package_and_keeps_the_rest():
     other = da.Pinned("PyPI", "flask", "0.1", "requirements.txt", 4)
     osv = FakeOsv(
@@ -539,3 +609,13 @@ def test_on_unless_turned_off():
     assert da.enabled({})
     assert da.enabled({"ATLAS_DEPENDENCY_ADVISORIES": "1"})
     assert not da.enabled({"ATLAS_DEPENDENCY_ADVISORIES": "0"})
+
+
+def test_a_cut_list_says_how_much_was_cut():
+    items = tuple(
+        da.Advisory(PIN, f"GHSA-{i}", (), "HIGH", (f"2.{i}", f"3.{i}"), "s")
+        for i in range(10)
+    )
+    line = da.render(items).split("\n")[2]
+    assert "GHSA-7 HIGH (+2 more);" in line
+    assert "fixed in: 2.0, 3.0, 2.1, 3.1, 2.2, 3.2 (+14 more);" in line

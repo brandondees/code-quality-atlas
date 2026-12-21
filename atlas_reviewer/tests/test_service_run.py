@@ -118,6 +118,13 @@ def test_the_child_does_not_receive_root_as_home():
     assert "/root" not in env.values()
 
 
+def test_the_advisory_off_switch_reaches_the_child():
+    """D1321: the operator's `ATLAS_DEPENDENCY_ADVISORIES=0` must reach
+    the review that does the lookup, or it turns nothing off."""
+    env = child_env({"ATLAS_DEPENDENCY_ADVISORIES": "0", "PATH": "/usr/bin"})
+    assert env["ATLAS_DEPENDENCY_ADVISORIES"] == "0"
+
+
 def test_the_child_receives_only_the_allowlist():
     env = child_env(
         {

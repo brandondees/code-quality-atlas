@@ -138,6 +138,10 @@ _CHILD_ALLOWED = frozenset(
         # The org-level CI-bypass setting (D1301): `never` must reach the
         # review that reads it.
         "ATLAS_ORG_CI_BYPASS",
+        # The operator's off switch for the dependency advisory lookup
+        # (D1321): a setting, and the only way to stop every repo's pinned
+        # package names from reaching the OSV database.
+        "ATLAS_DEPENDENCY_ADVISORIES",
         "PATH",
         "HOME",
         "LANG",
