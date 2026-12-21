@@ -14,8 +14,8 @@ Scanned: every tracked text file (any suffix; a file with a NUL byte or over
 archives, the eval-hardening campaign log, `.claude/` and `collapsed/` (generated
 mirrors), and this file and `test_decision_updates_are_appended.py` (their
 fixtures cite made-up ids). `ALLOWED` names cites that look like an id and
-are not one, each with its reason. The CI `python` path filter selects every
-tracked path, so a docs-only PR still runs this test.
+are not one, each with its reason. The CI job `decision-citations` runs this file on every PR and push, outside the
+`python` path filter, so a docs-only PR still runs it.
 """
 
 from __future__ import annotations

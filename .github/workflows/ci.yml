@@ -271,12 +271,6 @@ jobs:
               # `tests` step so that scan re-runs over the text it just
               # changed.
               - "docs/session-log*.md"
-              # tests/test_decision_citations_resolve.py scans every
-              # tracked text file, whatever its suffix, for a cited `D<n>`
-              # with no decision record -- so any tracked path selects
-              # the `tests` step, and a cite added with no record is red
-              # on the PR that adds it, not on the next one.
-              - "**"
               # Read by 4 tests (test_ack_round_identity_binding.py,
               # test_pr_review_automation_runbook_accuracy.py,
               # test_review_protocol_markers_sync.py,
@@ -1109,6 +1103,31 @@ jobs:
           python -m atlas_reviewer.env_validate --repo-root . \
             --python "$RUNNER_TEMP/review-env/bin/python" --require
 
+  decision-citations:
+    # tests/test_decision_citations_resolve.py scans every tracked text
+    # file, whatever its suffix, for a cited `D<n>` with no decision
+    # record. It runs on every PR and push on its own, outside the
+    # `python` path filter, so a docs-only PR (which skips the Python
+    # pipeline, its dependency audit included) still turns red on a cite
+    # it adds with no record, and the cost is one checkout, a pip install
+    # and one test file. It never skips, not even on the pass marker: the
+    # marker guard keeps skip-armed jobs to the expensive ones.
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: 'pip'
+      - run: pip install --require-hashes --ignore-installed -r requirements.txt
+      - name: decision citations resolve
+        run: python -m pytest tests/test_decision_citations_resolve.py -q -p no:cacheprovider
+
   reviewer-tests:
     # The reviewer service's suite gets its own job instead of queueing the
     # fast suites behind it. A separate service boundary with its own suite
@@ -1574,7 +1593,7 @@ jobs:
     # counts as passing -- the skipped-means-passing semantics that
     # preserves #339's per-step gating at job granularity (a docs-only PR
     # skips the Python jobs and the gate still goes green).
-    needs: [changes, lint, tests, reviewer-tests, reviewer-queue-postgres, reviewer-coverage, liveness-shards, liveness, sweep-plan-pins]
+    needs: [changes, lint, tests, decision-citations, reviewer-tests, reviewer-queue-postgres, reviewer-coverage, liveness-shards, liveness, sweep-plan-pins]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1588,6 +1607,7 @@ jobs:
           needs.changes.result != 'success' ||
           needs.lint.result == 'failure' || needs.lint.result == 'cancelled' ||
           needs.tests.result == 'failure' || needs.tests.result == 'cancelled' ||
+          needs.decision-citations.result == 'failure' || needs.decision-citations.result == 'cancelled' ||
           needs.reviewer-tests.result == 'failure' || needs.reviewer-tests.result == 'cancelled' ||
           needs.reviewer-queue-postgres.result == 'failure' || needs.reviewer-queue-postgres.result == 'cancelled' ||
           needs.reviewer-coverage.result == 'failure' || needs.reviewer-coverage.result == 'cancelled' ||
@@ -1595,7 +1615,7 @@ jobs:
           needs.liveness.result == 'failure' || needs.liveness.result == 'cancelled' ||
           needs.sweep-plan-pins.result == 'failure' || needs.sweep-plan-pins.result == 'cancelled'
         run: |
-          echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} reviewer-tests=${{ needs.reviewer-tests.result }} reviewer-queue-postgres=${{ needs.reviewer-queue-postgres.result }} reviewer-coverage=${{ needs.reviewer-coverage.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
+          echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} decision-citations=${{ needs.decision-citations.result }} reviewer-tests=${{ needs.reviewer-tests.result }} reviewer-queue-postgres=${{ needs.reviewer-queue-postgres.result }} reviewer-coverage=${{ needs.reviewer-coverage.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
           exit 1
       - name: Materialize the pass-marker file
         # The restack-skip marker's write side (the read side is the
