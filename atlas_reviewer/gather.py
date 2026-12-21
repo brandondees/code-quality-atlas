@@ -31,7 +31,12 @@ no log and is never fetched (it spends no cap slot and is no gap); a job
 still running has no log yet and is named "not finished" rather than
 failed. Anything a cap or a page limit leaves unread is recorded twice:
 as an `Omission` (listed in the draft) and, where it could have held
-evidence, as `Missing` (UNKNOWN, never a pass).
+evidence, as `Missing` (UNKNOWN, never a pass). The one exception is a
+passing (success or neutral) job's log left unread by the job-log cap: it
+is one note, not an omission (D1322). That is a trade-off, not a proof
+that the log is empty of signal: a job concludes `success` even when a
+`continue-on-error` step failed or a command ended in `|| true`, and
+those logs are the last ones the cap spends.
 """
 
 from __future__ import annotations
@@ -477,11 +482,13 @@ def _gather_job_logs(ctx: _Ctx, jobs: list[Job]) -> None:
         )
     fetchable = [j for j in ordered if j.item.conclusion not in _NO_LOG]
     # The cap spends failing jobs first, so what it leaves is mostly jobs
-    # that passed. A passing job's conclusion is already in the evidence
-    # and its log holds no failure to read: those not ingested are a
-    # note, not an omission, so a branch with many green jobs does not
-    # make every review incomplete (D1322). A failing, cancelled or
-    # unknown job left unread stays an omission.
+    # that passed. A passing job's conclusion is already in the evidence,
+    # so those not ingested are a note, not an omission: a branch with
+    # many green jobs would otherwise make every review incomplete
+    # (D1322). This is a trade-off: a job can conclude `success` with a
+    # `continue-on-error` step or an `|| true` command that failed, and
+    # that log goes unread. A failing, cancelled or unknown job left
+    # unread stays an omission.
     room = max(ctx.left.job_logs, 0)
     benign = [j for j in fetchable[room:] if j.item.conclusion in _BENIGN]
     benign_ids = {id(j) for j in benign}

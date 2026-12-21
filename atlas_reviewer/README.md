@@ -2444,7 +2444,10 @@ the bound counts commits, never runs, because one commit usually carries
 several runs -- 10 job logs, 5 artifacts), an oversized download (5 MiB per log, 10 MiB per
 artifact ZIP), or a rejected or partly skipped archive each appear in the
 draft's **Omissions and limits hit** table. Whatever they left unread is
-UNKNOWN. Job logs are fetched for every ingested run's jobs, whatever
+UNKNOWN, except a passing (success or neutral) job's log left unread by the
+10-log cap: that is one note in the CI evidence block, not an omission
+(D1322), because failing jobs are read first and the job's conclusion is
+already in the evidence. Job logs are fetched for every ingested run's jobs, whatever
 commit they ran at, failing jobs first within the count cap -- one
 shared budget spent once against the whole branch, so an earlier
 run's passing jobs cannot crowd a later run's failing job out of it

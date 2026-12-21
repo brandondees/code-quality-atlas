@@ -144,6 +144,35 @@ def test_a_failing_job_left_unread_by_the_cap_is_still_an_omission():
     assert any("1 passing job log(s) were not read" in n for n in out.notes)
 
 
+@pytest.mark.parametrize(
+    ("conclusion", "is_note"),
+    [
+        ("success", True),
+        ("neutral", True),
+        ("cancelled", False),
+        ("stale", False),
+        ("failure", False),
+    ],
+)
+def test_only_a_passing_job_left_unread_by_the_cap_is_a_note(conclusion, is_note):
+    class Rewritten(FixtureGitHub):
+        def list_run_jobs(self, repo, run_id):
+            jobs = [
+                {**j, "conclusion": conclusion} if j["id"] == 7002 else j
+                for j in super().list_run_jobs(repo, run_id).items
+            ]
+            return Listing(tuple(jobs), False, 1)
+
+    out = gather(Rewritten(FIXTURE), max_job_logs=1)
+    caps = [o for o in out.omissions if o.source == "job logs"]
+    noted = any("passing job log(s) were not read" in n for n in out.notes)
+    if is_note:
+        assert noted and not caps
+    else:
+        # With the cap at 1, the log left unread is not a passing job's.
+        assert caps and not noted
+
+
 def test_failing_jobs_first_across_the_whole_branch(tmp_path):
     """The shared log budget is spent once against the whole branch,
     failing first: an earlier-visited run's passing job must not crowd a

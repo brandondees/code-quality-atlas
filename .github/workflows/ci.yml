@@ -271,6 +271,18 @@ jobs:
               # `tests` step so that scan re-runs over the text it just
               # changed.
               - "docs/session-log*.md"
+              # tests/test_decision_citations_resolve.py scans every
+              # tracked text file for a cited `D<n>` with no decision
+              # record -- a docs-, plans- or runbook-only PR (or a
+              # hooks/*.sh one) must still run the `tests` step so a cite
+              # it adds with no record is red on that PR, not the next.
+              - "docs/**"
+              - "**/*.md"
+              - "**/*.sh"
+              - "**/*.yaml"
+              - "**/*.yml"
+              - "**/*.toml"
+              - "**/*.json"
               # Read by 4 tests (test_ack_round_identity_binding.py,
               # test_pr_review_automation_runbook_accuracy.py,
               # test_review_protocol_markers_sync.py,
