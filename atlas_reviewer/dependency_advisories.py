@@ -79,7 +79,7 @@ MAX_ALIASES = 10
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _REQ = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*"
-    r"([A-Za-z0-9!+_-]+(?:\.[A-Za-z0-9!+_-]+)*)(?![.*])"
+    r"([A-Za-z0-9!+_-]+(?:\.[A-Za-z0-9!+_-]+)*)(?![.*A-Za-z0-9!+_-])"
 )
 _TOML_NAME = re.compile(r'^name\s*=\s*"([^"]+)"\s*$')
 _TOML_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"\s*$')

@@ -51,7 +51,10 @@ def test_a_lockfile_bump_takes_its_name_from_a_context_line():
 
 
 def test_a_wildcard_pin_pins_nothing():
-    diff = _diff("requirements.txt", "@@ -0,0 +1,2 @@\n+a==1.0.*\n+b==2.0.\n")
+    diff = _diff(
+        "requirements.txt",
+        "@@ -0,0 +1,4 @@\n+a==1.0.*\n+b==2.0.\n+c==1.10.*\n+d==3.12.*\n",
+    )
     assert _pins(diff) == []
 
 
