@@ -31,7 +31,12 @@ no log and is never fetched (it spends no cap slot and is no gap); a job
 still running has no log yet and is named "not finished" rather than
 failed. Anything a cap or a page limit leaves unread is recorded twice:
 as an `Omission` (listed in the draft) and, where it could have held
-evidence, as `Missing` (UNKNOWN, never a pass).
+evidence, as `Missing` (UNKNOWN, never a pass). The one exception is a
+passing (success or neutral) job's log left unread by the job-log cap: it
+is one note, not an omission (D1322). That is a trade-off, not a proof
+that the log is empty of signal: a job concludes `success` even when a
+`continue-on-error` step failed or a command ended in `|| true`, and
+those logs are the last ones the cap spends.
 """
 
 from __future__ import annotations
@@ -89,6 +94,8 @@ _FAILING = frozenset(
 # neither 404 is lost evidence (issue #926): the skipped job is no gap at
 # all, and the running one is "not finished", not a fetch failure.
 _NO_LOG = frozenset({Conclusion.SKIPPED, Conclusion.PENDING})
+# A job that passed: its unread log is a note, not an omission.
+_BENIGN = frozenset({Conclusion.SUCCESS, Conclusion.NEUTRAL})
 
 
 @dataclass(frozen=True)
@@ -474,9 +481,25 @@ def _gather_job_logs(ctx: _Ctx, jobs: list[Job]) -> None:
             "for a skipped job, so none was fetched and none is missing."
         )
     fetchable = [j for j in ordered if j.item.conclusion not in _NO_LOG]
-    taken = _capped(
-        ctx, "job logs", fetchable, ctx.left.job_logs, ctx.config.max_job_logs, _log_key
-    )
+    # The cap spends failing jobs first, so what it leaves is mostly jobs
+    # that passed. A passing job's conclusion is already in the evidence,
+    # so those not ingested are a note, not an omission: a branch with
+    # many green jobs would otherwise make every review incomplete
+    # (D1322). This is a trade-off: a job can conclude `success` with a
+    # `continue-on-error` step or an `|| true` command that failed, and
+    # that log goes unread. A failing, cancelled or unknown job left
+    # unread stays an omission.
+    room = max(ctx.left.job_logs, 0)
+    benign = [j for j in fetchable[room:] if j.item.conclusion in _BENIGN]
+    benign_ids = {id(j) for j in benign}
+    counted = [j for j in fetchable if id(j) not in benign_ids]
+    taken = _capped(ctx, "job logs", counted, room, ctx.config.max_job_logs, _log_key)
+    if benign:
+        ctx.out.notes.append(
+            f"{len(benign)} passing job log(s) were not read (per-review cap of "
+            f"{ctx.config.max_job_logs}): each job's conclusion is in the "
+            "evidence above, and failing jobs are read first."
+        )
     ctx.left.job_logs -= len(taken)
     for job in taken:
         _gather_job_log(ctx, job)
