@@ -167,6 +167,16 @@ def hold_script(socket_path: str, method: str, target: str, body: str) -> str:
     )
 
 
+def unanswered(exc: BaseException) -> bool:
+    """Whether a hold call timed out without a verdict: a transport
+    timeout, or a stalled stream whose status line did not already refuse
+    the request (a 4xx other than 429 is an answer, D1316 follow-up)."""
+    if isinstance(exc, StreamTimeoutError):
+        status = exc.response_status
+        return not (status is not None and 400 <= status < 500 and status != 429)
+    return isinstance(exc, TransportTimeoutError)
+
+
 def create_hold(client: TaskClient, name: str) -> None:
     """The hold's create, with one fallback (D1316): a create whose answer
     never came back (a silent or timed-out exec) may have landed, and
@@ -176,6 +186,8 @@ def create_hold(client: TaskClient, name: str) -> None:
     try:
         client.create(name)
     except (StreamTimeoutError, TransportTimeoutError) as exc:
+        if not unanswered(exc):
+            raise
         # Only a create nothing answered: a refusal (an HTTP status) is
         # final and is not upserted past.
         try:

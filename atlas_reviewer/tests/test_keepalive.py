@@ -836,3 +836,14 @@ def test_a_refusal_or_a_deadline_is_never_tolerated_as_a_missed_refresh():
         with pytest.raises(type(error)), hold, pytest.raises(type(error)):
             hold.refresh()
         assert client.events[-1] == "delete"
+
+
+def test_a_stalled_stream_that_already_refused_is_an_answer_not_a_miss():
+    refused = StreamTimeoutError("stalled", response_status=403)
+    client = _Flaky(create=[refused])
+    with pytest.raises(StreamTimeoutError):
+        create_hold(client, NAME)
+    assert "refresh" not in client.events
+    hold = LensHold(_Flaky(refresh=[refused]), NAME, missed_refreshes_tolerated=2)
+    with pytest.raises(StreamTimeoutError), hold, pytest.raises(StreamTimeoutError):
+        hold.refresh()
