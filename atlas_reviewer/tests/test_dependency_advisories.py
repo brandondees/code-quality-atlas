@@ -104,20 +104,58 @@ def test_cargo_lock_skips_a_crate_with_no_registry_source():
     assert _pins(diff) == [("crates.io", "serde", "1.0.0", "Cargo.lock", 7)]
 
 
-def test_poetry_lock_needs_a_hashed_distribution_file():
-    """A directory or git package lists no files; a registry one lists
-    hashed wheels and sdists. Only the latter is sent, whether or not its
-    `[package.source]` table is in the hunk."""
+def test_poetry_lock_needs_the_whole_block_with_a_hashed_file():
+    """A registry package names no source; a directory or git package
+    lists no files; a URL or file package can list hashed files but has a
+    `[package.source]` table. Only a block seen whole, hashed and with no
+    source, is sent."""
     diff = _diff(
         "poetry.lock",
-        "@@ -1,12 +1,12 @@\n"
+        "@@ -1,30 +1,30 @@\n"
         ' [[package]]\n name = "mylib"\n+version = "0.2.0"\n files = []\n'
         ' [[package]]\n name = "requests"\n+version = "2.19.0"\n'
         " files = [\n"
         '+    {file = "requests-2.19.0.whl", hash = "sha256:ab"},\n'
-        " ]\n",
+        " ]\n"
+        " [package.dependencies]\n"
+        ' idna = ">=2.5"\n'
+        ' [[package]]\n name = "fromurl"\n+version = "1.0"\n'
+        " files = [\n"
+        '     {file = "fromurl-1.0.tar.gz", hash = "sha256:cd"},\n'
+        " ]\n"
+        " [package.source]\n"
+        ' type = "url"\n'
+        ' url = "https://files.corp.example/fromurl-1.0.tar.gz"\n'
+        " [metadata]\n",
     )
     assert _pins(diff) == [("PyPI", "requests", "2.19.0", "poetry.lock", 7)]
+
+
+def test_poetry_lock_sends_nothing_for_a_block_the_hunk_cuts():
+    """A bump whose hunk ends before the next package header cannot show
+    that no source table follows, so it is not sent."""
+    diff = _diff(
+        "poetry.lock",
+        "@@ -1,6 +1,6 @@\n"
+        ' [[package]]\n name = "requests"\n-version = "2.32.5"\n+version = "2.19.0"\n'
+        " files = [\n"
+        '+    {file = "requests-2.19.0.whl", hash = "sha256:ab"},\n',
+    )
+    assert _pins(diff) == []
+
+
+def test_pdm_lock_skips_a_package_with_its_own_url():
+    diff = _diff(
+        "pdm.lock",
+        "@@ -1,14 +1,14 @@\n"
+        ' [[package]]\n name = "direct"\n+version = "1.0"\n'
+        ' url = "https://files.corp.example/direct-1.0.tar.gz"\n'
+        ' files = [\n    {file = "direct-1.0.tar.gz", hash = "sha256:ab"},\n ]\n'
+        ' [[package]]\n name = "idna"\n+version = "2.5"\n'
+        ' files = [\n    {file = "idna-2.5.whl", hash = "sha256:cd"},\n ]\n'
+        " [[package]]\n",
+    )
+    assert _pins(diff) == [("PyPI", "idna", "2.5", "pdm.lock", 10)]
 
 
 def test_a_toml_table_header_ends_the_current_package():
@@ -672,3 +710,24 @@ def test_a_cut_list_says_how_much_was_cut():
     line = da.render(items).split("\n")[2]
     assert "GHSA-7 HIGH (+2 more);" in line
     assert "fixed in: 2.0, 3.0, 2.1, 3.1, 2.2, 3.2 (+14 more);" in line
+
+
+def test_one_advisory_with_many_fixed_versions_says_how_many_were_cut():
+    reply = {
+        "id": "GHSA-x",
+        "affected": [
+            {
+                "package": {"name": PIN.name, "ecosystem": PIN.ecosystem},
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [{"fixed": f"2.{i}"} for i in range(7)],
+                    }
+                ],
+            }
+        ],
+    }
+    advisory = da._advisory(PIN, reply)
+    assert len(advisory.fixed) == 7
+    line = da.render((advisory,)).split("\n")[2]
+    assert "fixed in: 2.0, 2.1, 2.2, 2.3, 2.4, 2.5 (+1 more);" in line

@@ -103,14 +103,15 @@ _PUBLIC_SOURCE = {
         r'^source\s*=\s*"(?:registry\+https://github\.com/rust-lang/crates\.io-index'
         r"|sparse\+https://index\.crates\.io/)"
     ),
-    # poetry.lock / pdm.lock: a distribution file with a hash -- a
-    # directory, git or editable package lists none.
-    "poetry.lock": re.compile(r'hash\s*=\s*"sha256:'),
-    "pdm.lock": re.compile(r'hash\s*=\s*"sha256:'),
 }
 """The line that shows a lockfile package came from the public registry.
 A package whose block shows none is never sent: the project's own
 package, a path, git or workspace package, or one from another index."""
+_HASHED = re.compile(r'hash\s*=\s*"sha256:')
+_FOREIGN = re.compile(r"^(?:\[package\.source\]|(?:url|path|git|editable)\s*=)")
+"""poetry.lock's `[package.source]` table, or pdm.lock's own `url`, `path`,
+`git` or `editable` key: a package from somewhere other than the index."""
+_NEXT_PACKAGE = re.compile(r"^\[\[package\]\]|^\[metadata\]")
 _NPM_PUBLIC = re.compile(
     r'^\s*"resolved"\s*:\s*"https://registry\.(?:npmjs\.org|yarnpkg\.com)/'
 )
@@ -231,9 +232,12 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
         found = _gem_pins(lines)
     elif ecosystem == "npm":
         found = _npm_pins(lines)
+    elif (name := path.rsplit("/", 1)[-1]) in _PUBLIC_SOURCE:
+        # uv.lock and Cargo.lock name the package's source in its block.
+        found = _toml_pins(lines, _PUBLIC_SOURCE[name])
     else:
-        # The TOML lockfiles: uv.lock, poetry.lock, pdm.lock, Cargo.lock.
-        found = _toml_pins(lines, _PUBLIC_SOURCE[path.rsplit("/", 1)[-1]])
+        # poetry.lock and pdm.lock name the index by leaving the source out.
+        found = _whole_block_pins(lines)
     return [Pinned(ecosystem, name, version, path, n) for name, version, n in found]
 
 
@@ -313,6 +317,41 @@ def _toml_pins(
         elif added and current and (m := _TOML_VERSION.match(line)):
             pending.append((current, m.group(1), n))
     flush()
+    return out
+
+
+def _whole_block_pins(
+    lines: list[tuple[bool, str, int]],
+) -> list[tuple[str, str, int]]:
+    """poetry.lock and pdm.lock pins. These name a registry package by
+    omission (no `[package.source]` table, no `url`/`path`/`git` key), and
+    a URL or file package can list hashed files too, so a package is sent
+    only when its whole block is in the hunk: from its `name` line to the
+    next `[[package]]` or `[metadata]` header, with a hashed file and no
+    foreign source. A hunk that cuts the block sends nothing for it."""
+    out: list[tuple[str, str, int]] = []
+    pending: list[tuple[str, str, int]] = []
+    current = ""
+    hashed = foreign = False
+    for added, raw, n in lines:
+        line = raw.strip()
+        if n == 0:
+            pending.clear()
+            current = ""
+        elif _NEXT_PACKAGE.match(line):
+            if current and hashed and not foreign:
+                out.extend(pending)
+            pending.clear()
+            current = ""
+        elif _FOREIGN.match(line):
+            foreign = True
+        elif _HASHED.search(line):
+            hashed = True
+        elif (m := _TOML_NAME.match(line)) and not current:
+            pending.clear()
+            current, hashed, foreign = m.group(1), False, False
+        elif added and current and (m := _TOML_VERSION.match(line)):
+            pending.append((current, m.group(1), n))
     return out
 
 
@@ -574,7 +613,7 @@ def _advisory(pin: Pinned, v: Mapping[str, object]) -> Advisory:
         _clean(str(v["id"]), ID_CHARS),
         aliases,
         severity,
-        tuple(fixed[:MAX_FIXED]),
+        tuple(fixed),
         _clean(summary, SUMMARY_CHARS) if isinstance(summary, str) else "",
     )
 
