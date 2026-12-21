@@ -23,6 +23,7 @@ from atlas_reviewer.keepalive import (
     exchange,
     lens_hold,
     task_name,
+    unanswered,
 )
 from atlas_reviewer.ports import (
     BoundaryError,
@@ -836,3 +837,33 @@ def test_a_refusal_or_a_deadline_is_never_tolerated_as_a_missed_refresh():
         with pytest.raises(type(error)), hold, pytest.raises(type(error)):
             hold.refresh()
         assert client.events[-1] == "delete"
+
+
+def test_a_stalled_stream_that_already_refused_is_an_answer_not_a_miss():
+    refused = StreamTimeoutError("stalled", response_status=403)
+    client = _Flaky(create=[refused])
+    with pytest.raises(StreamTimeoutError):
+        create_hold(client, NAME)
+    assert "refresh" not in client.events
+    hold = LensHold(_Flaky(refresh=[refused]), NAME, missed_refreshes_tolerated=2)
+    with pytest.raises(StreamTimeoutError), hold, pytest.raises(StreamTimeoutError):
+        hold.refresh()
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (None, True),
+        (429, True),
+        (500, True),
+        (503, True),
+        (400, False),
+        (403, False),
+        (409, False),
+        (499, False),
+    ],
+)
+def test_unanswered_is_a_stall_without_a_refusing_status(status, expected):
+    assert unanswered(StreamTimeoutError("s", response_status=status)) is expected
+    assert unanswered(TransportTimeoutError("t")) is True
+    assert unanswered(BoundaryError("x")) is False

@@ -2262,8 +2262,7 @@ def _is_verdict_loss(exc: BoundaryError) -> bool:
     `BoundaryError` subclass -- an oversized response, a refused key --
     is an answer of its own too."""
     if isinstance(exc, StreamTimeoutError):
-        status = exc.response_status
-        return not (status is not None and 400 <= status < 500 and status != 429)
+        return not exc.refused
     return isinstance(exc, TransportTimeoutError) or _is_plain_boundary_error(exc)
 
 

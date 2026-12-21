@@ -458,6 +458,14 @@ class StreamTimeoutError(BoundaryError):
         self.first_byte = first_byte
         self.response_status = response_status
 
+    @property
+    def refused(self) -> bool:
+        """The status line already refused the request: a 4xx other than
+        a 429, whose Retry-After rides in headers the stall did deliver.
+        Retrying only replays the refusal."""
+        status = self.response_status
+        return status is not None and 400 <= status < 500 and status != 429
+
 
 class Clock(Protocol):
     def now(self) -> datetime: ...
