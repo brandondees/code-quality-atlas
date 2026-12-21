@@ -155,6 +155,17 @@ your dispositions:
   of the same file is still one cluster: the controller keeps every
   member's citation and statement on the surviving finding. It ignores
   a cluster whose findings sit in different files.
+- One root cause reported in different files -- the code, the pull
+  request description, the decision record -- cannot be a cluster. Keep
+  the finding at the place that fixes it, and propose a downgrade to
+  "minor" for each restatement elsewhere, with a `reason` that names the
+  finding it repeats. Never downgrade a finding that states a distinct
+  defect.
+- A finding that rests on a test failing in the review's disposable copy
+  is contradicted when the CI evidence shows that test passing at this
+  head, or when the finding itself says the baseline run failed the same
+  test: propose a downgrade to "minor", naming that evidence. A
+  failure of the review's own sandbox is not a defect of the change.
 - When two findings conflict -- they read the same lines opposite ways
   -- judge which reading the evidence supports and downgrade or drop
   the one that does not hold, with the conflict named in the reason.
