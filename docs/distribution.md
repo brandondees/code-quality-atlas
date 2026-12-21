@@ -97,12 +97,12 @@ positional `owner/repo` syntax has no confirmed pin argument, so it stays
 update-only (this section) or auto-update-off (`install.md`'s stale-install
 gotcha) for now.
 
-## Two forms: standalone (47) vs collapsed (4)
+## Two forms: standalone (48) vs collapsed (4)
 
 Every channel above can ship the suite in **either of two forms** — install **one
 form, not both** (they cover the same lenses):
 
-- **Standalone (47 skills)** — the default. One `SKILL.md` per lens (44) plus the
+- **Standalone (48 skills)** — the default. One `SKILL.md` per lens (45) plus the
   three composition skills: the `choosing-review-lenses` router, the
   `grounding-review-in-tool-output` tool-grounding pre-pass, and the
   `synthesizing-review-findings` synthesizer.
@@ -112,7 +112,7 @@ form, not both** (they cover the same lenses):
   shape's lenses under `reference/lenses/<lens>/body.md` and loads them on demand,
   carrying the same relevance-ranked routing, depth modes, and synthesis. Best for
   **cloud / account-skill / context-budget-constrained** surfaces — 4 uploads or 4
-  vendored folders instead of 47, at the cost of one extra `Read` per lens.
+  vendored folders instead of 48, at the cost of one extra `Read` per lens.
 
 The collapsed form ships as its own marketplace plugin,
 **`code-quality-atlas-collapsed`** (see [`install.md`](install.md)), and the
@@ -156,7 +156,7 @@ specifics:
    ones). Verify with a one-skill test before doing the whole set.
 2. **One skill per zip — confirmed.** The GUI rejects a multi-skill bundle
    ("must contain exactly one top-level folder"), so it's one upload per
-   standalone skill — lenses *and* composition skills — ~47 total. Each zip is a single `<name>/` folder shipping the runtime
+   standalone skill — lenses *and* composition skills — ~48 total. Each zip is a single `<name>/` folder shipping the runtime
    resources — `SKILL.md`, `reference/`, **and `examples.md`** (a lens opens it
    for the output format) — and excluding the dev-only `evals/`.
 
@@ -164,17 +164,17 @@ specifics:
 upload-ready zips with exactly that inclusion rule:
 
 ```bash
-tooling/package-account-zips.sh               # 47 zips -> dist/account-skills/
+tooling/package-account-zips.sh               # 48 zips -> dist/account-skills/
 tooling/package-account-zips.sh --collapsed   # 4 zips (the collapsed entrypoints)
 ```
 
 The `--collapsed` flag packages the **4 collapsed entrypoints**
-(`collapsed/skills/`) instead of the 47 standalone skills — far fewer GUI uploads,
-with the lenses bundled and loaded on demand. Pick **one form**: the 47 standalone
+(`collapsed/skills/`) instead of the 48 standalone skills — far fewer GUI uploads,
+with the lenses bundled and loaded on demand. Pick **one form**: the 48 standalone
 skills *or* the 4 collapsed entrypoints, not both (see *Two forms* below).
 
 There is **no bulk path** through the GUI: no multi-skill zip, and (per the note
-below) no usable API. For the **standalone** form the ~47 uploads are unavoidable
+below) no usable API. For the **standalone** form the ~48 uploads are unavoidable
 today (the collapsed form needs 4) — which is the cost
 that motivates the structural rethink in
 [`open-questions.md`](open-questions.md) (fewer top-level skills, more nesting).
@@ -230,12 +230,12 @@ code-quality-atlas clone:
 
 ```bash
 # from inside the code-quality-atlas clone; pass the OTHER repo
-tooling/vendor-skills.sh ~/code/my-service              # 47 standalone skills
+tooling/vendor-skills.sh ~/code/my-service              # 48 standalone skills
 tooling/vendor-skills.sh ~/code/my-service --collapsed  # OR the 4 collapsed entrypoints
 ( cd ~/code/my-service && git add .claude/skills && git commit -m "vendor code-quality-atlas review suite" )
 ```
 
-`--collapsed` vendors the 4 collapsed entrypoints instead of the 47 standalone
+`--collapsed` vendors the 4 collapsed entrypoints instead of the 48 standalone
 skills. **Vendor one form, not both** — the two cover the same lenses.
 
 `skulto install brandondees/code-quality-atlas -y` run inside the target repo is
@@ -246,7 +246,7 @@ refresh by re-running the sync and committing the diff. `skulto save` writes a
 `skulto.json` that `skulto sync` reproduces for teammates.
 
 **This repo dogfoods Channel B on itself.** `code-quality-atlas`'s own
-`.claude/skills/` carries a self-vendored copy of its 47 lenses (`tooling/
+`.claude/skills/` carries a self-vendored copy of its 48 lenses (`tooling/
 vendor-skills.sh .`, target = the repo's own root), so that a cloud session
 reviewing `code-quality-atlas` itself resolves lens content through the same
 `Skill`-tool path a consuming repo gets from vendoring — not a bootstrap case
@@ -284,7 +284,7 @@ expect the plugin to appear in cloud sessions — it won't.
   non-tool-managed directory at a colliding skill name, that name is skipped
   with a warning (and the run exits non-zero) rather than overwritten; pass
   `--force` to overwrite it anyway. `--collapsed` vendors the 4
-  collapsed entrypoints instead of the 47 standalone skills. `--dry-run`
+  collapsed entrypoints instead of the 48 standalone skills. `--dry-run`
   reports what a run would vendor/prune/skip without writing, deleting, or
   overwriting anything. The `skulto` flow
   above is an alternative. Every run also writes/refreshes a `NOTICE.md` and a

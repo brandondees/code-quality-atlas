@@ -13,6 +13,7 @@ from atlas_reviewer.picker import (
     GENERALIST_LENS,
     PICKER_PATH,
     PR_HYGIENE,
+    REGEX_LENS,
     Depth,
     LensPreferences,
     PickerOutputError,
@@ -24,6 +25,7 @@ from atlas_reviewer.picker import (
     preferences_directive,
     select_agentic_lenses,
     select_lenses,
+    shape_auto_includes,
 )
 from atlas_reviewer.ports import BoundaryError, ByokRefusedError
 
@@ -1516,3 +1518,61 @@ def test_the_shape_facts_helper_reads_what_it_is_given():
     docs_shapes, docs_auto = shape_facts(("README.md", "docs/x.md"), scrub=str)
     assert any("every changed path is documentation" in s for s in docs_shapes)
     assert "auditing-documentation-health" in docs_auto
+
+
+def _added(path, *lines):
+    body = "".join(f"+{line}\n" for line in lines)
+    return (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -1 +1,{len(lines)} @@\n{body}"
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'TOKEN = re.compile(r"^(\\w+\\s?)*$")',
+        "const ID = /^id-\\d+$/g;",
+        'name.replace(/a+/g, "")',
+        "return /^a$/.test(value);",
+        'm = r"(?P<n>\\d+)"',
+        "if (path =~ /files/) { serve }",
+        'let re = Regex::new(r"^a+$").unwrap();',
+        'Pattern p = Pattern.compile("(a|aa)+$");',
+    ],
+)
+def test_an_added_regex_auto_includes_the_regex_lens(line):
+    """The regex-specific owner (category #49) rides along whenever an added
+    line of a code file carries a regular expression, in any of the engines'
+    spellings, so the quadratic pattern on PR #1197 reaches a lens that can
+    see it however the picker ranks the others."""
+    diff = _added("src/m.py", line)
+    assert REGEX_LENS in shape_auto_includes(("src/m.py",), diff=diff)
+    facts = guideline_shapes(("src/m.py",), scrub=str, diff=diff)
+    assert any("regular expression" in fact for fact in facts)
+
+
+@pytest.mark.parametrize(
+    ("path", "line"),
+    [
+        ("src/m.py", 'path = "/files/" + name'),
+        ("src/m.py", "ratio = a / b / c"),
+        ("src/m.py", "# the re.compile call was removed"),
+        ("README.md", 'x = re.compile(r"^a+$")'),
+    ],
+)
+def test_no_regex_lens_without_an_added_regex_in_code(path, line):
+    """A division, a path join, a comment, and an example in documentation
+    are not regexes the change adds."""
+    diff = _added(path, line)
+    assert REGEX_LENS not in shape_auto_includes((path,), diff=diff)
+
+
+def test_a_removed_regex_does_not_pull_in_the_regex_lens():
+    """Only added lines count: deleting a pattern leaves nothing to review
+    for pattern semantics."""
+    diff = (
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1 +1 @@\n"
+        '-X = re.compile(r"^a+$")\n+X = None\n'
+    )
+    assert REGEX_LENS not in shape_auto_includes(("m.py",), diff=diff)

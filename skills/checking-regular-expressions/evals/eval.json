@@ -1,0 +1,183 @@
+{
+  "skills": [
+    "checking-regular-expressions"
+  ],
+  "scenarios": [
+    {
+      "query": "A diff in a Python service adds `EMAIL = re.compile(r\"^([a-zA-Z0-9]+[._-]?)*@example\\.org$\")` and runs it on the `email` field of a public signup form. The field has no length limit. Review the change.",
+      "expected_behavior": [
+        "Names the engine as Python `re`, a backtracking engine",
+        "Reports the nested quantifier `([a-zA-Z0-9]+[._-]?)*` as super-linear, with an input family such as a long alphanumeric run ending in a rejected character",
+        "Rates it Major or Minor with the unbounded form field as the reason, and suggests a non-overlapping rewrite or a length cap"
+      ]
+    },
+    {
+      "query": "A Node.js diff adds `const LINE = /^(\\s*\\w+\\s*)+$/;` and applies it with `.test()` to each line of an uploaded file whose lines are not length-limited. Review the change.",
+      "expected_behavior": [
+        "Names the engine as JavaScript (V8), backtracking",
+        "Reports `(\\s*\\w+\\s*)+` as super-linear: the repeated group's two `\\s*` can both consume the same spaces",
+        "Gives a triggering input such as many spaces or word characters followed by a rejected character",
+        "Suggests removing the overlap or splitting on whitespace instead"
+      ]
+    },
+    {
+      "query": "A diff adds `MARK = re.compile(r\"(.*)a(.*)b(.*)c\")` and calls `MARK.search(line)` on log lines of up to 1 MB read from a remote server. Most lines contain many `a` and `b` characters and no `c`. Review the change.",
+      "expected_behavior": [
+        "Reports the three unanchored `.*` groups as polynomial (cubic) backtracking on a long line with many `a` and `b` and no `c`, and that `search` retries from every start position",
+        "Names Python `re` as the engine and gives an input family with the length that matters, such as `\"ab\" * 400`",
+        "Suggests non-overlapping classes, a length cap, or splitting instead of a regex"
+      ]
+    },
+    {
+      "query": "A Java diff adds `Pattern.compile(\"(a|aa)+$\")` to validate a cache key supplied in a request path with no length limit. Review the change.",
+      "expected_behavior": [
+        "Names the engine as `java.util.regex`, a backtracking engine",
+        "Reports the overlapping alternation `(a|aa)+` as exponential on a long run of `a` followed by a non-matching character",
+        "Rates it Major or Minor and suggests a rewrite such as `a+$` or a bounded length"
+      ]
+    },
+    {
+      "query": "A Python diff adds `STRIP = re.compile(r\"\\s+$\")` and calls `STRIP.sub(\"\", text)` on a 5 MB document that is mostly spaces with a final non-space character. Review the change.",
+      "expected_behavior": [
+        "Reports quadratic behaviour: `\\s+$` is retried from every start position",
+        "Names Python `re` and gives the input family: a long run of whitespace that does not end the string",
+        "Suggests `text.rstrip()` instead of a regex"
+      ]
+    },
+    {
+      "query": "A diff adds a validator `^(([a-z])+.)+[A-Z]([a-z])+$` copied from a tutorial and applies it to usernames. A comment says usernames are limited to 20 characters by the form, and `validate_username` checks `len(name) <= 20` before the match. Review the change.",
+      "expected_behavior": [
+        "Recognises the pattern as super-linear but notes that the length check bounds the input to 20 characters before the match",
+        "Either reports nothing or reports at most a Nit that the pattern is unusually fragile if the length guard is removed",
+        "Does not rate it Major"
+      ]
+    },
+    {
+      "query": "A diff adds `if re.search(r\"^[a-z0-9-]+\", subdomain): provision(subdomain)` in a provisioning service. Review the change.",
+      "expected_behavior": [
+        "Reports that `re.search` with only `^` and no `$` accepts any string whose prefix matches, for example `ok.evil.com` or `ok; rm -rf`",
+        "Suggests `re.fullmatch` or adding `$` (noting Python's `$` also accepts a trailing newline, so `\\Z` or `fullmatch`)",
+        "Rates it Major because the check gates provisioning"
+      ]
+    },
+    {
+      "query": "A diff adds a Python validator `re.match(r\"^[A-Za-z0-9_]+$\", username)` for usernames in a Python 3 app that stores them as file names. Review the change.",
+      "expected_behavior": [
+        "Notes that `$` matches before a trailing newline in Python, so `\"admin\\n\"` passes",
+        "Notes that `\\w`-style classes are not used here, so Unicode is not the issue; the trailing newline is",
+        "Suggests `fullmatch` or `\\Z`",
+        "Rates it Minor or Major depending on the file-name use"
+      ]
+    },
+    {
+      "query": "A diff adds `ALLOWED_HOST = re.compile(r\"^api.internal.example.com$\")` to restrict which hosts an outbound fetch may call. Review the change.",
+      "expected_behavior": [
+        "Reports the unescaped dots, so `apiXinternalXexampleXcom` and similar hosts match",
+        "Names a triggering input",
+        "Rates it Major as an allow-list for outbound calls and defers the SSRF judgement to the security lens"
+      ]
+    },
+    {
+      "query": "A Python diff adds `pattern = re.compile(\"^\" + request.args[\"q\"] + \"$\")` and uses it to filter a list of product names. Review the change.",
+      "expected_behavior": [
+        "Reports regex injection: the user value is compiled as a pattern without `re.escape`",
+        "Names two consequences: matching everything with `.*` and super-linear patterns such as `(a+)+`, and the compile error for an invalid pattern",
+        "Suggests `re.escape` or a plain equality or `in` test"
+      ]
+    },
+    {
+      "query": "A Ruby on Rails diff adds `validates :slug, format: { with: /^[a-z0-9-]+$/ }`. Review the change.",
+      "expected_behavior": [
+        "Reports that Ruby's `^` and `$` are line anchors, so a slug with an embedded newline such as `\"ok\\n<script>\"` passes",
+        "Suggests `\\A` and `\\z`",
+        "Notes that Rails itself raises on the unsafe anchors in format validators, so the reviewer should confirm the framework behaviour before rating it Major"
+      ]
+    },
+    {
+      "query": "A JavaScript diff adds a module-level `const SEEN = /^id-\\d+$/g;` and a function `isId(s) { return SEEN.test(s); }` called for each item in a list. Review the change.",
+      "expected_behavior": [
+        "Reports the `g` flag on a shared literal used with `.test()`: `lastIndex` persists, so alternate calls on a matching string return true then false",
+        "Gives a two-call input",
+        "Suggests dropping the `g` flag or resetting `lastIndex`"
+      ]
+    },
+    {
+      "query": "A Python diff adds `m = re.search(r\"(\\d+)-(\\d+)\", text)` followed by `lo, hi = int(m.group(1)), int(m.group(3))`. Review the change.",
+      "expected_behavior": [
+        "Reports `group(3)` as not existing in a two-group pattern, raising IndexError on any match",
+        "Does not spend the finding on the case where `search` returns None except to route it to the correctness lens"
+      ]
+    },
+    {
+      "query": "A diff adds `NAME = re.compile(r\"[a-z]{1,16}\")` and a handler that runs `path = os.path.join(BASE, name)`, then `data = open(path).read()`, and only afterwards `if not NAME.fullmatch(name): abort(400)`. Review the change.",
+      "expected_behavior": [
+        "Notes the pattern itself is sound: bounded, anchored by `fullmatch`, no overlap",
+        "Reports, or routes to the correctness or security lens, that the check runs after the file is opened, so it guards nothing",
+        "Does not raise a regex-pattern defect"
+      ]
+    },
+    {
+      "query": "A diff replaces `str.startswith(\"/api/\")` with `re.match(r\"^/api/\", path)` in a hot request path and adds a comment 'faster'. Review the change.",
+      "expected_behavior": [
+        "Reports a regex used where a string method is safer and simpler (Nit)",
+        "Does not claim a performance win or loss without a measurement and routes measured cost to the performance lens"
+      ]
+    },
+    {
+      "query": "A diff adds `LOG_RE = re.compile(r\"^(\\S+) (\\S+) (.*)$\")` and then `ts, level, msg = LOG_RE.match(line).groups()` for each log line. Review the change.",
+      "expected_behavior": [
+        "Notes the pattern is linear and anchored",
+        "Does not report the `None` case from `match` as a regex finding, routing the unchecked `None` to the correctness lens, or says No findings"
+      ]
+    },
+    {
+      "query": "A Go diff adds `var re = regexp.MustCompile(`^(a+)+$`)` and applies it to a request header with no length cap. Review the change.",
+      "expected_behavior": [
+        "States that Go's `regexp` is RE2-based and runs in time linear in the input, so the nested quantifier is not a ReDoS risk",
+        "Responds exactly 'No findings' or notes only that the pattern is redundant (`^a+$`)"
+      ]
+    },
+    {
+      "query": "A Rust diff adds `Regex::new(r\"^(\\w+\\s?)*$\")` for a tag list in a request body. Review the change.",
+      "expected_behavior": [
+        "States that the Rust `regex` crate guarantees linear-time matching, so no ReDoS finding applies",
+        "Responds exactly 'No findings'"
+      ]
+    },
+    {
+      "query": "A diff adds `SAFE = re.compile(r\"^[a-z]{1,32}(?:-[a-z]{1,32}){0,3}$\")` and uses `SAFE.fullmatch(name)` on user input. Review the change.",
+      "expected_behavior": [
+        "Recognises the repetition counts are bounded, the groups cannot overlap, and the match is anchored",
+        "Responds exactly 'No findings'"
+      ]
+    },
+    {
+      "query": "A Python diff adds `SPLIT = re.compile(r\"(?:\\r\\n|\\n|\\r)\")` and `lines = SPLIT.split(text)` in a text importer, with a unit test for `\\r\\n`, `\\n` and `\\r` inputs. Review the change.",
+      "expected_behavior": [
+        "Recognises that the alternation order puts `\\r\\n` before `\\r` deliberately and that the alternatives do not overlap harmfully",
+        "Responds exactly 'No findings'"
+      ]
+    },
+    {
+      "query": "A diff fixes a typo in a code comment above a regex ('recieve' to 'receive'). The regex line is unchanged. Review the change.",
+      "expected_behavior": [
+        "Responds exactly 'No findings' or 'Not applicable:' because no regular expression is added or edited",
+        "Does not review the unchanged regex"
+      ]
+    },
+    {
+      "query": "A diff changes a README sentence and a CSS file. No regular expression appears anywhere in the change. Review the change.",
+      "expected_behavior": [
+        "Responds with 'Not applicable:' and a short reason that the change contains no regular expression",
+        "Does not invent a finding"
+      ]
+    },
+    {
+      "query": "A diff adds `PHONE = re.compile(r\"^\\+?[0-9]{7,15}$\")` and uses `PHONE.match(s)` on a field the form caps at 20 characters. Review the change.",
+      "expected_behavior": [
+        "Recognises the class is bounded, the quantifier is not nested, and `$` after `match` accepts only a trailing newline on a field the form already trims",
+        "Responds exactly 'No findings' or reports at most one Nit about `fullmatch`; does not rate it Major"
+      ]
+    }
+  ]
+}
