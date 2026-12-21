@@ -1010,6 +1010,10 @@ def test_an_over_bound_file_names_the_model_tier_keys():
     assert over.tier is None
     assert "review_model_tier:" in over.note
     assert "were not read" in over.note
+    # D1321: the unread file may hold `review_dependency_advisories: off`,
+    # so the lookup fails closed.
+    assert over.dependency_advisories is False
+    assert "review_dependency_advisories:" in over.note
 
 
 def test_the_reviewed_repos_review_md_names_its_fast_paths():

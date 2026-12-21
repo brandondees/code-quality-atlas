@@ -16,6 +16,7 @@ call or credential is involved.
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import re
@@ -2022,3 +2023,131 @@ def test_an_unreadable_linked_issue_is_named_and_the_review_still_runs(tmp_path)
     assert Recording.first_turns
     assert all('label="linked-issues"' not in t for t in Recording.first_turns)
     assert any("linked issue #7" in line for line in _context_omission_lines(draft))
+
+
+# ------------------------------------------- the dependency advisories (D1321)
+
+
+_REQUIREMENTS_HUNK = """diff --git a/requirements.txt b/requirements.txt
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1 +1 @@
+-requests==2.32.5
++requests==2.19.0
+"""
+
+
+def _pinning_fixtures(tmp_path: Path) -> Path:
+    """The shipped fixture with a requirements bump added to its diff."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    diff = fixtures / "pull.diff"
+    diff.write_text(diff.read_text() + _REQUIREMENTS_HUNK)
+    (fixtures / "source" / "requirements.txt").write_text("requests==2.19.0\n")
+    return fixtures
+
+
+def _osv(replies: list[bytes], calls: list[str]):
+    def post(url: str, body: bytes, timeout_s: float) -> bytes:
+        calls.append(url)
+        if not replies:
+            raise cli.BoundaryError("OSV answered HTTP 503")
+        return replies.pop(0)
+
+    return post
+
+
+def _advisory_fence(turn: str) -> re.Match[str] | None:
+    return re.search(
+        r'label="dependency-advisories">\n(.*?)\n</untrusted-data id="',
+        turn,
+        re.DOTALL,
+    )
+
+
+def test_a_pinned_version_with_an_advisory_reaches_every_lens(tmp_path, monkeypatch):
+    """A bump to a version OSV lists an advisory for reaches every lens's
+    first turn as its own fenced block, with the file and line that pins
+    it and the fixed version."""
+    calls: list[str] = []
+    replies = [
+        json.dumps({"results": [{"vulns": [{"id": "GHSA-x84v-xcm2-53pg"}]}]}).encode(),
+        json.dumps(
+            {
+                "vulns": [
+                    {
+                        "id": "GHSA-x84v-xcm2-53pg",
+                        "aliases": ["CVE-2018-18074"],
+                        "summary": "Insufficiently Protected Credentials",
+                        "database_specific": {"severity": "HIGH"},
+                        "affected": [
+                            {
+                                "package": {"name": "requests", "ecosystem": "PyPI"},
+                                "ranges": [
+                                    {
+                                        "type": "ECOSYSTEM",
+                                        "events": [
+                                            {"introduced": "0"},
+                                            {"fixed": "2.20.0"},
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+        ).encode(),
+    ]
+    monkeypatch.setattr(
+        cli, "_advisory_post", lambda args, env, repo: _osv(replies, calls)
+    )
+    _code, draft, err = _run(
+        tmp_path, "--depth", "review", "--fixtures", str(_pinning_fixtures(tmp_path))
+    )
+    assert Recording.first_turns, err
+    for turn in Recording.first_turns:
+        fenced = _advisory_fence(turn)
+        assert fenced is not None
+        assert (
+            "- requirements.txt:1 PyPI requests 2.19.0: 1 advisories (1 HIGH): "
+            "GHSA-x84v-xcm2-53pg (CVE-2018-18074) HIGH; fixed in: 2.20.0"
+        ) in fenced.group(1)
+    assert len(calls) == 2
+    assert "Dependency advisory lookup" not in draft
+
+
+def test_an_osv_outage_is_a_note_not_an_omission(tmp_path, monkeypatch):
+    """OSV down: no block, a note in the draft naming what went
+    unchecked, and no context omission -- the lookup adds to a review and
+    must not hold back an approval the lenses earned."""
+    calls: list[str] = []
+    monkeypatch.setattr(cli, "_advisory_post", lambda args, env, repo: _osv([], calls))
+    _code, draft, err = _run(
+        tmp_path, "--depth", "review", "--fixtures", str(_pinning_fixtures(tmp_path))
+    )
+    assert Recording.first_turns, err
+    assert all(_advisory_fence(turn) is None for turn in Recording.first_turns)
+    assert (
+        "Dependency advisory lookup (OSV) failed (OSV answered HTTP 503); the 1 "
+        "package version(s) this change pins were not checked for known advisories."
+    ) in draft
+    assert not any("advisor" in line for line in _context_omission_lines(draft))
+
+
+def test_a_diff_pinning_nothing_makes_no_call(tmp_path, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(cli, "_advisory_post", lambda args, env, repo: _osv([], calls))
+    _run(tmp_path, "--depth", "review")
+    assert Recording.first_turns
+    assert calls == []
+
+
+def test_a_dry_run_or_the_off_switch_builds_no_osv_call():
+    args = argparse.Namespace(dry_run=True)
+    assert cli._advisory_post(args, {}, None) is None
+    live = argparse.Namespace(dry_run=False)
+    assert cli._advisory_post(live, {"ATLAS_DEPENDENCY_ADVISORIES": "0"}, True) is None
+    assert cli._advisory_post(live, {}, False) is None
+    assert cli._advisory_post(live, {}, None) is not None
+    assert cli._advisory_post(live, {}, True) is not None
