@@ -227,7 +227,7 @@ _CHILD_ALLOWED = frozenset(
         # The opt-in page-mask cap (D1302), likewise a setting.
         "ATLAS_PAGE_MASK_TOKENS",
         # Review settings the child reads that were missing here, so a
-        # value set on the service never reached the review (D1325). All
+        # value set on the service never reached the review (D1323). All
         # are settings, none a credential, and each one's unset default is
         # what the child already used.
         # The doc-claims lens's first-pass byte bound (D1284).
@@ -260,7 +260,7 @@ _CHILD_ALLOWED = frozenset(
     | set(AGENTIC_LIMIT_ENV.values())
 )
 # Every other `ATLAS_*` name the package reads, and why the review child
-# does not get it (D1325). `test_child_env_settings` fails when a new name
+# does not get it (D1323). `test_child_env_settings` fails when a new name
 # is in neither this map nor `_CHILD_ALLOWED`, so each new setting gets a
 # decision instead of being stripped silently.
 CHILD_WITHHELD: dict[str, str] = {

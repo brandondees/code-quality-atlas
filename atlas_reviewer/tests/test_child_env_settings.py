@@ -1,5 +1,5 @@
 """Every `ATLAS_*` name the reviewer reads either reaches the service's
-review child or is withheld with a reason (D1325).
+review child or is withheld with a reason (D1323).
 
 `child_env` passes only `_CHILD_ALLOWED`. A new setting that the review
 reads but that is missing there is stripped without a word, so setting it
