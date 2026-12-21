@@ -450,6 +450,57 @@ Each finding is a standard atlas finding, `valence: defect`. A concrete file/scr
 
 ---
 
+## #49 Regular expressions (diff-time)
+
+> **Promoted v0.18; lens built this phase.** Field-driven: on this repo's own PR #1197 (a redaction scan over a remote server's error body) the Claude Code routine reported a regex that backtracks quadratically on an attacker-controlled 8 KiB string, with a measured ~0.6 s run. The service's picker never chose the performance lens for it, and no other lens owns the question. Regexes also fail in ways that sit in no general category: a missing anchor turns a validator into a substring test, an unescaped dot widens a hostname allow-list, a user value interpolated unescaped is regex injection, `$` and `^` mean different things per engine, and a pattern that looks right in review is wrong on the one input the author did not try. Brandon (2026-12-21): a dedicated regex lens that the picker triggers when a change involves regexes, rather than N cross-cutting lenses each carrying a regex bullet.
+>
+> **G1 single-owner & boundary.** `#49` owns one question: **for each regular expression the change adds or edits, does the pattern, on the engine it runs on, accept and reject exactly the inputs its job requires, in bounded time?** It owns the pattern and the engine semantics around it. It does **not** own:
+>
+> - **`#14 sweeping-for-security`**: the vulnerability class a regex check feeds (injection, path traversal, SSRF). `#49` owns whether the regex check itself is sound (anchored, escaped, bounded); a bypassed allow-list regex is reported under `#49` and routed to `#14` for the exploit judgement.
+> - **`#15 reviewing-performance-and-efficiency`**: measured cost of hot paths. Catastrophic or super-linear backtracking is `#49`'s because it is a property of the pattern and the engine, found by reading, not profiling.
+> - **`#1 tracing-correctness-and-invariants`**: what the surrounding code does with a match (a group index off by one, an empty match). `#49` reports only the pattern-side half: a group that does not exist, an optional group read as present.
+> - **`#8 checking-idioms-and-consistency`**: formatter and style rules; `#49` reports the pattern-level lint (a non-raw string with a backslash escape that means something else) only when it changes what matches.
+> - **`#7`/`#46`**: a comment or doc describing what a pattern accepts. `#49` checks the pattern against that statement only when the statement is the pattern's spec.
+>
+> **Recall first.** An unanchored validation or allow-list pattern, an unescaped metacharacter in a security-relevant literal, and a nested or overlapping quantifier over input the change does not bound are findings at any severity. A pattern the lens did not check against the engine's rules, or a ReDoS claim with no input family that triggers it, is not.
+
+### Key references
+
+- **MITRE CWE-1333 Inefficient Regular Expression Complexity** `(verify exact claims before quoting)` → mine: the weakness name for super-linear backtracking and the three shapes to look for: nested quantifiers `(a+)+`, overlapping alternation inside a quantifier `(a|a)*`, and adjacent quantified classes that can both consume the same characters `\s*\s*` or `.*.*`.
+- **MITRE CWE-185 Incorrect Regular Expression and CWE-625 Permissive Regular Expression** `(verify)` → mine: a pattern that does not match what the author intended, and a validation pattern that accepts more than intended (typically unanchored).
+- **OWASP, "Regular expression Denial of Service - ReDoS"** and the OWASP Validation Regex Repository `(verify)` → mine: the canonical evil-regex shapes and why the input need only be one failing suffix long; the repository's example patterns are themselves a catalogue of unsafe ones.
+- **Russ Cox, "Regular Expression Matching Can Be Simple And Fast" (2007)** `(verify)` → mine: backtracking engines (Perl-style: Python `re`, Java, JavaScript, Ruby before 3.2, PCRE) are exponential on pathological patterns while automata-based engines (RE2, Go `regexp`, Rust `regex`) are linear; the engine decides whether a pattern is a ReDoS risk at all, so name the engine.
+- **James Davis et al., "The Impact of Regular Expression Denial of Service (ReDoS) in Practice" (ESEC/FSE 2018)** `(verify)` → mine: super-linear patterns are common in published packages and vulnerable in practice; the usual cure is rewriting the pattern or bounding the input, not a timeout.
+- **Cloudflare, "Details of the Cloudflare outage on July 2, 2019"** and **Stack Exchange's 2016 outage postmortem** `(verify)` → mine: two public production outages from one backtracking pattern on ordinary input, one in a WAF rule and one in a whitespace-trim; both patterns looked reasonable in review.
+- **Python `re` documentation** `(verify)` → mine: `$` also matches before a trailing newline (use `\Z` or `fullmatch`), `re.match` anchors only the start, `\d` and `\w` match Unicode digits and letters on `str` patterns unless `re.ASCII`, `re.sub`'s fifth positional argument is `count` not `flags`.
+- **Ruby on Rails Security Guide** `(verify)` → mine: Ruby's `^` and `$` are line anchors, so `^admin$` matches a multi-line value; use `\A` and `\z`.
+- **MDN, `RegExp.prototype.test` and `lastIndex`** `(verify)` → mine: a regex with the `g` or `y` flag keeps `lastIndex` between calls, so a shared literal used with `.test()` alternates true and false.
+
+### Tooling rules worth lifting
+
+- **Semgrep** registry rules for non-literal regexes and unsafe patterns, and **ESLint `eslint-plugin-security`** `detect-non-literal-regexp` and `detect-unsafe-regex` `(verify exact rule IDs)`.
+- **ESLint `eslint-plugin-regexp`** `no-super-linear-backtracking`, `no-super-linear-move`, `no-useless-escape`, `no-dupe-disjunctions`, `no-empty-alternative`, `strict` `(verify)`: the closest thing to a deterministic ReDoS and correctness check for JavaScript patterns.
+- **ESLint core** `no-control-regex`, `no-invalid-regexp`, `no-regex-spaces`, `no-misleading-character-class`, `require-unicode-regexp`.
+- **ruff** `W605` (invalid escape sequence in a non-raw string), `RUF039` (non-raw regex pattern), `RUF055` (a regex call a string method replaces), `B034` (`re.sub`/`split` positional `count`/`flags`) `(verify)`.
+- **ReDoS analysers**: `recheck`, `regexploit`, `redos-detector`, `safe-regex` `(verify)`: run on the pattern when the repo has one installed; an analyser's verdict is evidence, a clean verdict does not clear a pattern the lens can see is super-linear.
+- **Rust** `clippy::regex` lints and **Go** `go vet` do not cover pattern semantics; both engines are linear-time, which the lens states rather than raising ReDoS.
+
+### Reviewable heuristics (skill-checklist seeds)
+
+- ★ **Name the engine first.** The pattern's language and library decide the answer: a backtracking engine (Python `re`, Java `java.util.regex`, JavaScript, PCRE, .NET, Ruby before 3.2) can be exponential or quadratic; RE2-family engines (Go `regexp`, Rust `regex`) cannot, and a ReDoS finding against them is wrong.
+- ★ **Is a super-linear shape reachable by input the change does not bound?** Nested quantifiers over a repeatable group `(x+)*`, `(x*)*`, `(x|x)*`; two adjacent quantified parts that can match the same characters `\s*\s*`, `\w+\w+`, `.*foo.*bar` unanchored; a quantified group followed by a required suffix the input may lack. State the input family and the length that makes it slow; if the input is capped small or the engine is linear, say why and report nothing.
+- ★ **Is a validation or allow-list pattern anchored?** `re.match` without `$` or `fullmatch`, `re.search` used as a check, JavaScript `test` with no `^`/`$`, Java `find` where `matches` was meant, Ruby `^`/`$` where `\A`/`\z` was meant, `$` accepting a trailing newline in Python and PCRE.
+- ★ **Are metacharacters escaped where the literal matters?** An unescaped `.` in a hostname, path or version literal (`example.com` matches `exampleXcom`); a user, config or network value interpolated into a pattern without `re.escape`, `Regexp.escape`, `Pattern.quote` or an equivalent (regex injection, and a ReDoS vector when the value is attacker-supplied).
+- ★ **Does the pattern do what its name or comment says on the inputs that matter?** Trace three inputs through it: one that must match, one that must not, and the empty string or an input with a newline, a Unicode digit, or the delimiter repeated. Greedy vs lazy quantifier choosing the wrong span; alternation order picking a shorter alternative first; a character class with an unescaped `-` or `^` or `]`.
+- **Does an optional or alternated group get read as always present?** A match's group index that does not exist in the pattern, a group renumbered by an added capture group, `None`/`undefined` from a group that did not participate.
+- **Flag and state traps.** `g`/`y` flag with a shared literal and `.test()` or `.exec()`; `re.DOTALL`, `re.MULTILINE`, `re.IGNORECASE` missing where the input needs it, or present where it widens a security check; `re.sub` positional `count`.
+- **Is it a regex at all?** A pattern that is a fixed string or a prefix/suffix test (`^foo`, `bar$`, `a|b|c` of literals) that `startswith`, `endswith`, `in`, or a set does more safely; parsing HTML, nested brackets or a full email grammar with a regex.
+- **Unicode and encoding.** `\w`, `\d`, `\s` and `\b` on non-ASCII input, case-insensitive matching of non-ASCII, `.` not matching a newline, matching on bytes vs text.
+- **Compiled in a loop or per request** only matters when the pattern is built from variable input on a hot path; a literal compiled each call is `#15`'s.
+- ★ **Confirm before reporting.** Name the engine, name the input that triggers the slow or wrong match, and run it when a sandbox is available (a one-line timing of the pattern against `'a' * n + '!'`-style input, or a match/no-match check of the three traced inputs); a finding without the triggering input is not reported. Report each pattern's problem once, with the line of the pattern.
+
+---
+
 ## Open threads (gaps / mis-placements / sub-topics worth deeper research)
 
 - **Sourcing status (was a gap):** the draft's standards spines and high-traffic rule IDs are now **web-verified (2026-06-09)** — CWE 2024 ranks, ASVS 5.0 (17 chapters), OWASP LLM Top 10 2025, Bandit/gosec IDs, Core Web Vitals, lethal trifecta. Residual `(verify)`: exact Semgrep/CodeQL query IDs, Sonar squids, LLM-Guard scanner names — these churn fastest and should be confirmed at skill-build time.

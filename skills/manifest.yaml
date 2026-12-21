@@ -1,4 +1,4 @@
-taxonomy_version: v0.17
+taxonomy_version: v0.18
 skills:
   - name: hunting-silent-failures
     description: >
@@ -689,6 +689,35 @@ skills:
     eval_min: 20
     built_from:
       - { category: 48, source: docs/research/cluster-1-correctness.md#48 }
+
+  - name: checking-regular-expressions
+    description: >
+      Checks each regular expression a change adds or edits against the engine
+      it runs on: super-linear backtracking reachable by unbounded input
+      (nested or overlapping quantifiers; RE2-family engines are exempt),
+      validation and allow-list patterns that are unanchored or widened by an
+      unescaped metacharacter, values interpolated into a pattern without
+      escaping (regex injection), per-engine anchor, flag and Unicode traps
+      (`$` before a trailing newline, Ruby line anchors, a shared `g`-flag
+      literal, `re.sub`'s positional count), groups that do not exist or may
+      not participate, and a regex used where a string method is safer. Names
+      the engine and the input that triggers the slow or wrong match. Use when
+      a diff adds or edits a regex literal or a regex library call. The exploit
+      judgement is #14's, measured cost #15's, what code does with a match #1's.
+    picker: >
+      Does each regex match exactly what its job needs, in bounded time? Nested
+      quantifiers, missing anchors, unescaped dots, engine-specific traps.
+    shape: diff
+    wave: 8
+    # Brandon 2026-12-21 (the missed quadratic regex on PR #1197): a dedicated
+    # lens the picker triggers when regexes are in the change, not N
+    # cross-cutting lenses. Built with the Q21 A-E scenario groups: A
+    # super-linear backtracking, B anchoring and escaping, C delegate/route,
+    # D adversarial (lookalike patterns that are safe: linear engines, bounded
+    # input, anchored), E precision (no finding).
+    eval_min: 20
+    built_from:
+      - { category: 49, source: docs/research/cluster-4-runtime.md#49 }
 
   - name: finding-maintainability-hotspots
     description: >
@@ -2079,6 +2108,16 @@ router:
             to add on a refactor or a feature that ships new surface; #17 owns
             whether the tests that do constrain behaviour are good, #11 whether
             an abstraction was speculative"
+    - when: A diff adds or edits a regular expression — a regex literal, a
+            `re`/`Regex`/`RegExp`/`Pattern` call, or a pattern string a regex
+            engine compiles
+      run: [checking-regular-expressions]
+      note: "the pattern-and-engine check — super-linear backtracking reachable
+            by unbounded input, unanchored validators, unescaped metacharacters
+            or interpolated values, per-engine anchor and flag traps. The
+            controller auto-includes it when the diff's added lines carry a
+            regex; #14 owns the exploit judgement, #15 measured cost, #1 what
+            code does with a match"
     - when: Any change that touches source code, whatever else it is
       run: [reading-every-changed-line]
       note: "the checklist-free first read, added to whatever else runs: every
@@ -2299,6 +2338,10 @@ prepass:
       tools: the repo's own test runner plus its coverage config (.coveragerc,
         pyproject.toml [tool.coverage], a jest coverageThreshold)
       grounds: [reviewing-test-quality]
+    - kind: Regular expressions
+      tools: eslint-plugin-regexp, eslint-plugin-security detect-unsafe-regex,
+        ruff W605/RUF039/RUF055/B034, recheck, regexploit, Semgrep regex rules
+      grounds: [checking-regular-expressions]
     - kind: Unused code & mutation
       tools: vulture, ruff F401/F841/ARG, knip, ts-prune, staticcheck U1000,
         the compiler's dead_code lint, mutmut, Stryker, cargo-mutants
@@ -2490,6 +2533,21 @@ synthesizer:
         Cover the behavior and a regression test for any fixed bug; stop at
         coverage that only pins implementation detail. More tests is not
         automatically better.
+    - between: [checking-regular-expressions, reviewing-performance-and-efficiency]
+      about: a super-linear regex reported as a performance problem
+      resolve: >
+        A pattern that backtracks super-linearly on input the change does not
+        bound is #49's (it is a property of the pattern and the engine);
+        report it once under #49 with the triggering input. #15 keeps
+        measured cost on hot paths and a regex compiled per call. If #15
+        measured it, merge the timing into the #49 finding.
+    - between: [checking-regular-expressions, sweeping-for-security]
+      about: a bypassable allow-list regex
+      resolve: >
+        #49 reports the pattern defect (unanchored, unescaped dot, wrong
+        class) with the input that slips through; #14 owns the exploit class
+        it enables. Report the pattern once, name the downstream class, and
+        keep the higher severity.
     - between: [checking-test-necessity-and-dead-code, reviewing-test-quality]
       about: delete a test that cannot fail vs. strengthen it
       resolve: >
