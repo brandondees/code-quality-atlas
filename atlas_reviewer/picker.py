@@ -480,7 +480,7 @@ NAMING_LENS = "reviewing-naming-and-readability"
 # The checklist-free first read the routine gets by construction (one
 # context, every lens in view) and per-lens fan-out lacks (D1314).
 GENERALIST_LENS = "reading-every-changed-line"
-# The regex-specific owner (D1318 category #49): pattern semantics, anchors,
+# The regex-specific owner (D1324 category #49): pattern semantics, anchors,
 # escaping and backtracking have no general-category home, so the lens rides
 # along whenever the diff's added lines carry a regular expression.
 REGEX_LENS = "checking-regular-expressions"
