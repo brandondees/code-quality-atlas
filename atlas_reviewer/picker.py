@@ -458,6 +458,11 @@ def guideline_shapes(
             "runs reviewing-module-design and reviewing-naming-and-readability, "
             "among others"
         )
+    if adds_regex(diff):
+        shapes.append(
+            "the diff adds or edits a regular expression: the guideline "
+            "auto-includes checking-regular-expressions"
+        )
     return tuple(shapes)
 
 
@@ -475,7 +480,12 @@ NAMING_LENS = "reviewing-naming-and-readability"
 # The checklist-free first read the routine gets by construction (one
 # context, every lens in view) and per-lens fan-out lacks (D1314).
 GENERALIST_LENS = "reading-every-changed-line"
+# The regex-specific owner (D1324 category #49): pattern semantics, anchors,
+# escaping and backtracking have no general-category home, so the lens rides
+# along whenever the diff's added lines carry a regular expression.
+REGEX_LENS = "checking-regular-expressions"
 _AUTO_WHY = {
+    REGEX_LENS: "auto-included: the diff adds or edits a regular expression",
     GENERALIST_LENS: "auto-included: the change touches more than documentation",
     DECISION_LENS: "auto-included: a decision record or the decisions log is touched",
     DECISION_CURRENCY_LENS: "auto-included: an existing decision record is edited",
@@ -484,6 +494,57 @@ _AUTO_WHY = {
     MODULE_DESIGN_LENS: "auto-included: the diff renames files",
     NAMING_LENS: "auto-included: the diff renames files",
 }
+
+
+# A regular expression on an added line, across the engines the reviewed
+# repos use: library calls, literals, and raw strings that carry regex-only
+# syntax. Deliberately generous -- a false include costs one cheap lens,
+# a miss costs the finding (recall first) -- and read only from added
+# lines of non-documentation files.
+_REGEX_USE = re.compile(
+    r"\bre\.(?:compile|match|search|fullmatch|sub|subn|findall|finditer|split)\("
+    r"|\bnew\s+RegExp\(|\bRegExp\("
+    r"|\bRegexp?\.(?:new|union|compile)\b"
+    r"|\bregexp\.(?:Must)?Compile\b|\bregexp\.MatchString\b"
+    r"|\bRegex(?:Builder|Set)?::new\b|\bRegex::"
+    r"|\bPattern\.compile\(|\bnew\s+Regex\(|\bRegex\.(?:IsMatch|Match|Replace)\("
+    r"|\bpreg_\w+\("
+    # the lookahead is not re-entered on backtracking, so a long flag run
+    # stays linear
+    r"|\bgrep\s+-(?=[a-zA-Z]*[EP])[a-zA-Z]+\b"
+    # Java/Kotlin/Scala string methods that take a regex, with regex syntax
+    # in the string (a plain `split(",")` is not one).
+    r"|\.(?:matches|replaceAll|replaceFirst|split)\(\s*\"[^\"\n]*"
+    r"(?:\\\\[dwsbDWSB.|()\[\]{}+*?^$]|\[[^\[\]\"\n]+\]"
+    r"|[)\]}][+*?]|\(\?[:=!<]|\||\^|\$)"
+    r"|\.(?:match|matchAll|replace|replaceAll|test|exec|search|split|scan|gsub|sub)"
+    r"\(?\s*/(?![/*\s])[^/\n]+/"
+    # a regex literal after an operator, a bracket, a line start, or a Ruby
+    # `when`/`gsub`/`sub`/`scan` keyword
+    r"|(?:^|[=(,:!&|?\[;{]|\b(?:return|when|case|gsub|sub|scan|split))\s*"
+    r"/(?![/*\s])[^/\n]+/[dgimsuvy]*\s*(?:[.;,)\]}]|$)"
+    r"|\s(?:=~|!~)\s"
+    # a raw string, which may be one line of a multi-line call, carrying
+    # regex-only syntax: a class escape, a group, a negated class, an anchor,
+    # a quantified group or class, or an alternation
+    r"|\br[\"'][^\"'\n]*(?:\\[dwsbDWSB]|\(\?[:=!<P]|\[\^|\^|\$|[)\]][+*?{]|\|)"
+)
+
+
+def adds_regex(diff: str) -> bool:
+    """Whether any added line of a non-documentation file carries a
+    regular expression, read off the unified diff's `+` lines per file
+    section."""
+    for section in split_files(diff):
+        if _is_docs(section.path):
+            continue
+        if any(
+            _REGEX_USE.search(line[1:])
+            for line in section.text.split("\n")
+            if line.startswith("+") and not line.startswith("+++")
+        ):
+            return True
+    return False
 
 
 def shape_facts(
@@ -554,7 +615,9 @@ def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str,
     first read; any change touching documentation
     other than legal texts pulls in checking-doc-claims-against-code; a
     docs-only change pulls in auditing-documentation-health; a rename pulls in the restructuring
-    route's reviewing-module-design and reviewing-naming-and-readability.
+    route's reviewing-module-design and reviewing-naming-and-readability; a
+    diff whose added lines carry a regular expression pulls in
+    checking-regular-expressions.
     These are what the controller enforces itself (the picker is only
     told the facts), so the detection shares `guideline_shapes`'s own
     predicates and the two cannot disagree about what the shapes are."""
@@ -572,6 +635,8 @@ def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str,
         names.append(DOCS_HEALTH_LENS)
     if _RENAME_FROM.findall(diff):
         names.extend((MODULE_DESIGN_LENS, NAMING_LENS))
+    if adds_regex(diff):
+        names.append(REGEX_LENS)
     return tuple(dict.fromkeys(names))
 
 

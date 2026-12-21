@@ -9,7 +9,7 @@ description: 'Checks that what a change adds or leaves behind earns its place: t
   removes or replaces a code path, or adds helpers or flags. Test quality is #17''s,
   speculative design #11''s, comments #7''s.'
 provenance:
-  taxonomy_version: v0.17
+  taxonomy_version: v0.18
   built_from:
   - category: 47
     source: docs/research/cluster-5-verification.md#47

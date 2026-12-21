@@ -3,7 +3,7 @@
   "name": "code-quality-atlas",
   "version": "0.1.0",
   "displayName": "Code Quality Atlas",
-  "description": "A research-derived suite of 44 code-review and maintenance lenses covering correctness, readability, structure, security, performance, tests, migrations, accessibility, observability, LLM and agentic/tool-use safety, install/upgrade experience, authored-artifact conventions (e.g. SKILL.md), and repo-wide audits (architecture, dependencies, config, docs, compliance), plus a router that picks the right lenses for a given change or design doc, a pre-pass that grounds the review in the deterministic tools the repo already configures, and a synthesizer that merges their findings into one ranked verdict. Each skill is generated from a verified research atlas with provenance, refined examples, and cross-model evals.",
+  "description": "A research-derived suite of 45 code-review and maintenance lenses covering correctness, readability, structure, security, performance, tests, migrations, accessibility, observability, LLM and agentic/tool-use safety, install/upgrade experience, authored-artifact conventions (e.g. SKILL.md), and repo-wide audits (architecture, dependencies, config, docs, compliance), plus a router that picks the right lenses for a given change or design doc, a pre-pass that grounds the review in the deterministic tools the repo already configures, and a synthesizer that merges their findings into one ranked verdict. Each skill is generated from a verified research atlas with provenance, refined examples, and cross-model evals.",
   "author": {
     "name": "Brandon Dees",
     "url": "https://github.com/brandondees"

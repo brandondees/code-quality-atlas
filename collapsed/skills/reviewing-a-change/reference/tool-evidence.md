@@ -52,6 +52,7 @@ Tool families and the lenses whose findings their output can evidence. The named
 | Infrastructure as code | tflint, Checkov, `terraform validate`, kube-linter, Hadolint | `auditing-infrastructure-as-code` |
 | Structure & architecture | dependency-cruiser, import-linter, ArchUnit, madge | `auditing-architecture-conformance`, `reviewing-module-design` |
 | Tests & coverage | the repo's own test runner plus its coverage config (.coveragerc, pyproject.toml [tool.coverage], a jest coverageThreshold) | `reviewing-test-quality` |
+| Regular expressions | eslint-plugin-regexp, eslint-plugin-security detect-unsafe-regex, ruff W605/RUF039/RUF055/B034, recheck, regexploit, Semgrep regex rules | `checking-regular-expressions` |
 | Unused code & mutation | vulture, ruff F401/F841/ARG, knip, ts-prune, staticcheck U1000, the compiler's dead_code lint, mutmut, Stryker, cargo-mutants | `checking-test-necessity-and-dead-code` |
 | Accessibility | axe-core, eslint-plugin-jsx-a11y, Lighthouse CI | `reviewing-accessibility-and-i18n` |
 | Data plane | sqlfluff, dbt tests, Great Expectations, schema-registry compatibility checks | `reviewing-data-transformations-and-contracts`, `auditing-data-pipeline-health` |

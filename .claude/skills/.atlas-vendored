@@ -13,6 +13,7 @@ auditing-enforcement-and-meta-artifacts
 auditing-infrastructure-as-code
 checking-doc-claims-against-code
 checking-idioms-and-consistency
+checking-regular-expressions
 checking-restraint
 checking-test-necessity-and-dead-code
 choosing-review-lenses
