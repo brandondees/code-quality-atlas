@@ -148,6 +148,13 @@ from atlas_reviewer.delta import (
     delta_block,
     delta_scope,
 )
+from atlas_reviewer.dependency_advisories import FENCE_OVERHEAD as ADVISORIES_FENCE
+from atlas_reviewer.dependency_advisories import Lookup as AdvisoryLookup
+from atlas_reviewer.dependency_advisories import Post as AdvisoryPost
+from atlas_reviewer.dependency_advisories import advisories_block, pinned_versions
+from atlas_reviewer.dependency_advisories import enabled as advisories_enabled
+from atlas_reviewer.dependency_advisories import lookup as advisory_lookup
+from atlas_reviewer.dependency_advisories import transport_post as advisory_transport
 from atlas_reviewer.diffs import PathRanks, diff_file_paths, diff_paths
 from atlas_reviewer.domain import (
     _REPO,
@@ -1638,6 +1645,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # those facts mandate are computed beside them and enforced by the
         # picker itself.
         shapes, auto_includes = shape_facts(diff_paths(diff), scrub=scrub, diff=diff)
+        # The dependency advisory lookup (D1318): no model call, and no
+        # network call unless the diff's added lines pin a package version.
+        advisories = _advisories(diff, _advisory_post(args, env), telemetry)
 
         def run_picker() -> str:
             shown = "\n".join(picker_paths) or "(no changed paths)"
@@ -1770,6 +1780,22 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 highlight_bytes = (
                     len(highlight.content.text.encode("utf-8")) if highlight else 0
                 )
+                # The dependency advisories (D1318) take the room the delta
+                # highlight left: they are controller facts about this
+                # change's own new dependency versions, ahead of the map
+                # and the guidelines. With no room the block is left out
+                # and a note names it -- never an omission, since the
+                # lookup adds to a review rather than covering any of it.
+                advisory, advisory_note = advisories_block(
+                    advisories,
+                    None if fit is None
+                    else fit - conversation_bytes - ci_bytes - highlight_bytes,
+                )  # fmt: skip
+                advisory_bytes = (
+                    len(advisory.content.text.encode("utf-8")) + ADVISORIES_FENCE
+                    if advisory
+                    else 0
+                )
                 # The guidelines blocks (config slice S6, D81 Q8; D1255) take the
                 # room the conversation, CI and delta blocks left, last in
                 # the first turn's budget order, so all four together
@@ -1785,7 +1811,8 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     touch_map_block(
                         diff, trees.head,
                         None if fit is None
-                        else fit - conversation_bytes - ci_bytes - highlight_bytes,
+                        else fit - conversation_bytes - ci_bytes - highlight_bytes
+                        - advisory_bytes,
                         _source_limits,
                     )
                     if touch_map_enabled(env)
@@ -1800,12 +1827,12 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     event.repo, github, scrub,
                     None if fit is None
                     else fit - conversation_bytes - ci_bytes - highlight_bytes
-                    - links_bytes,
+                    - advisory_bytes - links_bytes,
                 )  # fmt: skip
                 context = (
                     *(
                         b
-                        for b in (block, issues_block, ci, highlight, links)
+                        for b in (block, issues_block, ci, highlight, advisory, links)
                         if b is not None
                     ),
                     *guidelines,
@@ -1890,7 +1917,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 # a review that stopped before the record (a refused key).
                 review = replace(
                     review,
-                    selection_note=selection.note,
+                    selection_note=" ".join(
+                        n for n in (selection.note, advisories.note, advisory_note) if n
+                    ),
                     not_picked=not_picked,
                     planned_lenses=names,
                 )
@@ -2195,6 +2224,40 @@ def _toolchain_wiring(
         configured,
     )
     return decision.archive, decision.note, root
+
+
+def _advisory_post(
+    args: argparse.Namespace, env: Mapping[str, str]
+) -> AdvisoryPost | None:
+    """The OSV call (D1318), or None: a dry run makes no network call, and
+    `ATLAS_DEPENDENCY_ADVISORIES=0` turns the lookup off."""
+    if args.dry_run or not advisories_enabled(env):
+        return None
+    return advisory_transport(UrllibTransport())
+
+
+def _advisories(
+    diff: str, post: AdvisoryPost | None, telemetry: Telemetry
+) -> AdvisoryLookup:
+    """The advisories for the versions the diff pins. Never raises for a
+    lookup problem: `lookup` turns each into the note it returns."""
+    pins = pinned_versions(diff) if post is not None else ()
+    if not pins or post is None:
+        return AdvisoryLookup((), 0)
+    started = time.monotonic()
+    found = advisory_lookup(pins, post, time.monotonic)
+    telemetry.record(
+        "dependency advisories",
+        "looked up",
+        {
+            "pinned": len(pins),
+            "checked": found.checked,
+            "advisories": len(found.advisories),
+            "seconds": round(time.monotonic() - started, 2),
+            "complete": not found.note,
+        },
+    )
+    return found
 
 
 def _with_preference_note(
