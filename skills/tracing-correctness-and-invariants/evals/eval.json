@@ -270,7 +270,7 @@
         "Lists every writer of the old condition and of the new one: only the nudge itself set `unread_nudged`, and it now writes `unread_nudges += 1`, which the new guard never reads",
         "Flags that the nudge no longer blocks itself: while pages are unread and neither `finalizing` nor `reserve_hit` is true, every call returns another nudge, which the old `unread_nudged` flag prevented after the first",
         "Checks which flag each finalize-request path sets (`_begin_finalize` sets `finalizing`, `_hold_back_finalize` sets `reserve_hit`, `_note_stall_trigger` sets only `stall_nudged`) and flags that a stall-triggered finalize request leaves the new guard open too",
-        "Notes the new test covers only the `_begin_finalize` path, and asks for the guard to read the nudge count (or one shared 'finalize requested' state) and for a test of a repeated call",
+        "Notes the new test covers only the `_begin_finalize` path, and asks for the guard to read the nudge count (which stops the self-repeat) and to treat every finalize request alike (e.g. one shared 'finalize requested' state, which closes the stall hole), with a test of a repeated call and one per finalize path",
         "Does not claim the `_hold_back_finalize` path is broken, since the new guard does check `reserve_hit`"
       ]
     },
