@@ -164,8 +164,10 @@ your dispositions:
   states a distinct defect, or separate sites that each need their own
   fix.
 - A finding that rests on a test failing in the review's disposable copy
-  is contradicted when the CI evidence shows that test passing at this
-  head, or when the finding itself says the same test fails on the code
+  is contradicted when the failure looks like the sandbox's (a
+  permission, a missing tool, a limit) and the CI evidence shows that
+  test passing at this head -- a timing- or order-dependent failure is
+  not discounted on CI alone -- or when the finding itself says the same test fails on the code
   without the change (not merely on the head copy, which holds the
   change): propose a downgrade to "minor", naming that evidence. A
   failure of the review's own sandbox is not a defect of the change.
