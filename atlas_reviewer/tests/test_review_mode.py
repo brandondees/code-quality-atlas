@@ -143,3 +143,18 @@ def test_repo_config_reads_the_sibling_search_line():
     assert bad.sibling_search is None and "review_sibling_search:" in bad.note
     twice = _config("review_sibling_search: on\nreview_sibling_search: off\n")
     assert twice.sibling_search is None and "review_sibling_search:" in twice.note
+
+
+def test_repo_config_reads_the_dependency_advisories_line():
+    """D1321: a repo can keep its pinned package names from the OSV
+    lookup. Unset is None (the lookup stays on)."""
+    assert _config("review_dependency_advisories: off\n").dependency_advisories is False
+    assert _config("review_dependency_advisories: ON\n").dependency_advisories is True
+    assert _config("# nothing\n").dependency_advisories is None
+    bad = _config("review_dependency_advisories: never\n")
+    assert bad.dependency_advisories is None
+    assert "review_dependency_advisories:" in bad.note
+    twice = _config(
+        "review_dependency_advisories: off\nreview_dependency_advisories: off\n"
+    )
+    assert twice.dependency_advisories is None

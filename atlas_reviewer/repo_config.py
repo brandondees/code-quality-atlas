@@ -87,6 +87,12 @@ Today's keys:
   report each hit as a finding of its own. Off when absent (the deep
   review mode turns it on by itself). Read from the merge-base tree.
 
+- `review_dependency_advisories:` (D1321) -- `on` or `off`: whether the
+  repo's reviews send the package names and versions a change pins to
+  the public OSV advisory database. On when absent; the operator's
+  `ATLAS_DEPENDENCY_ADVISORIES=0` turns it off for every repo. Read from
+  the merge-base tree.
+
 - `review_risk_paths:` / `review_ci_bypass:` (D1301) -- path patterns
   that make a change at least elevated risk, and the repo owner's opt-in
   (`allow`) or refusal (`never`) of the expedited-process recommendation
@@ -249,6 +255,9 @@ MODE_LINE = re.compile(r"^review_mode:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 DEEP_PATHS_LINE = re.compile(r"^review_deep_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The sibling-search line (D1308): on or off.
 SIBLING_LINE = re.compile(r"^review_sibling_search:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+ADVISORIES_LINE = re.compile(
+    r"^review_dependency_advisories:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
 # The risk-policy lines (D1301): extra sensitive path patterns, and the
 # repo owner's opt-in to the expedited-process recommendation.
 RISK_PATHS_LINE = re.compile(r"^review_risk_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
@@ -1181,6 +1190,11 @@ _UNUSABLE_SIBLING_NOTE = (
     "line that is not on or off, or has more than one; it was ignored and "
     "the review mode decides"
 )
+_UNUSABLE_ADVISORIES_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a "
+    "review_dependency_advisories: line that is not on or off, or has more "
+    "than one; it was ignored and the lookup stays on"
+)
 _UNUSABLE_DEEP_PATHS_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_deep_paths: "
     "line that is not a comma-separated list of path patterns, or has more "
@@ -1207,6 +1221,9 @@ class ModelTierRead:
     deep_paths: tuple[str, ...] = ()
     # D1308: the repo's `review_sibling_search:` setting, None when unset.
     sibling_search: bool | None = None
+    # D1321: the repo's `review_dependency_advisories:` setting, None when
+    # unset (on).
+    dependency_advisories: bool | None = None
 
 
 class _PathList:
@@ -1241,7 +1258,17 @@ def _model_tier(text: str) -> ModelTierRead:
     mode_bad = False
     sibling: bool | None = None
     sibling_bad = False
+    advisories: bool | None = None
+    advisories_bad = False
     for line in text.splitlines():
+        match = ADVISORIES_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if advisories is not None or advisories_bad or raw not in ("on", "off"):
+                advisories_bad = True
+            else:
+                advisories = raw == "on"
+            continue
         match = SIBLING_LINE.match(line)
         if match is not None:
             raw = (match.group(1) or "").strip().lower()
@@ -1286,6 +1313,7 @@ def _model_tier(text: str) -> ModelTierRead:
             (mode_bad, _UNUSABLE_MODE_NOTE),
             (deep.bad, _UNUSABLE_DEEP_PATHS_NOTE),
             (sibling_bad, _UNUSABLE_SIBLING_NOTE),
+            (advisories_bad, _UNUSABLE_ADVISORIES_NOTE),
         )
         if bad
     ]
@@ -1296,6 +1324,7 @@ def _model_tier(text: str) -> ModelTierRead:
         mode=None if mode_bad else mode,
         deep_paths=deep.paths,
         sibling_search=None if sibling_bad else sibling,
+        dependency_advisories=None if advisories_bad else advisories,
         note=" ".join(notes),
     )
 
@@ -1553,6 +1582,7 @@ _KNOWN_KEYS = frozenset(
         "review_mode",
         "review_deep_paths",
         "review_sibling_search",
+        "review_dependency_advisories",
         "review_risk_paths",
         "review_ci_bypass",
         "review_lens_include",

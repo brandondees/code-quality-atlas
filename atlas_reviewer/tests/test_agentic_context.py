@@ -2099,7 +2099,9 @@ def test_a_pinned_version_with_an_advisory_reaches_every_lens(tmp_path, monkeypa
             }
         ).encode(),
     ]
-    monkeypatch.setattr(cli, "_advisory_post", lambda args, env: _osv(replies, calls))
+    monkeypatch.setattr(
+        cli, "_advisory_post", lambda args, env, repo: _osv(replies, calls)
+    )
     _code, draft, err = _run(
         tmp_path, "--depth", "review", "--fixtures", str(_pinning_fixtures(tmp_path))
     )
@@ -2120,7 +2122,7 @@ def test_an_osv_outage_is_a_note_not_an_omission(tmp_path, monkeypatch):
     unchecked, and no context omission -- the lookup adds to a review and
     must not hold back an approval the lenses earned."""
     calls: list[str] = []
-    monkeypatch.setattr(cli, "_advisory_post", lambda args, env: _osv([], calls))
+    monkeypatch.setattr(cli, "_advisory_post", lambda args, env, repo: _osv([], calls))
     _code, draft, err = _run(
         tmp_path, "--depth", "review", "--fixtures", str(_pinning_fixtures(tmp_path))
     )
@@ -2135,7 +2137,7 @@ def test_an_osv_outage_is_a_note_not_an_omission(tmp_path, monkeypatch):
 
 def test_a_diff_pinning_nothing_makes_no_call(tmp_path, monkeypatch):
     calls: list[str] = []
-    monkeypatch.setattr(cli, "_advisory_post", lambda args, env: _osv([], calls))
+    monkeypatch.setattr(cli, "_advisory_post", lambda args, env, repo: _osv([], calls))
     _run(tmp_path, "--depth", "review")
     assert Recording.first_turns
     assert calls == []
@@ -2143,7 +2145,9 @@ def test_a_diff_pinning_nothing_makes_no_call(tmp_path, monkeypatch):
 
 def test_a_dry_run_or_the_off_switch_builds_no_osv_call():
     args = argparse.Namespace(dry_run=True)
-    assert cli._advisory_post(args, {}) is None
+    assert cli._advisory_post(args, {}, None) is None
     live = argparse.Namespace(dry_run=False)
-    assert cli._advisory_post(live, {"ATLAS_DEPENDENCY_ADVISORIES": "0"}) is None
-    assert cli._advisory_post(live, {}) is not None
+    assert cli._advisory_post(live, {"ATLAS_DEPENDENCY_ADVISORIES": "0"}, True) is None
+    assert cli._advisory_post(live, {}, False) is None
+    assert cli._advisory_post(live, {}, None) is not None
+    assert cli._advisory_post(live, {}, True) is not None

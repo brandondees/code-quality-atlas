@@ -1647,7 +1647,11 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         shapes, auto_includes = shape_facts(diff_paths(diff), scrub=scrub, diff=diff)
         # The dependency advisory lookup (D1321): no model call, and no
         # network call unless the diff's added lines pin a package version.
-        advisories = _advisories(diff, _advisory_post(args, env), telemetry)
+        advisories = _advisories(
+            diff,
+            _advisory_post(args, env, config.model_tier.dependency_advisories),
+            telemetry,
+        )
 
         def run_picker() -> str:
             shown = "\n".join(picker_paths) or "(no changed paths)"
@@ -2227,11 +2231,13 @@ def _toolchain_wiring(
 
 
 def _advisory_post(
-    args: argparse.Namespace, env: Mapping[str, str]
+    args: argparse.Namespace, env: Mapping[str, str], repo_setting: bool | None
 ) -> AdvisoryPost | None:
-    """The OSV call (D1321), or None: a dry run makes no network call, and
-    `ATLAS_DEPENDENCY_ADVISORIES=0` turns the lookup off."""
-    if args.dry_run or not advisories_enabled(env):
+    """The OSV call (D1321), or None: a dry run makes no network call,
+    `ATLAS_DEPENDENCY_ADVISORIES=0` turns the lookup off for every repo, and
+    a repo's `review_dependency_advisories: off` turns it off for that repo,
+    since the lookup sends the names and versions it pins to a third party."""
+    if args.dry_run or not advisories_enabled(env) or repo_setting is False:
         return None
     return advisory_transport(UrllibTransport())
 

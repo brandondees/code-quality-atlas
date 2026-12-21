@@ -70,13 +70,25 @@ _REPORTED = {
     "CRITICAL": "CRITICAL",
 }
 _RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "UNRATED": 3}
+_WINS = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNRATED": 4}
+"""Which record of an alias group stands: the most severe, and any rated
+one over an unrated one."""
+ID_CHARS = 60
+FIXED_CHARS = 40
+MAX_ALIASES = 10
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _REQ = re.compile(
-    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*([A-Za-z0-9.!+_-]+)"
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*"
+    r"([A-Za-z0-9!+_-]+(?:\.[A-Za-z0-9!+_-]+)*)(?![.*])"
 )
 _TOML_NAME = re.compile(r'^name\s*=\s*"([^"]+)"\s*$')
 _TOML_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"\s*$')
 _NPM_KEY = re.compile(r'^\s*"(?:[^"]*/)?node_modules/((?:@[^/"]+/)?[^/"]+)"\s*:\s*\{')
+_ANY_KEY = re.compile(r'^\s*"[^"]*"\s*:\s*\{')
+_REGISTRY_SOURCE = re.compile(
+    r'^source\s*=\s*(?:\{\s*registry\s*=|"(?:registry|sparse)\+)'
+)
+_LOCAL_SOURCE_TYPE = re.compile(r'^type\s*=\s*"(?:directory|file|git|url)"')
 _NPM_VERSION = re.compile(r'^\s*"version"\s*:\s*"([^"]+)"')
 _GO_REQUIRE = re.compile(
     r"^\s*(?:require\s+)?([a-zA-Z0-9.-]+\.[a-z]{2,}/\S+)\s+(v\d+\.\d+\.\d+\S*)"
@@ -147,7 +159,7 @@ def pinned_versions(diff: str) -> tuple[Pinned, ...]:
         if ecosystem is None:
             continue
         for pin in _file_pins(f.path, ecosystem, f.text):
-            seen.setdefault((pin.ecosystem, pin.name.lower(), pin.version), pin)
+            seen.setdefault((pin.ecosystem, _norm(pin), pin.version), pin)
     return tuple(seen.values())
 
 
@@ -170,6 +182,15 @@ def _new_side(text: str) -> list[tuple[bool, str, int]]:
     return out
 
 
+def _norm(pin: Pinned, name: str | None = None) -> str:
+    """The name as the registry compares it: PyPI folds runs of `-`, `_`
+    and `.` and case (PEP 503); the others compare case-insensitively."""
+    name = pin.name if name is None else name
+    if pin.ecosystem == "PyPI":
+        return re.sub(r"[-_.]+", "-", name).lower()
+    return name.lower()
+
+
 def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
     lines = _new_side(text)
     if ecosystem == "Go":
@@ -187,34 +208,72 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
             if a and (m := _GEM.match(t))
         ]
     elif ecosystem == "npm":
-        found = _keyed_pins(lines, _NPM_KEY, _NPM_VERSION, strip=False)
+        found = _npm_pins(lines)
     else:
         # The TOML lockfiles: uv.lock, poetry.lock, pdm.lock, Cargo.lock.
-        found = _keyed_pins(lines, _TOML_NAME, _TOML_VERSION, strip=True)
+        name = path.rsplit("/", 1)[-1]
+        found = _toml_pins(lines, registry_only=name in ("uv.lock", "Cargo.lock"))
     return [Pinned(ecosystem, name, version, path, n) for name, version, n in found]
 
 
-def _keyed_pins(
-    lines: list[tuple[bool, str, int]],
-    key: re.Pattern[str],
-    version: re.Pattern[str],
-    *,
-    strip: bool,
-) -> list[tuple[str, str, int]]:
-    """A lockfile's pins: the package name a key line names (context or
-    added, since a bump adds only the version line) and the version an
-    added line under it sets. A hunk start or a TOML table header ends the
-    current package."""
+def _npm_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
+    """package-lock's pins: the package a `node_modules/<name>` key line
+    names (context or added, since a bump adds only the version line) and
+    the version an added line under it sets. Any other object key -- the
+    root `""`, a workspace's own `packages/x` -- ends the current package,
+    so a local package's version is never sent as a registry package's."""
     out: list[tuple[str, str, int]] = []
     current = ""
-    for added, raw, n in lines:
-        line = raw.strip() if strip else raw
-        if n == 0 or (strip and line.startswith("[")):
+    for added, line, n in lines:
+        if n == 0:
             current = ""
-        elif m := key.match(line):
+        elif m := _NPM_KEY.match(line):
             current = m.group(1)
-        elif added and current and (m := version.match(line)):
+        elif _ANY_KEY.match(line):
+            current = ""
+        elif added and current and (m := _NPM_VERSION.match(line)):
             out.append((current, m.group(1), n))
+    return out
+
+
+def _toml_pins(
+    lines: list[tuple[bool, str, int]], *, registry_only: bool
+) -> list[tuple[str, str, int]]:
+    """A TOML lockfile's pins: the version an added line sets under the
+    `name` a context or added line names. A package's pins are kept only
+    when it comes from a registry: in uv.lock and Cargo.lock
+    (`registry_only`) its block must show a registry `source` line, since
+    the project's own package and path or git packages carry none; in
+    poetry.lock and pdm.lock a `[package.source]` of type directory,
+    file, git or url drops it. A hunk start or another table header ends
+    the package."""
+    out: list[tuple[str, str, int]] = []
+    pending: list[tuple[str, str, int]] = []
+    current = ""
+    registry = local = in_source = False
+
+    def flush() -> None:
+        if not local and (registry or not registry_only):
+            out.extend(pending)
+        pending.clear()
+
+    for added, raw, n in lines:
+        line = raw.strip()
+        if line == "[package.source]":
+            in_source = True
+        elif n == 0 or line.startswith("["):
+            flush()
+            current, registry, local, in_source = "", False, False, False
+        elif in_source and _LOCAL_SOURCE_TYPE.match(line):
+            local = True
+        elif _REGISTRY_SOURCE.match(line):
+            registry = True
+        elif m := _TOML_NAME.match(line):
+            flush()
+            current, registry, local = m.group(1), False, False
+        elif added and current and (m := _TOML_VERSION.match(line)):
+            pending.append((current, m.group(1), n))
+    flush()
     return out
 
 
@@ -381,7 +440,7 @@ def _details(pin: Pinned, post: Post) -> list[Advisory]:
         held = groups.get(key)
         if held is None:
             groups[key] = advisory
-        elif held.severity == "UNRATED" and advisory.severity != "UNRATED":
+        elif _WINS[advisory.severity] < _WINS[held.severity]:
             groups[key] = _with_fixed(advisory, held.fixed)
     return [a for a in groups.values() if a.severity in _RANK]
 
@@ -391,7 +450,9 @@ def _with_fixed(a: Advisory, fixed: tuple[str, ...]) -> Advisory:
 
 
 def _advisory(pin: Pinned, v: Mapping[str, object]) -> Advisory:
-    aliases = tuple(a for a in _list(v.get("aliases")) if isinstance(a, str))
+    aliases = tuple(
+        _clean(a, ID_CHARS) for a in _list(v.get("aliases")) if isinstance(a, str)
+    )[:MAX_ALIASES]
     label = ""
     specific = v.get("database_specific")
     if isinstance(specific, dict) and isinstance(specific.get("severity"), str):
@@ -402,10 +463,9 @@ def _advisory(pin: Pinned, v: Mapping[str, object]) -> Advisory:
         if not isinstance(affected, dict):
             continue
         package = affected.get("package")
-        if (
-            not isinstance(package, dict)
-            or str(package.get("name", "")).lower() != pin.name.lower()
-        ):
+        if not isinstance(package, dict) or _norm(
+            pin, str(package.get("name", ""))
+        ) != _norm(pin):
             continue
         for r in _list(affected.get("ranges")):
             if not isinstance(r, dict) or r.get("type") == "GIT":
@@ -415,18 +475,24 @@ def _advisory(pin: Pinned, v: Mapping[str, object]) -> Advisory:
                 if (
                     isinstance(value, str)
                     and not _COMMIT.match(value)
-                    and value not in fixed
+                    and _clean(value, FIXED_CHARS) not in fixed
                 ):
-                    fixed.append(value)
+                    fixed.append(_clean(value, FIXED_CHARS))
     summary = v.get("summary")
     return Advisory(
         pin,
-        str(v["id"]),
+        _clean(str(v["id"]), ID_CHARS),
         aliases,
         severity,
         tuple(fixed[:3]),
-        " ".join(summary.split())[:SUMMARY_CHARS] if isinstance(summary, str) else "",
+        _clean(summary, SUMMARY_CHARS) if isinstance(summary, str) else "",
     )
+
+
+def _clean(text: str, limit: int) -> str:
+    """External text on one line within `limit` characters: an OSV value
+    cannot start a line of its own in the block, or swell it."""
+    return " ".join(text.split())[:limit]
 
 
 def _list(value: object) -> list[object]:

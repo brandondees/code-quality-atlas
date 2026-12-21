@@ -301,6 +301,13 @@ other sites and report each hit as a finding of its own (D1308). It is off
 when absent, and a review that runs in the `deep` mode turns it on unless
 the line says `off`. Read from the same merge base.
 
+A line starting `review_dependency_advisories:` followed by `on` or `off`
+sets whether this repo's reviews look up known advisories for the package
+versions a change pins (D1321). The lookup sends those package names and
+versions, and nothing else from the repo, to the public OSV database
+(api.osv.dev), so a repo with private package names can set it `off`. It
+is on when absent. Read from the same merge base.
+
 ```text
 # review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
 ```

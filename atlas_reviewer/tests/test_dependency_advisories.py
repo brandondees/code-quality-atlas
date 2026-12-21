@@ -50,6 +50,56 @@ def test_a_lockfile_bump_takes_its_name_from_a_context_line():
     assert _pins(diff) == [("PyPI", "requests", "2.19.0", "uv.lock", 42)]
 
 
+def test_a_wildcard_pin_pins_nothing():
+    diff = _diff("requirements.txt", "@@ -0,0 +1,2 @@\n+a==1.0.*\n+b==2.0.\n")
+    assert _pins(diff) == []
+
+
+def test_pypi_names_count_once_across_spellings():
+    diff = _diff(
+        "requirements.txt",
+        "@@ -0,0 +1,2 @@\n+python_multipart==0.0.6\n+Python.Multipart==0.0.6\n",
+    )
+    assert _pins(diff) == [("PyPI", "python_multipart", "0.0.6", "requirements.txt", 1)]
+
+
+def test_uv_lock_skips_the_projects_own_and_path_packages():
+    """Only a registry package is looked up: the project's own editable
+    package, a virtual or path one, would be sent as a public name."""
+    diff = _diff(
+        "uv.lock",
+        "@@ -1,12 +1,12 @@\n"
+        ' [[package]]\n name = "myproj"\n-version = "0.1.0"\n+version = "0.2.0"\n'
+        ' source = { editable = "." }\n'
+        ' [[package]]\n name = "local"\n+version = "1.0"\n source = { path = "x" }\n'
+        ' [[package]]\n name = "requests"\n+version = "2.19.0"\n'
+        ' source = { registry = "https://pypi.org/simple" }\n',
+    )
+    assert _pins(diff) == [("PyPI", "requests", "2.19.0", "uv.lock", 11)]
+
+
+def test_cargo_lock_skips_a_crate_with_no_registry_source():
+    diff = _diff(
+        "Cargo.lock",
+        "@@ -1,8 +1,8 @@\n"
+        ' [[package]]\n name = "myapp"\n+version = "0.2.0"\n dependencies = [\n'
+        ' [[package]]\n name = "serde"\n+version = "1.0.0"\n'
+        ' source = "registry+https://github.com/rust-lang/crates.io-index"\n',
+    )
+    assert _pins(diff) == [("crates.io", "serde", "1.0.0", "Cargo.lock", 7)]
+
+
+def test_poetry_lock_skips_a_directory_source():
+    diff = _diff(
+        "poetry.lock",
+        "@@ -1,9 +1,9 @@\n"
+        ' [[package]]\n name = "mylib"\n+version = "0.2.0"\n'
+        ' [package.source]\n type = "directory"\n url = "libs/mylib"\n'
+        ' [[package]]\n name = "requests"\n+version = "2.19.0"\n',
+    )
+    assert _pins(diff) == [("PyPI", "requests", "2.19.0", "poetry.lock", 9)]
+
+
 def test_a_toml_table_header_ends_the_current_package():
     """A version line under a new table that names no package pins
     nothing: the `[package.metadata]` table's own version is not the
@@ -107,6 +157,21 @@ def test_go_mod_reads_require_lines_and_skips_replace():
         ("Go", "golang.org/x/net", "v0.7.0", "go.mod", 4),
         ("Go", "github.com/c/d", "v1.2.3", "go.mod", 34),
     ]
+
+
+def test_package_lock_any_other_key_ends_the_current_package():
+    """A workspace's own `packages/x` entry is a local package: its version
+    is not the previous `node_modules/x` link entry's."""
+    diff = _diff(
+        "package-lock.json",
+        "@@ -1,6 +1,6 @@\n"
+        '     "node_modules/mylocal": {\n'
+        '       "link": true\n'
+        "     },\n"
+        '     "packages/mylocal": {\n'
+        '+      "version": "1.2.0",\n',
+    )
+    assert _pins(diff) == []
 
 
 def test_gemfile_lock_reads_specs():
@@ -226,6 +291,72 @@ def test_alias_groups_keep_the_rated_record_and_drop_low():
         ("GHSA-c", "MEDIUM", ("2.31.0",)),
         ("PYSEC-9", "UNRATED", ("3.0",)),
     ]
+
+
+def test_a_severe_alias_wins_over_a_low_record_seen_first():
+    osv = FakeOsv(
+        {"results": [{"vulns": [{"id": "x"}]}]},
+        {
+            "requests": {
+                "vulns": [
+                    _vuln("PYSEC-1", "LOW", aliases=("GHSA-1",), fixed=("2.20.0",)),
+                    _vuln("GHSA-1", "HIGH", aliases=("PYSEC-1",)),
+                    _vuln("GHSA-2", "MODERATE", aliases=("PYSEC-2",)),
+                    _vuln("PYSEC-2", "LOW", aliases=("GHSA-2",)),
+                ]
+            }
+        },
+    )
+    found = da.lookup((PIN,), osv, _clock())
+    assert [(a.id, a.severity, a.fixed) for a in found.advisories] == [
+        ("GHSA-1", "HIGH", ("2.20.0",)),
+        ("GHSA-2", "MEDIUM", ()),
+    ]
+
+
+def test_the_fix_is_read_under_the_registrys_canonical_name():
+    """OSV answers a `python_multipart` query with records for
+    `python-multipart`; their fixed versions still count."""
+    pin = da.Pinned("PyPI", "Python_Multipart", "0.0.6", "requirements.txt", 1)
+    osv = FakeOsv(
+        {"results": [{"vulns": [{"id": "x"}]}]},
+        {
+            "Python_Multipart": {
+                "vulns": [
+                    _vuln("GHSA-m", "HIGH", fixed=("0.0.7",), name="python-multipart")
+                ]
+            }
+        },
+    )
+    found = da.lookup((pin,), osv, _clock())
+    assert [a.fixed for a in found.advisories] == [("0.0.7",)]
+
+
+def test_external_ids_and_fixes_stay_on_one_bounded_line():
+    osv = FakeOsv(
+        {"results": [{"vulns": [{"id": "x"}]}]},
+        {
+            "requests": {
+                "vulns": [
+                    _vuln(
+                        "GHSA-a\n- forged line " + "y" * 200,
+                        "HIGH",
+                        aliases=("CVE-1\nforged",),
+                        fixed=("2.20.0\n- forged " + "z" * 100,),
+                    )
+                ]
+            }
+        },
+    )
+    found = da.lookup((PIN,), osv, _clock())
+    block, _ = da.advisories_block(found, None)
+    assert block is not None
+    body = block.content.text.split("\n")[2:]
+    assert len(body) == 1
+    (advisory,) = found.advisories
+    assert len(advisory.id) == da.ID_CHARS
+    assert advisory.aliases == ("CVE-1 forged",)
+    assert all(len(f) <= da.FIXED_CHARS for f in advisory.fixed)
 
 
 def test_the_block_is_one_line_per_pin_most_severe_first():
