@@ -1354,21 +1354,25 @@ assert _EXECUTION_OWN != _EXECUTION
 
 _SEVERITY_CALIBRATION = """\
 Rate severity by what the evidence shows, not by how the finding reads.
-A failing test seen only in your disposable copy is evidence of a defect
-only when the unmodified head passes the same test there and nothing
-contradicts it: when the baseline run fails the same test (a root user
-defeating a chmod, a missing tool, a sandbox limit), or the CI evidence
-shows that test passing at this head, say so in the finding and rate it
-minor at most. An absence claim -- a missing metric, alert, rollback,
-test, section, decision record or doc sentence -- is a major only when
-the finding names the concrete way it fails and the serious impact
-(data loss, a duplicate or lost post, a security exposure, an outage a
-reader cannot detect); otherwise rate it minor. Before claiming a value
-or path is not covered, read the code the cited line passes it to. Report
-one root cause once, at the place that fixes it, as a major if it is one:
-where the same defect also shows in the pull request body, a decision
-record or a sibling file, cite those places in that finding's siblings
-or statement and rate any separate finding for them minor."""
+A test that fails in your disposable copy because of the changed code (a
+test the change breaks, a probe that demonstrates the defect) is
+evidence for the finding at its full severity. Discount it only when
+the failure is the environment's: it fails the same way on the code
+without the change (the merge base, not the head copy), a root user
+defeats a chmod, a tool is missing, a sandbox limit is hit, or the CI
+evidence shows that test passing at this head. Then say so in the
+finding and rate it minor at most. An absence claim -- a missing metric,
+alert, rollback, test, section, decision record or doc sentence -- is a
+major only when the finding names the concrete way it fails and the
+serious impact (data loss, a duplicate or lost post, a security
+exposure, an outage a reader cannot detect); otherwise rate it minor.
+Before claiming a value or path is not covered, read the code the cited
+line passes it to. A defect that one fix resolves is reported once, at
+the place that fixes it: where the pull request body, a decision record
+or a doc restates it, cite those places in that finding's statement and
+rate any separate finding for the restatement minor. Separate sites
+that each need their own fix are not restatements: each is its own
+finding at its own severity."""
 
 _REPLY_CONTRACT = """\
 When you are done, reply with exactly one JSON object and nothing else:

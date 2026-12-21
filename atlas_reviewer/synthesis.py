@@ -142,8 +142,9 @@ your dispositions:
   `clusters` entry: `ids` naming two or more finding IDs that are one
   defect, and a `reason` naming what makes them one. The controller
   keeps the strongest of them and names the rest on it. Never report a
-  shared finding twice: a finding that restates another is a cluster,
-  never a downgrade. Merge on a shared root cause, never on file
+  shared finding twice: a finding that restates another in the same
+  file is a cluster, never a downgrade (a restatement in another file is
+  the downgrade case below). Merge on a shared root cause, never on file
   proximity alone: two findings at nearby lines that describe
   different defects stay apart. The controller ignores a cluster whose
   findings do not share the same verification standing, valence and
@@ -155,16 +156,18 @@ your dispositions:
   of the same file is still one cluster: the controller keeps every
   member's citation and statement on the surviving finding. It ignores
   a cluster whose findings sit in different files.
-- One root cause reported in different files -- the code, the pull
-  request description, the decision record -- cannot be a cluster. Keep
-  the finding at the place that fixes it, and propose a downgrade to
-  "minor" for each restatement elsewhere, with a `reason` that names the
-  finding it repeats. Never downgrade a finding that states a distinct
-  defect.
+- One root cause that one fix resolves, reported in different files --
+  the code, the pull request description, the decision record -- cannot
+  be a cluster. Keep the finding at the place that fixes it, and propose
+  a downgrade to "minor" for each restatement elsewhere, with a `reason`
+  that names the finding it repeats. Never downgrade a finding that
+  states a distinct defect, or separate sites that each need their own
+  fix.
 - A finding that rests on a test failing in the review's disposable copy
   is contradicted when the CI evidence shows that test passing at this
-  head, or when the finding itself says the baseline run failed the same
-  test: propose a downgrade to "minor", naming that evidence. A
+  head, or when the finding itself says the same test fails on the code
+  without the change (not merely on the head copy, which holds the
+  change): propose a downgrade to "minor", naming that evidence. A
   failure of the review's own sandbox is not a defect of the change.
 - When two findings conflict -- they read the same lines opposite ways
   -- judge which reading the evidence supports and downgrade or drop
@@ -176,7 +179,8 @@ your dispositions:
 - To downgrade a finding whose evidence does not support its severity,
   add a `dispositions` entry with `action` "downgrade", the `severity`
   you judge supported, and the `reason`. A downgrade judges severity
-  only; it is not how a finding that duplicates another is handled. To
+  only; it is not how a finding that duplicates another in the same file
+  is handled. To
   propose dropping a finding whose line-numbered evidence does not
   hold up, add an entry with `action` "drop" and the `reason`. Every
   downgrade and drop carries its stated reason; one without is

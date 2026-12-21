@@ -817,6 +817,29 @@ def test_the_retry_reasons_carry_the_validators_message():
     assert "finding 1: severity must be one of blocker, major, minor, nit" in reasons
 
 
+def test_every_framing_carries_the_severity_calibration():
+    """D1325: the calibration rides every framing, and it discounts only
+    an environment's test failure, never one the change causes."""
+    from atlas_reviewer.lens_loop import (
+        SIBLING_INSTRUCTIONS,
+        SIBLING_PREFIX_INSTRUCTIONS,
+    )
+
+    for text in (
+        INSTRUCTIONS,
+        PREFIX_INSTRUCTIONS,
+        GATED_INSTRUCTIONS,
+        GATED_PREFIX_INSTRUCTIONS,
+        SIBLING_INSTRUCTIONS,
+        SIBLING_PREFIX_INSTRUCTIONS,
+    ):
+        flat = " ".join(text.split())
+        assert "Rate severity by what the evidence shows" in flat
+        assert "because of the changed code" in flat
+        assert "the merge base, not the head copy" in flat
+        assert "Separate sites that each need their own fix" in flat
+
+
 def test_the_instructions_state_the_severity_words():
     """The 2026-11-13 trials: the lens prompt never named the four severity
     words, and models answered with the common high/medium/low scale, which
