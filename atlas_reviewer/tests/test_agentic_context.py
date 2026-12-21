@@ -1198,6 +1198,21 @@ def _ci_block_at(fixtures: Path, fit: int | None):
     )
 
 
+def test_an_unread_passing_log_is_a_note_in_the_block_and_no_omission():
+    block, omissions = ci_block(
+        EVENT_OBJ,
+        "fix/discount-rounding",
+        FixtureGitHub(FIXTURE),
+        Redactor(),
+        SystemClock(),
+        None,
+        IngestConfig(max_job_logs=1),
+    )
+    assert block is not None
+    assert "passing job log(s) were not read" in block.content.text
+    assert not [o for o in omissions if o.source == "job logs"]
+
+
 def test_a_ci_block_that_does_not_fit_the_room_is_omitted_whole_by_name(tmp_path):
     """A block whose bytes the room cannot hold next to the conversation
     block is left out whole and named -- never silently truncated, never

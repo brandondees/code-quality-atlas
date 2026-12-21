@@ -188,6 +188,10 @@ def ci_block(
         text += "\n\n## Accepted fixture gaps\n\n" + "\n".join(
             f"- {gap}" for gap in collected.accepted_gaps
         )
+    if collected.notes:
+        # Controller-written notes (D1322's unread passing logs among
+        # them): data in the same fenced block, named, never an omission.
+        text += "\n\n## Notes\n\n" + "\n".join(f"- {n}" for n in collected.notes)
     # The one controller-written line in the block: which head SHA this
     # evidence was gathered at (D25's tag), so the block cannot be read
     # against another commit later in the same conversation.
