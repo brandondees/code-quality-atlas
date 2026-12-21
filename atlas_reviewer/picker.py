@@ -508,11 +508,23 @@ _REGEX_USE = re.compile(
     r"|\bregexp\.(?:Must)?Compile\b|\bregexp\.MatchString\b"
     r"|\bRegex(?:Builder|Set)?::new\b|\bRegex::"
     r"|\bPattern\.compile\(|\bnew\s+Regex\(|\bRegex\.(?:IsMatch|Match|Replace)\("
-    r"|\bpreg_\w+\(|\bgrep\s+-[a-zA-Z]*[EP]\b"
-    r"|\.(?:match|matchAll|replace|replaceAll|test|exec|search|split)\(\s*/[^/\s*]"
-    r"|(?:[=(,:!&|?]|\breturn)\s*/(?![/*\s])[^/\n]+/[dgimsuvy]*\s*(?:[.;,)\]}]|$)"
+    r"|\bpreg_\w+\("
+    r"|\bgrep\s+-[a-zA-Z]*[EP][a-zA-Z]*\b"
+    # Java/Kotlin/Scala string methods that take a regex, with regex syntax
+    # in the string (a plain `split(",")` is not one).
+    r"|\.(?:matches|replaceAll|replaceFirst|split)\(\s*\"[^\"\n]*"
+    r"(?:\\\\[dwsbDWSB]|[)\]}][+*?]|\(\?[:=!<]|\||\^|\$)"
+    r"|\.(?:match|matchAll|replace|replaceAll|test|exec|search|split|scan|gsub|sub)"
+    r"\(?\s*/(?![/*\s])[^/\n]+/"
+    # a regex literal after an operator, a bracket, a line start, or a Ruby
+    # `when`/`gsub`/`sub`/`scan` keyword
+    r"|(?:^|[=(,:!&|?\[;{]|\b(?:return|when|case|gsub|sub|scan|split))\s*"
+    r"/(?![/*\s])[^/\n]+/[dgimsuvy]*\s*(?:[.;,)\]}]|$)"
     r"|\s(?:=~|!~)\s"
-    r"|\br[\"'][^\"'\n]*(?:\\[dwsbDWSB]|\(\?[:=!<P]|\[\^)"
+    # a raw string, which may be one line of a multi-line call, carrying
+    # regex-only syntax: a class escape, a group, a negated class, an anchor,
+    # a quantified group or class, or an alternation
+    r"|\br[\"'][^\"'\n]*(?:\\[dwsbDWSB]|\(\?[:=!<P]|\[\^|\^|\$|[)\]][+*?{]|\|)"
 )
 
 

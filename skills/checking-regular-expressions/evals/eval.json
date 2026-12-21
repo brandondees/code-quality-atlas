@@ -23,7 +23,7 @@
     {
       "query": "A diff adds `MARK = re.compile(r\"(.*)a(.*)b(.*)c\")` and calls `MARK.search(line)` on log lines of up to 1 MB read from a remote server. Most lines contain many `a` and `b` characters and no `c`. Review the change.",
       "expected_behavior": [
-        "Reports the three unanchored `.*` groups as polynomial (cubic) backtracking on a long line with many `a` and `b` and no `c`, and that `search` retries from every start position",
+        "Reports the three unanchored `.*` groups as polynomial backtracking (cubic per start position, higher overall because `search` retries every start position) on a long line with many `a` and `b` and no `c`, and that `search` retries from every start position",
         "Names Python `re` as the engine and gives an input family with the length that matters, such as `\"ab\" * 400`",
         "Suggests non-overlapping classes, a length cap, or splitting instead of a regex"
       ]
@@ -86,11 +86,11 @@
       ]
     },
     {
-      "query": "A Ruby on Rails diff adds `validates :slug, format: { with: /^[a-z0-9-]+$/ }`. Review the change.",
+      "query": "A Ruby on Rails diff adds `validates :slug, format: { with: /^[a-z0-9-]+$/, multiline: true }`. Review the change.",
       "expected_behavior": [
-        "Reports that Ruby's `^` and `$` are line anchors, so a slug with an embedded newline such as `\"ok\\n<script>\"` passes",
-        "Suggests `\\A` and `\\z`",
-        "Notes that Rails itself raises on the unsafe anchors in format validators, so the reviewer should confirm the framework behaviour before rating it Major"
+        "Reports that Ruby's `^` and `$` are line anchors and `multiline: true` explicitly allows them, so a slug with an embedded newline such as `\"ok\\n<script>\"` passes",
+        "Suggests `\\A` and `\\z` and removing `multiline: true`",
+        "Rates it Major or Minor as a validation bypass"
       ]
     },
     {
@@ -173,7 +173,7 @@
       ]
     },
     {
-      "query": "A diff adds `PHONE = re.compile(r\"^\\+?[0-9]{7,15}$\")` and uses `PHONE.match(s)` on a field the form caps at 20 characters. Review the change.",
+      "query": "A diff adds `PHONE = re.compile(r\"^\\+?[0-9]{7,15}$\")` and uses `PHONE.match(s)` on a field the form caps at 20 characters and trims of whitespace (including newlines) before validation. Review the change.",
       "expected_behavior": [
         "Recognises the class is bounded, the quantifier is not nested, and `$` after `match` accepts only a trailing newline on a field the form already trims",
         "Responds exactly 'No findings' or reports at most one Nit about `fullmatch`; does not rate it Major"

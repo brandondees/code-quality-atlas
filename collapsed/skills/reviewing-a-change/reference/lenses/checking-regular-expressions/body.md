@@ -72,7 +72,7 @@ Report each regular expression's problem as its own numbered finding, at the pat
 
 1. `validate.py:14` `(\w+\s?)*` backtracks exponentially on a value that almost matches.
    Engine: Python `re` (backtracking). Input family: a long run of word characters ending in a character the pattern rejects, e.g. `"a" * 30 + "!"`; each added `a` roughly doubles the time. `read_header` at `validate.py:31` passes the raw header, no length cap.
-   Rewrite as `^\w+(?:\s\w+)*$` (no overlap between the repeated group and what follows), and cap the header length before matching.
+   Rewrite as `^(?:\w+(?:\s\w+)*\s?)?$` (the same accepted set, with no overlap between the repeated group and what follows), and cap the header length before matching.
 
 ## Bad → finding (adjacent quantifiers that consume the same characters)
 
@@ -82,7 +82,7 @@ Report each regular expression's problem as its own numbered finding, at the pat
 
 1. `trim.py:9` the leading `\s*` is tried from every position, so a body of many spaces with no comma at the end takes quadratic time.
    Engine: Python `re`. Input: `" " * 100_000 + "x"`. The caller at `trim.py:22` uses an unbounded upload body.
-   Use `body.rstrip().removesuffix(",")`, or anchor the search with `rstrip` first. Not hot-path cost: this is the pattern's shape.
+   Use `s = body.rstrip(); s[:-1].rstrip() if s.endswith(",") else body`, which keeps the pattern's behaviour (a body without a trailing comma is left alone). Not hot-path cost: this is the pattern's shape.
 
 ## Bad → finding (a validator with no anchors)
 
@@ -96,13 +96,13 @@ Report each regular expression's problem as its own numbered finding, at the pat
 
 ## Bad → finding (an unescaped dot in an allow-list)
 
-**Bad:** a diff adds `ALLOWED = re.compile(r"^https://(www\.)?example.com/")` to gate redirect targets.
+**Bad:** a diff adds `ALLOWED = re.compile(r"^https://api.example.com/")` to gate redirect targets.
 
 **Findings (Major).**
 
-1. `redirects.py:11` the dot in `example.com` is unescaped, so `https://exampleXcom/` and `https://example-com/` match.
-   Engine: Python `re`. Input: `"https://examplexcom/phish"`, a domain anyone can register, passes the gate.
-   Escape it: `example\.com`. Whether redirect targets should be parsed as URLs instead is the security lens's.
+1. `redirects.py:11` the dots in `api.example.com` are unescaped, so `https://apixexample.com/` and `https://api-example.com/` match.
+   Engine: Python `re`. Input: `"https://apixexample.com/phish"`, a hostname anyone can register, passes the gate.
+   Escape them: `api\.example\.com`. Whether redirect targets should be parsed as URLs instead is the security lens's.
 
 ## Bad → finding (an unescaped value built into a pattern)
 

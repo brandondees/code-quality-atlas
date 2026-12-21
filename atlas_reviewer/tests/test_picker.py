@@ -1539,6 +1539,25 @@ def _added(path, *lines):
         "if (path =~ /files/) { serve }",
         'let re = Regex::new(r"^a+$").unwrap();',
         'Pattern p = Pattern.compile("(a|aa)+$");',
+        # Java string methods that take a regex
+        's.matches("(a+)+");',
+        's.replaceAll("(a|aa)+", "");',
+        's.split("\\\\s+");',
+        # one line of a multi-line call
+        '    r"^(a|a)+$"',
+        '    r"^v[0-9]+$",',
+        # a JS literal at a line start or first in an array
+        "/^a+$/.test(value)",
+        "  /^(a+)+$/,",
+        "[/^a+$/, 1]",
+        # Ruby
+        "when /^foo/",
+        'line.gsub /a+/, ""',
+        # grep flags in any order
+        "grep -Eq 'a+' file",
+        "grep -En 'a+' file",
+        "grep -Po 'a+' file",
+        "grep -qE 'a+' file",
     ],
 )
 def test_an_added_regex_auto_includes_the_regex_lens(line):
@@ -1558,6 +1577,10 @@ def test_an_added_regex_auto_includes_the_regex_lens(line):
         ("src/m.py", 'path = "/files/" + name'),
         ("src/m.py", "ratio = a / b / c"),
         ("src/m.py", "# the re.compile call was removed"),
+        ("src/M.java", 's.split(",");'),
+        ("src/M.java", 's.split(" ");'),
+        ("run.sh", "grep -q foo file"),
+        ("src/m.py", "// see /usr/bin/env for the path"),
         ("README.md", 'x = re.compile(r"^a+$")'),
     ],
 )
