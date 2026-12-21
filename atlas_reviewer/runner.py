@@ -162,6 +162,7 @@ from atlas_reviewer.sprite_hold import (
     REFRESH_S,
     SOCKET_PATH,
     ExecTaskClient,
+    create_hold,
     exec_task_name,
 )
 from atlas_reviewer.stops import held
@@ -3831,7 +3832,7 @@ class _ExecHold:
         # the exec hold's cadence is not an event, exactly as its polls
         # are not.
         run.telemetry.span_quiet(
-            "keepalive", "task hold create", lambda: client.create(self._name)
+            "keepalive", "task hold create", lambda: create_hold(client, self._name)
         )
         self._client = client
         self._refreshed_at = run.deadline.clock.monotonic()

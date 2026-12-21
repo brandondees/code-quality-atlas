@@ -14,15 +14,17 @@ from atlas_reviewer.fakes import FakeSprites, MemoryLedger
 from atlas_reviewer.keepalive import (
     EXPIRE,
     HOLD_BUDGET_S,
+    LENS_REFRESH_MISSES_TOLERATED,
     REFRESH_S,
     ExecTaskClient,
     LensHold,
     SocketTaskClient,
+    create_hold,
     exchange,
     lens_hold,
     task_name,
 )
-from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
 from atlas_reviewer.runner import (
     EXIT_MARKER,
     START_MARKER,
@@ -657,7 +659,10 @@ def test_a_local_sprites_refresh_failure_still_deletes_the_hold(tmp_path, server
     def body(session):
         try:
             with lens_hold(session, "ab", str(server.path)) as hold:
-                hold.refresh()
+                # D1316: two unanswered refreshes are tolerated, the third
+                # in a row is the failure.
+                for _ in range(LENS_REFRESH_MISSES_TOLERATED + 1):
+                    hold.refresh()
         except BoundaryError as exc:
             caught.append(str(exc))
         return "done"
@@ -755,3 +760,63 @@ class _Overlap:
         with self._lock:
             self.inside -= 1
         return f"{START_MARKER}\nout\n{EXIT_MARKER}0\n".encode()
+
+
+class _Flaky:
+    """A client whose listed calls fail in order, each with its own error."""
+
+    def __init__(self, **failures: list[Exception | None]) -> None:
+        self.failures = failures
+        self.events: list[str] = []
+
+    def _call(self, kind: str) -> None:
+        self.events.append(kind)
+        queue = self.failures.get(kind, [])
+        if queue and (error := queue.pop(0)) is not None:
+            raise error
+
+    def create(self, name: str) -> None:
+        self._call("create")
+
+    def refresh(self, name: str) -> None:
+        self._call("refresh")
+
+    def delete(self, name: str) -> None:
+        self._call("delete")
+
+
+def test_a_lens_hold_tolerates_unanswered_refreshes_and_resets_on_a_landed_one():
+    """D1316: the hold lives five minutes past its last refresh, so a miss
+    is carried on; a refresh that lands clears the count, and a run past
+    the tolerance fails the hold as before."""
+    miss = BoundaryError("silent")
+    client = _Flaky(refresh=[miss, miss, None, miss, miss, miss])
+    hold = LensHold(client, NAME, missed_refreshes_tolerated=2)
+    # The stored failure is raised at exit when the body returned; the
+    # delete still ran.
+    with pytest.raises(BoundaryError, match="silent"), hold:
+        hold.refresh()  # miss 1, tolerated
+        hold.refresh()  # miss 2, tolerated
+        hold.refresh()  # lands: the count resets
+        hold.refresh()
+        hold.refresh()
+        assert hold._error is None
+        with pytest.raises(BoundaryError, match="silent"):
+            hold.refresh()  # third miss in a row
+    assert client.events[-1] == "delete"
+
+
+def test_a_silent_create_falls_back_to_the_upsert_but_a_refusal_does_not():
+    silent = _Flaky(create=[StreamTimeoutError("no frame")])
+    create_hold(silent, NAME)
+    assert silent.events == ["create", "refresh"]
+    refused = _Flaky(create=[BoundaryError("HTTP 409")])
+    with pytest.raises(BoundaryError, match="409"):
+        create_hold(refused, NAME)
+    assert refused.events == ["create"]
+    both = _Flaky(
+        create=[StreamTimeoutError("no frame")],
+        refresh=[BoundaryError("still nothing")],
+    )
+    with pytest.raises(StreamTimeoutError, match="no frame"):
+        create_hold(both, NAME)
