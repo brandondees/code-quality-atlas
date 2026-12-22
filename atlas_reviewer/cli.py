@@ -401,6 +401,7 @@ from atlas_reviewer.touch_map import FENCE_OVERHEAD as TOUCH_MAP_FENCE
 from atlas_reviewer.touch_map import enabled as touch_map_enabled
 from atlas_reviewer.touch_map import touch_map_block
 from atlas_reviewer.tracing import (
+    ENDPOINT,
     TelemetrySpanSink,
     acquire_shared,
     export_plan,
@@ -5641,6 +5642,13 @@ _ERRORS: tuple[tuple[type[Exception], int], ...] = (
 )
 
 
+# A live eval traces here unless ATLAS_OTEL_ENDPOINT is set (empty turns
+# export off). Only a real process invocation (no env passed) gets the
+# default, so a test that hands main() its own env never exports.
+# Credentials come from the environment's proxy, not the repo.
+DEFAULT_EVAL_OTEL_ENDPOINT = "https://atlas-phoenix-bd.fly.dev"
+
+
 def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
@@ -5659,7 +5667,19 @@ def main(
         args.openrouter_factory = openrouter_factory
     if tenant_factory is not None:
         args.tenant_factory = tenant_factory
+    process_env = env is None
     env = os.environ if env is None else env
+    if (
+        process_env
+        and ENDPOINT not in env
+        and getattr(args, "allow_live_inference", False)
+        and args.handler in (_cmd_eval_run, _cmd_bench_probe)
+    ):
+        # A live eval spends real money and should leave a trace. Export
+        # failures never fail the run (the exporter logs and drops spans);
+        # set ATLAS_OTEL_ENDPOINT to another collector, or to an empty
+        # value to turn export off.
+        env = {**env, ENDPOINT: DEFAULT_EVAL_OTEL_ENDPOINT}
     try:
         plan = validate_export(env)
     except ValueError as exc:
