@@ -41,6 +41,9 @@ MAX_LINES = MAX_SUGGESTION_LINES
 # Control (Cc) and format (Cf, which holds bidi overrides and zero-width
 # marks) characters: invisible in the diff, so never in a commit button.
 _HIDDEN = frozenset({"Cc", "Cf"})
+# Openers of strings that may span lines (Python triple quotes, JS template
+# literals): a replacement that needs re-indenting and holds one is refused.
+_MULTILINE_STRING_MARKS = ('"""', "'''", "`")
 
 
 def _lines(text: str) -> list[str]:
@@ -107,7 +110,16 @@ def checked_replacement(
     original = window_lines(files, position)
     if original is None:
         return None
-    replacement = rebase_indent(_lines(suggestion), original)
+    lines = _lines(suggestion)
+    if (
+        len(lines) > 1
+        and _base_indent(lines) != _base_indent(original)
+        and any(mark in suggestion for mark in _MULTILINE_STRING_MARKS)
+    ):
+        # Shifting the lines would also shift the inside of a multi-line
+        # string literal, changing its value; decline rather than guess.
+        return None
+    replacement = rebase_indent(lines, original)
     if len(replacement) > MAX_LINES or replacement == list(original):
         return None
     if position.path.endswith(".py") and not _python_ok(original, replacement):

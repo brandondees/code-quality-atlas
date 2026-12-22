@@ -164,3 +164,12 @@ def test_a_redacted_replacement_is_left_out_not_rewritten():
 
     assert quote_code("token = x", 100, scrub=lambda t: t) != "``"
     assert quote_code("token = x", 100, scrub=lambda t: t.replace("x", "[R]")) == "``"
+
+
+def test_a_reindent_never_reaches_inside_a_multiline_string():
+    """Rebasing the indent would change the string's value, so the
+    suggestion is declined; at the file's own indent it passes."""
+    text = 'message = """hello\nworld\n"""'
+    assert _check(text) is None  # the cited line is indented four spaces
+    aligned = '    message = """hello\n    world\n    """'
+    assert _check(aligned) == aligned.split("\n")
