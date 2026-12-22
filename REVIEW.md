@@ -351,6 +351,8 @@ merge base.
 ```
 
 review_ceiling_usd: 25   # this repo's own setting; not a default for copies
+review_merge_verdict: on   # this repo's own setting; not a default for copies
+review_suggestions: on   # this repo's own setting; not a default for copies
 
 ## When the reviewer service runs (the service's admission settings)
 
