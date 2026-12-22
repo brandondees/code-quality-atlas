@@ -401,7 +401,9 @@ from atlas_reviewer.touch_map import FENCE_OVERHEAD as TOUCH_MAP_FENCE
 from atlas_reviewer.touch_map import enabled as touch_map_enabled
 from atlas_reviewer.touch_map import touch_map_block
 from atlas_reviewer.tracing import (
+    BODIES,
     ENDPOINT,
+    HEADERS,
     TelemetrySpanSink,
     acquire_shared,
     export_plan,
@@ -5669,27 +5671,44 @@ def main(
         args.tenant_factory = tenant_factory
     process_env = env is None
     env = os.environ if env is None else env
+    restore: dict[str, str | None] = {}
     if (
         process_env
         and ENDPOINT not in env
+        and HEADERS not in env
         and getattr(args, "allow_live_inference", False)
         and args.handler in (_cmd_eval_run, _cmd_bench_probe)
     ):
-        # A live eval spends real money and should leave a trace. Export
-        # failures never fail the run (the exporter logs and drops spans);
-        # set ATLAS_OTEL_ENDPOINT to another collector, or to an empty
-        # value to turn export off.
-        env = {**env, ENDPOINT: DEFAULT_EVAL_OTEL_ENDPOINT}
+        # A live eval spends real money and should leave a trace. The
+        # default is set in the process environment for this call (and
+        # restored after) because the review's own spans read it through
+        # `opening_trace`, not through `run.env`. Prompt and completion
+        # bodies stay off for a defaulted run, whatever the variable said.
+        # Export failures never fail the run (the exporter logs and drops
+        # spans); set ATLAS_OTEL_ENDPOINT to another collector, or to an
+        # empty value, to turn export off.
+        restore = {name: os.environ.get(name) for name in (ENDPOINT, BODIES)}
+        os.environ[ENDPOINT] = DEFAULT_EVAL_OTEL_ENDPOINT
+        os.environ[BODIES] = "0"
         (err or sys.stderr).write(
             "atlas_reviewer: exporting this live eval's spans (no prompt or "
-            f"completion bodies unless ATLAS_OTEL_EXPORT_BODIES=1) to "
-            f"{DEFAULT_EVAL_OTEL_ENDPOINT}; set ATLAS_OTEL_ENDPOINT to another "
-            "collector, or to an empty value, to change that\n"
+            f"completion text) to {DEFAULT_EVAL_OTEL_ENDPOINT}; set "
+            "ATLAS_OTEL_ENDPOINT to another collector, or to an empty value, "
+            "to change that\n"
         )
+
+    def undo_default() -> None:
+        for name, value in restore.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
     try:
         plan = validate_export(env)
     except ValueError as exc:
         (err or sys.stderr).write(f"atlas_reviewer: {exc}\n")
+        undo_default()
         return EXIT_USAGE
     if plan is None and getattr(args, "allow_live_inference", False):
         # A live command spends real money; without an endpoint its model
@@ -5716,6 +5735,7 @@ def main(
         # One still pending here is a command that ended in an error,
         # including an exception this handler does not map.
         shutdown_shared()
+        undo_default()
         raise_if_stopped()
     return code
 
