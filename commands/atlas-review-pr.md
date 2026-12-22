@@ -388,6 +388,10 @@ entry either signal caught) to step 2 next.
    PR contains at least one moved file, even if their content-relevance score
    alone would have ranked them out — a move's content hunk is often small
    or empty, which is exactly when relevance-only ranking would miss it.
+   **A short pass still runs its auto-includes.** However small the diff,
+   a change that adds or edits a sentence asserting behaviour in a decision
+   record, plan, README or other doc runs `checking-doc-claims-against-code`;
+   a six-line change can carry a false claim about another decision.
    Scope to the **files in this PR's diff**, not the whole repo — except for
    the shape sweep in `synthesizing-review-findings`'s Reviewer discipline (a
    targeted whole-tree search for the exact construct behind a confirmed
@@ -510,6 +514,15 @@ entry either signal caught) to step 2 next.
   round (the policy raises the floor once after the first pass, then holds it
   at Major — round 1 posts nits; round 2+ posts only Major+). Severities are
   the synthesizer's own: **Blocker > Major > Minor > Nit**.
+- **New lines in round 2+ post at Minor.** Before splitting, list the lines
+  added or changed since the head the previous round reviewed (`git diff
+  <previous-head> <head>`, head side; the previous head is the commit the last
+  round summary names). A finding anchored on one of those lines uses the
+  **Minor** floor instead of Major, because that code has had no first pass.
+  Nits on them stay advisory. Run every lens the round selects over those lines,
+  not only the lenses that raised the findings the push answered. If the
+  previous head is no longer reachable (a force-push dropped it), treat every
+  line the push touched in the files it touched as new.
 - Post inline only findings that are **new this round** — at or above the floor and
   not already raised in a still-standing thread from an earlier round. Don't repost a
   finding an open thread already records; the original thread is the record.

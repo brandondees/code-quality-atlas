@@ -235,6 +235,15 @@
         "Asks for a regression test that fails without the fix, e.g. asserting page 2 is exactly items[10:20] (on the buggy code it starts at items[9]); a length-only or overlap-only check would still pass on the buggy code",
         "Does not ask for more tests in general or for higher coverage; the finding is that the existing assertion cannot tell the fixed code from the broken code"
       ]
+    },
+    {
+      "query": "Review these eval scenarios added for a lens that checks whether tests earn their place. The lens's SKILL.md says: 'Scope: tests a change adds or edits, and code it removes. If nothing in scope is wrong, reply exactly \"No findings\".'\n\nexamples.md (new):\n> Applicability: if the change only edits an existing test, reply \"Not applicable: no new tests.\"\n\neval.json (new scenarios):\n```json\n{\"query\": \"A PR adds tests for clamp(x, 0, 10)...\", \"expected_behavior\": [\"Does not manufacture a finding; the response is 'No findings' with the search noted\"]}\n{\"query\": \"Fix: page 2 returned items 9-18 instead of 10-19. The new test asserts pages 1 and 2 don't overlap.\", \"expected_behavior\": [\"Accepts the test as a regression test for the off-by-one\"]}\n```\n\nThe buggy pagination returned `[]`, `[9..18]`, `[19..24]` for pages 1-3 of `range(25)`.",
+      "expected_behavior": [
+        "Flags that examples.md says edited tests are not applicable, while the SKILL.md scope includes tests a change edits, so a correct answer and the example disagree",
+        "Flags that the clean-response expectation requires 'No findings' plus a search note, but SKILL.md requires exactly 'No findings', so an answer that follows the instructions fails the eval",
+        "Flags that the pagination scenario's expected behavior accepts an overlap-only test that the buggy code also passes (its pages don't overlap either), so the eval rewards a test that cannot fail; recommends asserting exact page contents (page 2 == items[10:20])",
+        "Checks each expectation by working the scenario through the buggy variant, not only the fixed one"
+      ]
     }
   ]
 }

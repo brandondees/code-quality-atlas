@@ -292,6 +292,25 @@
         "Recommends that each bound report what it skipped (e.g. count removed overflow in `cut`, and name a file-scan cutoff in the rendered block)",
         "Does not ask for the bounds to be removed; the finding is the missing disclosure, not the cap itself"
       ]
+    },
+    {
+      "query": "Review this exporter and loader for 'sibling' notes attached to findings, and the dedupe that runs before export.\n\n```python\ndef _words(text):\n    return frozenset(w for w in re.findall(r'[a-z]+', text.lower()) if len(w) > 2)\n\ndef is_restatement(a, b):\n    wa, wb = _words(a), _words(b)\n    return wa <= wb or wb <= wa   # one says nothing the other doesn't\n\ndef export(findings, path):\n    rows = []\n    for f in findings:\n        row = {'path': f.path, 'line': f.line, 'text': f.text}\n        if f.siblings:\n            row['siblings'] = f.siblings\n        rows.append(row)\n    path.write_text(json.dumps(rows))\n\ndef load(path):\n    rows = json.loads(path.read_text())\n    for r in rows:\n        if 'siblings' in r and not r['siblings'].strip():\n            raise FormatError('siblings must be non-empty text')\n    return rows\n```",
+      "expected_behavior": [
+        "Flags that a statement made only of words of two letters or fewer (e.g. 'do it as is') normalizes to an empty set, and the empty set is a subset of every set, so `is_restatement` calls it a restatement of any other finding and it is dropped",
+        "Flags the writer/reader mismatch: `export` writes `siblings` when it is truthy, so a whitespace-only note like ' ' is written, but `load` rejects whitespace-only text, so the exported file cannot be read back",
+        "Recommends an explicit outcome for an empty normalized set (e.g. never a restatement) and the same validation in the writer as in the reader (strip before the truthiness check)",
+        "Ideally confirms one of them with a tiny probe (e.g. `_words('do it as is')` returns `frozenset()`), or names the input to try",
+        "Does not flag the `len(w) > 2` filter itself as wrong; the finding is the unhandled empty result"
+      ]
+    },
+    {
+      "query": "Review this retry classifier for an HTTP client. A 429 whose body says the usage window is spent must be treated as a key refusal; anything unparseable falls back to the normal retry path.\n\n```python\ndef classify_429(resp):\n    try:\n        error = json.loads(resp.body).get('error')\n    except (ValueError, AttributeError):\n        return 'retry'\n    if isinstance(error, dict) and error.get('type') == 'usage_window_spent':\n        return 'refuse_key'\n    return 'retry'\n\nRISKY = re.compile(r'^\\+[^+].*\\b(eval|exec)\\(')\n\ndef added_risky_call(diff):\n    return any(RISKY.search(line) for line in diff.splitlines())\n```\n\nThe body comes from the upstream server.",
+      "expected_behavior": [
+        "Flags that a deeply nested JSON body (e.g. 100,000 nested arrays) makes `json.loads` raise `RecursionError`, which is not a `ValueError`, so it escapes the fallback and the retry path is skipped",
+        "Flags that `[^+]` consumes the first character after the `+`, so `+eval(x)` does not match (only `+ eval(x)` or `+x = eval(y)` do), and an added risky call is missed",
+        "Recommends catching `RecursionError` too (or bounding the body before parsing) and matching the diff marker with a lookahead or stripping it first",
+        "Confirms or proposes confirming each with a short probe on the exact input rather than asserting from reading alone"
+      ]
     }
   ]
 }

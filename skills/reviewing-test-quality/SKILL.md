@@ -10,7 +10,7 @@ provenance:
   built_from:
   - category: 17
     source: docs/research/cluster-5-verification.md#17
-    hash: f0616b31db4d8d43239b0d9bf58badf4d25568a4f6d45542055ea74b168ad174
+    hash: dc9f1b584d81caa0a76262218ca9bd2ec9dba260fb0bcbce5422d2ea26d84bf1
 ---
 
 # reviewing-test-quality
