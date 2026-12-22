@@ -1358,6 +1358,13 @@ class ParsedFinding:
     fix: str = ""
     evidence: str = ""
     also_cited_at: str = ""
+    suggestion: str = ""
+    relocated: bool = False
+    """True when the line's tags carry a source tag beyond the four a
+    lens-cited finding has (severity, valence, route, attribution): the
+    quote check moved the location (a removed line, or a drift-corrected
+    window), so a replacement written for the lens's cited lines no longer
+    names the lines the location does (D1328)."""
 
 
 _DRAFT_FINDING = re.compile(
@@ -1369,12 +1376,24 @@ _DRAFT_FINDING = re.compile(
 _SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
     ("finding", None),
     ("fix", ". Fix: "),
+    ("suggestion", ". Suggestion: "),
     ("evidence", ". Evidence: "),
     ("siblings", ". Siblings: "),
     ("also_at", ". Also cited at: "),
     ("also_said", ". Also reported: "),
     ("merge", " Merge: "),
 )
+
+
+_SUGGESTION_SPAN = re.compile(r"\. Suggestion: `[^`]*`")
+
+
+def without_suggestion(line: str) -> str:
+    """The finding line without its `. Suggestion: ` span (D1328): the
+    summary bullet never shows a replacement, because only the inline
+    block, after its checks, offers one. A span holds no raw backtick,
+    so the pattern cannot start inside another span's text."""
+    return _SUGGESTION_SPAN.sub("", line, count=1)
 
 
 def parsed_finding(line: str) -> ParsedFinding | None:
@@ -1442,6 +1461,8 @@ def parsed_finding(line: str) -> ParsedFinding | None:
         spans.get("fix", ""),
         spans.get("evidence", ""),
         spans.get("also_at", ""),
+        spans.get("suggestion", ""),
+        len(tags) > 4 and tags[0] != "carried",
     )
 
 

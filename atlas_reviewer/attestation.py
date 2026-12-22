@@ -48,6 +48,7 @@ from atlas_reviewer.lens_contract import (
     Valence,
     confidence_from,
     parse_location,
+    suggestion_from,
 )
 from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.ports import Clock
@@ -601,6 +602,9 @@ def _checked_json(
         "evidence": scrub(f.evidence),
         "siblings": scrub(f.siblings),
         "confidence": f.confidence,
+        # Stored only when the scrub leaves it as it is: a redacted
+        # replacement is a different edit (D1328).
+        "suggestion": f.suggestion if scrub(f.suggestion) == f.suggestion else "",
         "source": None if checked.source is None else checked.source.name,
         "problem": scrub(checked.problem),
         "drift": checked.drift,
@@ -782,6 +786,7 @@ def _checked_from(data: Mapping[str, Any]) -> CheckedFinding:
             _str(data["evidence"]),
             _str(data["siblings"]),
             confidence_from(data.get("confidence")),
+            suggestion_from(data.get("suggestion")),
         ),
         None if source is None else QuoteSource[source],
         _str(data["problem"]),

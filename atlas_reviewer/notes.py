@@ -173,6 +173,26 @@ def quote_untrusted(
     return f"`{literal}`"
 
 
+def quote_code(
+    text: str, limit: int = MAX_QUOTED_CHARS, *, scrub: Callable[[str], str]
+) -> str:
+    """`text` as one inert code span like `quote_untrusted`, but with its
+    line breaks and indentation kept: the JSON literal carries them as
+    `\\n` and spaces, so a suggested replacement of several indented
+    lines survives the draft's one-line finding. Text over `limit` is
+    not cut, and text the scrub changed is not rewritten -- either
+    would be a different edit -- it is left out and the span is empty."""
+    cleaned = scrub(text)
+    if len(cleaned) > limit or cleaned != text:
+        # A redacted replacement is a different edit, as a cut one is.
+        return "``"
+    literal = MARKUP_OPEN.sub(
+        r"\\u003c",
+        json.dumps(cleaned, ensure_ascii=True).replace("`", "\\u0060"),
+    )
+    return f"`{literal}`"
+
+
 def setup_failed_banner_text(failed: int, ran: int, named: str = "") -> str:
     """The no-tool-evidence banner (D1203's follow-up slice), shared by
     the draft (`coordinator.render_draft`) and the post (`service_post`)

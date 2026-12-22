@@ -222,6 +222,7 @@ from atlas_reviewer.lens_loop import (
     _refusal_cause,
     _reserve_call,
     _Reserved,
+    contract_for,
     dollar_fence_note,
     finding_contract,
     grounding_pass,
@@ -235,6 +236,7 @@ from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.merge_verdict import MergeVerdict
 from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import (
+    quote_code,
     quote_untrusted,
     recovered_note,
     setup_failed_banner_text,
@@ -634,6 +636,11 @@ class AgenticReview:
     #757), carried into the draft's cost line: the observable signal
     that a provider billed past the priced worst case."""
     merge: MergeResult | None = None
+    suggest_fixes: bool = False
+    """Whether the repo switched one-click fixes on (D1328). The draft
+    renders a finding's `suggestion` only then, so no reply path -- a
+    lens reply, a re-assessment, a reused result -- can publish one the
+    repo did not ask for."""
     """The per-review merge/verify call's outcome (the plan's step 7,
     issues #822 and #823), when the review ran one: a review with no
     minted findings runs none, and None keeps those drafts exactly as
@@ -3238,6 +3245,7 @@ def _review_one(
     if declared is not None and declared != resolved:
         raise ValueError("the model's per-call limits differ from this review's limits")
     contract = finding_contract() if contract is None else contract
+    contract = contract_for(contract, resolved)
     changed = frozenset(f.path for f in split_files(diff))
     scope = changed if assigned is None else assigned
     body = library.body(lens)
@@ -6438,9 +6446,10 @@ def render_draft(
         lines += _reassess_sections(review, scrub)
         lines += _delta_sections(review, scrub)
         lines += ["", "## Findings (verified quotes only)", ""]
-        lines += [_finding_line(f, scrub, review.merge) for f in review.verified] or [
-            "No verified findings."
-        ]
+        lines += [
+            _finding_line(f, scrub, review.merge, review.suggest_fixes)
+            for f in review.verified
+        ] or ["No verified findings."]
         if review.unverified:
             lines += ["", "## Not verified (not reported as findings)", ""]
             lines += [
@@ -7122,6 +7131,7 @@ def _finding_line(
     f: MintedFinding,
     scrub: Callable[[str], str],
     merge: MergeResult | None = None,
+    suggest_fixes: bool = False,
 ) -> str:
     x = f.finding
     tags = [
@@ -7152,6 +7162,9 @@ def _finding_line(
         f"({_attribution(f)}): {quote_untrusted(x.finding, QUOTED_CHARS, scrub=scrub)}. "
         f"Fix: {quote_untrusted(x.fix, QUOTED_CHARS, scrub=scrub)}"
     )
+    suggestion = quote_code(x.suggestion, QUOTED_CHARS * 4, scrub=scrub)
+    if suggest_fixes and x.suggestion and suggestion != "``":
+        text += f". Suggestion: {suggestion}"
     if x.evidence:
         text += (
             f". Evidence: {quote_untrusted(x.evidence, EVIDENCE_CHARS, scrub=scrub)}"

@@ -2679,3 +2679,22 @@ def test_the_child_env_carries_the_lens_pass_byte_bound():
     )
     assert env["ATLAS_LENS_PASS_BYTES"] == "400000"
     assert env["ATLAS_PAGE_MASK_TOKENS"] == "200000"
+
+
+def test_a_suggestion_span_round_trips_through_the_draft_line():
+    """D1328: a multi-line, indented replacement survives the draft's one
+    line intact, and a line without one parses to ''."""
+    from atlas_reviewer.notes import quote_code
+    from atlas_reviewer.service_run import parsed_finding
+
+    suggestion = "    a = 1\n    b = '`'\n"
+    line = (
+        '- **L1-F1** [minor, defect, route: eng, introduced] `"a.py:2"` '
+        f'(tracing): `"x"`. Fix: `"y"`. Suggestion: {quote_code(suggestion, 200, scrub=lambda t: t)}'
+        '. Evidence: `"z"`'
+    )
+    parsed = parsed_finding(line)
+    assert parsed is not None
+    assert parsed.suggestion == suggestion and parsed.evidence == "z"
+    assert parsed.relocated is False
+    assert quote_code("x" * 300, 200, scrub=lambda t: t) == "``"

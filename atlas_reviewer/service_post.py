@@ -105,7 +105,9 @@ from atlas_reviewer.service_run import (
     apply_severity_floor,
     parsed_finding,
     run_dir,
+    without_suggestion,
 )
+from atlas_reviewer.suggestions import checked_replacement, suggestion_block
 from atlas_reviewer.threads import (
     THREADS_QUERY,
     Coverage,
@@ -287,7 +289,12 @@ def inline_payload(position: InlinePosition, body: str) -> dict[str, object]:
     return comment
 
 
-def inline_body(parsed: ParsedFinding, scrub: Callable[[str], str]) -> str:
+def inline_body(
+    parsed: ParsedFinding,
+    scrub: Callable[[str], str],
+    position: InlinePosition | None = None,
+    files: Sequence[DiffFile] = (),
+) -> str:
     """An inline comment's text: the minted id and severity, the finding
     and its fix -- the same inert spans the summary bullet carries, so
     the line's comment says exactly what the list's bullet says, minus
@@ -306,7 +313,26 @@ def inline_body(parsed: ParsedFinding, scrub: Callable[[str], str]) -> str:
         text += " Also cited at: " + quote_untrusted(
             parsed.also_cited_at, INLINE_FINDING_CHARS, scrub=scrub
         )
-    return render_quoted(text)
+    return render_quoted(text) + _suggestion_tail(parsed, position, files)
+
+
+def _suggestion_tail(
+    parsed: ParsedFinding, position: InlinePosition | None, files: Sequence[DiffFile]
+) -> str:
+    """The one-click suggestion block after an inline comment's text
+    (D1328), or "" when the finding has none or it fails a check against
+    the head's lines. A failed or unreadable check never touches the
+    comment: the prose fix above already says the same thing."""
+    if not parsed.suggestion or parsed.relocated or position is None:
+        return ""
+    try:
+        cited = parse_location(parsed.location_text)
+    except ContractError:
+        return ""
+    replacement = checked_replacement(parsed.suggestion, cited, position, files)
+    if replacement is None:
+        return ""
+    return "\n\n" + suggestion_block(replacement)
 
 
 def draft_placement(line: str, files: Sequence[DiffFile]) -> Placement:
@@ -351,14 +377,15 @@ def _annotated_findings(
     every `InlinePosition` left after the batch fold is a comment the
     payload carries. None leaves the findings untouched: no placement
     was attempted, and the body is the pre-inline one."""
+    shown = tuple(without_suggestion(line) for line in report.findings)
     if placements is None:
-        return report.findings, 0
+        return shown, 0
     if len(placements) != len(report.findings):  # pragma: no cover
         raise BoundaryError("the placements do not pair with the report's findings")
     return (
         tuple(
             line + placement_note(placement)
-            for line, placement in zip(report.findings, placements, strict=True)
+            for line, placement in zip(shown, placements, strict=True)
         ),
         sum(isinstance(placement, InlinePosition) for placement in placements),
     )
@@ -424,6 +451,7 @@ def _inline_batch(
     placements: Sequence[Placement] | None,
     kept: tuple[str, ...],
     scrub: Callable[[str], str],
+    files: Sequence[DiffFile] = (),
 ) -> tuple[tuple[dict[str, object], ...], tuple[Placement, ...] | None]:
     """The inline comments one review carries, and the placements its
     body annotates with, from one placement per finding line.
@@ -461,7 +489,7 @@ def _inline_batch(
             continue
         parsed = parsed_finding(line)
         body = (
-            inline_body(parsed, scrub)
+            inline_body(parsed, scrub, placement, files)
             if parsed is not None
             else render_quoted(quote_untrusted(line, INLINE_FINDING_CHARS, scrub=scrub))
         )
@@ -1078,7 +1106,8 @@ class ReviewPoster:
                     "the head moved or the post was stopped before the review was sent"
                 )
             config = post_config() if post_config is not None else None
-            placements = self._placements(event, report)
+            read = self._placements(event, report)
+            placements, diff_files = (None, ()) if read is None else read
             stale: tuple[str, ...] = ()
             if not report.review_error:
                 # The stale-thread report is the review's own hygiene,
@@ -1110,7 +1139,7 @@ class ReviewPoster:
                 report.findings, config.floor if config is not None else None
             )
             comments, body_placements = _inline_batch(
-                report.findings, placements, kept, self._scrub
+                report.findings, placements, kept, self._scrub, diff_files
             )
             body = render_comment(
                 report,
@@ -1168,7 +1197,7 @@ class ReviewPoster:
 
     def _placements(
         self, event: PrEvent, report: ReviewReport
-    ) -> tuple[Placement, ...] | None:
+    ) -> tuple[tuple[Placement, ...], tuple[DiffFile, ...]] | None:
         """One placement per finding in the report's order, or None when
         none was attempted: a report with no findings, an error post
         (which is not a review), or a diff this poster could not read --
@@ -1184,7 +1213,7 @@ class ReviewPoster:
         except Exception:  # noqa: BLE001 -- a diff read must never fail the post
             return None
         files = parse_hunks(diff)
-        return tuple(draft_placement(line, files) for line in report.findings)
+        return tuple(draft_placement(line, files) for line in report.findings), files
 
     def _prior_comments(self, event: PrEvent) -> tuple[ExistingComment, ...]:
         """The pull request's existing review comments, one page walk like
