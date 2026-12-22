@@ -635,6 +635,11 @@ class AgenticReview:
     #757), carried into the draft's cost line: the observable signal
     that a provider billed past the priced worst case."""
     merge: MergeResult | None = None
+    suggest_fixes: bool = False
+    """Whether the repo switched one-click fixes on (D1328). The draft
+    renders a finding's `suggestion` only then, so no reply path -- a
+    lens reply, a re-assessment, a reused result -- can publish one the
+    repo did not ask for."""
     """The per-review merge/verify call's outcome (the plan's step 7,
     issues #822 and #823), when the review ran one: a review with no
     minted findings runs none, and None keeps those drafts exactly as
@@ -6427,9 +6432,10 @@ def render_draft(
         lines += _reassess_sections(review, scrub)
         lines += _delta_sections(review, scrub)
         lines += ["", "## Findings (verified quotes only)", ""]
-        lines += [_finding_line(f, scrub, review.merge) for f in review.verified] or [
-            "No verified findings."
-        ]
+        lines += [
+            _finding_line(f, scrub, review.merge, review.suggest_fixes)
+            for f in review.verified
+        ] or ["No verified findings."]
         if review.unverified:
             lines += ["", "## Not verified (not reported as findings)", ""]
             lines += [
@@ -7111,6 +7117,7 @@ def _finding_line(
     f: MintedFinding,
     scrub: Callable[[str], str],
     merge: MergeResult | None = None,
+    suggest_fixes: bool = False,
 ) -> str:
     x = f.finding
     tags = [
@@ -7142,7 +7149,7 @@ def _finding_line(
         f"Fix: {quote_untrusted(x.fix, QUOTED_CHARS, scrub=scrub)}"
     )
     suggestion = quote_code(x.suggestion, QUOTED_CHARS * 4, scrub=scrub)
-    if x.suggestion and suggestion != "``":
+    if suggest_fixes and x.suggestion and suggestion != "``":
         text += f". Suggestion: {suggestion}"
     if x.evidence:
         text += (

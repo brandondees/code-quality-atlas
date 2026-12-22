@@ -212,3 +212,56 @@ def test_a_backslash_continued_string_is_not_reindented_either():
     assert _check('message = "hello\\\nworld"') is None
     aligned = '    message = "hello\\\n    world"'
     assert _check(aligned) == aligned.split("\n")
+
+
+def _minted(suggestion):
+    from atlas_reviewer.coordinator import MintedFinding
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        Route,
+        Severity,
+        Valence,
+    )
+
+    return MintedFinding(
+        "L1-F1",
+        "lens",
+        Finding(
+            LineRange("a.py", 2, 2),
+            Severity.MINOR,
+            Valence.DEFECT,
+            Route.ENG,
+            Attribution.INTRODUCED,
+            "f",
+            "g",
+            "x = 1",
+            suggestion=suggestion,
+        ),
+        True,
+        "head",
+    )
+
+
+def test_the_draft_renders_a_suggestion_only_when_the_switch_is_on():
+    """The one gate every reply path passes: a finding from a lens reply,
+    a re-assessment or a reused result alike carries no suggestion into
+    the draft unless the repo asked for them."""
+    from atlas_reviewer.coordinator import _finding_line
+
+    def render(suggest):
+        return _finding_line(_minted("    y = 2"), lambda t: t, None, suggest)
+
+    assert ". Suggestion: " not in render(False)
+    assert ". Suggestion: " in render(True)
+
+
+def test_the_ledger_stores_a_suggestion_only_when_the_scrub_leaves_it_alone():
+    from atlas_reviewer.attestation import CheckedFinding, _checked_json
+    from atlas_reviewer.quotes import QuoteSource
+
+    checked = CheckedFinding(_minted("pw = 'hunter2'").finding, QuoteSource.HEAD)
+    kept = _checked_json(checked, lambda t: t)
+    assert kept["suggestion"] == "pw = 'hunter2'"
+    redacted = _checked_json(checked, lambda t: t.replace("hunter2", "[R]"))
+    assert redacted["suggestion"] == ""

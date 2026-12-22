@@ -602,7 +602,9 @@ def _checked_json(
         "evidence": scrub(f.evidence),
         "siblings": scrub(f.siblings),
         "confidence": f.confidence,
-        "suggestion": f.suggestion,
+        # Stored only when the scrub leaves it as it is: a redacted
+        # replacement is a different edit (D1328).
+        "suggestion": f.suggestion if scrub(f.suggestion) == f.suggestion else "",
         "source": None if checked.source is None else checked.source.name,
         "problem": scrub(checked.problem),
         "drift": checked.drift,

@@ -1928,6 +1928,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     ),
                     not_picked=not_picked,
                     planned_lenses=names,
+                    suggest_fixes=limits.suggest_fixes,
                 )
                 run.review = review
                 span.set("atlas.review_event", review.event.value)
