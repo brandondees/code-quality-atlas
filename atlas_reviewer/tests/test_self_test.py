@@ -12,7 +12,12 @@ import pytest
 
 from atlas_reviewer import cli
 from atlas_reviewer.fakes import ExecRule, FakeSprites
-from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.ports import (
+    KEY_AUTH_REFUSED,
+    KEY_OUT_OF_CREDIT,
+    BoundaryError,
+    KeyRefusedError,
+)
 from atlas_reviewer.pricing import PricingUnknownError
 from atlas_reviewer.self_test import (
     RESULT_PREFIX,
@@ -349,3 +354,260 @@ def test_a_finished_child_returns_its_code_and_stdout(tmp_path):
         [sys.executable, "-c", "print('self-test: {}'); raise SystemExit(3)"], {}
     )
     assert (code, out.strip()) == (3, "self-test: {}")
+
+
+def _sources_env(**keys: str) -> dict[str, str]:
+    sources = [
+        {
+            "name": name,
+            "key_env": f"ATLAS_FUNDING_{name.upper()}",
+            "providers": ["anthropic"],
+            "require_zdr": False,
+            "model_filter": "anthropic/*",
+            "key_ceiling_usd": 600,
+            "byok": True,
+        }
+        for name in keys
+    ]
+    env = {"ATLAS_FUNDING_SOURCES": json.dumps(sources)}
+    env.update({f"ATLAS_FUNDING_{name.upper()}": key for name, key in keys.items()})
+    return env
+
+
+def _entry(name: str, key: str, **over: object) -> dict[str, object]:
+    return {
+        "name": name,
+        "kind": "openrouter",
+        "key": key,
+        "providers": ["anthropic"],
+        "require_zdr": False,
+        "key_ceiling_usd": "600",
+        "model_filter": "anthropic/*",
+    } | over
+
+
+def test_the_service_hands_the_child_every_source_key_in_order():
+    from atlas_reviewer.funding import self_test_key_document
+
+    env = _sources_env(a="sk-or-aaaaaaaa", b="sk-or-bbbbbbbb")
+    document = json.loads(self_test_key_document(env))
+    assert [(item["name"], item["key"]) for item in document] == [
+        ("a", "sk-or-aaaaaaaa"),
+        ("b", "sk-or-bbbbbbbb"),
+    ]
+    assert document[0] | {"name": "a"} == {
+        "name": "a",
+        "kind": "openrouter",
+        "key": "sk-or-aaaaaaaa",
+        "providers": ["anthropic"],
+        "require_zdr": False,
+        "key_ceiling_usd": "600",
+        "model_filter": "anthropic/*",
+    }
+    assert self_test_key_document({}) == ""
+    assert self_test_key_document({"ATLAS_FUNDING_SOURCES": "not json"}) == ""
+    assert self_test_key_document(_sources_env(a="")) == ""
+
+
+def test_a_dead_fallback_key_fails_the_model_check(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    live, dead = _Provider(), _Provider(PricingUnknownError("HTTP 401"))
+    by_key = {"sk-or-live": live, "sk-or-dead": dead}
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("live", "sk-or-live"), _entry("dead", "sk-or-dead")]
+        ),
+        # The single key is ignored once sources are handed over.
+        "ATLAS_OPENROUTER_API_KEY": "sk-or-live",
+    }
+    _code, result = _cli_self_test(
+        tmp_path,
+        FakeSprites(rules=(HELD,)),
+        env=env,
+        openrouter=lambda key, limits: by_key[key],
+    )
+    assert result["model"] == "refused"
+    assert result["ok"] is False
+    assert "sk-or-dead" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "outcome,label",
+    [
+        (None, "ok"),
+        (KeyRefusedError("x", review_error=KEY_OUT_OF_CREDIT), "ok"),
+        (KeyRefusedError("x", review_error=KEY_AUTH_REFUSED), "refused"),
+        (BoundaryError("HTTP 503"), "unreachable"),
+    ],
+)
+def test_a_go_key_is_refused_only_when_its_key_is(
+    tmp_path, monkeypatch, outcome, label
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+
+    def probe(key: str) -> None:
+        if outcome is not None:
+            raise outcome
+
+    monkeypatch.setattr(cli, "go_usage_probe", probe)
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("go", "k", kind="opencode-go", model_filter="anthropic/*")]
+        )
+    }
+    _code, result = _cli_self_test(tmp_path, FakeSprites(rules=(HELD,)), env=env)
+    assert result["model"] == label
+
+
+def test_an_unreadable_key_document_is_unreachable_not_a_crash(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    _code, result = _cli_self_test(
+        tmp_path,
+        FakeSprites(rules=(HELD,)),
+        env={"ATLAS_SELF_TEST_MODEL_KEYS": "{not a list"},
+    )
+    assert result["model"] == "unreachable"
+
+
+def test_each_key_is_checked_on_its_own_sources_route(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    seen: dict[str, _Provider] = {}
+
+    def factory(key, limits):
+        seen[key] = _Provider()
+        return seen[key]
+
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [
+                _entry("a", "sk-or-a", providers=["anthropic"], require_zdr=False),
+                _entry(
+                    "b",
+                    "sk-or-b",
+                    providers=["google-vertex/global"],
+                    require_zdr=True,
+                    key_ceiling_usd="42",
+                ),
+            ]
+        )
+    }
+    _code, result = _cli_self_test(
+        tmp_path, FakeSprites(rules=(HELD,)), env=env, openrouter=factory
+    )
+    assert result["model"] == "ok"
+    assert seen["sk-or-a"].route.providers == ("anthropic",)
+    assert seen["sk-or-a"].route.require_zdr is False
+    assert seen["sk-or-b"].route.providers == ("google-vertex/global",)
+    assert seen["sk-or-b"].route.require_zdr is True
+    assert str(seen["sk-or-b"].key_ceiling) == "42"
+
+
+def test_a_source_whose_filter_excludes_the_model_is_not_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    calls: list[str] = []
+
+    def factory(key, limits):
+        calls.append(key)
+        return _Provider(PricingUnknownError("would be refused"))
+
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("other", "sk-or-x", model_filter="openai/*")]
+        )
+    }
+    _code, result = _cli_self_test(
+        tmp_path, FakeSprites(rules=(HELD,)), env=env, openrouter=factory
+    )
+    assert calls == []
+    assert result["model"] == "skipped"
+
+
+def test_refused_outranks_unreachable_and_ok(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    by_key = {
+        "k-ok": _Provider(),
+        "k-down": _Provider(BoundaryError("HTTP 503")),
+        "k-dead": _Provider(PricingUnknownError("HTTP 401")),
+    }
+    for order in (["k-ok", "k-down", "k-dead"], ["k-dead", "k-down", "k-ok"]):
+        env = {"ATLAS_SELF_TEST_MODEL_KEYS": json.dumps([_entry(k, k) for k in order])}
+        _code, result = _cli_self_test(
+            tmp_path,
+            FakeSprites(rules=(HELD,)),
+            env=env,
+            openrouter=lambda key, limits: by_key[key],
+        )
+        assert result["model"] == "refused"
+
+
+def test_the_self_test_child_env_carries_every_source_key():
+    from atlas_reviewer.service import self_test_env
+
+    env = _sources_env(a="sk-or-aaaaaaaa", b="sk-or-bbbbbbbb")
+    child = self_test_env(env)
+    assert [
+        item["name"] for item in json.loads(child["ATLAS_SELF_TEST_MODEL_KEYS"])
+    ] == [
+        "a",
+        "b",
+    ]
+    # A review child never gets the list.
+    from atlas_reviewer.service_run import child_env
+
+    assert "ATLAS_SELF_TEST_MODEL_KEYS" not in child_env(env)
+
+
+def test_an_unreadable_go_usage_body_is_unreachable_not_refused(tmp_path, monkeypatch):
+    from atlas_reviewer import funding
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+
+    class _Transport:
+        def request(self, *args, **kwargs):
+            from atlas_reviewer.http import HttpResponse
+
+            return HttpResponse(200, {}, b"<html>not json</html>")
+
+    monkeypatch.setattr(funding, "UrllibTransport", lambda: _Transport())
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("go", "k", kind="opencode-go")]
+        )
+    }
+    _code, result = _cli_self_test(tmp_path, FakeSprites(rules=(HELD,)), env=env)
+    assert result["model"] == "unreachable"
+
+
+def test_a_stalled_run_of_keys_stops_at_the_budget_and_keeps_a_refusal(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    clock = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(cli, "_self_test_clock", lambda: next(clock, 300.0))
+    checked: list[str] = []
+
+    def factory(key, limits):
+        checked.append(key)
+        return _Provider(PricingUnknownError("HTTP 401"))
+
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("a", "sk-a"), _entry("b", "sk-b")]
+        )
+    }
+    _code, result = _cli_self_test(
+        tmp_path, FakeSprites(rules=(HELD,)), env=env, openrouter=factory
+    )
+    assert checked == ["sk-a"]
+    assert result["model"] == "refused"
+
+
+def test_the_child_scrubs_every_source_key_from_its_diagnostics():
+    creds = cli._Credentials(
+        {
+            "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+                [_entry("a", "sk-or-secret-value-1")]
+            )
+        }
+    )
+    assert "sk-or-secret-value-1" not in creds.scrub("error for sk-or-secret-value-1")

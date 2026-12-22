@@ -35,6 +35,10 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.pricing import KeyStatus, PricingUnknownError, parse_key_status
 
 ENV_FUNDING_SOURCES = "ATLAS_FUNDING_SOURCES"
+# The service hands its self-test child every source's key here (the child
+# env is otherwise stripped of them), as a JSON array of each source's name,
+# kind, key and route (providers, ZDR setting, ceiling, model filter).
+ENV_SELF_TEST_KEYS = "ATLAS_SELF_TEST_MODEL_KEYS"
 # The chosen source's name and BYOK flag, handed to the one child that
 # runs the review. Settings, not credentials: the key itself travels in
 # the existing ``ATLAS_OPENROUTER_API_KEY``.
@@ -131,11 +135,16 @@ class FundingSource:
         slash is part of the match, so ``anthropic-lookalike/x`` is not
         an Anthropic id. Anything else is one exact id.
         """
-        if self.model_filter == "*":
-            return True
-        if self.model_filter.endswith("/*"):
-            return model_id.startswith(self.model_filter[:-1])
-        return model_id == self.model_filter
+        return filter_allows(self.model_filter, model_id)
+
+
+def filter_allows(model_filter: str, model_id: str) -> bool:
+    """Whether a source's ``model_filter`` admits ``model_id``."""
+    if model_filter == "*":
+        return True
+    if model_filter.endswith("/*"):
+        return model_id.startswith(model_filter[:-1])
+    return model_id == model_filter
 
 
 def load_funding_sources(env: Mapping[str, str]) -> tuple[FundingSource, ...] | None:
@@ -341,6 +350,37 @@ def funding_key_values(env: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(values)
 
 
+def self_test_key_document(env: Mapping[str, str]) -> str:
+    """The self-test child's source list: one entry per configured source,
+    in spend order, carrying the key and the route a review pinned to that
+    source runs on (``providers``, ``require_zdr``, ``key_ceiling_usd``,
+    ``model_filter``), so each key is checked as a review would use it.
+    Empty when no sources are configured (the child then checks the
+    single ``ATLAS_OPENROUTER_API_KEY``). A source whose key variable is
+    empty is left out. An unreadable document yields empty: boot already
+    refused it."""
+    try:
+        sources = load_funding_sources(env)
+    except ValueError:
+        return ""
+    if sources is None:
+        return ""
+    items = [
+        {
+            "name": source.name,
+            "kind": source.kind,
+            "key": env[source.key_env],
+            "providers": list(source.providers),
+            "require_zdr": source.require_zdr,
+            "key_ceiling_usd": format(source.key_ceiling_usd, "f"),
+            "model_filter": source.model_filter,
+        }
+        for source in sources
+        if env.get(source.key_env, "")
+    ]
+    return json.dumps(items) if items else ""
+
+
 def key_probe(key: str) -> KeyStatus:
     """``GET /api/v1/key`` for one OpenRouter key.
 
@@ -403,7 +443,8 @@ def go_usage_probe(key: str) -> None:
         raise KeyRefusedError(message, review_error=KEY_AUTH_REFUSED)
     if response.status != 200:
         raise BoundaryError(message)
-    usage = _json_object(response.body, where, PricingUnknownError).get("usage")
+    # An unreadable body is a failed read, not a refused key.
+    usage = _json_object(response.body, where, BoundaryError).get("usage")
     if not isinstance(usage, dict):
         raise BoundaryError(f"{message}: no usage object")
     for window in _GO_WINDOWS:

@@ -432,17 +432,22 @@ review is running or posting, and retries 5 minutes later; a review that
 arrives while a self-test runs still proceeds. The child creates
 one disposable Sprite through the review's own provisioning, flips it to
 deny-all, reads the policy back, runs the behavioral egress check on it,
-destroys it, and then reads the model key's status and the route's
-endpoint list, which bills nothing.
+destroys it, and then reads each model key's status and, for an
+OpenRouter source, the route's endpoint list, which bills nothing. Every
+funding source is checked on its own route (its providers, ZDR setting
+and key ceiling), and a source whose model filter excludes the
+configured model is left out.
 
 `/status`'s `self_test` shows the last result: `state` is `never-run`,
 `ok`, `failed` or `off`; a failure carries its `failure` label (the same
 vocabulary as a lens that did not run, D1213, plus `timeout`,
 `no-result`, `exit-code` and `launch-failed`) and the failing `step`.
 `egress` is `held`, `unverified` or `not run`; `model` is `ok`,
-`skipped` (no `ATLAS_OPENROUTER_API_KEY`), `refused` or `unreachable`.
-An `ok` with `model: skipped` checked the Sprite and the lockdown only,
-not the model route. A service stop terminates a self-test in flight, and
+`skipped` (no key was checked: no funding source applies, or no
+`ATLAS_OPENROUTER_API_KEY` without a source list), `refused` (any one
+key or route is refused; the `model key status (<source>)` span in the
+log names which) or `unreachable`. An `ok` with `model: skipped` checked
+the Sprite and the lockdown only, not the model route. A service stop terminates a self-test in flight, and
 the child destroys its Sprite as a review child does.
 Each run is also one `self-test result` line in the service log, an
 error line when it failed. While a self-test runs, `idle` is false, so a
@@ -451,6 +456,10 @@ deploy waits for its Sprite to be destroyed. Its runner ledger is
 
 Run the same check by hand from a trusted machine with
 `python -m atlas_reviewer --state-dir /tmp/selftest probe-runner --sequence self-test`.
+By hand it checks only the single `ATLAS_OPENROUTER_API_KEY`: the
+per-source keys and routes reach the child through
+`ATLAS_SELF_TEST_MODEL_KEYS`, which the service sets, so a by-hand run
+does not reproduce what `/status` shows for a source list.
 
 After that, restarts keep the queue and the post
 ledger. The queue refuses a new job when 2,000 active jobs (`queued`, `running`, `post_pending`, `posting`) belong to other pull requests. A newer head of a pull request that already has an active job takes that slot. Replacing a job that is still `running` or `posting` can leave the count at 2,000 plus those superseded jobs, and that extra is at most the worker concurrency. The dedupe list keeps every pull request's current head, so it
