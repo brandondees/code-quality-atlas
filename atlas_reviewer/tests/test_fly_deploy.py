@@ -1762,3 +1762,11 @@ def test_readme_points_at_the_runbook():
         "Start `fly logs` before the run",
     ):
         assert text in flat, text
+
+
+def test_the_image_installs_git_for_the_history_acquisition() -> None:
+    """history_source.py shells out to git; the slim base image has none, and
+    without it every service review stages no history and reads incomplete
+    (D1334)."""
+    text = (Path(__file__).resolve().parents[2] / "Dockerfile").read_text()
+    assert re.search(r"apt-get install[^\n]*(\\\n[^\n]*)*\bgit\b", text)

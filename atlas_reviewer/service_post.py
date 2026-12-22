@@ -1191,13 +1191,20 @@ class ReviewPoster:
         missing `statuses: write` grant, a refused mint or a GitHub error
         costs the status and nothing else. An errored review never
         publishes one."""
-        where = f"pr={event.pr_number} sha={event.head_sha[:12]}"
+        where = f"repo={event.repo} pr={event.pr_number} sha={event.head_sha[:12]}"
         if report.review_error or self._status_tokens is None:
             return
         payload = status_payload(report.merge_verdict)
         if payload is None:
-            if report.merge_verdict is not None:
-                _log_verdict(f"unusable verdict, no status {where}")
+            # One line per review that publishes nothing: a repo that has
+            # not opted in, a verdict the review never computed, or one this
+            # module does not recognise.
+            reason = (
+                "no verdict in report"
+                if report.merge_verdict is None
+                else "unusable verdict"
+            )
+            _log_verdict(f"no status posted: {reason} {where}")
             return
         try:
             self._fallback_write(

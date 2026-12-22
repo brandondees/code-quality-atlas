@@ -336,6 +336,27 @@ def test_a_refused_status_write_is_logged_with_its_code_only(tmp_path, _hook, ca
     assert "merge verdict status not posted" in err
     assert "http=403" in err
     assert f"sha={SHA[:12]}" in err
+    assert f"repo={EVENT.repo}" in err
+    assert "Bearer" not in err and "api.github.com" not in err
+
+
+def test_a_report_without_a_verdict_logs_why_no_status_was_posted(
+    tmp_path, _hook, capsys
+):
+    github = GitHub()
+    _poster(tmp_path, github, Tokens()).post(
+        EVENT, dataclasses.replace(REPORT, findings=())
+    )
+    assert "no status posted: no verdict in report" in capsys.readouterr().err
+    assert github.writes("/statuses/") == []
+
+
+def test_an_unrecognised_verdict_logs_and_posts_nothing(tmp_path, _hook, capsys):
+    github = GitHub()
+    report = dataclasses.replace(CLEAN_REPORT, merge_verdict={"state": "odd"})
+    _poster(tmp_path, github, Tokens()).post(EVENT, report)
+    assert "no status posted: unusable verdict" in capsys.readouterr().err
+    assert github.writes("/statuses/") == []
 
 
 def test_a_missing_status_token_publishes_nothing(tmp_path, _hook):
