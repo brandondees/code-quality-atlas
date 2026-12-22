@@ -39,6 +39,7 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.sprites2 import Sprites2Client
 from atlas_reviewer.sprites_api import SpritesClient
+from atlas_reviewer.tracing import ReviewTrace
 
 from .helpers import FIXTURE, HEAD, SOURCE_TARBALL, FakeClock, fake_token
 from .test_setup_phase import DENY_EGRESS
@@ -6628,27 +6629,109 @@ def _eval_run_stderr(tmp_path, argv_tail, env):
     return err.getvalue()
 
 
-def test_live_eval_run_without_an_otel_endpoint_warns_it_is_untraced(tmp_path):
-    text = _eval_run_stderr(tmp_path, ["--allow-live-inference"], {})
-    assert "ATLAS_OTEL_ENDPOINT is not set" in text
+def _seen_endpoints(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        cli,
+        "shared_trace",
+        lambda env, scrub: (
+            seen.append(
+                (
+                    env.get("ATLAS_OTEL_ENDPOINT"),
+                    os.environ.get("ATLAS_OTEL_ENDPOINT"),
+                    os.environ.get("ATLAS_OTEL_EXPORT_BODIES"),
+                )
+            )
+            or ReviewTrace.disabled(scrub)
+        ),
+    )
+    return seen
+
+
+def _main_stderr(argv):
+    err = io.StringIO()
+    cli.main(argv, out=io.StringIO(), err=err)
+    return err.getvalue()
+
+
+_LIVE_EVAL = ["eval-run", "--fixture", str(FIXTURE), "--allow-live-inference"]
+_LIVE_PROBE = [
+    "bench-probe",
+    "--rows",
+    "/nonexistent",
+    "--pr",
+    "1",
+    "--fixture",
+    str(FIXTURE),
+    "--out",
+    "/nonexistent/draft.md",
+    "--run-file",
+    "/nonexistent/run.json",
+    "--report",
+    "/nonexistent/report.json",
+    "--allow-live-inference",
+]
+
+
+@pytest.mark.parametrize("argv", [_LIVE_EVAL, _LIVE_PROBE])
+def test_a_live_eval_process_defaults_to_the_phoenix_endpoint(
+    tmp_path, monkeypatch, argv
+):
+    monkeypatch.delenv("ATLAS_OTEL_ENDPOINT", raising=False)
+    monkeypatch.delenv("ATLAS_OTEL_HEADERS", raising=False)
+    monkeypatch.setenv("ATLAS_OTEL_EXPORT_BODIES", "1")
+    seen = _seen_endpoints(monkeypatch)
+    text = _main_stderr(["--state-dir", str(tmp_path), *argv])
+    # The process environment, which `opening_trace` reads for the review's
+    # own spans, carries the default and keeps bodies off while it runs ...
+    assert seen[0] == (
+        cli.DEFAULT_EVAL_OTEL_ENDPOINT,
+        cli.DEFAULT_EVAL_OTEL_ENDPOINT,
+        "0",
+    )
+    assert f"to {cli.DEFAULT_EVAL_OTEL_ENDPOINT}" in text
+    assert "will not be traced" not in text
+    # ... and is put back afterwards.
+    assert "ATLAS_OTEL_ENDPOINT" not in os.environ
+    assert os.environ["ATLAS_OTEL_EXPORT_BODIES"] == "1"
+
+
+def test_a_live_eval_process_keeps_its_endpoint_and_empty_turns_export_off(
+    tmp_path, monkeypatch
+):
+    seen = _seen_endpoints(monkeypatch)
+    monkeypatch.setenv("ATLAS_OTEL_ENDPOINT", "http://127.0.0.1:4318")
+    _main_stderr(["--state-dir", str(tmp_path), *_LIVE_EVAL])
+    monkeypatch.setenv("ATLAS_OTEL_ENDPOINT", "")
+    off = _main_stderr(["--state-dir", str(tmp_path), *_LIVE_EVAL])
+    assert seen[0][0] == "http://127.0.0.1:4318"
+    assert "will not be traced" in off
+
+
+def test_a_live_eval_process_with_headers_set_is_not_defaulted(tmp_path, monkeypatch):
+    monkeypatch.delenv("ATLAS_OTEL_ENDPOINT", raising=False)
+    monkeypatch.setenv("ATLAS_OTEL_HEADERS", "authorization=Bearer other-collector")
+    seen = _seen_endpoints(monkeypatch)
+    _main_stderr(["--state-dir", str(tmp_path), *_LIVE_EVAL])
+    assert seen[0][0] is None
+
+
+def test_a_live_agentic_review_is_not_defaulted_to_phoenix(tmp_path, monkeypatch):
+    monkeypatch.delenv("ATLAS_OTEL_ENDPOINT", raising=False)
+    seen = _seen_endpoints(monkeypatch)
+    text = _main_stderr(["agentic-review", "--allow-live-inference"])
+    assert seen[0][0] is None
+    assert "will not be traced" in text
+
+
+def test_a_live_eval_run_given_its_own_env_is_not_defaulted(tmp_path, monkeypatch):
+    seen = _seen_endpoints(monkeypatch)
+    _eval_run_stderr(tmp_path, ["--allow-live-inference"], {})
+    assert seen[0][0] is None
 
 
 def test_offline_eval_run_does_not_warn_about_tracing(tmp_path):
     assert "will not be traced" not in _eval_run_stderr(tmp_path, [], {})
-
-
-def test_live_eval_run_with_an_otel_endpoint_does_not_warn(tmp_path, monkeypatch):
-    from atlas_reviewer.tracing import ReviewTrace
-
-    monkeypatch.setattr(
-        cli, "shared_trace", lambda env, scrub: ReviewTrace.disabled(scrub)
-    )
-    text = _eval_run_stderr(
-        tmp_path,
-        ["--allow-live-inference"],
-        {"ATLAS_OTEL_ENDPOINT": "http://127.0.0.1:4318"},
-    )
-    assert "will not be traced" not in text
 
 
 def _issue_lens_major(tmp_path, setting):

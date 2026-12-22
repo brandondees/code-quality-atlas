@@ -2084,7 +2084,13 @@ as for AACR-Bench.
 ## OpenTelemetry
 
 Agentic reviews emit OpenInference spans when `ATLAS_OTEL_ENDPOINT` is
-set in the controller's environment. Unset, no exporter is built. An
+set in the controller's environment. Unset, no exporter is built, with
+one exception: a live `eval-run` or `eval-bench-probe` started from the
+command line (`--allow-live-inference`, no `ATLAS_OTEL_ENDPOINT` in the
+process environment) exports to the project's Phoenix server
+(`cli.DEFAULT_EVAL_OTEL_ENDPOINT`). Set the variable to another collector,
+or to an empty value to turn export off; every other live command warns
+on stderr instead. A defaulted run names the destination on stderr and keeps prompt and completion text off, and it is skipped when `ATLAS_OTEL_HEADERS` is set. A collector that is down never fails the run. An
 `OTEL_EXPORTER_OTLP_ENDPOINT` left in the environment does not turn
 export on. The value is an `https` URL, or `http` to loopback
 (`localhost`, `127.0.0.1`, `::1`). A base such as
