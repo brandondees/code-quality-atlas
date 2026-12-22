@@ -318,7 +318,7 @@ def _suggestion_tail(
     parsed: ParsedFinding, position: InlinePosition | None, files: Sequence[DiffFile]
 ) -> str:
     """The one-click suggestion block after an inline comment's text
-    (D1331), or "" when the finding has none or it fails a check against
+    (D1328), or "" when the finding has none or it fails a check against
     the head's lines. A failed or unreadable check never touches the
     comment: the prose fix above already says the same thing."""
     if not parsed.suggestion or parsed.relocated or position is None:

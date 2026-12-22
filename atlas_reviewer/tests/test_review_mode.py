@@ -161,7 +161,7 @@ def test_repo_config_reads_the_dependency_advisories_line():
 
 
 def test_repo_config_reads_the_suggestions_line():
-    """D1331: one-click fixes are off unless the repo asks."""
+    """D1328: one-click fixes are off unless the repo asks."""
     assert _config("review_suggestions: on\n").suggestions is True
     assert _config("review_suggestions: OFF\n").suggestions is False
     assert _config("# nothing\n").suggestions is None

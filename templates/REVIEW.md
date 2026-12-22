@@ -302,7 +302,7 @@ when absent, and a review that runs in the `deep` mode turns it on unless
 the line says `off`. Read from the same merge base.
 
 A line starting `review_suggestions:` followed by `on` or `off` sets
-whether lenses may attach a one-click fix to a finding (D1331). A fix is
+whether lenses may attach a one-click fix to a finding (D1328). A fix is
 posted as a GitHub suggestion block only when it replaces exactly the
 lines the finding is posted on, is at most 10 lines, differs from them, and
 (for Python) still parses; otherwise the finding's written fix stands

@@ -1556,7 +1556,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # on`) or the review ran in the deep mode; an operator's explicit
         # framing (the gated rollback) is never overridden.
         limits, tier = _sibling_search(limits, config, tier)
-        # D1331: one-click fix suggestions, only when the repo asks.
+        # D1328: one-click fix suggestions, only when the repo asks.
         limits = replace(limits, suggest_fixes=bool(config.model_tier.suggestions))
         # A dry run has no provider, so its tier choice moved no model.
         run.tier_model = None if tier_provider is None else tier.model

@@ -3629,7 +3629,7 @@ def _suggested(suggestion: str, location: str = "calc.py:2") -> str:
 
 
 def test_a_checked_suggestion_posts_as_a_suggestion_block(tmp_path):
-    """D1331: a replacement that passes the checks rides the inline
+    """D1328: a replacement that passes the checks rides the inline
     comment as a GitHub suggestion fence. Mutant: the block left off."""
     github = GitHub(diff=SERVICE_DIFF)
     poster, _ = _poster(tmp_path, github)

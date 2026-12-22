@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""One-click fix suggestions (D1331). Pure.
+"""One-click fix suggestions (D1328). Pure.
 
 A lens may attach a `suggestion` to a finding: the replacement text for
 exactly the lines the finding cites. GitHub renders a fenced

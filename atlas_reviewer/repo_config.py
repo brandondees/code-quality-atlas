@@ -87,7 +87,7 @@ Today's keys:
   report each hit as a finding of its own. Off when absent (the deep
   review mode turns it on by itself). Read from the merge-base tree.
 
-- `review_suggestions:` (D1331) -- `on` or `off`: whether lenses may
+- `review_suggestions:` (D1328) -- `on` or `off`: whether lenses may
   attach a one-click fix to a finding, posted as a GitHub suggestion
   block when it passes a check against the head file's lines. Off when
   absent. Read from the merge-base tree.
@@ -1235,7 +1235,7 @@ class ModelTierRead:
     # D1321: the repo's `review_dependency_advisories:` setting, None when
     # unset (on).
     dependency_advisories: bool | None = None
-    # D1331: the repo's `review_suggestions:` setting, None when unset (off).
+    # D1328: the repo's `review_suggestions:` setting, None when unset (off).
     suggestions: bool | None = None
 
 

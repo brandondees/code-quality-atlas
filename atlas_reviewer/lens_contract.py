@@ -57,7 +57,7 @@ _OPTIONAL = ("evidence", "siblings", "confidence", "suggestion")
 # parsed on its own by `confidence_from`.
 _TEXT_OPTIONAL = ("evidence", "siblings")
 
-# D1331: a finding's optional one-click fix, the replacement for exactly
+# D1328: a finding's optional one-click fix, the replacement for exactly
 # the cited lines. It is a convenience, never a reason to lose a finding,
 # so an unusable value (wrong type, too long) is dropped like an unusable
 # `confidence`, not refused.
@@ -187,7 +187,7 @@ class Finding:
     posted; it rides along for #886's benchmark precision/recall."""
 
     suggestion: str = ""
-    """The replacement text for exactly the lines `location` cites (D1331),
+    """The replacement text for exactly the lines `location` cites (D1328),
     or "" when the lens offered none or offered an unusable one. The
     controller posts it as a one-click suggestion only after checking it
     against the head file's lines (`suggestions.py`)."""

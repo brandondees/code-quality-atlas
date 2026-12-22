@@ -2682,7 +2682,7 @@ def test_the_child_env_carries_the_lens_pass_byte_bound():
 
 
 def test_a_suggestion_span_round_trips_through_the_draft_line():
-    """D1331: a multi-line, indented replacement survives the draft's one
+    """D1328: a multi-line, indented replacement survives the draft's one
     line intact, and a line without one parses to ''."""
     from atlas_reviewer.notes import quote_code
     from atlas_reviewer.service_run import parsed_finding

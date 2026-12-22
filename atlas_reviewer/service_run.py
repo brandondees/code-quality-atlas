@@ -1354,7 +1354,7 @@ class ParsedFinding:
     lens-cited finding has (severity, valence, route, attribution): the
     quote check moved the location (a removed line, or a drift-corrected
     window), so a replacement written for the lens's cited lines no longer
-    names the lines the location does (D1331)."""
+    names the lines the location does (D1328)."""
 
 
 _DRAFT_FINDING = re.compile(

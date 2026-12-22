@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""One-click fix suggestions (D1331): the checks that decide whether a
+"""One-click fix suggestions (D1328): the checks that decide whether a
 lens's replacement text is posted as a GitHub suggestion block."""
 
 import json
@@ -136,7 +136,7 @@ def test_a_reply_with_a_suggestion_parses_and_a_bad_one_costs_only_the_offer():
 
 
 def test_suggest_fixes_rides_the_limits_into_the_resolved_ones():
-    """D1331: the CLI's switch reaches the lens funnel through the
+    """D1328: the CLI's switch reaches the lens funnel through the
     resolved limits, and the addendum names the key it adds."""
     import dataclasses
 

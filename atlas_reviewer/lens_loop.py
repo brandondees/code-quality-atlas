@@ -422,7 +422,7 @@ class Limits:
     # D1255: which lens system prompt the review sends -- the routine's
     # framing (the default) or the earlier gate-first one.
     lens_framing: str = DEFAULT_LENS_FRAMING
-    # D1331: whether lenses may offer a one-click fix per finding.
+    # D1328: whether lenses may offer a one-click fix per finding.
     suggest_fixes: bool = False
 
 
