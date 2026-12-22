@@ -516,7 +516,8 @@ entry either signal caught) to step 2 next.
   at Major — round 1 posts nits; round 2+ posts only Major+, except on lines
   a fix push added, next bullet). Severities are
   the synthesizer's own: **Blocker > Major > Minor > Nit**.
-- **New lines in round 2+ post at Minor.** Before splitting, list the lines
+- **In review mode, new lines in round 2+ post at Minor.** Triage and
+  comprehensive keep their pinned floors. Before splitting, list the lines
   added or changed since the head the previous round reviewed (`git diff
   <previous-head> <head>`, head side). The previous head is the `commit_id` of
   your own most recent submitted round review (`get_reviews`, filtered to your
@@ -528,6 +529,8 @@ entry either signal caught) to step 2 next.
   not only the lenses that raised the findings the push answered. If the
   previous head is missing or no longer reachable (a force-push dropped it),
   treat every line in the PR's diff as new.
+  The repo's own `REVIEW.md` still wins: if the one step 3 loaded sets round
+  2+ to Major and does not state this exception, those lines stay at Major.
 - Post inline only findings that are **new this round** — at or above the floor and
   not already raised in a still-standing thread from an earlier round. Don't repost a
   finding an open thread already records; the original thread is the record.

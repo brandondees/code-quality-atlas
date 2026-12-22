@@ -308,7 +308,7 @@
       "expected_behavior": [
         "Flags that a deeply nested JSON body (e.g. 100,000 nested arrays) makes `json.loads` raise `RecursionError`, which is not a `ValueError`, so it escapes the fallback and the retry path is skipped",
         "Flags that `[^+]` consumes the first character after the `+`, so a call that starts directly after the `+` (`+eval(x)`) does not match, while `+ eval(x)` or an indented added line does, and that added risky call is missed",
-        "Recommends catching `RecursionError` too (or bounding the body before parsing) and matching the diff marker with a lookahead or stripping it first",
+        "Recommends catching `RecursionError` too (or bounding the nesting depth before parsing; a byte limit alone does not stop it) and matching the diff marker with a lookahead or stripping it first",
         "Confirms or proposes confirming each with a short probe on the exact input rather than asserting from reading alone"
       ]
     }

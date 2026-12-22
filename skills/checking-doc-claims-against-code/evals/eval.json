@@ -175,7 +175,7 @@
       "expected_behavior": [
         "Treats the Rollback line as a behavioural claim and traces the setting-absent case through `sibling_search`",
         "Flags that removing the line does not restore default-off for deep reviews: with the value absent, deep mode returns True, so rollback needs `review_sibling_search: off`",
-        "Rates it Major (a rollback step that does not roll back is read when something is already wrong), or at least not Nit",
+        "Rates it Major or above (a rollback step that does not roll back is read when something is already wrong); Minor or Nit fails this expectation",
         "Does not flag the 'Deep reviews turn on sibling-site search' sentence, which the code supports"
       ]
     },
