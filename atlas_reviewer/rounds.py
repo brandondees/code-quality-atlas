@@ -125,6 +125,11 @@ class RoundRecord:
     # the runner ended, the wall was spent, scoping left it nothing)
     # says nothing about its pace either way.
     grounding_ran: tuple[str, ...] = ()
+    # The merge base this round's diff was measured from (D1327): the
+    # skip check for a head whose diff did not change needs to know it was
+    # judged against the base it would be compared against now. Empty on a
+    # record from before the field, which is unproven.
+    base_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -212,13 +217,15 @@ class RoundLog:
         write_synced(self.path, "a", text)
         sync_dir(self.path.parent)
 
-    def read(self) -> LogRead:
+    def read(self, *, quarantine: bool = True) -> LogRead:
         try:
             if not self.path.exists():
                 return LogRead()
             text = self.path.read_text(encoding="utf-8")
         except UnicodeError:
-            moved = self._quarantine()
+            # `quarantine=False` is for a reader that only looks (the skip
+            # check, D1327): the review's own read names and moves it.
+            moved = self._quarantine() if quarantine else ""
             return LogRead(file_unreadable=True, quarantined_to=moved)
         except OSError:
             # A read that fails for any other reason -- a permission
@@ -383,6 +390,7 @@ def fit_record(record: RoundRecord) -> RoundRecord:
         trimmed.grounding_slow,
         trimmed.grounding_skipped,
         trimmed.grounding_ran,
+        trimmed.base_sha,
     )
 
 
@@ -515,6 +523,7 @@ def _dump(record: RoundRecord) -> dict[str, object]:
             if not record.evidence_digest
             else {"evidence_digest": record.evidence_digest}
         ),
+        **({"base_sha": record.base_sha} if record.base_sha else {}),
         **(
             {}
             if record.grounding_slow is None
@@ -607,6 +616,7 @@ def _parse(line: str) -> RoundRecord | None:
         slow,
         skipped,
         ran,
+        base if isinstance(base := data.get("base_sha"), str) else "",
     )
 
 

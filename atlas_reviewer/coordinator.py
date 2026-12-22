@@ -233,6 +233,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.lenses import LensLibrary
 from atlas_reviewer.limit_stop import LimitHit
+from atlas_reviewer.merge_verdict import MergeVerdict
 from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import (
     quote_code,
@@ -738,6 +739,10 @@ class AgenticReview:
     skill's coverage facts, stated for the report's coverage section.
     None when the pre-pass never ran (no lens ran, or every lens was
     reused); the draft omits the section then."""
+    merge_verdict: MergeVerdict | None = None
+    """The rule-based merge verdict (D1326), set by the review command
+    only when the repo opted in. The status line carries it and the
+    service publishes it as a commit status; None changes nothing."""
 
     @property
     def reused_lenses(self) -> frozenset[str]:
@@ -1217,7 +1222,9 @@ def review_lens(
         # The evidence digest is stored with the record (D73) whether the
         # review ran one lens or the whole plan: a later delta review's
         # trigger reads it.
-        return _record_round(round_log, event, single, redactor, evidence_digest)
+        return _record_round(
+            round_log, event, single, redactor, evidence_digest, trees.base_sha
+        )
 
     return _traced_review(event, trace, redactor, one)
 
@@ -2557,6 +2564,7 @@ def _review_lenses(
         # that stores none reads as evidence that cannot be shown to be
         # current, which re-earns the bounded call every round.
         evidence_digest,
+        trees.base_sha,
     )
 
 
@@ -4547,7 +4555,7 @@ def _with_carryforward(
     error, a spent-out review -- falls back to carrying every prior
     finding as recorded, with the failure named; the composition itself
     never raises."""
-    review = replace(review, delta_note=delta.note)
+    review = replace(review, delta_note=delta.note or delta.identical_note)
     delta_from = delta.delta_from
     prior: list[tuple[str, Finding, str]] = []
     raw_lines: list[str] = []
@@ -5871,6 +5879,7 @@ def _record_round(
     review: AgenticReview,
     redactor: Redactor,
     evidence_digest: str | None = None,
+    base_sha: str = "",
 ) -> AgenticReview:
     """Append the one record for this finished review (D52), from the
     synthesized verdict over every lens and continuation. `evidence_digest`
@@ -5907,6 +5916,7 @@ def _record_round(
                 review,
                 lambda text: scrubber(text).text,
                 evidence_digest,
+                base_sha,
             )
         )
     except OSError as exc:
@@ -5922,6 +5932,7 @@ def _round_record(
     review: AgenticReview,
     scrub: Callable[[str], str],
     evidence_digest: str | None = None,
+    base_sha: str = "",
 ) -> RoundRecord:
     lines = tuple(
         scrub(
@@ -5996,6 +6007,7 @@ def _round_record(
             grounding_slow=slow,
             grounding_skipped=skipped,
             grounding_ran=ran,
+            base_sha=base_sha,
         )
     )
     if review.carried_omitted:
@@ -6197,7 +6209,7 @@ def status_line(review: AgenticReview) -> str:
     counts = {s.name.lower(): 0 for s in LensState}
     for r in review.lenses:
         counts[r.state.name.lower()] += 1
-    fields = {
+    fields: dict[str, Any] = {
         "mode": "agentic",
         "review_event": review.event.value,
         "proposed_event": review.proposed_event.value,
@@ -6244,6 +6256,8 @@ def status_line(review: AgenticReview) -> str:
         fields["merge"] = "applied" if review.merge.applied else "not_applied"
     if review.trace_id:
         fields["trace_id"] = review.trace_id
+    if review.merge_verdict is not None:
+        fields["merge_verdict"] = review.merge_verdict.status_field()
     return f"{STATUS_PREFIX}{json.dumps(fields, sort_keys=True)} -->"
 
 

@@ -76,6 +76,7 @@ from atlas_reviewer.lens_contract import (
     WholeFile,
     parse_location,
 )
+from atlas_reviewer.merge_verdict import status_payload
 from atlas_reviewer.notes import quote_untrusted, setup_failed_banner_text
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import BoundaryError, Clock, Json, TokenSource
@@ -519,6 +520,32 @@ def error_marker_for(key: str) -> str:
     return f"{_MARKER}{key} error -->"
 
 
+def _delta_head(
+    report: ReviewReport, delta_from: str, scrub: Callable[[str], str]
+) -> tuple[str, ...]:
+    """The head lines naming the review a delta review builds on (#702).
+
+    A delta review cites the review it builds on: the head whose review
+    carried these findings forward. The carry forward's own note, when the
+    draft carries one, replaces the carried-forward claim -- an unreadable
+    round record is not a review with no prior findings, and the note is
+    what tells the two apart (round-5 review of #748). D1327: a head whose
+    diff equals the last reviewed head's runs as an empty delta without the
+    service queue knowing, so with no `delta_from` the note is the only
+    record of which review it follows."""
+    if delta_from:
+        if report.delta_note:
+            return (
+                f"Follows the review of `{delta_from[:12]}`; {scrub(report.delta_note)}",
+            )
+        return (
+            f"Follows the review of `{delta_from[:12]}`; the findings it reported are carried forward below.",
+        )
+    if report.delta_note:
+        return (scrub(report.delta_note),)
+    return ()
+
+
 def render_comment(
     report: ReviewReport,
     key: str,
@@ -637,21 +664,7 @@ def render_comment(
         report.files_note,
         *(f"not reviewed in full: {path}" for path in report.files_not_read),
     )
-    if delta_from:
-        # A delta review cites the review it builds on (#702): the head
-        # whose review carried these findings forward. The carry
-        # forward's own note, when the draft carries one, replaces the
-        # carried-forward claim -- an unreadable round record is not a
-        # review with no prior findings, and the note is what tells the
-        # two apart (round-5 review of #748).
-        if report.delta_note:
-            head += (
-                f"Follows the review of `{delta_from[:12]}`; {scrub(report.delta_note)}",
-            )
-        else:
-            head += (
-                f"Follows the review of `{delta_from[:12]}`; the findings it reported are carried forward below.",
-            )
+    head += _delta_head(report, delta_from, scrub)
     head += tuple(settings)
     brief = config.verbosity == POST_VERBOSITY_BRIEF
     tail = (
@@ -1156,12 +1169,31 @@ class ReviewPoster:
                 )
                 review_id = self._create(event, comment_payload(event.head_sha, body))
             self._ledger.record(ledger_key, review_id)
+            self._publish_verdict(event, report)
             if stale:
                 self._report_stale(event, stale, stale_report)
         finally:
             self._attempt.deadline = None
             self._attempt.optional_reads = None
         return False
+
+    def _publish_verdict(self, event: PrEvent, report: ReviewReport) -> None:
+        """The opt-in rule-based merge verdict (D1326) as the `atlas/verdict`
+        commit status. Best effort: the review is already posted, so a
+        missing `statuses: write` grant, a refused mint or a GitHub error
+        costs the status and nothing else. An errored review never
+        publishes one."""
+        if report.review_error or self._status_tokens is None:
+            return
+        payload = status_payload(report.merge_verdict)
+        if payload is None:
+            return
+        with suppress(Exception):
+            self._fallback_write(
+                self._status_tokens,
+                f"{self._repo_url(event)}/statuses/{quote(event.head_sha, safe='')}",
+                payload,
+            )
 
     def _placements(
         self, event: PrEvent, report: ReviewReport

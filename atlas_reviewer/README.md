@@ -636,6 +636,24 @@ the review at COMMENT. A failed or refused decision call
 falls back to re-running every lens, the safe direction — a reuse is
 never silently invented, and never silently kept on a broken reply.
 
+**An unchanged diff is an empty delta too (D1327).** A rebase or an amend
+that changes no content reads as diverged histories above, so on a head
+with no established delta (a full review, or a follow-up whose range read as
+diverged) the review child compares the pull request's own net diff at
+this head with its diff at the last completely reviewed head
+(`delta.unchanged_diff_scope`): per file the name, previous name, status,
+blob SHA and whole patch, hunk headers included. It also requires that
+the earlier review's recorded merge base (`RoundRecord.base_sha`) is the
+earlier head's merge base now, so a retarget is not mistaken for the same
+diff, and that no file the pull request touches changed on the base
+between the two merge bases. Equal means the empty-delta path: no lens is
+re-run on evidence of change, earlier findings are carried forward, and the
+comment says why. Anything short of proof — a cut file list, an entry with
+neither patch nor blob SHA, a record from before the base was recorded, an
+unreadable round log, a fetch failure — keeps the ordinary full review. The
+residual miss is a base change in a file the pull request does not touch
+(a callee's signature, `REVIEW.md`), which this path does not see.
+
 The scope carries a **resolution gate that fails closed**
 (`DeltaScope.resolution_paths`): the paths a resolution may be accepted
 for, empty whenever the delta could not actually be established — an

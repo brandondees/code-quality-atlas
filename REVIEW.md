@@ -308,6 +308,26 @@ lines the finding is posted on, is at most 10 lines, differs from them, and
 (for Python) still parses; otherwise the finding's written fix stands
 alone. It is off when absent. Read from the same merge base.
 
+A line starting `review_merge_verdict:` followed by `on` or `off` sets
+whether this repo's reviews publish a merge verdict as the `atlas/verdict`
+commit status (D1326). It is off when absent. `clean` (status `success`)
+needs: every check run at the reviewed head passed, the head is not behind
+the base, the author and every commit author are person accounts, no
+workflow, build, lock, data or review-policy file is touched and the risk
+level is not elevated, and the change is within the size cap. A line
+starting `review_merge_verdict_max_lines:` followed by a whole number from
+1 to 10000 sets that cap; it is 100 when absent. Anything that cannot be
+read counts as failed, and the model can only turn `clean` into
+`needs_review` (status `pending`) or `changes_requested` (status `failure`),
+never clear a failed check. Two limits matter if you require this status in
+branch protection. It is computed once, when the review runs: if CI is
+still running then, or the head is behind the base, it stays `pending`
+until a new push or an `/atlas review` rerun, and a `success` does not
+change if CI is re-run and fails, or the base moves, afterwards, so
+require CI and up-to-date branches in branch protection too. And it reads
+check runs only: a CI system that reports through commit statuses is not
+seen. Both lines are read from the same merge base.
+
 A line starting `review_dependency_advisories:` followed by `on` or `off`
 sets whether this repo's reviews look up known advisories for the package
 versions a change pins (D1321). The lookup sends those package names and

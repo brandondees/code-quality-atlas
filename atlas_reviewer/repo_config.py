@@ -98,6 +98,15 @@ Today's keys:
   `ATLAS_DEPENDENCY_ADVISORIES=0` turns it off for every repo. Read from
   the merge-base tree.
 
+- `review_merge_verdict:` / `review_merge_verdict_max_lines:` (D1326) --
+  `on` or `off` (off when absent): whether the repo's reviews publish a
+  rule-based merge verdict (`atlas/verdict` commit status). `clean` needs
+  green CI at the head, a head with the base's latest commits, person
+  accounts as authors, no workflow, build, lock or data file touched, no
+  elevated risk, and at most the capped number of changed lines (default
+  100, up to 10000); the model can only take a clean result away. Read from
+  the merge-base tree.
+
 - `review_risk_paths:` / `review_ci_bypass:` (D1301) -- path patterns
   that make a change at least elevated risk, and the repo owner's opt-in
   (`allow`) or refusal (`never`) of the expedited-process recommendation
@@ -268,6 +277,12 @@ ADVISORIES_LINE = re.compile(
 # repo owner's opt-in to the expedited-process recommendation.
 RISK_PATHS_LINE = re.compile(r"^review_risk_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 CI_BYPASS_LINE = re.compile(r"^review_ci_bypass:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+MERGE_VERDICT_LINE = re.compile(
+    r"^review_merge_verdict:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+MERGE_MAX_LINES_LINE = re.compile(
+    r"^review_merge_verdict_max_lines:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
 # The `REVIEW.md` lines the reviewed repo overrides the picker's guideline
 # with (D69): each value is a comma-separated list of lens names, same
 # value grammar as the ceiling line's.
@@ -1366,6 +1381,20 @@ _UNUSABLE_CI_BYPASS_NOTE = (
 )
 
 
+_UNUSABLE_MERGE_VERDICT_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_merge_verdict: "
+    "line that is not on or off, or has more than one; it was ignored, so no "
+    "merge verdict is published"
+)
+_UNUSABLE_MERGE_MAX_LINES_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a "
+    "review_merge_verdict_max_lines: line that is not a whole number from 1 "
+    "to 10000, or has more than one; it was ignored and the default cap of "
+    "100 changed lines stands"
+)
+_MERGE_MAX_LINES_CEILING = 10_000
+
+
 @dataclass(frozen=True, kw_only=True)
 class RiskRead:
     """The repo's risk-policy lines (D1301): path patterns that make a
@@ -1376,6 +1405,14 @@ class RiskRead:
     paths: tuple[str, ...] = ()
     ci_bypass: str | None = None
     note: str = ""
+    # D1326: the repo's `review_merge_verdict:` opt-in (None when unset,
+    # which is off) and its changed-line cap for a clean verdict.
+    merge_verdict: bool | None = None
+    merge_max_lines: int | None = None
+    merge_note: str = ""
+    """The notes for an unusable `review_merge_verdict*` line, kept apart
+    from `note` so a typo there never disables the risk policy's own
+    rules (the CI-bypass opt-in) or marks the sensitivity check unread."""
 
 
 def _risk(text: str) -> RiskRead:
@@ -1385,7 +1422,35 @@ def _risk(text: str) -> RiskRead:
     paths = _PathList()
     bypass: str | None = None
     bypass_bad = False
+    verdict: bool | None = None
+    verdict_bad = False
+    cap: int | None = None
+    cap_bad = False
     for line in text.splitlines():
+        match = MERGE_VERDICT_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if verdict is not None or verdict_bad or raw not in ("on", "off"):
+                verdict_bad = True
+                verdict = None
+            else:
+                verdict = raw == "on"
+            continue
+        match = MERGE_MAX_LINES_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip()
+            if (
+                cap is not None
+                or cap_bad
+                or not raw.isascii()
+                or not raw.isdigit()
+                or not 1 <= int(raw) <= _MERGE_MAX_LINES_CEILING
+            ):
+                cap_bad = True
+                cap = None
+            else:
+                cap = int(raw)
+            continue
         match = RISK_PATHS_LINE.match(line)
         if match is not None:
             paths.read(match.group(1))
@@ -1406,7 +1471,22 @@ def _risk(text: str) -> RiskRead:
         )
         if bad
     ]
-    return RiskRead(paths=paths.paths, ci_bypass=bypass, note=" ".join(notes))
+    merge_notes = [
+        note
+        for bad, note in (
+            (verdict_bad, _UNUSABLE_MERGE_VERDICT_NOTE),
+            (cap_bad, _UNUSABLE_MERGE_MAX_LINES_NOTE),
+        )
+        if bad
+    ]
+    return RiskRead(
+        paths=paths.paths,
+        ci_bypass=bypass,
+        note=" ".join(notes),
+        merge_note=" ".join(merge_notes),
+        merge_verdict=verdict,
+        merge_max_lines=cap,
+    )
 
 
 def _lens_preferences(text: str) -> LensPreferencesRead:
@@ -1611,6 +1691,8 @@ _KNOWN_KEYS = frozenset(
         "review_suggestions",
         "review_risk_paths",
         "review_ci_bypass",
+        "review_merge_verdict",
+        "review_merge_verdict_max_lines",
         "review_lens_include",
         "review_lens_exclude",
         "review_path_include",

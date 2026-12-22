@@ -147,6 +147,8 @@ from atlas_reviewer.delta import (
     DeltaScope,
     delta_block,
     delta_scope,
+    prior_reviewed_head,
+    unchanged_diff_scope,
 )
 from atlas_reviewer.dependency_advisories import FENCE_OVERHEAD as ADVISORIES_FENCE
 from atlas_reviewer.dependency_advisories import Lookup as AdvisoryLookup
@@ -233,6 +235,13 @@ from atlas_reviewer.lenses import (
 )
 from atlas_reviewer.linked_issues import linked_issues_block
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+from atlas_reviewer.merge_verdict import (
+    DEFAULT_MAX_LINES as DEFAULT_MERGE_MAX_LINES,
+)
+from atlas_reviewer.merge_verdict import SENSITIVE as SENSITIVE_CHECK
+from atlas_reviewer.merge_verdict import Check, has_binary_section
+from atlas_reviewer.merge_verdict import decide as decide_merge
+from atlas_reviewer.merge_verdict import gather as gather_merge_checks
 from atlas_reviewer.model_tier import (
     TIER_WALL_ENV,
     ChangedFile,
@@ -307,8 +316,10 @@ from atlas_reviewer.reviewbench import load_manifest as reviewbench_manifest
 from atlas_reviewer.reviewbench import load_run_files as reviewbench_runs
 from atlas_reviewer.reviewbench import write_exports as reviewbench_write
 from atlas_reviewer.risk_policy import (
+    RiskAssessment,
     assess_risk_from_diff,
     ci_bypass_decision,
+    diff_line_counts,
     org_ci_bypass,
 )
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
@@ -1508,7 +1519,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         history, history_source = _history_wiring(
             args, env, trees, claims, _history_note(telemetry)
         )
-        diff, delta = _delta_input(event, github, diff)
+        diff, delta = _delta_input(
+            event, github, diff, RoundLog(_round_log_path(args, env)), ref
+        )
         # S1: the merge-base REVIEW.md is parsed once, against the closed
         # schema -- the ceiling, the lens preference, the path ranking,
         # and the unsupported keys' named notes. The read holds the run's
@@ -1533,6 +1546,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         )
         risk_notes = (
             config.risk.note,
+            config.risk.merge_note,
             "" if risk is None else risk.note,
             "" if bypass is None else bypass.note,
         )
@@ -1930,6 +1944,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     planned_lenses=names,
                     suggest_fixes=limits.suggest_fixes,
                 )
+                review = _with_merge_verdict(
+                    review, config, github, event, pull, diff, risk, scrub
+                )
                 run.review = review
                 span.set("atlas.review_event", review.event.value)
         except KeyRefusedError as exc:
@@ -1989,8 +2006,66 @@ def _emit_agentic_draft(
     return EXIT_OK
 
 
+def _with_merge_verdict(
+    review: AgenticReview,
+    config: RepoConfig,
+    github: GitHubReader,
+    event: PrEvent,
+    pull: Mapping[str, Any],
+    diff: str,
+    risk: RiskAssessment | None,
+    scrub: Callable[[str], str],
+) -> AgenticReview:
+    """The rule-based merge verdict (D1326) when the repo opted in; the
+    review unchanged otherwise. It never raises: a failure leaves the
+    review without a verdict, which publishes nothing."""
+    if config.risk.merge_verdict is not True:
+        return review
+    try:
+        added, removed, _ = diff_line_counts(diff)
+        checks = list(
+            gather_merge_checks(
+                github,
+                event.repo,
+                event.pr_number,
+                event.head_sha,
+                pull,
+                paths=[p for t in diff_file_paths(diff) for p in t],
+                # A binary section has no line count: unmeasured is unknown.
+                lines=None if has_binary_section(diff) else added + removed,
+                risk=risk,
+                max_lines=config.risk.merge_max_lines or DEFAULT_MERGE_MAX_LINES,
+                log=lambda m: print(scrub(m), file=sys.stderr),
+            )
+        )
+        if config.risk.note:
+            # An unusable risk line means the owner's sensitive-path rules
+            # were not all read, so the sensitivity check cannot pass.
+            checks = [
+                Check(c.name, None, "the repo's risk-policy lines were not all usable")
+                if c.name == SENSITIVE_CHECK
+                else c
+                for c in checks
+            ]
+        verdict = decide_merge(
+            checks,
+            event=review.event.value,
+            coverage_complete=review.coverage_complete,
+            review_error=review.review_error,
+        )
+    except Exception as exc:  # noqa: BLE001 -- the verdict is optional; the review stands
+        print(f"merge verdict: not computed: {type(exc).__name__}", file=sys.stderr)
+        return review
+    note = " ".join(n for n in (review.selection_note, verdict.note) if n)
+    return replace(review, merge_verdict=verdict, selection_note=note)
+
+
 def _delta_input(
-    event: PrEvent, github: GitHubReader, diff: str
+    event: PrEvent,
+    github: GitHubReader,
+    diff: str,
+    round_log: RoundLog | None = None,
+    base_ref: str = "",
 ) -> tuple[str, DeltaScope | None]:
     """The diff to review and the delta review's scope from the event
     (#702, D83); the scope is None on a full review.
@@ -2004,11 +2079,26 @@ def _delta_input(
     evidence the delta cannot back. A delta base equal to the head is a
     usage error: it reviews nothing."""
     delta_from = event.delta_from
-    if not delta_from:
-        return diff, None
     if delta_from == event.head_sha:
         raise UsageError("the event's delta_from equals its head_sha")
-    return diff, delta_scope(github, event)
+    scope = delta_scope(github, event) if delta_from else None
+    if scope is not None and not scope.note:
+        return diff, scope
+    # D1327: a head with no established delta (a full review, or a queued
+    # follow-up whose comparison read as diverged histories) may still
+    # carry exactly the diff of the last reviewed head: a rebase, an amend
+    # of the message. When that is proved the review is the empty-delta
+    # one; any doubt, an unreadable log included, keeps what ran before.
+    if round_log is None or not base_ref:
+        return diff, scope
+    loaded = round_log.read(quarantine=False)
+    if loaded.file_unreadable:
+        return diff, scope
+    prior, recorded = prior_reviewed_head(loaded.records, event, delta_from)
+    if not prior:
+        return diff, scope
+    unchanged = unchanged_diff_scope(github, event, base_ref, prior, recorded)
+    return diff, unchanged or scope
 
 
 # The fixed notes the default-branch proposal read can leave (S7, D88).

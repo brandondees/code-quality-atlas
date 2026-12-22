@@ -1355,6 +1355,31 @@ _EXECUTION_OWN = _EXECUTION.replace(
 )
 assert _EXECUTION_OWN != _EXECUTION
 
+_SEVERITY_CALIBRATION = """\
+Rate severity by what the evidence shows, not by how the finding reads.
+A test that fails in your disposable copy because of the changed code (a
+test the change breaks, a probe that demonstrates the defect) is
+evidence for the finding at its full severity. Discount it only when
+the failure is the environment's, and say what shows it: it fails the
+same way on the code without the change (the merge base, not the head
+copy); or it looks like the sandbox's (a root user defeating a chmod, a
+missing tool, a limit) and the CI evidence shows that test passing at
+this head. A sandbox-looking failure with no such corroboration, and a
+timing- or order-dependent failure (possibly the change's race), keep
+their severity. Then say so in the
+finding and rate it minor at most. An absence claim -- a missing metric,
+alert, rollback, test, section, decision record or doc sentence -- is a
+major only when the finding names the concrete way it fails and the
+serious impact (data loss, a duplicate or lost post, a security
+exposure, an outage a reader cannot detect); otherwise rate it minor.
+Before claiming a value or path is not covered, read the code the cited
+line passes it to. A defect that one fix resolves is reported once, at
+the place that fixes it: where the pull request body, a decision record
+or a doc restates it, cite those places in that finding's statement and
+rate any separate finding for the restatement minor. Separate sites
+that each need their own fix are not restatements: each is its own
+finding at its own severity."""
+
 _REPLY_CONTRACT = """\
 When you are done, reply with exactly one JSON object and nothing else:
 {"lens": <the lens name in the body markers>, "body_sha256": <the sha256 in
@@ -1397,12 +1422,12 @@ _ROUTINE_NO_FINDINGS = """\
 When that exploration turns up nothing in this lens's remit, reply with
 "findings": []."""
 
-GATED_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PAGED_NO_FINDINGS}"
-GATED_PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PREFIX_NO_FINDINGS}"
-INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
+GATED_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_SEVERITY_CALIBRATION}\n\n{_REPLY_CONTRACT}\n\n{_PAGED_NO_FINDINGS}"
+GATED_PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_SEVERITY_CALIBRATION}\n\n{_REPLY_CONTRACT}\n\n{_PREFIX_NO_FINDINGS}"
+INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_SEVERITY_CALIBRATION}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
 SIBLING_INSTRUCTIONS = INSTRUCTIONS.replace(_EXECUTION, _EXECUTION_OWN)
-SIBLING_PREFIX_INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION_OWN}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
-PREFIX_INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
+SIBLING_PREFIX_INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION_OWN}\n\n{_SEVERITY_CALIBRATION}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
+PREFIX_INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_SEVERITY_CALIBRATION}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
 
 
 def instructions_for(framing: str, *, prefix: bool) -> str:
