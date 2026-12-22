@@ -101,7 +101,7 @@ def _basic_header(token: str) -> str:
     """The git smart-HTTP credential for an installation token. GitHub
     documents `x-access-token:<token>` as HTTP Basic for git over HTTPS
     (what actions/checkout sends); the `token` scheme is the REST API's,
-    and a live review's history fetch failed with it (D1337)."""
+    and a live review's history fetch failed with it (D1338)."""
     pair = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
     return "Authorization: Basic " + pair
 
