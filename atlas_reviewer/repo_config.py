@@ -107,6 +107,14 @@ Today's keys:
   100, up to 10000); the model can only take a clean result away. Read from
   the merge-base tree.
 
+- `review_issue_requirements:` -- `optional`, `required` or `off`: how
+  the reviews treat findings that the change misses a requirement of the
+  issue its pull request closes. `optional` (the default, also when
+  absent) reports them without letting them set the verdict, since a
+  closed issue may be only partly in scope, out of date, or finished by
+  later pull requests; `required` lets them set it like any other
+  finding; `off` does not run the check. Read from the merge-base tree.
+
 - `review_risk_paths:` / `review_ci_bypass:` (D1301) -- path patterns
   that make a change at least elevated risk, and the repo owner's opt-in
   (`allow`) or refusal (`never`) of the expedited-process recommendation
@@ -273,6 +281,11 @@ SUGGESTIONS_LINE = re.compile(r"^review_suggestions:(?:[ \t]*([^#]*?))?[ \t]*(?:
 ADVISORIES_LINE = re.compile(
     r"^review_dependency_advisories:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
 )
+# The linked-issue requirements line: optional, required or off.
+ISSUE_REQUIREMENTS_LINE = re.compile(
+    r"^review_issue_requirements:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+ISSUE_REQUIREMENTS = ("optional", "required", "off")
 # The risk-policy lines (D1301): extra sensitive path patterns, and the
 # repo owner's opt-in to the expedited-process recommendation.
 RISK_PATHS_LINE = re.compile(r"^review_risk_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
@@ -1221,6 +1234,11 @@ _UNUSABLE_ADVISORIES_NOTE = (
     "review_dependency_advisories: line that is not on or off, or has more "
     "than one; it was ignored and the lookup stays on"
 )
+_UNUSABLE_ISSUE_REQUIREMENTS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a "
+    "review_issue_requirements: line that is not optional, required or off, "
+    "or has more than one; it was ignored and the findings stay optional"
+)
 _UNUSABLE_DEEP_PATHS_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_deep_paths: "
     "line that is not a comma-separated list of path patterns, or has more "
@@ -1252,6 +1270,9 @@ class ModelTierRead:
     dependency_advisories: bool | None = None
     # D1328: the repo's `review_suggestions:` setting, None when unset (off).
     suggestions: bool | None = None
+    # The repo's `review_issue_requirements:` setting, None when unset
+    # (optional).
+    issue_requirements: str | None = None
 
 
 class _PathList:
@@ -1290,6 +1311,8 @@ def _model_tier(text: str) -> ModelTierRead:
     advisories_bad = False
     suggestions: bool | None = None
     suggestions_bad = False
+    issues: str | None = None
+    issues_bad = False
     for line in text.splitlines():
         match = SUGGESTIONS_LINE.match(line)
         if match is not None:
@@ -1298,6 +1321,14 @@ def _model_tier(text: str) -> ModelTierRead:
                 suggestions_bad = True
             else:
                 suggestions = raw == "on"
+            continue
+        match = ISSUE_REQUIREMENTS_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if issues is not None or issues_bad or raw not in ISSUE_REQUIREMENTS:
+                issues_bad = True
+            else:
+                issues = raw
             continue
         match = ADVISORIES_LINE.match(line)
         if match is not None:
@@ -1353,6 +1384,7 @@ def _model_tier(text: str) -> ModelTierRead:
             (sibling_bad, _UNUSABLE_SIBLING_NOTE),
             (advisories_bad, _UNUSABLE_ADVISORIES_NOTE),
             (suggestions_bad, _UNUSABLE_SUGGESTIONS_NOTE),
+            (issues_bad, _UNUSABLE_ISSUE_REQUIREMENTS_NOTE),
         )
         if bad
     ]
@@ -1365,6 +1397,7 @@ def _model_tier(text: str) -> ModelTierRead:
         sibling_search=None if sibling_bad else sibling,
         dependency_advisories=None if advisories_bad else advisories,
         suggestions=None if suggestions_bad else suggestions,
+        issue_requirements=None if issues_bad else issues,
         note=" ".join(notes),
     )
 
@@ -1689,6 +1722,7 @@ _KNOWN_KEYS = frozenset(
         "review_sibling_search",
         "review_dependency_advisories",
         "review_suggestions",
+        "review_issue_requirements",
         "review_risk_paths",
         "review_ci_bypass",
         "review_merge_verdict",
@@ -1867,7 +1901,9 @@ def read_repo_config(
                 "review_fast_paths: lines, if any, were not read; the standard "
                 "model tier stands. Its review_dependency_advisories: line, if "
                 "any, was not read either, so the advisory lookup is off for "
-                "this review and no package name leaves it",
+                "this review and no package name leaves it. Its "
+                "review_issue_requirements: line, if any, was not read, so "
+                "linked-issue findings stay optional",
                 # D1321: a repo's `off` may be in the unread file, so the
                 # lookup fails closed rather than sending names it may have
                 # refused.

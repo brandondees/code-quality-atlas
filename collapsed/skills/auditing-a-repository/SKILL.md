@@ -6,7 +6,7 @@ description: Run a whole-repository health audit with the code-quality-atlas rep
   and trust-boundary security, maintainability hotspots). Use for a scheduled or on-demand
   repo audit, not a single diff. Runs the applicable audits and synthesizes one report.
 provenance:
-  taxonomy_version: v0.18
+  taxonomy_version: v0.19
   built_from: []
 ---
 

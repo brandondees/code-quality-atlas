@@ -12,7 +12,7 @@ description: 'Checks each regular expression a change adds or edits against the 
   or a regex library call. The exploit judgement is #14''s, measured cost #15''s,
   what code does with a match #1''s.'
 provenance:
-  taxonomy_version: v0.18
+  taxonomy_version: v0.19
   built_from:
   - category: 49
     source: docs/research/cluster-4-runtime.md#49

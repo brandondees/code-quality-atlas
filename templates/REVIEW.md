@@ -335,6 +335,17 @@ versions, and nothing else from the repo, to the public OSV database
 (api.osv.dev), so a repo with private package names can set it `off`. It
 is on when absent. Read from the same merge base.
 
+A line starting `review_issue_requirements:` followed by `optional`,
+`required` or `off` sets how this repo's reviews treat a change that misses
+a requirement of the issue its pull request closes. When the pull request
+body closes an issue with a closing keyword, the reviews check each of the
+issue's requirements, as its comments last left them, against the code.
+`optional`, the default when absent, reports what is missing without letting
+it set the verdict: a closed issue may be only partly in scope, out of date,
+or finished by later pull requests. `required` lets those findings set the
+verdict like any other. `off` does not run the check. Read from the same
+merge base.
+
 ```text
 # review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
 ```

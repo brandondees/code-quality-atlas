@@ -10,7 +10,7 @@ description: 'Reads every changed hunk at the head revision with its surrounding
   own the depth (#1 traces invariants, #2-#4 their checklists, #46 prose claims, #47/#17
   tests).'
 provenance:
-  taxonomy_version: v0.18
+  taxonomy_version: v0.19
   built_from:
   - category: 48
     source: docs/research/cluster-1-correctness.md#48

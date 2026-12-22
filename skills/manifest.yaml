@@ -1,4 +1,4 @@
-taxonomy_version: v0.18
+taxonomy_version: v0.19
 skills:
   - name: hunting-silent-failures
     description: >
@@ -718,6 +718,35 @@ skills:
     eval_min: 20
     built_from:
       - { category: 49, source: docs/research/cluster-4-runtime.md#49 }
+
+  - name: checking-linked-issue-requirements
+    description: >
+      Checks a change against the issue its pull request closes: restates each
+      requirement, acceptance criterion and sub-task the issue states, as its
+      comments last refined it, then checks each against the code at the head
+      revision with a read or a grep and reports the ones not met, partly met
+      or contradicted. Scopes first: items the PR body defers to another change,
+      and items a later comment moved, withdrew or superseded, are not findings.
+      Use when a pull request body closes an issue with a closing keyword and
+      the issue's text is in the review's context. Over-delivery and keyword
+      syntax are #24's, whether present code is correct #1's.
+    picker: >
+      Does the change do what the issue it closes asked? Each requirement it
+      takes on, met, missing, or only partly there.
+    shape: diff
+    wave: 8
+    # Brandon 2026-12-16 (the linked issue, comments included, is the PR's
+    # scope; D1298 fetches it) and 2026-12-22 (findings optional by default,
+    # with config overrides: a link does not prove the PR covers the whole
+    # issue, the issue may be stale or superseded, follow-ups may come in
+    # other PRs). The controller auto-includes it when the PR body closes an
+    # issue and marks its findings advisory unless REVIEW.md says required.
+    # Built with the Q21 A-E scenario groups: A unmet requirement, B partly
+    # met or contradicted, C delegate/route, D adversarial (deferred, superseded
+    # or narrowed items that look unmet), E precision (no finding).
+    eval_min: 12
+    built_from:
+      - { category: 50, source: docs/research/cluster-6-evolution.md#50 }
 
   - name: finding-maintainability-hotspots
     description: >
@@ -2118,6 +2147,15 @@ router:
             controller auto-includes it when the diff's added lines carry a
             regex; #14 owns the exploit judgement, #15 measured cost, #1 what
             code does with a match"
+    - when: The pull request body closes an issue with a closing keyword
+            (`closes`, `fixes`, `resolves`, any tense)
+      run: [checking-linked-issue-requirements]
+      note: "each requirement the closed issue states, as its comments last
+            refined it, checked against the code after scoping out what the PR
+            body defers. The service auto-includes it when the body closes an
+            issue and marks its findings advisory unless the repo's REVIEW.md
+            says required; #24 owns over-delivery and keyword syntax, #1
+            whether present code is correct"
     - when: Any change that touches source code, whatever else it is
       run: [reading-every-changed-line]
       note: "the checklist-free first read, added to whatever else runs: every
@@ -2548,6 +2586,15 @@ synthesizer:
         class) with the input that slips through; #14 owns the exploit class
         it enables. Report the pattern once, name the downstream class, and
         keep the higher severity.
+    - between: [checking-linked-issue-requirements, reviewing-pr-and-process-hygiene]
+      about: a PR that does not match the issue it closes
+      resolve: >
+        Missing or partly met requirements are #50's, one finding per
+        requirement at the code site; scope the PR added beyond the issue and
+        closing-keyword syntax are #24's. When both name the same gap, keep
+        #50's finding and drop #24's restatement. #50's findings stay advisory
+        unless the repo made them required, so a merge does not raise one to
+        verdict-setting by folding it into a #24 finding.
     - between: [checking-test-necessity-and-dead-code, reviewing-test-quality]
       about: delete a test that cannot fail vs. strengthen it
       resolve: >

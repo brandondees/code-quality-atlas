@@ -852,7 +852,7 @@ def rank(findings: Sequence[MintedFinding]) -> tuple[MintedFinding, ...]:
             findings,
             key=lambda f: (
                 f.finding.severity.rank,
-                not f.finding.sets_verdict,
+                not f.sets_verdict,
                 order[f.id],
             ),
         )
@@ -865,7 +865,7 @@ def decide(
     carried_setting: Sequence[Severity] = (),
 ) -> Verdict:
     """From the verified verdict-setting findings: only an introduced
-    defect sets the verdict. A Blocker requests changes. A Major or a
+    defect that is not optional (`MintedFinding.advisory`) sets the verdict. A Blocker requests changes. A Major or a
     Minor means approve with changes (D55).
 
     `carried_setting` is the delta review's extra (#702): the severities
@@ -874,15 +874,53 @@ def decide(
     verified findings of the earlier review of this pull request's code,
     and a failed re-anchor is not evidence the defect is fixed, so a
     standing prior Blocker can never become an approval."""
-    setting = [
-        f.finding.severity for f in findings if f.verified and f.finding.sets_verdict
-    ]
+    setting = [f.finding.severity for f in findings if f.verified and f.sets_verdict]
     setting.extend(carried_setting)
     if any(s.rank <= Severity.BLOCKER.rank for s in setting):
         return Verdict.BLOCK
     if any(s is Severity.MAJOR or s is Severity.MINOR for s in setting):
         return Verdict.APPROVE_WITH_CHANGES
     return Verdict.APPROVE
+
+
+# The tag an optional lens's finding carries in the draft: reported, but
+# not counted toward the verdict (`with_advisory`).
+OPTIONAL_TAG = "optional: not counted toward the verdict"
+
+
+def with_advisory(review: AgenticReview, lenses: frozenset[str]) -> AgenticReview:
+    """The review with the optional lenses' findings marked advisory and
+    the verdict recomputed without them. A finding is advisory only when
+    every lens it is attributed to is optional, so a defect a required
+    lens also reported still counts. A carried prior finding that did not
+    re-anchor counts toward the verdict unless its recorded lens is
+    optional. Applied once, after every composition step, so the merge,
+    the carry-forward and the re-assessment cannot reintroduce one."""
+    if not lenses:
+        return review
+    labels = {identifier: lens for identifier, _f, lens in review.carried_unverified}
+    findings = tuple(
+        replace(f, advisory=True)
+        if all(name in lenses for name in (f.lenses or (f.lens,)))
+        else f
+        for f in review.findings
+    )
+    if findings == review.findings and not any(
+        labels.get(identifier) in lenses for identifier in labels
+    ):
+        return review
+    return replace(
+        review,
+        findings=findings,
+        verdict=decide(
+            findings,
+            carried_setting=tuple(
+                finding.severity
+                for identifier, finding, _lens in review.carried_unverified
+                if finding.sets_verdict and labels.get(identifier) not in lenses
+            ),
+        ),
+    )
 
 
 def synthesize(
@@ -2533,6 +2571,10 @@ def _review_lenses(
             unpack=unpack,
         )
     _record_decisions(telemetry, decisions, decision_failure)
+    # The optional lenses' findings stop setting the verdict here, after
+    # the merge, the carry-forward and the re-assessment, and before the
+    # round record stores the verdict the review posts.
+    review = with_advisory(review, limits.advisory_lenses)
     return _record_round(
         round_log,
         event,
@@ -7140,12 +7182,16 @@ def _finding_line(
         f"route: {x.route.value}",
         x.attribution.value,
     ]
+    # An optional lens's finding says so after the controller's own tags,
+    # so the severity stays the bracket's first (or, carried, second) tag
+    # that the post's parsers read.
+    optional = f", {OPTIONAL_TAG}" if f.advisory else ""
     if f.carried:
         # A carried finding's route and attribution are the carry-forward's
         # reconstruction, not this review's judgment; the tag says where
         # the finding came from instead (issue #702).
         return (
-            f"- **{f.id}** [carried, {x.severity.value}] "
+            f"- **{f.id}** [carried, {x.severity.value}{optional}] "
             f"{quote_untrusted(str(x.location), QUOTED_CHARS, scrub=scrub)} "
             f"({quote_untrusted(_attribution(f), QUOTED_CHARS, scrub=scrub)}): "
             f"{quote_untrusted(x.finding, QUOTED_CHARS, scrub=scrub)}"
@@ -7156,6 +7202,8 @@ def _finding_line(
         tags.append(f.source)
     elif f.source == QuoteSource.HEAD_NEAR.value:
         tags.append(drift_label(f.drift))
+    if f.advisory:
+        tags.append(OPTIONAL_TAG)
     text = (
         f"- **{f.id}** [{', '.join(tags)}] "
         f"{quote_untrusted(str(x.location), QUOTED_CHARS, scrub=scrub)} "

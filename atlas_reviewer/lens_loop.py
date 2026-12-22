@@ -511,6 +511,11 @@ class AgenticLimits:
     # alone. Empty when the limits were built directly, so every
     # derivation applies.
     explicit: frozenset[str] = frozenset()
+    # The lenses whose findings are optional for this review: reported in
+    # full, but never setting the verdict. The linked-issue check is the
+    # one today, unless the repo's `review_issue_requirements:` says
+    # `required`. Empty when the limits were built directly.
+    advisory_lenses: frozenset[str] = frozenset()
 
     def resolve(self, *, cross_limits: bool = True) -> Limits:
         """Resolve and validate. `cross_limits=False` skips the two

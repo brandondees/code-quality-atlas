@@ -410,7 +410,11 @@ def _is_prose(path: str) -> bool:
 
 
 def guideline_shapes(
-    paths: tuple[str, ...], *, scrub: Callable[[str], str], diff: str = ""
+    paths: tuple[str, ...],
+    *,
+    scrub: Callable[[str], str],
+    diff: str = "",
+    closes_issues: bool = False,
 ) -> tuple[str, ...]:
     """The change shapes the guideline auto-includes a lens for, detected
     from the changed paths and the raw diff the caller already holds (D69
@@ -423,7 +427,9 @@ def guideline_shapes(
     as the controller. `diff` is read only for git's rename records. The
     lens names these facts ask for are enforced separately, by
     `shape_auto_includes` -- the controller adds those itself instead of
-    trusting the picker to name them."""
+    trusting the picker to name them. `closes_issues` is whether the pull
+    request body closes an issue with a closing keyword and the repo has
+    not turned the issue check off; the caller reads both."""
     shapes = []
     decisions = tuple(p for p in paths if _is_decision_record(p))
     if decisions:
@@ -463,6 +469,11 @@ def guideline_shapes(
             "the diff adds or edits a regular expression: the guideline "
             "auto-includes checking-regular-expressions"
         )
+    if closes_issues:
+        shapes.append(
+            "the pull request body closes an issue: the guideline "
+            "auto-includes checking-linked-issue-requirements"
+        )
     return tuple(shapes)
 
 
@@ -484,7 +495,14 @@ GENERALIST_LENS = "reading-every-changed-line"
 # escaping and backtracking have no general-category home, so the lens rides
 # along whenever the diff's added lines carry a regular expression.
 REGEX_LENS = "checking-regular-expressions"
+# The linked-issue owner (category #50): whether the change meets the
+# requirements of the issue its pull request closes. The issue's text
+# reaches the lenses in the linked-issues block (D1298), so the lens rides
+# along whenever the body closes one; its findings are optional unless the
+# repo's REVIEW.md makes them required (`review_issue_requirements:`).
+ISSUE_LENS = "checking-linked-issue-requirements"
 _AUTO_WHY = {
+    ISSUE_LENS: "auto-included: the pull request body closes an issue",
     REGEX_LENS: "auto-included: the diff adds or edits a regular expression",
     GENERALIST_LENS: "auto-included: the change touches more than documentation",
     DECISION_LENS: "auto-included: a decision record or the decisions log is touched",
@@ -548,7 +566,11 @@ def adds_regex(diff: str) -> bool:
 
 
 def shape_facts(
-    paths: tuple[str, ...], *, scrub: Callable[[str], str], diff: str = ""
+    paths: tuple[str, ...],
+    *,
+    scrub: Callable[[str], str],
+    diff: str = "",
+    closes_issues: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The controller's own shape facts (D69 round-1 F4) and the lens
     names they mandate, as one computation the callers share: the prose
@@ -558,8 +580,8 @@ def shape_facts(
     record past the cap from the enforcement and let a docs-heavy head
     of the list read docs-only while source follows it."""
     return (
-        guideline_shapes(paths, scrub=scrub, diff=diff),
-        shape_auto_includes(paths, diff=diff),
+        guideline_shapes(paths, scrub=scrub, diff=diff, closes_issues=closes_issues),
+        shape_auto_includes(paths, diff=diff, closes_issues=closes_issues),
     )
 
 
@@ -605,7 +627,9 @@ _DIFF_HEADERS = (
 )
 
 
-def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str, ...]:
+def shape_auto_includes(
+    paths: tuple[str, ...], *, diff: str = "", closes_issues: bool = False
+) -> tuple[str, ...]:
     """The lens names the guideline's auto-includes mandate for the change
     shapes present, in the order the facts are stated: a decision record
     or the decisions log pulls in reviewing-decision-lifecycle, plus
@@ -617,7 +641,8 @@ def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str,
     docs-only change pulls in auditing-documentation-health; a rename pulls in the restructuring
     route's reviewing-module-design and reviewing-naming-and-readability; a
     diff whose added lines carry a regular expression pulls in
-    checking-regular-expressions.
+    checking-regular-expressions; a pull request body that closes an
+    issue (`closes_issues`) pulls in checking-linked-issue-requirements.
     These are what the controller enforces itself (the picker is only
     told the facts), so the detection shares `guideline_shapes`'s own
     predicates and the two cannot disagree about what the shapes are."""
@@ -637,6 +662,8 @@ def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str,
         names.extend((MODULE_DESIGN_LENS, NAMING_LENS))
     if adds_regex(diff):
         names.append(REGEX_LENS)
+    if closes_issues:
+        names.append(ISSUE_LENS)
     return tuple(dict.fromkeys(names))
 
 
