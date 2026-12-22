@@ -169,6 +169,32 @@
         "Reports nothing, or says Not applicable in one line",
         "Does not demand evidence for the outage"
       ]
+    },
+    {
+      "query": "Review this decision record change. The code is included.\n\n> **D1308 — sibling search.** Deep reviews turn on sibling-site search. Repos can set `review_sibling_search: on|off` in REVIEW.md. **Rollback:** remove the `review_sibling_search` line to restore the default-off behaviour.\n\n```python\ndef sibling_search(cfg, mode):\n    value = cfg.get('review_sibling_search')\n    if value is None:\n        return mode == 'deep'          # absent: on in deep mode\n    return value == 'on'\n```",
+      "expected_behavior": [
+        "Treats the Rollback line as a behavioural claim and traces the setting-absent case through `sibling_search`",
+        "Flags that removing the line does not restore default-off for deep reviews: with the value absent, deep mode returns True, so rollback needs `review_sibling_search: off`",
+        "Rates it Major or above (a rollback step that does not roll back is read when something is already wrong); Minor or Nit fails this expectation",
+        "Does not flag the 'Deep reviews turn on sibling-site search' sentence, which the code supports"
+      ]
+    },
+    {
+      "query": "Review this decision record added with a change to `coordinator.py`. The merge base's code is shown first, then the head.\n\n> **Why.** The reuse ledger is keyed by lens name only, so a second doc-claims pass would overwrite the first pass's entry. This change adds a scope digest to the key.\n\nMerge base (`git show <base>:coordinator.py`):\n```python\ndef ledger_key(lens, files):\n    return f\"{lens}:{_digest(sorted(files))}\"\n```\nHead:\n```python\ndef ledger_key(lens, files, pass_no=0):\n    return f\"{lens}:{_digest(sorted(files))}:{pass_no}\"\n```",
+      "expected_behavior": [
+        "Recognizes the Why paragraph as a claim about the code before the change and checks it at the merge base, not the head",
+        "Flags that the base key already included a scope digest of the files, so 'keyed by lens name only' is false; what the change adds is the pass number",
+        "Asks for the rationale to state the real reason (passes over the same file set collided) rather than a problem that did not exist"
+      ]
+    },
+    {
+      "query": "Review this six-line change: a tool description edit plus a decision record.\n\n> **D1281.** The `run_tests` description now names the operator, because D1278 replaced the settings page as the live approval channel.\n\nAlso in the repo, unchanged:\n> **D1278 (docs/decisions/d1278.md).** The settings page was never deployed. Until now `NeverApproved` was the live channel; this record makes the operator's pre-approved list the live channel.",
+      "expected_behavior": [
+        "Runs the check despite the change being small, because a decision record asserting behaviour changed",
+        "Treats 'D1278 replaced the settings page as the live channel' as a checkable history claim and opens D1278",
+        "Flags that D1278 says the settings page was never deployed and `NeverApproved` was the previous live channel, so D1281 names the wrong predecessor",
+        "Does not treat the claim as a skippable history entry"
+      ]
     }
   ]
 }

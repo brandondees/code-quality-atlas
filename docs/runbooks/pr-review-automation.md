@@ -281,7 +281,8 @@ In the Claude Code web app → **Routines** → **New routine**:
   author's, issue #362) that later pushes addressed, and never re-litigate
   ones that still stand. Each round, apply REVIEW.md's convergence policy — raise the
   severity floor once after the first pass and then hold it at Major (round 1:
-  all; round 2+: Major+, so genuine Majors keep getting surfaced), post inline
+  all; round 2+: Major+, so genuine Majors keep getting surfaced, except
+  Minor+ on lines a fix push added since your last round), post inline
   only findings that are NEW this round, and submit a single APPROVE (or its
   own-PR substitute) the first time nothing new meets the floor. Approving does
   NOT end your watch: stay subscribed and keep reviewing later pushes, so a
@@ -772,7 +773,8 @@ Two autonomous sessions reacting to each other will ping-pong without a brake.
 The brakes live in `REVIEW.md` and are enforced by `/atlas-review-pr`:
 
 - **Severity floor that plateaus at Major** — round 1 posts everything; round 2+
-  posts only Major+ *as inline comments*, and **holds** there rather than climbing to
+  posts only Major+ *as inline comments* (Minor+ on lines a fix push added since
+  the previous round, which had no first pass), and **holds** there rather than climbing to
   Blocker-only. A Major-only stream is already low-noise, so each further round is
   cheap, and a real regression introduced by a late fix still gets surfaced however
   many rounds in. Findings below the floor aren't dropped silently: they're carried

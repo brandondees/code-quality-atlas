@@ -388,6 +388,10 @@ entry either signal caught) to step 2 next.
    PR contains at least one moved file, even if their content-relevance score
    alone would have ranked them out — a move's content hunk is often small
    or empty, which is exactly when relevance-only ranking would miss it.
+   **A short pass still runs its auto-includes.** However small the diff,
+   a change that adds or edits a sentence asserting behaviour in a decision
+   record, plan, README or other doc runs `checking-doc-claims-against-code`;
+   a six-line change can carry a false claim about another decision.
    Scope to the **files in this PR's diff**, not the whole repo — except for
    the shape sweep in `synthesizing-review-findings`'s Reviewer discipline (a
    targeted whole-tree search for the exact construct behind a confirmed
@@ -500,7 +504,8 @@ entry either signal caught) to step 2 next.
 
 - The floor policy depends on the depth mode picked in step 4:
   - **review** (default) — the round-based escalating floor: round 1 posts Nit
-    and above; round 2+ posts only Major and above. This is the policy
+    and above; round 2+ posts only Major and above, except Minor and above on
+    lines a fix push added since the previous round. This is the policy
     described below and in `REVIEW.md`.
   - **triage** — pinned at **Major**, every round — no escalation, since a
     triage pass never runs a low-severity round 1 to begin with.
@@ -508,8 +513,24 @@ entry either signal caught) to step 2 next.
     readability-class and other long-tail findings always surface.
 - For **review** mode, split this round's findings at the floor for the current
   round (the policy raises the floor once after the first pass, then holds it
-  at Major — round 1 posts nits; round 2+ posts only Major+). Severities are
+  at Major — round 1 posts nits; round 2+ posts only Major+, except on lines
+  a fix push added, next bullet). Severities are
   the synthesizer's own: **Blocker > Major > Minor > Nit**.
+- **In review mode, new lines in round 2+ post at Minor.** Triage and
+  comprehensive keep their pinned floors. Before splitting, list the lines
+  added or changed since the head the previous round reviewed (`git diff
+  <previous-head> <head>`, head side). The previous head is the `commit_id` of
+  your own most recent submitted round review (`get_reviews`, filtered to your
+  login and the `atlas-review round:` marker); a round that posted nothing
+  leaves no review, so lines it saw count as new again, which costs only a
+  second Minor pass. A finding anchored on one of those lines uses the
+  **Minor** floor instead of Major, because that code has had no first pass.
+  Nits on them stay advisory. Run every lens the round selects over those lines,
+  not only the lenses that raised the findings the push answered. If the
+  previous head is missing or no longer reachable (a force-push dropped it),
+  treat every line in the PR's diff as new.
+  The repo's own `REVIEW.md` still wins: if the one step 3 loaded sets round
+  2+ to Major and does not state this exception, those lines stay at Major.
 - Post inline only findings that are **new this round** — at or above the floor and
   not already raised in a still-standing thread from an earlier round. Don't repost a
   finding an open thread already records; the original thread is the record.
