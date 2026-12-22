@@ -236,9 +236,10 @@ def test_the_token_rides_the_environment_and_never_the_command_line(tmp_path):
     fetch = next(env for argv, env in seen if "fetch" in argv)
     assert fetch["GIT_CONFIG_COUNT"] == "1"
     assert fetch["GIT_CONFIG_KEY_0"] == "http.extraHeader"
-    assert fetch["GIT_CONFIG_VALUE_0"] == (
-        "Authorization: token secret-installation-token"
-    )
+    import base64
+
+    expected = base64.b64encode(b"x-access-token:secret-installation-token").decode()
+    assert fetch["GIT_CONFIG_VALUE_0"] == f"Authorization: Basic {expected}"
 
 
 def test_a_timed_out_fetch_acquires_nothing(tmp_path, monkeypatch):
@@ -341,3 +342,16 @@ def test_a_fixture_without_history_is_the_ordinary_no_bundle_run(tmp_path):
     # A bundle without its base file is not a history the tools' range
     # can use: the loader declines rather than guessing.
     assert fixture_history(tmp_path) is None
+
+
+def test_a_refused_credential_is_told_apart_from_a_failed_fetch():
+    from atlas_reviewer.history_source import _auth_refused
+
+    assert _auth_refused(
+        b"remote: Invalid username or token.\nfatal: Authentication failed"
+    )
+    assert _auth_refused(
+        b"fatal: unable to access 'x': The requested URL returned error: 403"
+    )
+    assert not _auth_refused(b"fatal: couldn't find remote ref refs/pull/9/head")
+    assert not _auth_refused(None)
