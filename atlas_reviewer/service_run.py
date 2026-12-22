@@ -634,6 +634,10 @@ class ReviewReport:
     """The run's trace id, from the draft status line, when the review ran
     traced (issue #926): the one handle a posted comment may carry to look
     the run up by, in place of the failure text it must not carry."""
+    merge_verdict: Mapping[str, object] | None = None
+    """The draft status line's rule-based `merge_verdict` (D1326), present
+    only when the repo opted in. The poster publishes it as a commit
+    status after the review lands; it validates the value first."""
     lens_summaries: tuple[Mapping[str, str | int], ...] = ()
     """One record per lens run, from the draft status line's
     `lens_summary` (D1105): the state, the attempt, turn and tool-call
@@ -1260,7 +1264,13 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         review_error=_review_error(status),
         trace_id=_trace_id(raw_trace),
         lens_summaries=_lens_summaries(status),
+        merge_verdict=_merge_verdict(status),
     )
+
+
+def _merge_verdict(status: Mapping[str, object]) -> Mapping[str, object] | None:
+    value = status.get("merge_verdict")
+    return value if isinstance(value, dict) else None
 
 
 def _findings(draft: str) -> tuple[str, ...]:

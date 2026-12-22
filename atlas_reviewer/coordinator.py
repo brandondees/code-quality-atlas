@@ -232,6 +232,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.lenses import LensLibrary
 from atlas_reviewer.limit_stop import LimitHit
+from atlas_reviewer.merge_verdict import MergeVerdict
 from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import (
     quote_untrusted,
@@ -731,6 +732,10 @@ class AgenticReview:
     skill's coverage facts, stated for the report's coverage section.
     None when the pre-pass never ran (no lens ran, or every lens was
     reused); the draft omits the section then."""
+    merge_verdict: MergeVerdict | None = None
+    """The rule-based merge verdict (D1326), set by the review command
+    only when the repo opted in. The status line carries it and the
+    service publishes it as a commit status; None changes nothing."""
 
     @property
     def reused_lenses(self) -> frozenset[str]:
@@ -6189,7 +6194,7 @@ def status_line(review: AgenticReview) -> str:
     counts = {s.name.lower(): 0 for s in LensState}
     for r in review.lenses:
         counts[r.state.name.lower()] += 1
-    fields = {
+    fields: dict[str, Any] = {
         "mode": "agentic",
         "review_event": review.event.value,
         "proposed_event": review.proposed_event.value,
@@ -6236,6 +6241,8 @@ def status_line(review: AgenticReview) -> str:
         fields["merge"] = "applied" if review.merge.applied else "not_applied"
     if review.trace_id:
         fields["trace_id"] = review.trace_id
+    if review.merge_verdict is not None:
+        fields["merge_verdict"] = review.merge_verdict.status_field()
     return f"{STATUS_PREFIX}{json.dumps(fields, sort_keys=True)} -->"
 
 
