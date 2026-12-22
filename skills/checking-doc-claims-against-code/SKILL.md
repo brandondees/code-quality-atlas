@@ -17,7 +17,7 @@ provenance:
   built_from:
   - category: 46
     source: docs/research/cluster-6-evolution.md#46
-    hash: 45cddd9595392fe21de00bb910e2a461a41a2ae51676f83e9b9d2db0f8df92d4
+    hash: 4343bb2f1506fc638e54751e6ad59b4b5f8c1b1b90d5811cac10ec7664380e9c
 ---
 
 # checking-doc-claims-against-code
@@ -57,7 +57,7 @@ This is the full checklist — nothing else to open for it:
 - **Quoted values match the code.** Names of environment variables, flags, files, endpoints, and the defaults, limits, and units quoted in prose are checked against the constants that define them. A value that drifted is a defect even when the surrounding sentence is right.
 - **The repo's own writing rules, through `REVIEW.md`.** Read the reviewed repo's `REVIEW.md` (base ref) and open the guideline files it points to. Apply the rules there that govern prose to the changed sentences only, and cite each rule by file and heading when a sentence breaks it. With no `REVIEW.md` or no pointer, apply the checks above and nothing else; do not import another repo's house style.
 - **Severity follows what a reader would do with the false sentence.** A false claim about credentials, permissions, data retention, precedence of a limit, or what is safe to run is Major: someone will rely on it. A false claim in narrative or research text is Minor. Wording, style, units, and citation format are not findings here unless a repo rule cited above makes them one.
-- **Skip prose that makes no behavioural claim.** A typo fix, a link update, formatting, a history entry about what happened on a date (unless it names another decision or record — see above), or an opinion clearly framed as one has nothing to verify. Say the lens did not apply in one line. A lens that turns every docs PR into a list of wording nits gets muted, and then the false sentence ships.
+- **Skip prose that makes no behavioural claim.** A typo fix, a link update, formatting, a history entry about what happened on a date (unless it names another decision or record — see the history-claim check), or an opinion clearly framed as one has nothing to verify. Say the lens did not apply in one line. A lens that turns every docs PR into a list of wording nits gets muted, and then the false sentence ships.
 
 ## Mechanizing these checks
 

@@ -51,7 +51,7 @@ surfaced no matter how many rounds in.
 | Round | Post findings of severity… | Rationale |
 |---|---|---|
 | 1 | Nit and above (everything) | First pass — say it all once. |
-| 2+ | Major and above | Nits and minors were the reviewer's one chance; from here on interrupt only for substance — but **keep** interrupting for it, since a Major-only stream is already low-noise. |
+| 2+ | Major and above (Minor and above on lines a fix push added — below) | Nits and minors were the reviewer's one chance; from here on interrupt only for substance — but **keep** interrupting for it, since a Major-only stream is already low-noise. |
 
 **Lines a fix push added are reviewed like round 1, at Minor.** In round 2+,
 a finding anchored on a line that was added or changed since the head the
@@ -73,7 +73,7 @@ table above:
 | Mode | Floor | Escalates by round? |
 |---|---|---|
 | **triage** | Major, every round | No — pinned at Major from round 1 |
-| **review** (default) | round-based (table above) | Yes — Nit at round 1, Major at round 2+ |
+| **review** (default) | round-based (table above) | Yes — Nit at round 1, Major at round 2+ (Minor on fix-push lines) |
 | **comprehensive** | Nit, every round | No — pinned at Nit so long-tail findings never get trimmed |
 
 Triage and comprehensive still use the rest of this policy unchanged —

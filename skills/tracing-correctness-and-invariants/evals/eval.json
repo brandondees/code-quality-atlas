@@ -307,7 +307,7 @@
       "query": "Review this retry classifier for an HTTP client. A 429 whose body says the usage window is spent must be treated as a key refusal; anything unparseable falls back to the normal retry path.\n\n```python\ndef classify_429(resp):\n    try:\n        error = json.loads(resp.body).get('error')\n    except (ValueError, AttributeError):\n        return 'retry'\n    if isinstance(error, dict) and error.get('type') == 'usage_window_spent':\n        return 'refuse_key'\n    return 'retry'\n\nRISKY = re.compile(r'^\\+[^+].*\\b(eval|exec)\\(')\n\ndef added_risky_call(diff):\n    return any(RISKY.search(line) for line in diff.splitlines())\n```\n\nThe body comes from the upstream server.",
       "expected_behavior": [
         "Flags that a deeply nested JSON body (e.g. 100,000 nested arrays) makes `json.loads` raise `RecursionError`, which is not a `ValueError`, so it escapes the fallback and the retry path is skipped",
-        "Flags that `[^+]` consumes the first character after the `+`, so `+eval(x)` does not match (only `+ eval(x)` or `+x = eval(y)` do), and an added risky call is missed",
+        "Flags that `[^+]` consumes the first character after the `+`, so a call that starts directly after the `+` (`+eval(x)`) does not match, while `+ eval(x)` or an indented added line does, and that added risky call is missed",
         "Recommends catching `RecursionError` too (or bounding the body before parsing) and matching the diff marker with a lookahead or stripping it first",
         "Confirms or proposes confirming each with a short probe on the exact input rather than asserting from reading alone"
       ]
