@@ -555,3 +555,59 @@ def test_the_self_test_child_env_carries_every_source_key():
     from atlas_reviewer.service_run import child_env
 
     assert "ATLAS_SELF_TEST_MODEL_KEYS" not in child_env(env)
+
+
+def test_an_unreadable_go_usage_body_is_unreachable_not_refused(tmp_path, monkeypatch):
+    from atlas_reviewer import funding
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+
+    class _Transport:
+        def request(self, *args, **kwargs):
+            from atlas_reviewer.http import HttpResponse
+
+            return HttpResponse(200, {}, b"<html>not json</html>")
+
+    monkeypatch.setattr(funding, "UrllibTransport", lambda: _Transport())
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("go", "k", kind="opencode-go")]
+        )
+    }
+    _code, result = _cli_self_test(tmp_path, FakeSprites(rules=(HELD,)), env=env)
+    assert result["model"] == "unreachable"
+
+
+def test_a_stalled_run_of_keys_stops_at_the_budget_and_keeps_a_refusal(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    clock = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(cli, "_self_test_clock", lambda: next(clock, 300.0))
+    checked: list[str] = []
+
+    def factory(key, limits):
+        checked.append(key)
+        return _Provider(PricingUnknownError("HTTP 401"))
+
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("a", "sk-a"), _entry("b", "sk-b")]
+        )
+    }
+    _code, result = _cli_self_test(
+        tmp_path, FakeSprites(rules=(HELD,)), env=env, openrouter=factory
+    )
+    assert checked == ["sk-a"]
+    assert result["model"] == "refused"
+
+
+def test_the_child_scrubs_every_source_key_from_its_diagnostics():
+    creds = cli._Credentials(
+        {
+            "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+                [_entry("a", "sk-or-secret-value-1")]
+            )
+        }
+    )
+    assert "sk-or-secret-value-1" not in creds.scrub("error for sk-or-secret-value-1")

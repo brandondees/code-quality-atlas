@@ -662,6 +662,8 @@ class _Credentials:
         values.append(normalize_pem_key(env.get(ENV_APP_KEY, "")))
         values.append(env.get(ENV_INSTALLATION_TOKEN, ""))
         values.extend(header_values(env))
+        # The self-test child also holds every funding source's key.
+        values.extend(entry.key for entry in _self_test_keys(env) or ())
         self._sources: list[Callable[[], Sequence[str]]] = []
         self.redactor = Redactor(
             tuple(dict.fromkeys(v for v in values if v)), sources=(self._minted,)
@@ -3562,7 +3564,7 @@ def _self_test_one_key(
             )
             if not filter_allows(entry.model_filter, route.model_id):
                 return None
-            factory = getattr(args, "openrouter_factory", None) or _live_openrouter
+            factory = getattr(args, "openrouter_factory", None) or _self_test_openrouter
             provider = factory(entry.key, CallLimits())
             provider.configure(route)
             provider.key_ceiling = entry.key_ceiling
@@ -3586,6 +3588,24 @@ def _self_test_one_key(
     return "ok"
 
 
+# The model checks share one budget, checked before each key, so a few
+# stalled keys cannot run the child past its own deadline; a key left
+# unchecked reads `unreachable`. Each request is bounded too.
+SELF_TEST_MODEL_BUDGET_S = 60.0
+SELF_TEST_REQUEST_TIMEOUT_S = 10.0
+_self_test_clock = time.monotonic
+
+
+def _self_test_openrouter(key: str, limits: CallLimits) -> OpenRouterProvider:
+    return OpenRouterProvider(
+        UrllibTransport(),
+        key,
+        limits=limits,
+        sleep=time.sleep,
+        timeout_s=SELF_TEST_REQUEST_TIMEOUT_S,
+    )
+
+
 def _self_test_model(
     args: argparse.Namespace, env: Mapping[str, str], telemetry: Telemetry
 ) -> str:
@@ -3601,11 +3621,15 @@ def _self_test_model(
     keys = _self_test_keys(env)
     if keys is None:
         return "unreachable"
-    outcomes = {
-        outcome
-        for entry in keys
-        if (outcome := _self_test_one_key(args, env, telemetry, entry)) is not None
-    }
+    outcomes: set[str] = set()
+    started = _self_test_clock()
+    for entry in keys:
+        if _self_test_clock() - started > SELF_TEST_MODEL_BUDGET_S:
+            outcomes.add("unreachable")
+            continue
+        outcome = _self_test_one_key(args, env, telemetry, entry)
+        if outcome is not None:
+            outcomes.add(outcome)
     if not outcomes:
         return "skipped"
     for label in ("refused", "unreachable"):

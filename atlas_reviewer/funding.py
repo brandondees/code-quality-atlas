@@ -442,7 +442,8 @@ def go_usage_probe(key: str) -> None:
         raise KeyRefusedError(message, review_error=KEY_AUTH_REFUSED)
     if response.status != 200:
         raise BoundaryError(message)
-    usage = _json_object(response.body, where, PricingUnknownError).get("usage")
+    # An unreadable body is a failed read, not a refused key.
+    usage = _json_object(response.body, where, BoundaryError).get("usage")
     if not isinstance(usage, dict):
         raise BoundaryError(f"{message}: no usage object")
     for window in _GO_WINDOWS:

@@ -456,6 +456,10 @@ deploy waits for its Sprite to be destroyed. Its runner ledger is
 
 Run the same check by hand from a trusted machine with
 `python -m atlas_reviewer --state-dir /tmp/selftest probe-runner --sequence self-test`.
+By hand it checks only the single `ATLAS_OPENROUTER_API_KEY`: the
+per-source keys and routes reach the child through
+`ATLAS_SELF_TEST_MODEL_KEYS`, which the service sets, so a by-hand run
+does not reproduce what `/status` shows for a source list.
 
 After that, restarts keep the queue and the post
 ledger. The queue refuses a new job when 2,000 active jobs (`queued`, `running`, `post_pending`, `posting`) belong to other pull requests. A newer head of a pull request that already has an active job takes that slot. Replacing a job that is still `running` or `posting` can leave the count at 2,000 plus those superseded jobs, and that extra is at most the worker concurrency. The dedupe list keeps every pull request's current head, so it
