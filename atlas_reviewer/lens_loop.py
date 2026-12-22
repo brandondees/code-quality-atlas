@@ -1408,14 +1408,21 @@ reported."""
 
 SUGGESTION_ADDENDUM = """\
 
-Optional `suggestion` key (this repository asked for one-click fixes). A
-finding may also carry `suggestion`: the exact replacement text for the
-lines in `location`, nothing else -- the whole cited range replaced, at
-most 10 lines, indented as the file indents them, no code fence and no
-commentary. Offer it only when a small, self-contained edit of exactly
-those lines resolves the finding; otherwise leave the key out and describe
-the fix in `fix`. The controller checks the replacement against the file
-and posts it only if the check passes."""
+Optional `suggestion` key (this repository asked for one-click fixes). This
+extends the key list in the reply instructions above: `suggestion` is a
+permitted key, and a reply that carries it is not outside the contract.
+A finding may carry `suggestion`: the exact replacement text for the lines
+in `location`, nothing else -- the whole cited range replaced, at most 10
+lines, indented as the file indents them, no code fence and no commentary.
+When the fix is a small, self-contained edit of exactly the cited lines
+(a changed operator, bound, name, argument or condition), give it as
+`suggestion` as well as describing it in `fix`; the author applies it with
+one click. For a finding at `a.py:8` whose line reads
+`    return list(range(first, last))`, the finding carries
+"suggestion": "    return list(range(first, last + 1))". Leave the key out when
+the fix needs edits outside the cited lines, a new file, or a design
+choice. The controller checks the replacement against the file and posts
+it only if the check passes."""
 
 _PAGED_NO_FINDINGS = """\
 With no findings, reply with "findings": []."""

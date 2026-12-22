@@ -6988,3 +6988,21 @@ def test_the_contract_carries_the_addendum_only_when_the_switch_is_on():
     assert contract_for("C", LIMITS) == "C"
     on = contract_for("C", replace(LIMITS, suggest_fixes=True))
     assert on == "C" + SUGGESTION_ADDENDUM and "`suggestion`" in on
+
+
+def test_the_addendum_names_suggestion_as_a_permitted_key_with_a_usable_example():
+    """D1349: the reply instructions list the finding keys closed, and a
+    live review with the switch on offered no suggestion, so the addendum
+    says it extends that list and shows one finding the lens parser takes."""
+    import json
+    import re
+
+    from atlas_reviewer.lens_contract import suggestion_from
+    from atlas_reviewer.lens_loop import SUGGESTION_ADDENDUM
+
+    assert "permitted key" in SUGGESTION_ADDENDUM
+    example = re.search(r'"suggestion": (".*?")\.', SUGGESTION_ADDENDUM, re.DOTALL)
+    assert example is not None
+    assert suggestion_from(json.loads(example.group(1))) == (
+        "    return list(range(first, last + 1))"
+    )
