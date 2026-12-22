@@ -3,6 +3,7 @@
 request's real commits, the fixture loader, and the wiring that carries
 them into the runner."""
 
+import base64
 import subprocess
 from pathlib import Path
 
@@ -236,9 +237,8 @@ def test_the_token_rides_the_environment_and_never_the_command_line(tmp_path):
     fetch = next(env for argv, env in seen if "fetch" in argv)
     assert fetch["GIT_CONFIG_COUNT"] == "1"
     assert fetch["GIT_CONFIG_KEY_0"] == "http.extraHeader"
-    assert fetch["GIT_CONFIG_VALUE_0"] == (
-        "Authorization: token secret-installation-token"
-    )
+    expected = base64.b64encode(b"x-access-token:secret-installation-token").decode()
+    assert fetch["GIT_CONFIG_VALUE_0"] == f"Authorization: Basic {expected}"
 
 
 def test_a_timed_out_fetch_acquires_nothing(tmp_path, monkeypatch):
@@ -341,3 +341,48 @@ def test_a_fixture_without_history_is_the_ordinary_no_bundle_run(tmp_path):
     # A bundle without its base file is not a history the tools' range
     # can use: the loader declines rather than guessing.
     assert fixture_history(tmp_path) is None
+
+
+def test_a_refused_credential_is_told_apart_from_a_failed_fetch():
+    from atlas_reviewer.history_source import _auth_refused
+
+    assert _auth_refused(
+        b"remote: Invalid username or token.\nfatal: Authentication failed"
+    )
+    assert _auth_refused(
+        b"fatal: unable to access 'x': The requested URL returned error: 403"
+    )
+    assert not _auth_refused(b"fatal: couldn't find remote ref refs/pull/9/head")
+    assert not _auth_refused(None)
+
+
+def test_a_refused_credential_notes_fetch_refused(tmp_path, monkeypatch):
+    """The wiring: a failed fetch whose stderr says the credential was
+    refused is noted as such, not as a plain fetch failure."""
+    import atlas_reviewer.history_source as hs
+
+    _base, head, _branch = _repo_with_history(tmp_path / "work")
+    real_run = subprocess.run
+
+    def run(argv, **kw):
+        if "fetch" in argv:
+            return subprocess.CompletedProcess(
+                argv, 128, b"", b"fatal: Authentication failed for 'x'"
+            )
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(hs.subprocess, "run", run)
+    reasons = []
+    assert (
+        bundle_from_repository(
+            "https://example.invalid/r.git",
+            "refs/heads/main",
+            head,
+            head,
+            tmp_path / "work",
+            token="t",
+            note=reasons.append,
+        )
+        is None
+    )
+    assert reasons == [hs.FETCH_REFUSED]

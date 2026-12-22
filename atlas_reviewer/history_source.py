@@ -22,6 +22,7 @@ contract, never a failed run."""
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import subprocess
@@ -50,6 +51,7 @@ HISTORY_PHASE = "history"
 # that could carry a secret or remote text.
 INIT_FAILED = "init_failed"
 FETCH_FAILED = "fetch_failed"
+FETCH_REFUSED = "fetch_refused"
 FETCH_TIMED_OUT = "fetch_timed_out"
 HEAD_MOVED = "head_moved"
 UPDATE_REF_FAILED = "update_ref_failed"
@@ -93,6 +95,31 @@ def _git_env(*extra: tuple[str, str]) -> dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.update(dict(extra))
     return env
+
+
+def _basic_header(token: str) -> str:
+    """The git smart-HTTP credential for an installation token. GitHub
+    documents `x-access-token:<token>` as HTTP Basic for git over HTTPS
+    (what actions/checkout sends); the `token` scheme is the REST API's,
+    and a live review's history fetch failed with it (D1338)."""
+    pair = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+    return "Authorization: Basic " + pair
+
+
+_AUTH_REFUSAL = re.compile(
+    rb"Authentication failed|returned error: (?:401|403)|Invalid username or token"
+    # A 401 reaches git with the credential in `http.extraHeader`, so git
+    # does not know it sent one: it asks for a username, and the pinned
+    # GIT_TERMINAL_PROMPT=0 turns that into this line (verified against a
+    # local server answering 401).
+    rb"|could not read Username|terminal prompts disabled"
+)
+
+
+def _auth_refused(stderr: bytes | None) -> bool:
+    """Whether git's stderr says the remote refused the credential. Only
+    this boolean leaves the function: stderr itself may echo a URL."""
+    return bool(stderr and _AUTH_REFUSAL.search(stderr))
 
 
 # Every git call is bounded (round 1 of #860, resilience): the
@@ -160,7 +187,7 @@ def bundle_from_repository(
         (
             ("GIT_CONFIG_COUNT", "1"),
             ("GIT_CONFIG_KEY_0", "http.extraHeader"),
-            ("GIT_CONFIG_VALUE_0", "Authorization: token " + token),
+            ("GIT_CONFIG_VALUE_0", _basic_header(token)),
         )
         if token
         else ()
@@ -219,7 +246,7 @@ def bundle_from_repository(
         note(FETCH_TIMED_OUT)
         return None
     if fetch.returncode != 0:
-        note(FETCH_FAILED)
+        note(FETCH_REFUSED if _auth_refused(fetch.stderr) else FETCH_FAILED)
         return None
     try:
         fetched = subprocess.run(
