@@ -1378,7 +1378,7 @@ def _history_wiring(
                 token=_review_tokens(env, event, False, transport).token(),
                 note=note,
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 -- the acquisition's contract (see above)
             note("acquisition_failed")
             return None
 
@@ -2046,7 +2046,7 @@ def _with_merge_verdict(
             coverage_complete=review.coverage_complete,
             review_error=review.review_error,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- the verdict is optional; the review stands
         print(f"merge verdict: not computed: {type(exc).__name__}", file=sys.stderr)
         return review
     note = " ".join(n for n in (review.selection_note, verdict.note) if n)
@@ -3317,7 +3317,7 @@ def _setup_timing_concurrently(
             sections[index] = _setup_timing_runner(
                 args, run, telemetry, spec, ledger, clock, name
             )
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 -- joined below; nothing left behind
             failures.append(exc)
 
     threads = [
