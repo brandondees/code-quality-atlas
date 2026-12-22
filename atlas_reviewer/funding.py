@@ -35,6 +35,9 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.pricing import KeyStatus, PricingUnknownError, parse_key_status
 
 ENV_FUNDING_SOURCES = "ATLAS_FUNDING_SOURCES"
+# The service hands its self-test child every source's key here (the child
+# env is otherwise stripped of them), as a JSON array of {kind, key}.
+ENV_SELF_TEST_KEYS = "ATLAS_SELF_TEST_MODEL_KEYS"
 # The chosen source's name and BYOK flag, handed to the one child that
 # runs the review. Settings, not credentials: the key itself travels in
 # the existing ``ATLAS_OPENROUTER_API_KEY``.
@@ -339,6 +342,26 @@ def funding_key_values(env: Mapping[str, str]) -> tuple[str, ...]:
         if len(key) >= 8 and key not in values:
             values.append(key)
     return tuple(values)
+
+
+def self_test_key_document(env: Mapping[str, str]) -> str:
+    """The self-test child's key list: one ``{kind, key}`` per configured
+    source, in spend order, or empty when no sources are configured (the
+    child then checks the single ``ATLAS_OPENROUTER_API_KEY``). A source
+    whose key variable is empty is left out. An unreadable document
+    yields empty: boot already refused it."""
+    try:
+        sources = load_funding_sources(env)
+    except ValueError:
+        return ""
+    if sources is None:
+        return ""
+    items = [
+        {"kind": source.kind, "key": env[source.key_env]}
+        for source in sources
+        if env.get(source.key_env, "")
+    ]
+    return json.dumps(items) if items else ""
 
 
 def key_probe(key: str) -> KeyStatus:

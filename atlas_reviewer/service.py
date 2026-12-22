@@ -50,6 +50,7 @@ from atlas_reviewer.budget import (
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import InvalidEventError, PrEvent
 from atlas_reviewer.funding import (
+    ENV_SELF_TEST_KEYS,
     KIND_OPENROUTER,
     FundingChoice,
     FundingSelector,
@@ -58,6 +59,7 @@ from atlas_reviewer.funding import (
     funding_key_values,
     key_probe,
     load_funding_sources,
+    self_test_key_document,
     sources_cover,
 )
 from atlas_reviewer.head_change import (
@@ -4083,7 +4085,7 @@ def serve(
         server.installations = store
         self_test = SelfTest(
             config.state_dir / "self-test",
-            child_env(env),
+            {**child_env(env), ENV_SELF_TEST_KEYS: self_test_key_document(env)},
             telemetry,
             lambda: _in_flight(board),
             interval_s=config.self_test_interval_s,

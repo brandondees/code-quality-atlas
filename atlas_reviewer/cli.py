@@ -175,7 +175,14 @@ from atlas_reviewer.eval_harness import EvalFormatError, load_directory
 from atlas_reviewer.evidence import PullInfo, Remark, parse_pull
 from atlas_reviewer.fakes import FakeSprites, MemoryLedger
 from atlas_reviewer.fleet import ReviewFleet
-from atlas_reviewer.funding import funding_byok, noted_funding_source
+from atlas_reviewer.funding import (
+    ENV_SELF_TEST_KEYS,
+    KIND_OPENCODE_GO,
+    KIND_OPENROUTER,
+    funding_byok,
+    go_usage_probe,
+    noted_funding_source,
+)
 from atlas_reviewer.gather import Collected, pr_commits
 from atlas_reviewer.github_api import GitHubClient
 from atlas_reviewer.github_auth import (
@@ -277,6 +284,7 @@ from atlas_reviewer.picker import (
 from atlas_reviewer.ports import (
     BACKEND_SPRITES1,
     BACKEND_SPRITES2,
+    KEY_AUTH_REFUSED,
     BoundaryError,
     Clock,
     GitHubReader,
@@ -3490,28 +3498,72 @@ def _self_test_egress(events: Sequence[Event]) -> str:
     return "held" if checks[-1].status == OK else "unverified"
 
 
-def _self_test_model(
-    args: argparse.Namespace, env: Mapping[str, str], telemetry: Telemetry
-) -> str:
-    """The model route's reachability with no completion: the key's own
-    status and the route's endpoint list, the same reads a review's
-    preflight makes, so nothing is billed. `skipped` when no key is
-    configured, `refused` for a key or route the controller refuses,
-    `unreachable` for any other boundary failure. Fixed labels only."""
-    key = env.get(ENV_OPENROUTER_KEY, "")
-    if not key:
-        return "skipped"
-    factory = getattr(args, "openrouter_factory", None) or _live_openrouter
+def _self_test_keys(env: Mapping[str, str]) -> list[tuple[str, str]] | None:
+    """The ``(kind, key)`` pairs the model check covers: every funding
+    source's key when the service passed them, else the single
+    ``ATLAS_OPENROUTER_API_KEY``. None when the passed document is
+    unreadable."""
+    document = env.get(ENV_SELF_TEST_KEYS, "")
+    if not document:
+        key = env.get(ENV_OPENROUTER_KEY, "")
+        return [(KIND_OPENROUTER, key)] if key else []
     try:
-        provider = factory(key, CallLimits())
-        provider.configure(model_route(env))
-        provider.attribution = Attribution.from_env(env, "self-test")
-        telemetry.span("self-test", "model key status", provider.preflight)
-        telemetry.span("self-test", "model route", provider.load_terms)
+        raw = json.loads(document)
+        return [(str(item["kind"]), str(item["key"])) for item in raw]
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def _self_test_one_key(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    telemetry: Telemetry,
+    kind: str,
+    key: str,
+) -> str:
+    """One key's outcome: `ok`, `refused` or `unreachable`."""
+    try:
+        if kind == KIND_OPENCODE_GO:
+            go_usage_probe(key)
+        else:
+            factory = getattr(args, "openrouter_factory", None) or _live_openrouter
+            provider = factory(key, CallLimits())
+            provider.configure(model_route(env))
+            provider.attribution = Attribution.from_env(env, "self-test")
+            telemetry.span("self-test", "model key status", provider.preflight)
+            telemetry.span("self-test", "model route", provider.load_terms)
+    except KeyRefusedError as exc:
+        # A spent Go window comes back, so only its refused key is a fault.
+        spent_go = kind == KIND_OPENCODE_GO and exc.review_error != KEY_AUTH_REFUSED
+        return "ok" if spent_go else "refused"
     except PricingUnknownError:
         return "refused"
     except (BoundaryError, ValueError):
         return "unreachable"
+    return "ok"
+
+
+def _self_test_model(
+    args: argparse.Namespace, env: Mapping[str, str], telemetry: Telemetry
+) -> str:
+    """The model keys' reachability with no completion: each key's own
+    status and, for OpenRouter, the route's endpoint list, the same reads
+    a review's preflight makes, so nothing is billed. Every funding
+    source is checked, so a dead fallback key shows up before it is
+    needed. `skipped` when no key is configured, `refused` when any key
+    or route is refused, `unreachable` when none is refused but one fails
+    otherwise. Fixed labels only."""
+    keys = _self_test_keys(env)
+    if keys is None:
+        return "unreachable"
+    if not keys:
+        return "skipped"
+    outcomes = {
+        _self_test_one_key(args, env, telemetry, kind, key) for kind, key in keys
+    }
+    for label in ("refused", "unreachable"):
+        if label in outcomes:
+            return label
     return "ok"
 
 
