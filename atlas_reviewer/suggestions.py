@@ -114,7 +114,10 @@ def checked_replacement(
     if (
         len(lines) > 1
         and _base_indent(lines) != _base_indent(original)
-        and any(mark in suggestion for mark in _MULTILINE_STRING_MARKS)
+        and (
+            any(mark in suggestion for mark in _MULTILINE_STRING_MARKS)
+            or any(line.endswith("\\") for line in lines)
+        )
     ):
         # Shifting the lines would also shift the inside of a multi-line
         # string literal, changing its value; decline rather than guess.

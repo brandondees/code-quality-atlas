@@ -204,3 +204,11 @@ def test_a_multiline_suggestion_survives_the_ledger_round_trip():
     assert _checked_from(data).finding.suggestion == "    a = 1\n    b = 2"
     del data["suggestion"]
     assert _checked_from(data).finding.suggestion == ""
+
+
+def test_a_backslash_continued_string_is_not_reindented_either():
+    """A line ending in a backslash can continue a string literal, so the
+    next line's leading spaces may be string content."""
+    assert _check('message = "hello\\\nworld"') is None
+    aligned = '    message = "hello\\\n    world"'
+    assert _check(aligned) == aligned.split("\n")
