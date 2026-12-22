@@ -12,8 +12,10 @@ never a pass.
 
 The model can only veto. `decide` starts from the checks; a review whose
 own event is not APPROVE (a verified Blocker, Major or Minor), whose
-coverage is incomplete, or that stopped on a refused key turns a clean
-result into `needs_review` (or `changes_requested` for REQUEST_CHANGES).
+or whose coverage is incomplete turns a clean result into `needs_review`
+(or `changes_requested` for REQUEST_CHANGES). `decide` also vetoes a review
+that stopped on a refused key, but the poster publishes no status for an
+errored review, so that result is never seen on GitHub.
 Nothing the model says clears a failed check.
 
 Pure apart from `gather`, which reads GitHub through the read-only port
@@ -92,6 +94,13 @@ _SENSITIVE_NAME_GLOBS = (
     "setup.py",
     "setup.cfg",
     "makefile",
+    "cargo.toml",
+    "gemfile",
+    "pipfile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "composer.json",
     "justfile",
     ".gitlab-ci.yml",
     "jenkinsfile",
