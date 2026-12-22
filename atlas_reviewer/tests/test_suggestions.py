@@ -173,3 +173,35 @@ def test_a_reindent_never_reaches_inside_a_multiline_string():
     assert _check(text) is None  # the cited line is indented four spaces
     aligned = '    message = """hello\n    world\n    """'
     assert _check(aligned) == aligned.split("\n")
+
+
+def test_a_multiline_suggestion_survives_the_ledger_round_trip():
+    """The first review reads each lens result back from the ledger, so a
+    dropped field would mean no suggestion ever reaches the draft. Older
+    records without the key load with an empty one."""
+    from atlas_reviewer.attestation import _checked_from, _checked_json
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        Route,
+        Severity,
+        Valence,
+    )
+    from atlas_reviewer.attestation import CheckedFinding
+    from atlas_reviewer.quotes import QuoteSource
+
+    finding = Finding(
+        LineRange("a.py", 2, 3),
+        Severity.MINOR,
+        Valence.DEFECT,
+        Route.ENG,
+        Attribution.INTRODUCED,
+        "f",
+        "g",
+        "x = 1",
+        suggestion="    a = 1\n    b = 2",
+    )
+    data = _checked_json(CheckedFinding(finding, QuoteSource.HEAD), lambda t: t)
+    assert _checked_from(data).finding.suggestion == "    a = 1\n    b = 2"
+    del data["suggestion"]
+    assert _checked_from(data).finding.suggestion == ""
