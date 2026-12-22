@@ -3618,3 +3618,50 @@ def test_a_finding_quoting_the_heading_does_not_silence_the_report(tmp_path):
     ]
     assert len(headings) == 1
     assert headings[0].strip() == _STALE_HEADING
+
+
+def _suggested(suggestion: str, location: str = "calc.py:2") -> str:
+    """PLACED's line with a `. Suggestion: ` span after its fix, in the
+    shape the renderer writes (a JSON string literal keeps newlines)."""
+    head, evidence = PLACED.split(". Evidence: ")
+    head = head.replace("`calc.py:2`", f"`{location}`")
+    return f"{head}. Suggestion: `{json.dumps(suggestion)}`. Evidence: {evidence}"
+
+
+def test_a_checked_suggestion_posts_as_a_suggestion_block(tmp_path):
+    """D1331: a replacement that passes the checks rides the inline
+    comment as a GitHub suggestion fence. Mutant: the block left off."""
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(
+        EVENT, _inline_report(_suggested("cleaned = [round(x, 4) for x in xs]"))
+    )
+    (comment,) = _posted_body(github)["comments"]
+    assert comment["body"].endswith(
+        "\n\n```suggestion\n    cleaned = [round(x, 4) for x in xs]\n```"
+    )
+
+
+def test_a_suggestion_that_fails_a_check_leaves_only_the_prose_fix(tmp_path):
+    """A replacement that breaks the Python it replaces, or one cited at a
+    range other than the one posted, is not offered as a one-click edit;
+    the comment keeps its written fix."""
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(_suggested("cleaned = [round(x, 4 for x in xs]")))
+    (comment,) = _posted_body(github)["comments"]
+    assert "suggestion" not in comment["body"]
+    assert "Fix: sum first, round last" in comment["body"]
+
+
+def test_a_relocated_finding_gets_no_suggestion_block(tmp_path):
+    """A finding whose quote moved (a drift tag) was written against other
+    lines than it posts on, so its replacement is not offered."""
+    relocated = _suggested("cleaned = []").replace(
+        "[minor]", "[minor, defect, route: eng, introduced, drifted]"
+    )
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(relocated))
+    (comment,) = _posted_body(github)["comments"]
+    assert "suggestion" not in comment["body"]

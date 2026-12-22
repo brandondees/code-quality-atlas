@@ -422,6 +422,8 @@ class Limits:
     # D1255: which lens system prompt the review sends -- the routine's
     # framing (the default) or the earlier gate-first one.
     lens_framing: str = DEFAULT_LENS_FRAMING
+    # D1331: whether lenses may offer a one-click fix per finding.
+    suggest_fixes: bool = False
 
 
 @dataclass(frozen=True)
@@ -503,6 +505,7 @@ class AgenticLimits:
     reasoning_max_tokens: int | None = None
     reasoning_effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
     lens_framing: str = DEFAULT_LENS_FRAMING
+    suggest_fixes: bool = False
     # The review-wide limit names the operator set through a flag or an
     # `ATLAS_*` variable (D68), which the review-wide derivation leaves
     # alone. Empty when the limits were built directly, so every
@@ -1372,6 +1375,17 @@ diff's removed lines read for code the pull request removed, or, for a
 `pull_request.body` finding, exactly as the description reads. Every
 quote is checked, and a finding whose quote is not found is not
 reported."""
+
+SUGGESTION_ADDENDUM = """\
+
+Optional `suggestion` key (this repository asked for one-click fixes). A
+finding may also carry `suggestion`: the exact replacement text for the
+lines in `location`, nothing else -- the whole cited range replaced, at
+most 10 lines, indented as the file indents them, no code fence and no
+commentary. Offer it only when a small, self-contained edit of exactly
+those lines resolves the finding; otherwise leave the key out and describe
+the fix in `fix`. The controller checks the replacement against the file
+and posts it only if the check passes."""
 
 _PAGED_NO_FINDINGS = """\
 With no findings, reply with "findings": []."""

@@ -87,6 +87,11 @@ Today's keys:
   report each hit as a finding of its own. Off when absent (the deep
   review mode turns it on by itself). Read from the merge-base tree.
 
+- `review_suggestions:` (D1331) -- `on` or `off`: whether lenses may
+  attach a one-click fix to a finding, posted as a GitHub suggestion
+  block when it passes a check against the head file's lines. Off when
+  absent. Read from the merge-base tree.
+
 - `review_dependency_advisories:` (D1321) -- `on` or `off`: whether the
   repo's reviews send the package names and versions a change pins to
   the public OSV advisory database. On when absent; the operator's
@@ -255,6 +260,7 @@ MODE_LINE = re.compile(r"^review_mode:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 DEEP_PATHS_LINE = re.compile(r"^review_deep_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The sibling-search line (D1308): on or off.
 SIBLING_LINE = re.compile(r"^review_sibling_search:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+SUGGESTIONS_LINE = re.compile(r"^review_suggestions:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 ADVISORIES_LINE = re.compile(
     r"^review_dependency_advisories:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
 )
@@ -1190,6 +1196,11 @@ _UNUSABLE_SIBLING_NOTE = (
     "line that is not on or off, or has more than one; it was ignored and "
     "the review mode decides"
 )
+_UNUSABLE_SUGGESTIONS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_suggestions: "
+    "line that is not on or off, or has more than one; it was ignored and "
+    "no one-click fixes are offered"
+)
 _UNUSABLE_ADVISORIES_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a "
     "review_dependency_advisories: line that is not on or off, or has more "
@@ -1224,6 +1235,8 @@ class ModelTierRead:
     # D1321: the repo's `review_dependency_advisories:` setting, None when
     # unset (on).
     dependency_advisories: bool | None = None
+    # D1331: the repo's `review_suggestions:` setting, None when unset (off).
+    suggestions: bool | None = None
 
 
 class _PathList:
@@ -1260,7 +1273,17 @@ def _model_tier(text: str) -> ModelTierRead:
     sibling_bad = False
     advisories: bool | None = None
     advisories_bad = False
+    suggestions: bool | None = None
+    suggestions_bad = False
     for line in text.splitlines():
+        match = SUGGESTIONS_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if suggestions is not None or suggestions_bad or raw not in ("on", "off"):
+                suggestions_bad = True
+            else:
+                suggestions = raw == "on"
+            continue
         match = ADVISORIES_LINE.match(line)
         if match is not None:
             raw = (match.group(1) or "").strip().lower()
@@ -1314,6 +1337,7 @@ def _model_tier(text: str) -> ModelTierRead:
             (deep.bad, _UNUSABLE_DEEP_PATHS_NOTE),
             (sibling_bad, _UNUSABLE_SIBLING_NOTE),
             (advisories_bad, _UNUSABLE_ADVISORIES_NOTE),
+            (suggestions_bad, _UNUSABLE_SUGGESTIONS_NOTE),
         )
         if bad
     ]
@@ -1325,6 +1349,7 @@ def _model_tier(text: str) -> ModelTierRead:
         deep_paths=deep.paths,
         sibling_search=None if sibling_bad else sibling,
         dependency_advisories=None if advisories_bad else advisories,
+        suggestions=None if suggestions_bad else suggestions,
         note=" ".join(notes),
     )
 
@@ -1583,6 +1608,7 @@ _KNOWN_KEYS = frozenset(
         "review_deep_paths",
         "review_sibling_search",
         "review_dependency_advisories",
+        "review_suggestions",
         "review_risk_paths",
         "review_ci_bypass",
         "review_lens_include",

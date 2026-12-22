@@ -158,3 +158,14 @@ def test_repo_config_reads_the_dependency_advisories_line():
         "review_dependency_advisories: off\nreview_dependency_advisories: off\n"
     )
     assert twice.dependency_advisories is None
+
+
+def test_repo_config_reads_the_suggestions_line():
+    """D1331: one-click fixes are off unless the repo asks."""
+    assert _config("review_suggestions: on\n").suggestions is True
+    assert _config("review_suggestions: OFF\n").suggestions is False
+    assert _config("# nothing\n").suggestions is None
+    bad = _config("review_suggestions: sometimes\n")
+    assert bad.suggestions is None and "review_suggestions:" in bad.note
+    twice = _config("review_suggestions: on\nreview_suggestions: on\n")
+    assert twice.suggestions is None and "review_suggestions:" in twice.note

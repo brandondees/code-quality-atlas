@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: MIT
+"""One-click fix suggestions (D1331): the checks that decide whether a
+lens's replacement text is posted as a GitHub suggestion block."""
+
+import json
+
+from atlas_reviewer.inline import InlinePosition, Side, parse_hunks, window_lines
+from atlas_reviewer.lens_contract import LineRange, parse_reply, suggestion_from
+from atlas_reviewer.suggestions import (
+    checked_replacement,
+    rebase_indent,
+    suggestion_block,
+)
+
+DIFF = """\
+diff --git a/calc.py b/calc.py
+--- a/calc.py
++++ b/calc.py
+@@ -1,2 +1,4 @@
+ def total(xs):
+-    return sum(xs)
++    cleaned = [round(x, 2) for x in xs]
++    if cleaned:
++        return sum(cleaned)
+diff --git a/notes.md b/notes.md
+--- a/notes.md
++++ b/notes.md
+@@ -1 +1,2 @@
+ # Notes
++use ``` fences
+"""
+FILES = parse_hunks(DIFF)
+
+
+def _pos(path: str, start: int, end: int, side: Side = Side.RIGHT) -> InlinePosition:
+    return InlinePosition(path, side, start, end)
+
+
+def _check(suggestion, start=2, end=2, path="calc.py", cited=None, side=Side.RIGHT):
+    position = _pos(path, start, end, side)
+    where = cited or LineRange(path, start, end)
+    return checked_replacement(suggestion, where, position, FILES)
+
+
+def test_window_lines_reads_the_heads_text():
+    assert window_lines(FILES, _pos("calc.py", 2, 3)) == (
+        "    cleaned = [round(x, 2) for x in xs]",
+        "    if cleaned:",
+    )
+    assert window_lines(FILES, _pos("calc.py", 2, 2, Side.LEFT)) is None
+    assert window_lines(FILES, _pos("nope.py", 1, 1)) is None
+    assert window_lines(FILES, _pos("calc.py", 2, 9)) is None
+
+
+def test_a_good_replacement_passes_unchanged():
+    assert _check("    cleaned = [round(x, 4) for x in xs]") == [
+        "    cleaned = [round(x, 4) for x in xs]"
+    ]
+
+
+def test_the_replacement_is_reindented_to_the_file():
+    assert _check("cleaned = [round(x, 4) for x in xs]") == [
+        "    cleaned = [round(x, 4) for x in xs]"
+    ]
+    assert rebase_indent(["        a", "          b"], ["  x"]) == ["  a", "    b"]
+    # An unreadable base (mixed tabs and spaces, all blank) is left alone.
+    assert rebase_indent(["\ta", "  b"], ["  x"]) == ["\ta", "  b"]
+    assert rebase_indent([""], ["  x"]) == [""]
+
+
+def test_a_no_op_an_empty_or_oversized_replacement_is_refused():
+    assert _check("    cleaned = [round(x, 2) for x in xs]") is None
+    assert _check("cleaned = [round(x, 2) for x in xs]") is None  # same once indented
+    assert _check("  \n") is None
+    assert _check("\n".join(f"    x{i} = {i}" for i in range(11))) is None
+    assert _check("\n".join(f"    x{i} = {i}" for i in range(10))) is not None
+
+
+def test_a_moved_anchor_or_other_side_is_refused():
+    # The finding's location says 2-3 but it anchored at 2: the lens
+    # wrote the replacement for two lines.
+    assert _check("    cleaned = []", cited=LineRange("calc.py", 2, 3)) is None
+    assert _check("    cleaned = []", cited=LineRange("other.py", 2, 2)) is None
+    assert _check("    cleaned = []", side=Side.LEFT) is None
+    assert checked_replacement("x", WHOLE, _pos("calc.py", 2, 2), FILES) is None
+
+
+WHOLE = __import__("atlas_reviewer.lens_contract", fromlist=["WholeFile"]).WholeFile(
+    "calc.py"
+)
+
+
+def test_python_replacement_must_still_parse_when_the_original_does():
+    assert _check("    cleaned = [round(x, 2) for x in xs", 2, 2) is None  # unbalanced
+    # Line 3 (`if cleaned:`) alone is not a statement, so the check
+    # cannot judge it and lets the replacement through.
+    assert _check("    if xs:", 3, 3) == ["    if xs:"]
+    # A non-Python file is not parsed.
+    assert _check("use ``` fences, then more", 2, 2, "notes.md") == [
+        "use ``` fences, then more"
+    ]
+
+
+def test_the_fence_outgrows_backticks_inside_the_replacement():
+    assert suggestion_block(["a = 1"]) == "```suggestion\na = 1\n```"
+    block = suggestion_block(["x ```y``` z"])
+    assert block.startswith("````suggestion\n") and block.endswith("\n````")
+
+
+def test_the_contract_keeps_a_usable_suggestion_and_drops_the_rest():
+    assert suggestion_from("    x = 1\n") == "    x = 1\n"
+    assert suggestion_from("   ") == ""
+    assert suggestion_from(3) == ""
+    assert suggestion_from("x\n" * 11) == ""
+    assert suggestion_from("x" * 2001) == ""
+    assert suggestion_from("x\n" * 10) != ""
+
+
+def test_a_reply_with_a_suggestion_parses_and_a_bad_one_costs_only_the_offer():
+    def reply(suggestion):
+        finding = {
+            "location": "calc.py:2",
+            "evidence": "cleaned = []",
+            "severity": "minor",
+            "valence": "defect",
+            "route": "eng",
+            "attribution": "introduced",
+            "finding": "f",
+            "fix": "g",
+            "suggestion": suggestion,
+        }
+        return json.dumps({"lens": "l", "body_sha256": "0" * 64, "findings": [finding]})
+
+    assert parse_reply(reply("    y = 2")).findings[0].suggestion == "    y = 2"
+    assert parse_reply(reply(["not", "text"])).findings[0].suggestion == ""
+
+
+def test_suggest_fixes_rides_the_limits_into_the_resolved_ones():
+    """D1331: the CLI's switch reaches the lens funnel through the
+    resolved limits, and the addendum names the key it adds."""
+    import dataclasses
+
+    from atlas_reviewer.lens_loop import SUGGESTION_ADDENDUM, AgenticLimits, Limits
+
+    assert {f.name for f in dataclasses.fields(Limits)} >= {"suggest_fixes"}
+    assert AgenticLimits().suggest_fixes is False
+    assert "`suggestion`" in SUGGESTION_ADDENDUM

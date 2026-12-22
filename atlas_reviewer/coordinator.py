@@ -201,6 +201,7 @@ from atlas_reviewer.keepalive import SOCKET_PATH, LensHold, lens_hold
 from atlas_reviewer.lens_contract import ContractError, Finding, LineRange, Severity
 from atlas_reviewer.lens_loop import (
     GAP_STATUSES,
+    SUGGESTION_ADDENDUM,
     AgenticLimits,
     AssistantCalls,
     Derivation,
@@ -234,6 +235,7 @@ from atlas_reviewer.lenses import LensLibrary
 from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import (
+    quote_code,
     quote_untrusted,
     recovered_note,
     setup_failed_banner_text,
@@ -3230,6 +3232,8 @@ def _review_one(
     if declared is not None and declared != resolved:
         raise ValueError("the model's per-call limits differ from this review's limits")
     contract = finding_contract() if contract is None else contract
+    if resolved.suggest_fixes:
+        contract += SUGGESTION_ADDENDUM
     changed = frozenset(f.path for f in split_files(diff))
     scope = changed if assigned is None else assigned
     body = library.body(lens)
@@ -7138,6 +7142,9 @@ def _finding_line(
         f"({_attribution(f)}): {quote_untrusted(x.finding, QUOTED_CHARS, scrub=scrub)}. "
         f"Fix: {quote_untrusted(x.fix, QUOTED_CHARS, scrub=scrub)}"
     )
+    suggestion = quote_code(x.suggestion, QUOTED_CHARS * 4, scrub=scrub)
+    if x.suggestion and suggestion != "``":
+        text += f". Suggestion: {suggestion}"
     if x.evidence:
         text += (
             f". Evidence: {quote_untrusted(x.evidence, EVIDENCE_CHARS, scrub=scrub)}"

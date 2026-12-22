@@ -348,6 +348,21 @@ def place_at(location: Location, files: Sequence[DiffFile]) -> Placement:
     return InlinePosition(file.path, Side.RIGHT, location.start, location.end)
 
 
+def window_lines(
+    files: Sequence[DiffFile], position: InlinePosition
+) -> tuple[str, ...] | None:
+    """The head's own text at a RIGHT-side placement's lines, in order,
+    or None when the position is not a RIGHT-side range one hunk
+    carries whole. Pure; a suggestion replaces exactly these lines."""
+    if position.side is not Side.RIGHT:
+        return None
+    file = next((f for f in files if f.path == position.path), None)
+    if file is None:
+        return None
+    window = _cited_window(file, LineRange(position.path, position.start, position.end))
+    return None if window is None else tuple(text for _, text in window)
+
+
 def _flat(quote: tuple[str, ...]) -> str:
     return " ".join(_squash(line) for line in quote)
 

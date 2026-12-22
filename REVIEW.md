@@ -301,6 +301,13 @@ other sites and report each hit as a finding of its own (D1308). It is off
 when absent, and a review that runs in the `deep` mode turns it on unless
 the line says `off`. Read from the same merge base.
 
+A line starting `review_suggestions:` followed by `on` or `off` sets
+whether lenses may attach a one-click fix to a finding (D1331). A fix is
+posted as a GitHub suggestion block only when it replaces exactly the
+lines the finding is posted on, is at most 10 lines, differs from them, and
+(for Python) still parses; otherwise the finding's written fix stands
+alone. It is off when absent. Read from the same merge base.
+
 A line starting `review_dependency_advisories:` followed by `on` or `off`
 sets whether this repo's reviews look up known advisories for the package
 versions a change pins (D1321). The lookup sends those package names and

@@ -51,11 +51,18 @@ _REQUIRED = (
     "finding",
     "fix",
 )
-_OPTIONAL = ("evidence", "siblings", "confidence")
+_OPTIONAL = ("evidence", "siblings", "confidence", "suggestion")
 # The optional keys `_parse_finding` reads as plain text via `_text`.
 # `confidence` is optional too, but it is a number, not text, and is
 # parsed on its own by `confidence_from`.
 _TEXT_OPTIONAL = ("evidence", "siblings")
+
+# D1331: a finding's optional one-click fix, the replacement for exactly
+# the cited lines. It is a convenience, never a reason to lose a finding,
+# so an unusable value (wrong type, too long) is dropped like an unusable
+# `confidence`, not refused.
+MAX_SUGGESTION_LINES = 10
+MAX_SUGGESTION_CHARS = 2_000
 # The Finding contract's per-finding `lens` field names the lens that raised
 # the finding. The reply's top-level `lens` already does that, so the parser
 # accepts the key and drops it rather than refusing the whole finding: the
@@ -178,6 +185,12 @@ class Finding:
     confidence, never guessed or clamped (issue #907). Nothing reads
     this to change the verdict, a severity floor, routing, or what gets
     posted; it rides along for #886's benchmark precision/recall."""
+
+    suggestion: str = ""
+    """The replacement text for exactly the lines `location` cites (D1331),
+    or "" when the lens offered none or offered an unusable one. The
+    controller posts it as a one-click suggestion only after checking it
+    against the head file's lines (`suggestions.py`)."""
 
     @property
     def sets_verdict(self) -> bool:
@@ -303,8 +316,24 @@ def _parse_finding(raw: Any) -> Finding:
         fix,
         evidence,
         text["siblings"],
-        confidence,
+        confidence=confidence,
+        suggestion=suggestion_from(raw.get("suggestion")),
     )
+
+
+def suggestion_from(value: Any) -> str:
+    """A finding's `suggestion`: a non-blank string of at most
+    `MAX_SUGGESTION_LINES` lines and `MAX_SUGGESTION_CHARS` characters,
+    kept exactly as written (indentation matters), or "" for anything
+    else. Like `confidence_from` it never raises: a fix offer that cannot
+    be used costs the offer, never the finding or the reply."""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    if len(value) > MAX_SUGGESTION_CHARS:
+        return ""
+    if len(value.rstrip("\n").split("\n")) > MAX_SUGGESTION_LINES:
+        return ""
+    return value
 
 
 def confidence_from(value: Any) -> float | None:
