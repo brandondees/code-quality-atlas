@@ -1210,7 +1210,9 @@ def review_lens(
         # The evidence digest is stored with the record (D73) whether the
         # review ran one lens or the whole plan: a later delta review's
         # trigger reads it.
-        return _record_round(round_log, event, single, redactor, evidence_digest)
+        return _record_round(
+            round_log, event, single, redactor, evidence_digest, trees.base_sha
+        )
 
     return _traced_review(event, trace, redactor, one)
 
@@ -2550,6 +2552,7 @@ def _review_lenses(
         # that stores none reads as evidence that cannot be shown to be
         # current, which re-earns the bounded call every round.
         evidence_digest,
+        trees.base_sha,
     )
 
 
@@ -5863,6 +5866,7 @@ def _record_round(
     review: AgenticReview,
     redactor: Redactor,
     evidence_digest: str | None = None,
+    base_sha: str = "",
 ) -> AgenticReview:
     """Append the one record for this finished review (D52), from the
     synthesized verdict over every lens and continuation. `evidence_digest`
@@ -5899,6 +5903,7 @@ def _record_round(
                 review,
                 lambda text: scrubber(text).text,
                 evidence_digest,
+                base_sha,
             )
         )
     except OSError as exc:
@@ -5914,6 +5919,7 @@ def _round_record(
     review: AgenticReview,
     scrub: Callable[[str], str],
     evidence_digest: str | None = None,
+    base_sha: str = "",
 ) -> RoundRecord:
     lines = tuple(
         scrub(
@@ -5988,6 +5994,7 @@ def _round_record(
             grounding_slow=slow,
             grounding_skipped=skipped,
             grounding_ran=ran,
+            base_sha=base_sha,
         )
     )
     if review.carried_omitted:
