@@ -3,6 +3,7 @@
 request's real commits, the fixture loader, and the wiring that carries
 them into the runner."""
 
+import base64
 import subprocess
 from pathlib import Path
 
@@ -236,8 +237,6 @@ def test_the_token_rides_the_environment_and_never_the_command_line(tmp_path):
     fetch = next(env for argv, env in seen if "fetch" in argv)
     assert fetch["GIT_CONFIG_COUNT"] == "1"
     assert fetch["GIT_CONFIG_KEY_0"] == "http.extraHeader"
-    import base64
-
     expected = base64.b64encode(b"x-access-token:secret-installation-token").decode()
     assert fetch["GIT_CONFIG_VALUE_0"] == f"Authorization: Basic {expected}"
 
@@ -355,3 +354,35 @@ def test_a_refused_credential_is_told_apart_from_a_failed_fetch():
     )
     assert not _auth_refused(b"fatal: couldn't find remote ref refs/pull/9/head")
     assert not _auth_refused(None)
+
+
+def test_a_refused_credential_notes_fetch_refused(tmp_path, monkeypatch):
+    """The wiring: a failed fetch whose stderr says the credential was
+    refused is noted as such, not as a plain fetch failure."""
+    import atlas_reviewer.history_source as hs
+
+    _base, head, _branch = _repo_with_history(tmp_path / "work")
+    real_run = subprocess.run
+
+    def run(argv, **kw):
+        if "fetch" in argv:
+            return subprocess.CompletedProcess(
+                argv, 128, b"", b"fatal: Authentication failed for 'x'"
+            )
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(hs.subprocess, "run", run)
+    reasons = []
+    assert (
+        bundle_from_repository(
+            "https://example.invalid/r.git",
+            "refs/heads/main",
+            head,
+            head,
+            tmp_path / "work",
+            token="t",
+            note=reasons.append,
+        )
+        is None
+    )
+    assert reasons == [hs.FETCH_REFUSED]

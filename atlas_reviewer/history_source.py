@@ -108,6 +108,11 @@ def _basic_header(token: str) -> str:
 
 _AUTH_REFUSAL = re.compile(
     rb"Authentication failed|returned error: (?:401|403)|Invalid username or token"
+    # A 401 reaches git with the credential in `http.extraHeader`, so git
+    # does not know it sent one: it asks for a username, and the pinned
+    # GIT_TERMINAL_PROMPT=0 turns that into this line (verified against a
+    # local server answering 401).
+    rb"|could not read Username|terminal prompts disabled"
 )
 
 
