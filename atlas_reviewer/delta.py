@@ -117,6 +117,7 @@ from atlas_reviewer.redact import (
     RedactedText,
     Redactor,
 )
+from atlas_reviewer.rounds import RoundRecord, records_for
 
 CARRY_TARGET_PREFIX = "Carry-forward target (from the controller):"
 """The carry-forward turn's first line, controller-written. The scripted
@@ -330,6 +331,11 @@ class DeltaScope:
     PR-added code is invisible in a net diff where the line exists at
     neither end). Empty when the delta is not established, and when it
     is established but its comparison carried no readable patch."""
+    identical_note: str = ""
+    """Set only by `unchanged_diff_scope` (D1327): the sentence the draft
+    carries when this empty delta was proved by comparing the pull
+    request's own diff at the two heads, not read from a range. Unlike
+    `note` it is not a fallback -- the empty delta stands."""
 
 
 def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
@@ -495,6 +501,148 @@ def _patch_removed(patch: str) -> tuple[tuple[int, str], ...]:
         elif old_side and not line.startswith("+"):
             old_side += 1
     return tuple(removed)
+
+
+def prior_reviewed_head(
+    records: Sequence[RoundRecord], event: PrEvent, head: str = ""
+) -> tuple[str, str]:
+    """`(head, merge base)` of the review the skip check may be tried
+    against, or `("", "")`. With no `head` it is this pull request's most
+    recent recorded review; with one (the delta base of a queued follow-up)
+    it is that head's. Refused when the head is this very head (an explicit
+    re-review stays a full review), when that review was not a complete one
+    -- a limit stop, a partial context or omitted findings mean lenses did
+    not settle on it -- or when the record carries no merge base (a record
+    from before the field cannot show which base its diff was measured
+    from; D1327)."""
+    mine, _others = records_for(records, event.repo, event.pr_number)
+    if not mine:
+        return "", ""
+    target = head or mine[-1].head_sha
+    if target == event.head_sha:
+        return "", ""
+    at_head = [record for record in mine if record.head_sha == target]
+    if not at_head or any(
+        record.limit_stop or record.context_partial or record.findings_omitted
+        for record in at_head
+    ):
+        return "", ""
+    bases = {record.base_sha for record in at_head}
+    if len(bases) != 1 or not (base := bases.pop()):
+        return "", ""
+    return target, base
+
+
+def unchanged_diff_scope(
+    github: GitHubReader,
+    event: PrEvent,
+    base_ref: str,
+    prior_head: str,
+    recorded_base: str,
+) -> DeltaScope | None:
+    """An empty delta for a head whose pull request diff equals the
+    earlier reviewed head's (D1327), or None when that is not proved --
+    and None always means an ordinary full review.
+
+    A rebase or a force-push that changes no content shows up as
+    diverged histories, which `delta_scope` reads as no delta at all.
+    Here both heads' net diffs (`base_ref...head`, from the same API)
+    are compared per file: name, previous name, status, blob SHA and the
+    whole patch, hunk headers included. Everything must hold: both file
+    lists complete and every entry's content pinned (a patch, or for a
+    patch-less entry -- a binary, a rename, a diff past the comparison's
+    limit -- its blob SHA); equal fingerprints; the earlier head's merge
+    base against the current base is the one its review recorded
+    (`recorded_base`), so a retarget is not mistaken for the same diff;
+    and, when the merge base moved, the recorded base is an ancestor of
+    the new one and none of the files the pull request touches changed on
+    the base meanwhile. Any fetch failure or cut list is not proof. The
+    result is the existing empty-delta scope: no lens is re-run on
+    evidence of change, the earlier findings are carried forward and
+    re-anchored."""
+    if not prior_head or prior_head == event.head_sha or not recorded_base:
+        return None
+    try:
+        old = github.get_compare(event.repo, base_ref, prior_head)
+        new = github.get_compare(event.repo, base_ref, event.head_sha)
+        old_print = _diff_fingerprint(old)
+        new_print = _diff_fingerprint(new)
+        if old_print is None or new_print is None or old_print != new_print:
+            return None
+        if _merge_base(old) != recorded_base:
+            return None
+        new_base = _merge_base(new)
+        if not new_base:
+            return None
+        if new_base != recorded_base:
+            moved = github.get_compare(event.repo, recorded_base, new_base)
+            if _diverged(moved, recorded_base):
+                return None
+            names, complete = _range_paths(moved)
+            if not complete:
+                return None
+            pr_paths = {entry[0] for entry in old_print} | {
+                entry[1] for entry in old_print if entry[1]
+            }
+            if pr_paths & set(names):
+                return None
+    except BoundaryError:
+        return None
+    return DeltaScope(
+        prior_head,
+        frozenset(),
+        identical_note=(
+            f"the pull request's diff at this head is identical to its diff at "
+            f"{prior_head[:12]} (a rebase or force-push that changed no content), "
+            "so no lens was re-run; the earlier findings are carried forward"
+        ),
+    )
+
+
+def _merge_base(compare: Json) -> str:
+    base = compare.get("merge_base_commit")
+    sha = base.get("sha") if isinstance(base, dict) else None
+    return sha if isinstance(sha, str) else ""
+
+
+def _diff_fingerprint(
+    compare: Json,
+) -> tuple[tuple[str, str, str, str, str], ...] | None:
+    """The comparison's net diff reduced to what a rebase leaves alone:
+    per file its name, previous name, status, blob SHA and patch. None
+    when the file list is cut or malformed, or an entry's content is not
+    pinned: GitHub reports `changes: 0` and no patch for a binary, a
+    rename and a text file past its diff limit alike, so a patch-less
+    entry is provable only by its blob SHA, and one with neither is not
+    provable."""
+    files = compare.get("files")
+    if not isinstance(files, list) or len(files) >= _COMPARE_FILES_CAP:
+        return None
+    entries: list[tuple[str, str, str, str, str]] = []
+    for item in files:
+        if not isinstance(item, dict):
+            return None
+        name = item.get("filename")
+        if not isinstance(name, str) or not name:
+            return None
+        patch = item.get("patch")
+        blob = item.get("sha")
+        blob = blob if isinstance(blob, str) else ""
+        if not isinstance(patch, str):
+            if not blob:
+                return None
+            patch = ""
+        previous = item.get("previous_filename")
+        entries.append(
+            (
+                name,
+                previous if isinstance(previous, str) else "",
+                str(item.get("status", "")),
+                blob,
+                patch,
+            )
+        )
+    return tuple(sorted(entries))
 
 
 _COMPARE_FILES_CAP = 300

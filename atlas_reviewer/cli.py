@@ -147,6 +147,8 @@ from atlas_reviewer.delta import (
     DeltaScope,
     delta_block,
     delta_scope,
+    prior_reviewed_head,
+    unchanged_diff_scope,
 )
 from atlas_reviewer.dependency_advisories import FENCE_OVERHEAD as ADVISORIES_FENCE
 from atlas_reviewer.dependency_advisories import Lookup as AdvisoryLookup
@@ -1517,7 +1519,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         history, history_source = _history_wiring(
             args, env, trees, claims, _history_note(telemetry)
         )
-        diff, delta = _delta_input(event, github, diff)
+        diff, delta = _delta_input(
+            event, github, diff, RoundLog(_round_log_path(args, env)), ref
+        )
         # S1: the merge-base REVIEW.md is parsed once, against the closed
         # schema -- the ceiling, the lens preference, the path ranking,
         # and the unsupported keys' named notes. The read holds the run's
@@ -2054,7 +2058,11 @@ def _with_merge_verdict(
 
 
 def _delta_input(
-    event: PrEvent, github: GitHubReader, diff: str
+    event: PrEvent,
+    github: GitHubReader,
+    diff: str,
+    round_log: RoundLog | None = None,
+    base_ref: str = "",
 ) -> tuple[str, DeltaScope | None]:
     """The diff to review and the delta review's scope from the event
     (#702, D83); the scope is None on a full review.
@@ -2068,11 +2076,26 @@ def _delta_input(
     evidence the delta cannot back. A delta base equal to the head is a
     usage error: it reviews nothing."""
     delta_from = event.delta_from
-    if not delta_from:
-        return diff, None
     if delta_from == event.head_sha:
         raise UsageError("the event's delta_from equals its head_sha")
-    return diff, delta_scope(github, event)
+    scope = delta_scope(github, event) if delta_from else None
+    if scope is not None and not scope.note:
+        return diff, scope
+    # D1327: a head with no established delta (a full review, or a queued
+    # follow-up whose comparison read as diverged histories) may still
+    # carry exactly the diff of the last reviewed head: a rebase, an amend
+    # of the message. When that is proved the review is the empty-delta
+    # one; any doubt, an unreadable log included, keeps what ran before.
+    if round_log is None or not base_ref:
+        return diff, scope
+    loaded = round_log.read(quarantine=False)
+    if loaded.file_unreadable:
+        return diff, scope
+    prior, recorded = prior_reviewed_head(loaded.records, event, delta_from)
+    if not prior:
+        return diff, scope
+    unchanged = unchanged_diff_scope(github, event, base_ref, prior, recorded)
+    return diff, unchanged or scope
 
 
 # The fixed notes the default-branch proposal read can leave (S7, D88).
