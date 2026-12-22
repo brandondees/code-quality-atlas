@@ -1128,7 +1128,11 @@ def _assert_the_stage0_ran_clean(events: Path, run_file: Path, head_sha: str) ->
         if d.get("phase") == "setup" and d.get("step") == "setup command 1"
     ]
     assert setup_runs, "the fixture's declared setup never ran"
-    assert all(d["exit_status"] == 0 for d in setup_runs), recorded
+    # Report the failing setup's own error text: pytest cuts a long
+    # repr short, so the whole event list hid why setup failed in CI.
+    assert all(d["exit_status"] == 0 for d in setup_runs), "\n".join(
+        str(d.get("error")) for d in setup_runs if d["exit_status"] != 0
+    )
     staged = [
         d
         for d in recorded
