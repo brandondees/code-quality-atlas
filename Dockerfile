@@ -15,6 +15,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN useradd --create-home --uid 10001 --shell /bin/false atlas
 
+# git: the history acquisition (history_source.py) runs `git init`, `fetch`
+# and `bundle`. The slim base image ships none, so every service review
+# staged no history and lost git_log, git_show and git_blame, which marked
+# the lenses that asked for them partial and the review incomplete.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 # requirements.txt is the repo's hashed pip-compile lock, dev tools included.
 # There is no separate runtime lock. --require-hashes matches CI.
 COPY requirements.txt /tmp/requirements.txt
