@@ -6655,6 +6655,7 @@ def test_a_live_eval_process_defaults_to_the_phoenix_endpoint(tmp_path, monkeypa
     seen = _seen_endpoints(monkeypatch)
     text = _main_stderr(["--state-dir", str(tmp_path), *_LIVE_EVAL])
     assert seen[0] == cli.DEFAULT_EVAL_OTEL_ENDPOINT
+    assert f"to {cli.DEFAULT_EVAL_OTEL_ENDPOINT}" in text
     assert "will not be traced" not in text
 
 

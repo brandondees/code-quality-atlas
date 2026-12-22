@@ -5680,6 +5680,12 @@ def main(
         # set ATLAS_OTEL_ENDPOINT to another collector, or to an empty
         # value to turn export off.
         env = {**env, ENDPOINT: DEFAULT_EVAL_OTEL_ENDPOINT}
+        (err or sys.stderr).write(
+            "atlas_reviewer: exporting this live eval's spans (no prompt or "
+            f"completion bodies unless ATLAS_OTEL_EXPORT_BODIES=1) to "
+            f"{DEFAULT_EVAL_OTEL_ENDPOINT}; set ATLAS_OTEL_ENDPOINT to another "
+            "collector, or to an empty value, to change that\n"
+        )
     try:
         plan = validate_export(env)
     except ValueError as exc:
