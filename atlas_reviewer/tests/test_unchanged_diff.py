@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""D1330: a head whose pull request diff equals the last reviewed head's
+"""D1327: a head whose pull request diff equals the last reviewed head's
 runs as an empty delta; any doubt is a full review."""
 
 from __future__ import annotations

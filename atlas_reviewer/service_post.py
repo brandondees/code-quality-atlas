@@ -500,7 +500,7 @@ def _delta_head(
     carried these findings forward. The carry forward's own note, when the
     draft carries one, replaces the carried-forward claim -- an unreadable
     round record is not a review with no prior findings, and the note is
-    what tells the two apart (round-5 review of #748). D1330: a head whose
+    what tells the two apart (round-5 review of #748). D1327: a head whose
     diff equals the last reviewed head's runs as an empty delta without the
     service queue knowing, so with no `delta_from` the note is the only
     record of which review it follows."""

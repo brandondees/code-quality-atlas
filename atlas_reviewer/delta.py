@@ -332,7 +332,7 @@ class DeltaScope:
     neither end). Empty when the delta is not established, and when it
     is established but its comparison carried no readable patch."""
     identical_note: str = ""
-    """Set only by `unchanged_diff_scope` (D1330): the sentence the draft
+    """Set only by `unchanged_diff_scope` (D1327): the sentence the draft
     carries when this empty delta was proved by comparing the pull
     request's own diff at the two heads, not read from a range. Unlike
     `note` it is not a fallback -- the empty delta stands."""
@@ -509,7 +509,7 @@ def prior_reviewed_head(records: Sequence[RoundRecord], event: PrEvent) -> str:
     it is this very head (an explicit re-review of the same head stays a
     full review), or when that review was not a complete one -- a limit
     stop or a partial context means lenses did not settle on it, so
-    nothing it recorded can stand in for a new review (D1330)."""
+    nothing it recorded can stand in for a new review (D1327)."""
     mine, _others = records_for(records, event.repo, event.pr_number)
     if not mine:
         return ""
@@ -529,7 +529,7 @@ def unchanged_diff_scope(
     github: GitHubReader, event: PrEvent, base_ref: str, prior_head: str
 ) -> DeltaScope | None:
     """An empty delta for a head whose pull request diff equals the
-    earlier reviewed head's (D1330), or None when that is not proved --
+    earlier reviewed head's (D1327), or None when that is not proved --
     and None always means an ordinary full review.
 
     A rebase or a force-push that changes no content shows up as

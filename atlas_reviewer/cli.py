@@ -2010,7 +2010,7 @@ def _delta_input(
     usage error: it reviews nothing."""
     delta_from = event.delta_from
     if not delta_from:
-        # D1330: a head the service reviewed no delta for may still carry
+        # D1327: a head the service reviewed no delta for may still carry
         # exactly the diff of the last reviewed head (a rebase, an amend of
         # the message). When that is proved, the review is the empty-delta
         # one; any doubt, an unreadable log included, is a full review.

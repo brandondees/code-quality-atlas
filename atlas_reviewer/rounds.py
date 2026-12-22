@@ -219,7 +219,7 @@ class RoundLog:
             text = self.path.read_text(encoding="utf-8")
         except UnicodeError:
             # `quarantine=False` is for a reader that only looks (the skip
-            # check, D1330): the review's own read names and moves it.
+            # check, D1327): the review's own read names and moves it.
             moved = self._quarantine() if quarantine else ""
             return LogRead(file_unreadable=True, quarantined_to=moved)
         except OSError:
