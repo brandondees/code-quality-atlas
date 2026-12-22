@@ -23,6 +23,7 @@ and degrades every failed read into an unevaluated check.
 from __future__ import annotations
 
 import fnmatch
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -36,7 +37,6 @@ CHANGES_REQUESTED = "changes_requested"
 STATES = (CLEAN, NEEDS_REVIEW, CHANGES_REQUESTED)
 
 DEFAULT_MAX_LINES = 100
-MAX_LINES_CEILING = 10_000
 
 STATUS_CONTEXT = "atlas/verdict"
 # GitHub caps a commit status description at 140 characters.
@@ -48,7 +48,7 @@ _DESCRIPTION_MAX = 140
 STATUS_STATE = {CLEAN: "success", NEEDS_REVIEW: "pending", CHANGES_REQUESTED: "failure"}
 
 # The check names, fixed text a status line and a note may carry.
-CI = "CI passed on the reviewed head"
+CI = "check runs passed on the reviewed head"
 UP_TO_DATE = "the head has the base's latest commits"
 HUMAN = "every author account is a person"
 SENSITIVE = "no sensitive file is touched"
@@ -56,36 +56,56 @@ SIZE = "the change is under the size cap"
 
 _PASS_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 # Our own check runs are not CI: a verdict that waited on the review's own
-# check would wait on itself.
-_OWN_CHECK_PREFIXES = ("atlas-reviewer", "atlas/", "code quality atlas")
+# check would wait on itself. Exact names only (service_status.CHECK_NAME and
+# service_post.FALLBACK_CHECK_NAME), so a repo's own job that merely starts
+# with the same words still counts.
+_OWN_CHECK_NAMES = frozenset({"atlas-reviewer", "atlas-reviewer review"})
 
 # Paths whose change can run code at deploy time, alter what is installed,
-# or change stored data. A path match makes the change not clean whatever
-# its size. Lowercase globs over the full path.
-_SENSITIVE_GLOBS = (
+# change stored data or change the review's own rules. A match makes the
+# change not clean whatever its size. `_SENSITIVE_PATH_GLOBS` match the
+# whole lowercase path; `_SENSITIVE_NAME_GLOBS` match the file name at any
+# depth, so a nested lock file counts the same as a root one.
+_SENSITIVE_PATH_GLOBS = (
     ".github/workflows/*",
     ".github/actions/*",
+    ".circleci/*",
     "*/migrations/*",
     "migrations/*",
     "db/migrate/*",
+    "*/db/migrate/*",
+    "commands/*",
+    "*/commands/*",
+    ".claude/*",
+    ".code-quality-atlas/*",
+)
+_SENSITIVE_NAME_GLOBS = (
     "*.tf",
     "*.tfvars",
     "dockerfile",
-    "*/dockerfile",
     "*.dockerfile",
     "docker-compose*",
     "fly*.toml",
+    "package.json",
     "package-lock.json",
-    "yarn.lock",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "makefile",
+    "justfile",
+    ".gitlab-ci.yml",
+    "jenkinsfile",
+    "*.lock",
     "pnpm-lock.yaml",
-    "poetry.lock",
-    "pipfile.lock",
-    "gemfile.lock",
-    "cargo.lock",
+    "go.mod",
     "go.sum",
     "requirements*.txt",
-    "uv.lock",
     "*.sql",
+    "review.md",
+    "preferences.md",
+    "skill.md",
+    "agents.md",
+    "claude.md",
 )
 
 
@@ -130,15 +150,6 @@ class MergeVerdict:
         if self.vetoed_by:
             reasons.append(self.vetoed_by)
         return f"merge verdict: {self.state.replace('_', ' ')} -- " + "; ".join(reasons)
-
-    @property
-    def status_description(self) -> str:
-        text = self.note.removeprefix("merge verdict: ")
-        return (
-            text
-            if len(text) <= _DESCRIPTION_MAX
-            else text[: _DESCRIPTION_MAX - 3] + "..."
-        )
 
     def status_field(self) -> dict[str, object]:
         """The draft status line's value: controller-made strings and counts
@@ -211,11 +222,24 @@ def decide(
     return MergeVerdict(CLEAN, checks)
 
 
+_BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)", re.MULTILINE)
+
+
+def has_binary_section(diff: str) -> bool:
+    """True when the diff holds a binary change, whose size the line
+    counts cannot see."""
+    return _BINARY.search(diff) is not None
+
+
 def _sensitive_paths(paths: Sequence[str]) -> list[str]:
     return [
         p
         for p in paths
-        if any(fnmatch.fnmatchcase(p.lower(), g) for g in _SENSITIVE_GLOBS)
+        if any(fnmatch.fnmatchcase(p.lower(), g) for g in _SENSITIVE_PATH_GLOBS)
+        or any(
+            fnmatch.fnmatchcase(p.lower().rsplit("/", 1)[-1], g)
+            for g in _SENSITIVE_NAME_GLOBS
+        )
     ]
 
 
@@ -229,7 +253,7 @@ def sensitive_check(paths: Sequence[str], risk: RiskAssessment | None) -> Check:
         return Check(
             SENSITIVE,
             False,
-            f"{len(hits)} changed file(s) are workflow, build, lock or data files",
+            f"{len(hits)} changed file(s) are workflow, build, lock, data or review-policy files",
         )
     if risk.level in (ELEVATED, CRITICAL):
         return Check(SENSITIVE, False, f"the change's risk level is {risk.level}")
@@ -247,11 +271,7 @@ def size_check(lines: int | None, cap: int) -> Check:
 def ci_check(items: Sequence[Mapping[str, Any]] | None, *, truncated: bool) -> Check:
     if items is None:
         return Check(CI, None, "the head's check runs could not be read")
-    runs = [
-        r
-        for r in items
-        if not str(r.get("name") or "").lower().startswith(_OWN_CHECK_PREFIXES)
-    ]
+    runs = [r for r in items if str(r.get("name") or "") not in _OWN_CHECK_NAMES]
     if truncated:
         return Check(CI, None, "the head has more check runs than were read")
     if not runs:
@@ -344,7 +364,16 @@ def gather(
     behind = compare.get("behind_by") if isinstance(compare, dict) else None
     commits = attempt("commits", lambda: github.list_pull_commits(repo, number))
     commit_types: list[object] | None = None
-    if commits is not None and not commits.truncated:
+    expected = pull.get("commits")
+    # GitHub lists at most 250 commits and does not mark that cut, so the
+    # count read must match the count the pull request reports.
+    if (
+        commits is not None
+        and not commits.truncated
+        and isinstance(expected, int)
+        and not isinstance(expected, bool)
+        and len(commits.items) == expected
+    ):
         commit_types = [
             (c.get("author") or {}).get("type") if isinstance(c, dict) else None
             for c in commits.items

@@ -1384,6 +1384,10 @@ class RiskRead:
     # which is off) and its changed-line cap for a clean verdict.
     merge_verdict: bool | None = None
     merge_max_lines: int | None = None
+    merge_note: str = ""
+    """The notes for an unusable `review_merge_verdict*` line, kept apart
+    from `note` so a typo there never disables the risk policy's own
+    rules (the CI-bypass opt-in) or marks the sensitivity check unread."""
 
 
 def _risk(text: str) -> RiskRead:
@@ -1439,6 +1443,12 @@ def _risk(text: str) -> RiskRead:
         for bad, note in (
             (paths.bad, _UNUSABLE_RISK_PATHS_NOTE),
             (bypass_bad, _UNUSABLE_CI_BYPASS_NOTE),
+        )
+        if bad
+    ]
+    merge_notes = [
+        note
+        for bad, note in (
             (verdict_bad, _UNUSABLE_MERGE_VERDICT_NOTE),
             (cap_bad, _UNUSABLE_MERGE_MAX_LINES_NOTE),
         )
@@ -1448,6 +1458,7 @@ def _risk(text: str) -> RiskRead:
         paths=paths.paths,
         ci_bypass=bypass,
         note=" ".join(notes),
+        merge_note=" ".join(merge_notes),
         merge_verdict=verdict,
         merge_max_lines=cap,
     )

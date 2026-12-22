@@ -68,6 +68,41 @@ def test_a_failed_or_unreadable_check_is_never_clean(bad):
     assert bad in v.blockers
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "web/package-lock.json",
+        "apps/x/yarn.lock",
+        "atlas_reviewer/requirements.txt",
+        "svc/go.sum",
+        "crates/a/Cargo.lock",
+        "deploy/docker-compose.yml",
+        "deploy/fly.toml",
+        "pkg/package.json",
+        "pyproject.toml",
+        "tools/Makefile",
+        "REVIEW.md",
+        "sub/CLAUDE.md",
+        "infra/main.tf",
+        ".gitlab-ci.yml",
+        "svc/db/migrate/001.rb",
+    ],
+)
+def test_sensitive_files_count_at_any_depth(path):
+    assert mv.sensitive_check([path], _risk()).passed is False
+
+
+def test_an_ordinary_nested_file_is_not_sensitive():
+    assert mv.sensitive_check(["src/pkg/mod.py", "docs/a.md"], _risk()).ok
+
+
+def test_binary_sections_are_found():
+    assert mv.has_binary_section(
+        "diff --git a/x b/x\nBinary files a/x and b/x differ\n"
+    )
+    assert not mv.has_binary_section("diff --git a/x b/x\n+text\n")
+
+
 def test_the_review_can_only_veto():
     for kwargs in (
         {"event": "COMMENT", "coverage_complete": True},
@@ -82,9 +117,15 @@ def test_the_review_can_only_veto():
 
 
 def test_our_own_check_runs_do_not_count_as_ci():
-    own = _run(name="atlas-reviewer review", conclusion="neutral")
-    assert mv.ci_check([own], truncated=False).passed is None
-    assert mv.ci_check([own, _run()], truncated=False).ok
+    for name in ("atlas-reviewer", "atlas-reviewer review"):
+        own = _run(name=name, conclusion="neutral")
+        assert mv.ci_check([own], truncated=False).passed is None
+        assert mv.ci_check([own, _run()], truncated=False).ok
+
+
+def test_a_repos_own_job_with_a_similar_name_still_counts():
+    lookalike = _run(name="Code Quality Atlas lint", conclusion="failure")
+    assert mv.ci_check([lookalike, _run()], truncated=False).passed is False
 
 
 def test_a_skipped_or_neutral_run_passes():
@@ -140,7 +181,7 @@ class _Github:
 
 
 def _gather(github, pull=None, **kw):
-    pull = pull or {"base": {"ref": "main"}, "user": {"type": "User"}}
+    pull = pull or {"base": {"ref": "main"}, "user": {"type": "User"}, "commits": 1}
     args = {"paths": ["a.py"], "lines": 5, "risk": _risk()}
     args.update(kw)
     return mv.gather(github, "o/r", 1, "a" * 40, pull, **args)
@@ -158,6 +199,17 @@ def test_gather_turns_every_failed_read_into_an_unknown():
     unknown = {c.name for c in checks if c.passed is None}
     assert unknown == {mv.CI, mv.UP_TO_DATE, mv.HUMAN}
     assert logged and all("secret-token" not in m for m in logged)
+
+
+def test_gather_does_not_trust_a_commit_list_shorter_than_the_pr_count():
+    pull = {"base": {"ref": "main"}, "user": {"type": "User"}, "commits": 300}
+    by_name = {c.name: c for c in _gather(_Github(), pull=pull)}
+    assert by_name[mv.HUMAN].passed is None
+
+
+def test_gather_accepts_a_commit_list_matching_the_pr_count():
+    pull = {"base": {"ref": "main"}, "user": {"type": "User"}, "commits": 1}
+    assert {c.name: c for c in _gather(_Github(), pull=pull)}[mv.HUMAN].ok
 
 
 def test_gather_reads_a_behind_head_and_a_bot_commit():
@@ -195,7 +247,10 @@ def test_repo_config_reads_the_opt_in_and_the_cap():
 def test_an_unusable_verdict_line_is_ignored_with_a_note(text):
     read = _config(text)
     assert read.merge_verdict is None and read.merge_max_lines is None
-    assert read.note
+    # Its own note: the risk policy's note stays empty, so a typo here
+    # cannot turn off the CI-bypass opt-in or the sensitivity check.
+    assert read.merge_note
+    assert read.note == ""
 
 
 def test_a_verdict_note_never_names_a_path():
@@ -205,7 +260,7 @@ def test_a_verdict_note_never_names_a_path():
         coverage_complete=True,
     )
     assert ".github" not in verdict.note
-    assert verdict.status_description.startswith("needs review")
+    assert verdict.note.startswith("merge verdict: needs review")
 
 
 # -- the poster publishes it, best effort --
@@ -293,3 +348,70 @@ def test_the_status_line_carries_the_verdict_and_the_service_reads_it():
         == verdict.status_field()
     )
     assert _merge_verdict({}) is None
+
+
+# -- the review command's wiring (`cli._with_merge_verdict`) --
+
+from atlas_reviewer.cli import _with_merge_verdict
+from atlas_reviewer.coordinator import synthesize
+
+_ARGS = {"event": EVENT}
+
+
+def _wired(
+    config_text, *, diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-a\n+b\n", github=None
+):
+    config = read_repo_config(
+        source_tarball({"REVIEW.md": config_text.encode()}, top="x")
+    )
+    review = synthesize([])
+    return _with_merge_verdict(
+        review,
+        config,
+        github or _Github(),
+        EVENT,
+        {"base": {"ref": "main"}, "user": {"type": "User"}, "commits": 1},
+        diff,
+        _risk(),
+        lambda text: text,
+    ), review
+
+
+def test_the_wiring_does_nothing_without_the_opt_in():
+    out, review = _wired("")
+    assert out is review and out.merge_verdict is None
+
+
+def test_the_wiring_attaches_a_verdict_and_a_note_when_opted_in():
+    out, _ = _wired("review_merge_verdict: on\n")
+    assert out.merge_verdict is not None
+    assert "merge verdict" in out.selection_note
+
+
+def test_the_wiring_counts_a_binary_change_as_unmeasured():
+    diff = "diff --git a/l.so b/l.so\nBinary files a/l.so and b/l.so differ\n"
+    out, _ = _wired("review_merge_verdict: on\n", diff=diff)
+    assert mv.SIZE in out.merge_verdict.status_field()["failed"]
+
+
+def test_an_unusable_risk_line_makes_the_sensitivity_check_unknown():
+    out, _ = _wired(
+        "review_merge_verdict: on\nreview_risk_paths: ,,,\nreview_risk_paths: x\n"
+    )
+    assert mv.SENSITIVE in out.merge_verdict.status_field()["failed"]
+
+
+def test_a_merge_line_typo_leaves_the_sensitivity_check_alone():
+    out, _ = _wired("review_merge_verdict: on\nreview_merge_verdict_max_lines: 0\n")
+    assert mv.SENSITIVE not in out.merge_verdict.status_field()["failed"]
+
+
+def test_the_wiring_never_raises():
+    class Broken:
+        def __getattr__(self, name):
+            raise RuntimeError("boom")
+
+    out, _ = _wired("review_merge_verdict: on\n", github=Broken())
+    # Every read failed, so every GitHub-backed check is unknown, not an error.
+    assert out.merge_verdict is not None
+    assert out.merge_verdict.state == mv.NEEDS_REVIEW

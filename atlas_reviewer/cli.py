@@ -237,7 +237,7 @@ from atlas_reviewer.merge_verdict import (
     DEFAULT_MAX_LINES as DEFAULT_MERGE_MAX_LINES,
 )
 from atlas_reviewer.merge_verdict import SENSITIVE as SENSITIVE_CHECK
-from atlas_reviewer.merge_verdict import Check
+from atlas_reviewer.merge_verdict import Check, has_binary_section
 from atlas_reviewer.merge_verdict import decide as decide_merge
 from atlas_reviewer.merge_verdict import gather as gather_merge_checks
 from atlas_reviewer.model_tier import (
@@ -1378,7 +1378,7 @@ def _history_wiring(
                 token=_review_tokens(env, event, False, transport).token(),
                 note=note,
             )
-        except Exception:  # noqa: BLE001 -- the acquisition's contract (see above)
+        except Exception:
             note("acquisition_failed")
             return None
 
@@ -1542,6 +1542,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         )
         risk_notes = (
             config.risk.note,
+            config.risk.merge_note,
             "" if risk is None else risk.note,
             "" if bypass is None else bypass.note,
         )
@@ -2023,7 +2024,8 @@ def _with_merge_verdict(
                 event.head_sha,
                 pull,
                 paths=[p for t in diff_file_paths(diff) for p in t],
-                lines=added + removed,
+                # A binary section has no line count: unmeasured is unknown.
+                lines=None if has_binary_section(diff) else added + removed,
                 risk=risk,
                 max_lines=config.risk.merge_max_lines or DEFAULT_MERGE_MAX_LINES,
                 log=lambda m: print(scrub(m), file=sys.stderr),
@@ -2044,7 +2046,7 @@ def _with_merge_verdict(
             coverage_complete=review.coverage_complete,
             review_error=review.review_error,
         )
-    except Exception as exc:  # noqa: BLE001 -- the verdict is optional; the review stands
+    except Exception as exc:
         print(f"merge verdict: not computed: {type(exc).__name__}", file=sys.stderr)
         return review
     note = " ".join(n for n in (review.selection_note, verdict.note) if n)
@@ -3315,7 +3317,7 @@ def _setup_timing_concurrently(
             sections[index] = _setup_timing_runner(
                 args, run, telemetry, spec, ledger, clock, name
             )
-        except BaseException as exc:  # noqa: BLE001 -- joined below; nothing left behind
+        except BaseException as exc:
             failures.append(exc)
 
     threads = [
