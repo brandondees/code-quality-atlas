@@ -134,11 +134,16 @@ class FundingSource:
         slash is part of the match, so ``anthropic-lookalike/x`` is not
         an Anthropic id. Anything else is one exact id.
         """
-        if self.model_filter == "*":
-            return True
-        if self.model_filter.endswith("/*"):
-            return model_id.startswith(self.model_filter[:-1])
-        return model_id == self.model_filter
+        return filter_allows(self.model_filter, model_id)
+
+
+def filter_allows(model_filter: str, model_id: str) -> bool:
+    """Whether a source's ``model_filter`` admits ``model_id``."""
+    if model_filter == "*":
+        return True
+    if model_filter.endswith("/*"):
+        return model_id.startswith(model_filter[:-1])
+    return model_id == model_filter
 
 
 def load_funding_sources(env: Mapping[str, str]) -> tuple[FundingSource, ...] | None:
@@ -345,11 +350,14 @@ def funding_key_values(env: Mapping[str, str]) -> tuple[str, ...]:
 
 
 def self_test_key_document(env: Mapping[str, str]) -> str:
-    """The self-test child's key list: one ``{kind, key}`` per configured
-    source, in spend order, or empty when no sources are configured (the
-    child then checks the single ``ATLAS_OPENROUTER_API_KEY``). A source
-    whose key variable is empty is left out. An unreadable document
-    yields empty: boot already refused it."""
+    """The self-test child's source list: one entry per configured source,
+    in spend order, carrying the key and the route a review pinned to that
+    source runs on (``providers``, ``require_zdr``, ``key_ceiling_usd``,
+    ``model_filter``), so each key is checked as a review would use it.
+    Empty when no sources are configured (the child then checks the
+    single ``ATLAS_OPENROUTER_API_KEY``). A source whose key variable is
+    empty is left out. An unreadable document yields empty: boot already
+    refused it."""
     try:
         sources = load_funding_sources(env)
     except ValueError:
@@ -357,7 +365,15 @@ def self_test_key_document(env: Mapping[str, str]) -> str:
     if sources is None:
         return ""
     items = [
-        {"kind": source.kind, "key": env[source.key_env]}
+        {
+            "name": source.name,
+            "kind": source.kind,
+            "key": env[source.key_env],
+            "providers": list(source.providers),
+            "require_zdr": source.require_zdr,
+            "key_ceiling_usd": format(source.key_ceiling_usd, "f"),
+            "model_filter": source.model_filter,
+        }
         for source in sources
         if env.get(source.key_env, "")
     ]

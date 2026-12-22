@@ -374,14 +374,36 @@ def _sources_env(**keys: str) -> dict[str, str]:
     return env
 
 
+def _entry(name: str, key: str, **over: object) -> dict[str, object]:
+    return {
+        "name": name,
+        "kind": "openrouter",
+        "key": key,
+        "providers": ["anthropic"],
+        "require_zdr": False,
+        "key_ceiling_usd": "600",
+        "model_filter": "anthropic/*",
+    } | over
+
+
 def test_the_service_hands_the_child_every_source_key_in_order():
     from atlas_reviewer.funding import self_test_key_document
 
     env = _sources_env(a="sk-or-aaaaaaaa", b="sk-or-bbbbbbbb")
-    assert json.loads(self_test_key_document(env)) == [
-        {"kind": "openrouter", "key": "sk-or-aaaaaaaa"},
-        {"kind": "openrouter", "key": "sk-or-bbbbbbbb"},
+    document = json.loads(self_test_key_document(env))
+    assert [(item["name"], item["key"]) for item in document] == [
+        ("a", "sk-or-aaaaaaaa"),
+        ("b", "sk-or-bbbbbbbb"),
     ]
+    assert document[0] | {"name": "a"} == {
+        "name": "a",
+        "kind": "openrouter",
+        "key": "sk-or-aaaaaaaa",
+        "providers": ["anthropic"],
+        "require_zdr": False,
+        "key_ceiling_usd": "600",
+        "model_filter": "anthropic/*",
+    }
     assert self_test_key_document({}) == ""
     assert self_test_key_document({"ATLAS_FUNDING_SOURCES": "not json"}) == ""
     assert self_test_key_document(_sources_env(a="")) == ""
@@ -393,10 +415,7 @@ def test_a_dead_fallback_key_fails_the_model_check(tmp_path, monkeypatch):
     by_key = {"sk-or-live": live, "sk-or-dead": dead}
     env = {
         "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
-            [
-                {"kind": "openrouter", "key": "sk-or-live"},
-                {"kind": "openrouter", "key": "sk-or-dead"},
-            ]
+            [_entry("live", "sk-or-live"), _entry("dead", "sk-or-dead")]
         ),
         # The single key is ignored once sources are handed over.
         "ATLAS_OPENROUTER_API_KEY": "sk-or-live",
@@ -432,7 +451,9 @@ def test_a_go_key_is_refused_only_when_its_key_is(
 
     monkeypatch.setattr(cli, "go_usage_probe", probe)
     env = {
-        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps([{"kind": "opencode-go", "key": "k"}])
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("go", "k", kind="opencode-go", model_filter="anthropic/*")]
+        )
     }
     _code, result = _cli_self_test(tmp_path, FakeSprites(rules=(HELD,)), env=env)
     assert result["model"] == label
@@ -446,3 +467,91 @@ def test_an_unreadable_key_document_is_unreachable_not_a_crash(tmp_path, monkeyp
         env={"ATLAS_SELF_TEST_MODEL_KEYS": "{not a list"},
     )
     assert result["model"] == "unreachable"
+
+
+def test_each_key_is_checked_on_its_own_sources_route(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    seen: dict[str, _Provider] = {}
+
+    def factory(key, limits):
+        seen[key] = _Provider()
+        return seen[key]
+
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [
+                _entry("a", "sk-or-a", providers=["anthropic"], require_zdr=False),
+                _entry(
+                    "b",
+                    "sk-or-b",
+                    providers=["google-vertex/global"],
+                    require_zdr=True,
+                    key_ceiling_usd="42",
+                ),
+            ]
+        )
+    }
+    _code, result = _cli_self_test(
+        tmp_path, FakeSprites(rules=(HELD,)), env=env, openrouter=factory
+    )
+    assert result["model"] == "ok"
+    assert seen["sk-or-a"].route.providers == ("anthropic",)
+    assert seen["sk-or-a"].route.require_zdr is False
+    assert seen["sk-or-b"].route.providers == ("google-vertex/global",)
+    assert seen["sk-or-b"].route.require_zdr is True
+    assert str(seen["sk-or-b"].key_ceiling) == "42"
+
+
+def test_a_source_whose_filter_excludes_the_model_is_not_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    calls: list[str] = []
+
+    def factory(key, limits):
+        calls.append(key)
+        return _Provider(PricingUnknownError("would be refused"))
+
+    env = {
+        "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
+            [_entry("other", "sk-or-x", model_filter="openai/*")]
+        )
+    }
+    _code, result = _cli_self_test(
+        tmp_path, FakeSprites(rules=(HELD,)), env=env, openrouter=factory
+    )
+    assert calls == []
+    assert result["model"] == "skipped"
+
+
+def test_refused_outranks_unreachable_and_ok(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda _s: None)
+    by_key = {
+        "k-ok": _Provider(),
+        "k-down": _Provider(BoundaryError("HTTP 503")),
+        "k-dead": _Provider(PricingUnknownError("HTTP 401")),
+    }
+    for order in (["k-ok", "k-down", "k-dead"], ["k-dead", "k-down", "k-ok"]):
+        env = {"ATLAS_SELF_TEST_MODEL_KEYS": json.dumps([_entry(k, k) for k in order])}
+        _code, result = _cli_self_test(
+            tmp_path,
+            FakeSprites(rules=(HELD,)),
+            env=env,
+            openrouter=lambda key, limits: by_key[key],
+        )
+        assert result["model"] == "refused"
+
+
+def test_the_self_test_child_env_carries_every_source_key():
+    from atlas_reviewer.service import self_test_env
+
+    env = _sources_env(a="sk-or-aaaaaaaa", b="sk-or-bbbbbbbb")
+    child = self_test_env(env)
+    assert [
+        item["name"] for item in json.loads(child["ATLAS_SELF_TEST_MODEL_KEYS"])
+    ] == [
+        "a",
+        "b",
+    ]
+    # A review child never gets the list.
+    from atlas_reviewer.service_run import child_env
+
+    assert "ATLAS_SELF_TEST_MODEL_KEYS" not in child_env(env)

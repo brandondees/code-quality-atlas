@@ -179,6 +179,7 @@ from atlas_reviewer.funding import (
     ENV_SELF_TEST_KEYS,
     KIND_OPENCODE_GO,
     KIND_OPENROUTER,
+    filter_allows,
     funding_byok,
     go_usage_probe,
     noted_funding_source,
@@ -3498,19 +3499,42 @@ def _self_test_egress(events: Sequence[Event]) -> str:
     return "held" if checks[-1].status == OK else "unverified"
 
 
-def _self_test_keys(env: Mapping[str, str]) -> list[tuple[str, str]] | None:
-    """The ``(kind, key)`` pairs the model check covers: every funding
-    source's key when the service passed them, else the single
+@dataclass(frozen=True)
+class _SelfTestKey:
+    """One key the model check covers, with the route a review on it uses."""
+
+    name: str
+    kind: str
+    key: str
+    providers: str | None = None
+    require_zdr: bool | None = None
+    key_ceiling: Decimal | None = None
+    model_filter: str = "*"
+
+
+def _self_test_keys(env: Mapping[str, str]) -> list[_SelfTestKey] | None:
+    """The keys the model check covers: every funding source's, with its
+    own route, when the service passed them, else the single
     ``ATLAS_OPENROUTER_API_KEY``. None when the passed document is
     unreadable."""
     document = env.get(ENV_SELF_TEST_KEYS, "")
     if not document:
         key = env.get(ENV_OPENROUTER_KEY, "")
-        return [(KIND_OPENROUTER, key)] if key else []
+        return [_SelfTestKey("default", KIND_OPENROUTER, key)] if key else []
     try:
-        raw = json.loads(document)
-        return [(str(item["kind"]), str(item["key"])) for item in raw]
-    except (ValueError, TypeError, KeyError):
+        return [
+            _SelfTestKey(
+                name=str(item["name"]),
+                kind=str(item["kind"]),
+                key=str(item["key"]),
+                providers=",".join(item["providers"]),
+                require_zdr=bool(item["require_zdr"]),
+                key_ceiling=Decimal(str(item["key_ceiling_usd"])),
+                model_filter=str(item["model_filter"]),
+            )
+            for item in json.loads(document)
+        ]
+    except (ValueError, TypeError, KeyError, ArithmeticError):
         return None
 
 
@@ -3518,23 +3542,42 @@ def _self_test_one_key(
     args: argparse.Namespace,
     env: Mapping[str, str],
     telemetry: Telemetry,
-    kind: str,
-    key: str,
-) -> str:
-    """One key's outcome: `ok`, `refused` or `unreachable`."""
+    entry: _SelfTestKey,
+) -> str | None:
+    """One key's outcome: `ok`, `refused` or `unreachable`, or None when
+    the source's model filter excludes the configured model, so no review
+    would use it."""
     try:
-        if kind == KIND_OPENCODE_GO:
-            go_usage_probe(key)
+        if entry.kind == KIND_OPENCODE_GO:
+            if not filter_allows(entry.model_filter, model_route(env).model_id):
+                return None
+            telemetry.span(
+                "self-test",
+                f"model key status ({entry.name})",
+                lambda: go_usage_probe(entry.key),
+            )
         else:
+            route = model_route(
+                env, providers=entry.providers, require_zdr=entry.require_zdr
+            )
+            if not filter_allows(entry.model_filter, route.model_id):
+                return None
             factory = getattr(args, "openrouter_factory", None) or _live_openrouter
-            provider = factory(key, CallLimits())
-            provider.configure(model_route(env))
+            provider = factory(entry.key, CallLimits())
+            provider.configure(route)
+            provider.key_ceiling = entry.key_ceiling
             provider.attribution = Attribution.from_env(env, "self-test")
-            telemetry.span("self-test", "model key status", provider.preflight)
-            telemetry.span("self-test", "model route", provider.load_terms)
+            telemetry.span(
+                "self-test", f"model key status ({entry.name})", provider.preflight
+            )
+            telemetry.span(
+                "self-test", f"model route ({entry.name})", provider.load_terms
+            )
     except KeyRefusedError as exc:
         # A spent Go window comes back, so only its refused key is a fault.
-        spent_go = kind == KIND_OPENCODE_GO and exc.review_error != KEY_AUTH_REFUSED
+        spent_go = (
+            entry.kind == KIND_OPENCODE_GO and exc.review_error != KEY_AUTH_REFUSED
+        )
         return "ok" if spent_go else "refused"
     except PricingUnknownError:
         return "refused"
@@ -3549,18 +3592,22 @@ def _self_test_model(
     """The model keys' reachability with no completion: each key's own
     status and, for OpenRouter, the route's endpoint list, the same reads
     a review's preflight makes, so nothing is billed. Every funding
-    source is checked, so a dead fallback key shows up before it is
-    needed. `skipped` when no key is configured, `refused` when any key
-    or route is refused, `unreachable` when none is refused but one fails
-    otherwise. Fixed labels only."""
+    source is checked on its own route (providers, ZDR setting, key
+    ceiling), so a dead fallback key shows up before it is needed, and a
+    source whose model filter excludes the configured model is left out.
+    `skipped` when no key is checked, `refused` when any key or route is
+    refused, `unreachable` when none is refused but one fails otherwise.
+    Fixed labels only."""
     keys = _self_test_keys(env)
     if keys is None:
         return "unreachable"
-    if not keys:
-        return "skipped"
     outcomes = {
-        _self_test_one_key(args, env, telemetry, kind, key) for kind, key in keys
+        outcome
+        for entry in keys
+        if (outcome := _self_test_one_key(args, env, telemetry, entry)) is not None
     }
+    if not outcomes:
+        return "skipped"
     for label in ("refused", "unreachable"):
         if label in outcomes:
             return label

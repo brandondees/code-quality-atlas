@@ -3977,6 +3977,12 @@ def _default_runner(
     )
 
 
+def self_test_env(env: Mapping[str, str]) -> dict[str, str]:
+    """The self-test child's environment: a review child's, plus every
+    funding source's key and route, which a review child never gets."""
+    return {**child_env(env), ENV_SELF_TEST_KEYS: self_test_key_document(env)}
+
+
 def serve(
     config: ServiceConfig,
     env: Mapping[str, str],
@@ -4085,7 +4091,7 @@ def serve(
         server.installations = store
         self_test = SelfTest(
             config.state_dir / "self-test",
-            {**child_env(env), ENV_SELF_TEST_KEYS: self_test_key_document(env)},
+            self_test_env(env),
             telemetry,
             lambda: _in_flight(board),
             interval_s=config.self_test_interval_s,
