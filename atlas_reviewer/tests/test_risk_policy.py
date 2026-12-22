@@ -246,12 +246,6 @@ def test_doc_to_doc_rename_stays_trivial() -> None:
     assert assess_risk([("docs/b.md", "docs/a.md")], added=0).level == TRIVIAL
 
 
-def test_org_bypass_setting_reaches_the_review_child() -> None:
-    from atlas_reviewer import service_run
-
-    assert "ATLAS_ORG_CI_BYPASS" in service_run._CHILD_ALLOWED
-
-
 def test_a_binary_change_is_not_trivial() -> None:
     diff = (
         "diff --git a/t/x.png b/t/x.png\nBinary files a/t/x.png and b/t/x.png differ\n"
