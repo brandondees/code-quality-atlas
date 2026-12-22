@@ -329,6 +329,15 @@ def test_a_refused_status_write_does_not_fail_the_post(tmp_path, _hook):
     assert len(github.writes("/statuses/")) == 1
 
 
+def test_a_refused_status_write_is_logged_with_its_code_only(tmp_path, _hook, capsys):
+    github = GitHub(status=403)
+    _poster(tmp_path, github, Tokens()).post(EVENT, CLEAN_REPORT)
+    err = capsys.readouterr().err
+    assert "merge verdict status not posted" in err
+    assert "http=403" in err
+    assert f"sha={SHA[:12]}" in err
+
+
 def test_a_missing_status_token_publishes_nothing(tmp_path, _hook):
     github = GitHub()
     assert _poster(tmp_path, github, None).post(EVENT, CLEAN_REPORT) is False

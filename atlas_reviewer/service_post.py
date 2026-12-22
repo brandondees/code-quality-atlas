@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -389,6 +391,12 @@ def _annotated_findings(
         ),
         sum(isinstance(placement, InlinePosition) for placement in placements),
     )
+
+
+def _log_verdict(message: str) -> None:
+    """One line on stderr, which the service's logs carry: the verdict
+    status is best effort, and a lost one must be findable."""
+    print(f"atlas-reviewer: merge verdict {message}", file=sys.stderr, flush=True)
 
 
 def _suppress(
@@ -1183,16 +1191,30 @@ class ReviewPoster:
         missing `statuses: write` grant, a refused mint or a GitHub error
         costs the status and nothing else. An errored review never
         publishes one."""
+        where = f"pr={event.pr_number} sha={event.head_sha[:12]}"
         if report.review_error or self._status_tokens is None:
             return
         payload = status_payload(report.merge_verdict)
         if payload is None:
+            if report.merge_verdict is not None:
+                _log_verdict(f"unusable verdict, no status {where}")
             return
-        with suppress(Exception):
+        try:
             self._fallback_write(
                 self._status_tokens,
                 f"{self._repo_url(event)}/statuses/{quote(event.head_sha, safe='')}",
                 payload,
+            )
+        except Exception as exc:  # noqa: BLE001 -- best effort, but never silent
+            # The review is posted; the status is the only thing lost. The
+            # log names the exception class and an HTTP status code if the
+            # message carries one, never the message itself (it may name a
+            # URL), so a missing `statuses: write` grant is visible.
+            code = re.search(r"HTTP (\d{3})", str(exc))
+            _log_verdict(
+                f"status not posted {type(exc).__name__}"
+                + (f" http={code.group(1)}" if code else "")
+                + f" {where}"
             )
 
     def _placements(
