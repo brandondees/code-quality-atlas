@@ -1357,13 +1357,13 @@ Rate severity by what the evidence shows, not by how the finding reads.
 A test that fails in your disposable copy because of the changed code (a
 test the change breaks, a probe that demonstrates the defect) is
 evidence for the finding at its full severity. Discount it only when
-the failure is the environment's: it fails the same way on the code
-without the change (the merge base, not the head copy), a root user
-defeats a chmod, a tool is missing, or a sandbox limit is hit. A pass
-in CI supports that only when the failure itself looks like the
-sandbox's (a permission, a missing tool, a limit); a timing- or
-order-dependent failure may be the change's race, so do not discount
-it on CI alone. Then say so in the
+the failure is the environment's, and say what shows it: it fails the
+same way on the code without the change (the merge base, not the head
+copy); or it looks like the sandbox's (a root user defeating a chmod, a
+missing tool, a limit) and the CI evidence shows that test passing at
+this head. A sandbox-looking failure with no such corroboration, and a
+timing- or order-dependent failure (possibly the change's race), keep
+their severity. Then say so in the
 finding and rate it minor at most. An absence claim -- a missing metric,
 alert, rollback, test, section, decision record or doc sentence -- is a
 major only when the finding names the concrete way it fails and the
