@@ -76,6 +76,7 @@ from atlas_reviewer.lens_contract import (
     WholeFile,
     parse_location,
 )
+from atlas_reviewer.merge_verdict import status_payload
 from atlas_reviewer.notes import quote_untrusted, setup_failed_banner_text
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import BoundaryError, Clock, Json, TokenSource
@@ -1127,12 +1128,31 @@ class ReviewPoster:
                 )
                 review_id = self._create(event, comment_payload(event.head_sha, body))
             self._ledger.record(ledger_key, review_id)
+            self._publish_verdict(event, report)
             if stale:
                 self._report_stale(event, stale, stale_report)
         finally:
             self._attempt.deadline = None
             self._attempt.optional_reads = None
         return False
+
+    def _publish_verdict(self, event: PrEvent, report: ReviewReport) -> None:
+        """The opt-in rule-based merge verdict (D1326) as the `atlas/verdict`
+        commit status. Best effort: the review is already posted, so a
+        missing `statuses: write` grant, a refused mint or a GitHub error
+        costs the status and nothing else. An errored review never
+        publishes one."""
+        if report.review_error or self._status_tokens is None:
+            return
+        payload = status_payload(report.merge_verdict)
+        if payload is None:
+            return
+        with suppress(Exception):
+            self._fallback_write(
+                self._status_tokens,
+                f"{self._repo_url(event)}/statuses/{quote(event.head_sha, safe='')}",
+                payload,
+            )
 
     def _placements(
         self, event: PrEvent, report: ReviewReport
