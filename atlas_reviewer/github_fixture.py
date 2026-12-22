@@ -33,6 +33,7 @@ absent behaves like a GitHub 404; a download over its byte cap raises
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import tarfile
@@ -219,8 +220,14 @@ class FixtureGitHub:
         source = self._tree(sha)
         if source is None:
             raise NotFoundError("fixture source/ not found")
+        # gzip's header carries a write time; pin it to 0 so two reads of
+        # the same tree return the same bytes (two reads straddling a second
+        # otherwise differed, which made byte-equality tests flaky).
         buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        with (
+            gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+            tarfile.open(fileobj=gz, mode="w") as tf,
+        ):
             tf.add(source, arcname=f"{repo.replace('/', '-')}-{sha[:7]}")
         return self._capped(buf.getvalue(), max_bytes, "source tarball")
 
