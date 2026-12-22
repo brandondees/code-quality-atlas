@@ -293,29 +293,8 @@ class Telemetry:
         fields: Fields | None = None,
         after: Callable[[T], Fields] = _no_fields,
     ) -> T:
-        start, opened = self.elapsed(), next(_SPAN_SEQUENCE)
-        try:
-            result = fn()
-        except BoundaryError as exc:
-            _label(exc, phase, step, start, self.elapsed(), opened)
-            evidence = failure_evidence(exc)
-            self.record(
-                phase,
-                step,
-                {**(fields or {}), **evidence},
-                status=ERROR,
-                start_s=start,
-                error=str(exc),
-            )
-            if evidence:
-                _stderr_failure_line(self._scrub, phase, step, exc)
-            raise
-        except Exception as exc:
-            self.record(
-                phase, step, fields, status=ERROR, start_s=start,
-                error=f"{type(exc).__name__}: {exc}",
-            )  # fmt: skip
-            raise
+        start = self.elapsed()
+        result = self._recording_failure(phase, step, fn, fields, start)
         self.record(phase, step, {**(fields or {}), **after(result)}, start_s=start)
         return result
 
@@ -334,7 +313,19 @@ class Telemetry:
         would drown the summary the draft prints. A failure is recorded
         exactly as `span` records one, evidence and stderr line
         included."""
-        start, opened = self.elapsed(), next(_SPAN_SEQUENCE)
+        return self._recording_failure(phase, step, fn, fields, self.elapsed())
+
+    def _recording_failure[T](
+        self,
+        phase: str,
+        step: str,
+        fn: Callable[[], T],
+        fields: Fields | None,
+        start: float,
+    ) -> T:
+        """Return `fn()`. If it raises, record the error event and re-raise;
+        only a `BoundaryError` is labelled with the phase and step."""
+        opened = next(_SPAN_SEQUENCE)
         try:
             return fn()
         except BoundaryError as exc:
