@@ -78,7 +78,7 @@ def test_the_system_text_charges_cluster_not_downgrade_for_a_duplicate():
     system = " ".join(merge_system("f00dfeed").split())
     assert "same location with the same root cause" in system
     assert "Never report a shared finding twice" in system
-    assert "restates another is a cluster, never a downgrade" in system
+    assert "restates another in the same file is a cluster, never a downgrade" in system
     assert "at most one disposition" in system
     assert "a second mention" in system
 
@@ -985,3 +985,16 @@ def test_a_statement_of_only_short_words_is_never_taken_for_a_restatement():
         _same_line_pair("x is 0", "y is 1"),
     )
     assert len(kept[0].also_cited) == 1
+
+
+def test_merge_instructions_carry_the_cross_file_and_sandbox_downgrade_rules():
+    """D1325: a restatement in another file is a downgrade case, the older
+    sentences are scoped to the same file, and a sandbox-only test failure
+    is judged against the code without the change."""
+    from atlas_reviewer.synthesis import MERGE_INSTRUCTIONS
+
+    flat = " ".join(MERGE_INSTRUCTIONS.split())
+    assert "restates another in the same file is a cluster, never a downgrade" in flat
+    assert "that one fix resolves, reported in different files" in flat
+    assert "separate sites that each need their own fix" in flat
+    assert "not merely on the head copy" in flat
