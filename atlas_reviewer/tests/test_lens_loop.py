@@ -6988,3 +6988,41 @@ def test_the_contract_carries_the_addendum_only_when_the_switch_is_on():
     assert contract_for("C", LIMITS) == "C"
     on = contract_for("C", replace(LIMITS, suggest_fixes=True))
     assert on == "C" + SUGGESTION_ADDENDUM and "`suggestion`" in on
+
+
+def test_the_addendum_names_suggestion_as_a_permitted_key_with_a_usable_example():
+    """D1349: the reply instructions list the finding keys closed, and a
+    live review with the switch on offered no suggestion, so the addendum
+    says it extends that list and shows one finding whose reply the lens
+    parser takes with the suggestion kept."""
+    import json
+    import re
+
+    from atlas_reviewer.lens_contract import parse_reply
+    from atlas_reviewer.lens_loop import SUGGESTION_ADDENDUM
+
+    assert "permitted key" in SUGGESTION_ADDENDUM
+    example = re.search(r'"suggestion": (".*?")\.', SUGGESTION_ADDENDUM, re.DOTALL)
+    assert example is not None
+    line = "    return list(range(first, last))"
+    reply = {
+        "lens": "tracing-correctness-and-invariants",
+        "body_sha256": "a" * 64,
+        "findings": [
+            {
+                "location": "a.py:8",
+                "evidence": line,
+                "severity": "major",
+                "valence": "defect",
+                "route": "eng",
+                "attribution": "introduced",
+                "finding": "range drops last",
+                "fix": "use last + 1",
+                "suggestion": json.loads(example.group(1)),
+            }
+        ],
+    }
+    parsed = parse_reply(json.dumps(reply))
+    assert [f.suggestion for f in parsed.findings] == [
+        "    return list(range(first, last + 1))"
+    ]
