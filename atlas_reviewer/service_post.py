@@ -104,6 +104,7 @@ from atlas_reviewer.service_run import (
     apply_severity_floor,
     parsed_finding,
     run_dir,
+    without_suggestion,
 )
 from atlas_reviewer.suggestions import checked_replacement, suggestion_block
 from atlas_reviewer.threads import (
@@ -375,14 +376,15 @@ def _annotated_findings(
     every `InlinePosition` left after the batch fold is a comment the
     payload carries. None leaves the findings untouched: no placement
     was attempted, and the body is the pre-inline one."""
+    shown = tuple(without_suggestion(line) for line in report.findings)
     if placements is None:
-        return report.findings, 0
+        return shown, 0
     if len(placements) != len(report.findings):  # pragma: no cover
         raise BoundaryError("the placements do not pair with the report's findings")
     return (
         tuple(
             line + placement_note(placement)
-            for line, placement in zip(report.findings, placements, strict=True)
+            for line, placement in zip(shown, placements, strict=True)
         ),
         sum(isinstance(placement, InlinePosition) for placement in placements),
     )

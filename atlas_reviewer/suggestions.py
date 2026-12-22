@@ -19,6 +19,8 @@ The checks, all against the diff's RIGHT side (the head's text):
   replaces;
 - indentation is re-based to the file's: a replacement indented one way
   while the cited lines sit another is shifted by the difference;
+- no control or format character (bidi override, zero-width mark, bare
+  carriage return) other than tab and line feed, and no redacted text;
 - Python: if the cited lines compile as a standalone fragment, the
   replacement must too. When the original does not compile alone (a
   piece of a larger statement), the check cannot judge and passes.
@@ -29,12 +31,16 @@ from __future__ import annotations
 import ast
 import re
 import textwrap
+import unicodedata
 from collections.abc import Sequence
 
 from atlas_reviewer.inline import DiffFile, InlinePosition, window_lines
 from atlas_reviewer.lens_contract import MAX_SUGGESTION_LINES, LineRange, Location
 
 MAX_LINES = MAX_SUGGESTION_LINES
+# Control (Cc) and format (Cf, which holds bidi overrides and zero-width
+# marks) characters: invisible in the diff, so never in a commit button.
+_HIDDEN = frozenset({"Cc", "Cf"})
 
 
 def _lines(text: str) -> list[str]:
@@ -87,7 +93,10 @@ def checked_replacement(
     files: Sequence[DiffFile],
 ) -> list[str] | None:
     """The replacement's lines after every check, or None when any fails."""
+    suggestion = suggestion.replace("\r\n", "\n")
     if not suggestion.strip() or not isinstance(cited, LineRange):
+        return None
+    if any(c not in "\t\n" and unicodedata.category(c) in _HIDDEN for c in suggestion):
         return None
     if (cited.path, cited.start, cited.end) != (
         position.path,

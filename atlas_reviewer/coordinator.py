@@ -201,7 +201,6 @@ from atlas_reviewer.keepalive import SOCKET_PATH, LensHold, lens_hold
 from atlas_reviewer.lens_contract import ContractError, Finding, LineRange, Severity
 from atlas_reviewer.lens_loop import (
     GAP_STATUSES,
-    SUGGESTION_ADDENDUM,
     AgenticLimits,
     AssistantCalls,
     Derivation,
@@ -223,6 +222,7 @@ from atlas_reviewer.lens_loop import (
     _refusal_cause,
     _reserve_call,
     _Reserved,
+    contract_for,
     dollar_fence_note,
     finding_contract,
     grounding_pass,
@@ -3232,8 +3232,7 @@ def _review_one(
     if declared is not None and declared != resolved:
         raise ValueError("the model's per-call limits differ from this review's limits")
     contract = finding_contract() if contract is None else contract
-    if resolved.suggest_fixes:
-        contract += SUGGESTION_ADDENDUM
+    contract = contract_for(contract, resolved)
     changed = frozenset(f.path for f in split_files(diff))
     scope = changed if assigned is None else assigned
     body = library.body(lens)

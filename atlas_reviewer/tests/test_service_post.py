@@ -3652,6 +3652,8 @@ def test_a_suggestion_that_fails_a_check_leaves_only_the_prose_fix(tmp_path):
     (comment,) = _posted_body(github)["comments"]
     assert "suggestion" not in comment["body"]
     assert "Fix: sum first, round last" in comment["body"]
+    # The summary never shows a replacement that failed a check.
+    assert "Suggestion" not in _posted_body(github)["body"]
 
 
 def test_a_relocated_finding_gets_no_suggestion_block(tmp_path):

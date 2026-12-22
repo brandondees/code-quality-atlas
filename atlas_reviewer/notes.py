@@ -180,10 +180,11 @@ def quote_code(
     line breaks and indentation kept: the JSON literal carries them as
     `\\n` and spaces, so a suggested replacement of several indented
     lines survives the draft's one-line finding. Text over `limit` is
-    not cut -- a cut replacement would be a different edit -- it is
-    left out and the span is empty."""
+    not cut, and text the scrub changed is not rewritten -- either
+    would be a different edit -- it is left out and the span is empty."""
     cleaned = scrub(text)
-    if len(cleaned) > limit:
+    if len(cleaned) > limit or cleaned != text:
+        # A redacted replacement is a different edit, as a cut one is.
         return "``"
     literal = MARKUP_OPEN.sub(
         r"\\u003c",

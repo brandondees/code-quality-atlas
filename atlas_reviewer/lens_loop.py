@@ -1414,6 +1414,12 @@ def instructions_for(framing: str, *, prefix: bool) -> str:
     return PREFIX_INSTRUCTIONS if prefix else INSTRUCTIONS
 
 
+def contract_for(contract: str, limits: Limits) -> str:
+    """The Finding contract a lens is given: with the one-click-fix
+    addendum only when the review's limits switch it on (D1328)."""
+    return contract + SUGGESTION_ADDENDUM if limits.suggest_fixes else contract
+
+
 def finding_contract(path: Path = SYNTHESIS) -> str:
     """synthesis.md's whole *Finding contract* section, through its last
     subsection."""
@@ -5780,12 +5786,17 @@ def _final(job: LensJob, text: str, p: _Progress, limits: Limits) -> AttemptOutc
         return outcome(Attestation.UNACKNOWLEDGED, detail=str(exc))
     if not check_acknowledgement(reply, job.lens, job.digest):
         return outcome(Attestation.MISACKNOWLEDGED)
+    offered = (
+        reply.findings
+        if limits.suggest_fixes
+        else tuple(replace(f, suggestion="") for f in reply.findings)
+    )
     checked = tuple(
         CheckedFinding(c.finding, c.source, drift=c.drift)
         if isinstance(c, Verified)
         else CheckedFinding(c.finding, problem=c.reason)
         for c in check_all(
-            reply.findings,
+            offered,
             with_head_files(job.sources, job.head_tree, p.head_reads, job.unpack),
             limits.quote_tolerance,
             body=job.pr_body,

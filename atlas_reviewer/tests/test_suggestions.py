@@ -135,13 +135,32 @@ def test_a_reply_with_a_suggestion_parses_and_a_bad_one_costs_only_the_offer():
     assert parse_reply(reply(["not", "text"])).findings[0].suggestion == ""
 
 
-def test_suggest_fixes_rides_the_limits_into_the_resolved_ones():
-    """D1328: the CLI's switch reaches the lens funnel through the
-    resolved limits, and the addendum names the key it adds."""
-    import dataclasses
+def test_the_cli_sets_the_switch_from_the_repo_config():
+    from types import SimpleNamespace
 
-    from atlas_reviewer.lens_loop import SUGGESTION_ADDENDUM, AgenticLimits, Limits
+    from atlas_reviewer.cli import _suggestions
+    from atlas_reviewer.lens_loop import AgenticLimits
+    from atlas_reviewer.repo_config import ModelTierRead
 
-    assert {f.name for f in dataclasses.fields(Limits)} >= {"suggest_fixes"}
-    assert AgenticLimits().suggest_fixes is False
-    assert "`suggestion`" in SUGGESTION_ADDENDUM
+    def config(value):
+        return SimpleNamespace(model_tier=ModelTierRead(suggestions=value))
+
+    limits = AgenticLimits()
+    assert _suggestions(limits, config(True)).suggest_fixes is True
+    assert _suggestions(limits, config(False)).suggest_fixes is False
+    assert _suggestions(limits, config(None)).suggest_fixes is False
+
+
+def test_hidden_characters_and_bare_returns_are_refused():
+    assert _check("    cleaned = 'a\u202eb'") is None  # bidi override
+    assert _check("    cleaned = 'a\u200bb'") is None  # zero-width space
+    assert _check("    a = 1\r    b = 2") is None  # bare carriage return
+    assert _check("    cleaned = 1\r\n") == ["    cleaned = 1"]  # CRLF is a newline
+    assert _check("\tcleaned = 1") is not None  # tab is fine
+
+
+def test_a_redacted_replacement_is_left_out_not_rewritten():
+    from atlas_reviewer.notes import quote_code
+
+    assert quote_code("token = x", 100, scrub=lambda t: t) != "``"
+    assert quote_code("token = x", 100, scrub=lambda t: t.replace("x", "[R]")) == "``"

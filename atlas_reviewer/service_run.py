@@ -1375,6 +1375,17 @@ _SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
 )
 
 
+_SUGGESTION_SPAN = re.compile(r"\. Suggestion: `[^`]*`")
+
+
+def without_suggestion(line: str) -> str:
+    """The finding line without its `. Suggestion: ` span (D1328): the
+    summary bullet never shows a replacement, because only the inline
+    block, after its checks, offers one. A span holds no raw backtick,
+    so the pattern cannot start inside another span's text."""
+    return _SUGGESTION_SPAN.sub("", line, count=1)
+
+
 def parsed_finding(line: str) -> ParsedFinding | None:
     """One finding line parsed for the poster, or None when the line is
     not a finding line this coordinator renders.

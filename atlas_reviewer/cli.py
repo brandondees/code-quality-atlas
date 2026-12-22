@@ -1557,7 +1557,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # framing (the gated rollback) is never overridden.
         limits, tier = _sibling_search(limits, config, tier)
         # D1328: one-click fix suggestions, only when the repo asks.
-        limits = replace(limits, suggest_fixes=bool(config.model_tier.suggestions))
+        limits = _suggestions(limits, config)
         # A dry run has no provider, so its tier choice moved no model.
         run.tier_model = None if tier_provider is None else tier.model
         # S7 (D88): the repo's proposed additions to the #734
@@ -2362,6 +2362,12 @@ def _wall_left(wall_max: float, launched: float) -> float:
     acquisition. The result only bounds the size's raise, so a figure at
     or below zero leaves the count-derived wall as it is."""
     return wall_max - (time.monotonic() - launched)
+
+
+def _suggestions(limits: AgenticLimits, config: RepoConfig) -> AgenticLimits:
+    """D1328: the limits with one-click fixes on when the repo's
+    `review_suggestions: on` asks for them; off otherwise."""
+    return replace(limits, suggest_fixes=bool(config.model_tier.suggestions))
 
 
 def _sibling_search(
