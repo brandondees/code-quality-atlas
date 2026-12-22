@@ -174,7 +174,8 @@ def test_the_base_survives_the_round_log(tmp_path):
 # --- the wiring: `_delta_input` and the posted comment
 
 
-def _wired(tmp_path, compares=None, records=(_record(OLD),)):
+def _wired(tmp_path, compares=None, records=None):
+    records = (_record(OLD),) if records is None else records
     log = RoundLog(tmp_path / "rounds.jsonl")
     for record in records:
         log.append(record)
