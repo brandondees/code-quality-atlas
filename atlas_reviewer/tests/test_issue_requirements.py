@@ -18,6 +18,7 @@ from atlas_reviewer.coordinator import (
     _finding_line,
     with_advisory,
 )
+from atlas_reviewer.dedupe import dedupe
 from atlas_reviewer.findings import MintedFinding
 from atlas_reviewer.lens_contract import (
     Attribution,
@@ -31,6 +32,7 @@ from atlas_reviewer.lens_loop import AgenticLimits
 from atlas_reviewer.picker import (
     GENERALIST_LENS,
     ISSUE_LENS,
+    LensPreferences,
     guideline_shapes,
     shape_auto_includes,
     shape_facts,
@@ -185,7 +187,10 @@ def test_other_lenses_findings_keep_the_verdict():
     )
     marked = with_advisory(review, frozenset({ISSUE_LENS}))
     assert marked.verdict is Verdict.BLOCK
-    assert [f.advisory for f in marked.findings] == [True, False]
+    assert {f.lens: f.advisory for f in marked.findings} == {
+        ISSUE_LENS: True,
+        OTHER: False,
+    }
 
 
 def test_no_optional_lens_leaves_the_review_alone():
@@ -215,3 +220,67 @@ def test_the_draft_line_says_the_finding_is_optional_and_still_parses():
     # The carried form keeps its severity second, after the carried tag.
     assert f"[carried, major, {OPTIONAL_TAG}]" in _finding_line(carried, str)
     assert OPTIONAL_TAG not in _finding_line(_minted(ISSUE_LENS), str)
+
+
+# ------------------------------------------------- off, and co-reported findings
+
+
+def test_off_excludes_the_lens_from_the_picks_too():
+    """`off` must also keep a picker pick from running the lens, so it is
+    added to the repo's excludes, beside any it already has."""
+    held = replace(
+        _config("off"),
+        lenses=LensPreferencesRead(
+            LensPreferences(exclude=("checking-restraint",)), ""
+        ),
+    )
+    read = cli._issue_check_off(held)
+    assert read.preferences is not None
+    assert read.preferences.exclude == ("checking-restraint", ISSUE_LENS)
+    bare = cli._issue_check_off(_config("off"))
+    assert bare.preferences is not None and bare.preferences.exclude == (ISSUE_LENS,)
+    assert cli._issue_check_off(_config(None)).preferences is None
+
+
+def test_a_cluster_with_a_required_lens_keeps_counting_on_the_next_round():
+    """An optional Blocker and a required Major on one defect: the dedupe
+    keeps the required lens's finding as the representative, the review
+    counts it, and the round record's single lens (the representative's)
+    is the required one, so the carried copy still counts next round."""
+    optional = _minted(ISSUE_LENS, 1, finding=_finding(Severity.BLOCKER), advisory=True)
+    required = _minted(OTHER, 2, finding=_finding(Severity.MAJOR))
+    (merged,) = dedupe([optional, required])
+    assert merged.lens == OTHER and not merged.advisory
+    review = AgenticReview((), (merged,), Verdict.APPROVE_WITH_CHANGES)
+    round_one = with_advisory(review, frozenset({ISSUE_LENS}))
+    assert round_one.verdict is Verdict.APPROVE_WITH_CHANGES
+    (kept,) = round_one.findings
+    # The carry-forward rebuilds the finding from the record: one lens, no
+    # attribution list.
+    carried = MintedFinding("P1", kept.lens, kept.finding, True, "head", carried=True)
+    round_two = with_advisory(
+        AgenticReview((), (carried,), Verdict.APPROVE), frozenset({ISSUE_LENS})
+    )
+    assert round_two.verdict is Verdict.APPROVE_WITH_CHANGES
+
+
+def test_an_optional_representative_of_a_mixed_cluster_hands_its_lens_over():
+    """When a merge leaves the optional lens as the primary attribution of
+    a finding a required lens also reported, the primary becomes the
+    required lens, so the record cannot later read it as optional."""
+    mixed = replace(_minted(ISSUE_LENS), lenses=(ISSUE_LENS, OTHER))
+    (marked,) = with_advisory(
+        AgenticReview((), (mixed,), Verdict.APPROVE), frozenset({ISSUE_LENS})
+    ).findings
+    assert marked.lens == OTHER and not marked.advisory
+    assert marked.lenses == (ISSUE_LENS, OTHER)
+
+
+def test_optional_findings_rank_after_counting_ones_of_the_same_severity():
+    review = AgenticReview(
+        (),
+        (_minted(ISSUE_LENS, 1), _minted(OTHER, 2)),
+        Verdict.APPROVE_WITH_CHANGES,
+    )
+    ranked = with_advisory(review, frozenset({ISSUE_LENS})).findings
+    assert [f.lens for f in ranked] == [OTHER, ISSUE_LENS]

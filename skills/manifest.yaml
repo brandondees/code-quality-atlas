@@ -2591,10 +2591,11 @@ synthesizer:
       resolve: >
         Missing or partly met requirements are #50's, one finding per
         requirement at the code site; scope the PR added beyond the issue and
-        closing-keyword syntax are #24's. When both name the same gap, keep
-        #50's finding and drop #24's restatement. #50's findings stay advisory
-        unless the repo made them required, so a merge does not raise one to
-        verdict-setting by folding it into a #24 finding.
+        closing-keyword syntax are #24's. When both name the same gap, report
+        it once and name both lenses. #24's findings always count toward the
+        verdict, so the merged finding counts at #24's severity; a gap only
+        #50 reports stays optional unless the repo made #50's findings
+        required.
     - between: [checking-test-necessity-and-dead-code, reviewing-test-quality]
       about: delete a test that cannot fail vs. strengthen it
       resolve: >

@@ -297,6 +297,7 @@ from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
 from atlas_reviewer.repo_config import (
     MAX_CHECKED_BYTES,
     REVIEW_MD,
+    LensPreferencesRead,
     RepoConfig,
     parse_run_proposals,
     parse_setup_commands,
@@ -1626,7 +1627,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # D69: the reviewed repo's lens-selection preference, read from the
         # same merge-base tree the ceiling is read from, so a PR cannot
         # move its own override either.
-        lens_preferences = config.lenses
+        lens_preferences = _issue_check_off(config)
         library = LensLibrary()
         depth = Depth(args.depth)
         conversation_budget = ConversationBudget()
@@ -2493,6 +2494,20 @@ def _sibling_search(
         replace(limits, lens_framing=SIBLING_FRAMING),
         replace(tier, note="; ".join(n for n in (tier.note, note) if n)),
     )
+
+
+def _issue_check_off(config: RepoConfig) -> LensPreferencesRead:
+    """The repo's lens preference, with the linked-issue lens excluded when
+    the repo's `review_issue_requirements: off` turned the check off: the
+    shape auto-include is skipped for it, and the exclude also keeps the
+    picker's own pick from running it (exclude wins on every path, D69)."""
+    read = config.lenses
+    if config.model_tier.issue_requirements != "off":
+        return read
+    held = read.preferences or LensPreferences()
+    if ISSUE_LENS in held.exclude:
+        return read
+    return replace(read, preferences=replace(held, exclude=(*held.exclude, ISSUE_LENS)))
 
 
 def _issue_requirements(limits: AgenticLimits, config: RepoConfig) -> AgenticLimits:

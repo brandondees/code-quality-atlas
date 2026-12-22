@@ -6649,3 +6649,66 @@ def test_live_eval_run_with_an_otel_endpoint_does_not_warn(tmp_path, monkeypatch
         {"ATLAS_OTEL_ENDPOINT": "http://127.0.0.1:4318"},
     )
     assert "will not be traced" not in text
+
+
+def _issue_lens_major(tmp_path, setting):
+    """A dry run whose scripted linked-issue lens reports one Major, on the
+    sample PR (its body says "Fixes #7"), with the merge-base REVIEW.md's
+    `review_issue_requirements:` line set to `setting`, or absent."""
+    fixtures = _fixture_copy(tmp_path)
+    review_md = fixtures / "source-1a2b3c4" / "REVIEW.md"
+    if setting is not None:
+        review_md.write_text(
+            f"review_issue_requirements: {setting}\n", encoding="utf-8"
+        )
+    finding = json.loads((FIXTURE / "scenarios" / "blocker.json").read_text())[
+        "findings"
+    ]["tracing-correctness-and-invariants"][0]
+    script = tmp_path / "issue-major.json"
+    script.write_text(
+        json.dumps(
+            {
+                "findings": {
+                    "checking-linked-issue-requirements": [
+                        {**finding, "severity": "major"}
+                    ]
+                },
+                "unread": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return _agentic_on(
+        tmp_path, fixtures, "--depth", "review", "--lens-script", str(script)
+    )
+
+
+@pytest.mark.parametrize(
+    ("setting", "verdict", "optional"),
+    [
+        (None, "approve", True),
+        ("optional", "approve", True),
+        ("required", "approve with changes", False),
+    ],
+)
+def test_a_linked_issue_finding_sets_the_verdict_only_when_required(
+    tmp_path, setting, verdict, optional
+):
+    """End to end: the body closes an issue, so the lens runs; its Major is
+    posted either way, and counts toward the verdict only under
+    `review_issue_requirements: required`."""
+    code, out, err = _issue_lens_major(tmp_path, setting)
+    assert code == cli.EXIT_OK, err
+    assert "checking-linked-issue-requirements" in out
+    assert "rounded on its own" in out
+    assert f"Verdict: {verdict}." in out
+    assert ("optional: not counted toward the verdict" in out) is optional
+
+
+def test_off_keeps_the_linked_issue_lens_from_running(tmp_path):
+    """`off` removes the lens even though the body closes an issue, and the
+    scripted finding it would have reported never reaches the draft."""
+    code, out, err = _issue_lens_major(tmp_path, "off")
+    assert code == cli.EXIT_OK, err
+    assert "rounded on its own" not in out
+    assert "Verdict: approve." in out

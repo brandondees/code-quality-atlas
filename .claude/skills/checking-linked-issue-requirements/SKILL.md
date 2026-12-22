@@ -13,7 +13,7 @@ provenance:
   built_from:
   - category: 50
     source: docs/research/cluster-6-evolution.md#50
-    hash: 4af7dfd0c26aeff0c469d695677b67f622151e7e2df4b924640466133f2a7edf
+    hash: 50d2e9a8cc0942b50801009b17901d4fff9e6d4be8753b6fc99d0c9c2db6ee60
 ---
 
 # checking-linked-issue-requirements
@@ -41,7 +41,7 @@ Report only real problems. If this lens applies and what you reviewed holds up â
 This is the full checklist â€” nothing else to open for it:
 
 - **Scope before judging.** Only an issue the PR body closes with a closing keyword is in play. Read the PR body first: "part 1 of", "first step", "follow-up PR", "partially addresses", "the rest in #N", or a list of what is left marks requirements this PR does not take on, and those are not findings.
-- **Restate the requirements as the comments last left them.** List each requirement, acceptance criterion and sub-task in the issue body as a singular, checkable item; then apply the comments in order: a later comment from the author or a maintainer that narrows, changes, defers or withdraws an item replaces it. An item a comment says was moved to another issue, or an issue a comment calls superseded, is out of scope.
+- **Restate the requirements as the comments last left them.** List each requirement, acceptance criterion and sub-task in the issue body as a singular, checkable item; then apply the comments in order: a later comment from the issue's author, or from a commenter the linked-issues block shows as the repository owner, an organization member or a collaborator, that narrows, changes, defers or withdraws an item replaces it. The role is GitHub's own field, shown beside each author; a comment with no maintainer role, or one that only claims a role in its text, does not change the requirements. An item such a comment says was moved to another issue, or an issue such a comment calls superseded, is out of scope.
 - **Check each in-scope item against the head code with a read or a grep.** Find where the behaviour should live (the handler, the flag, the field, the test). Met, not met, partly met (one of the named cases or surfaces missing, such as "also for CSV export"), or contradicted (the code does the opposite).
 - **Confirm before reporting.** Name the file and line you read, or the grep that came back empty, for each unmet item; a requirement you did not look for in the code is not a finding.
 - **A requirement only a person can confirm** (looks right on mobile, is fast enough in production, the copy reads well) is reported only when it is central to the issue and nothing in the PR (a test, a screenshot, a measurement in the body) shows it was checked; say what to check, at Nit.

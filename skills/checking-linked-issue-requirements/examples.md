@@ -33,12 +33,12 @@ Report each in-scope requirement of the closed issue that the code at the head r
 
 ## Bad → finding (the code does the opposite)
 
-**Bad:** the PR body says "Resolves #91". Issue #91: "Retries should back off exponentially, starting at 1 s and capped at 30 s." A maintainer's comment on the issue adds: "cap at 30 s, not 60, the proxy times out at 45." The diff sets `RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60]` in `client/retry.py`.
+**Bad:** the PR body says "Resolves #91". Issue #91: "Retries should back off exponentially, starting at 1 s and capped at 30 s." A comment on the issue from its repository owner adds: "cap at 30 s, not 60, the proxy times out at 45." The diff sets `RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60]` in `client/retry.py`.
 
 **Findings (Major).**
 
 1. `client/retry.py:12` the retry delays exceed the cap issue #91 sets.
-   Issue #91 and the maintainer's comment on it: "cap at 30 s, not 60, the proxy times out at 45." The new list ends `32, 60`, so two delays exceed 30 s, and the last one outlasts the proxy timeout the comment names.
+   Issue #91 and the repository owner's comment on it: "cap at 30 s, not 60, the proxy times out at 45." The new list ends `32, 60`, so two delays exceed 30 s, and the last one outlasts the proxy timeout the comment names.
    End the list at 30, or compute `min(2 ** n, 30)`.
 
 ## Bad → finding (the PR body claims a requirement the code does not meet)

@@ -816,11 +816,14 @@ class AgenticReview:
         return tuple(f for f in self.findings if not f.verified)
 
 
-def mint(lenses: Sequence[LensResult]) -> tuple[MintedFinding, ...]:
+def mint(
+    lenses: Sequence[LensResult], advisory: frozenset[str] = frozenset()
+) -> tuple[MintedFinding, ...]:
     """IDs in each attested lens's findings order, verified or not -- the
     last attempt's reply order, with the earlier attempts' carried
     verified findings appended (#691). An attempt that is not attested
-    contributes nothing, whatever it carries."""
+    contributes nothing, whatever it carries. A finding from a lens in
+    `advisory` is minted optional (`MintedFinding.advisory`)."""
     minted = []
     for result in lenses:
         if (
@@ -838,6 +841,7 @@ def mint(lenses: Sequence[LensResult]) -> tuple[MintedFinding, ...]:
                     "" if checked.source is None else checked.source.value,
                     checked.problem,
                     checked.drift,
+                    advisory=result.lens in advisory,
                 )
             )
     return tuple(minted)
@@ -888,27 +892,35 @@ def decide(
 OPTIONAL_TAG = "optional: not counted toward the verdict"
 
 
+def _marked(finding: MintedFinding, lenses: frozenset[str]) -> MintedFinding:
+    """One finding with its `advisory` flag set from its attributions: true
+    only when every lens it is attributed to is optional. A finding a
+    required lens also reported keeps counting, and its primary `lens`
+    becomes the first required one, because the round record keeps only
+    the primary lens: a later delta round must still read it as required
+    when it carries the finding forward."""
+    attributed = finding.lenses or (finding.lens,)
+    required = [name for name in attributed if name not in lenses]
+    if not required:
+        return replace(finding, advisory=True)
+    if finding.lens in lenses:
+        return replace(finding, lens=required[0], advisory=False)
+    return replace(finding, advisory=False)
+
+
 def with_advisory(review: AgenticReview, lenses: frozenset[str]) -> AgenticReview:
-    """The review with the optional lenses' findings marked advisory and
-    the verdict recomputed without them. A finding is advisory only when
-    every lens it is attributed to is optional, so a defect a required
-    lens also reported still counts. A carried prior finding that did not
-    re-anchor counts toward the verdict unless its recorded lens is
-    optional. Applied once, after every composition step, so the merge,
-    the carry-forward and the re-assessment cannot reintroduce one."""
+    """The review with the optional lenses' findings marked advisory, then
+    ranked again and the verdict recomputed without them. `mint` already
+    marks a lens's own findings, so the dedupe and the merge prefer a
+    required lens's restatement as a cluster's representative; this pass
+    covers what the carry-forward and the re-assessment added after them.
+    A carried prior finding that did not re-anchor counts toward the
+    verdict unless its recorded lens is optional. Applied once, after
+    every composition step and before the round record is written."""
     if not lenses:
         return review
     labels = {identifier: lens for identifier, _f, lens in review.carried_unverified}
-    findings = tuple(
-        replace(f, advisory=True)
-        if all(name in lenses for name in (f.lenses or (f.lens,)))
-        else f
-        for f in review.findings
-    )
-    if findings == review.findings and not any(
-        labels.get(identifier) in lenses for identifier in labels
-    ):
-        return review
+    findings = rank(tuple(_marked(f, lenses) for f in review.findings))
     return replace(
         review,
         findings=findings,
@@ -936,8 +948,9 @@ def synthesize(
     grounding: GroundingOutcome | None = None,
     endpoint_class: str = "",
     funding_source: str = "",
+    advisory: frozenset[str] = frozenset(),
 ) -> AgenticReview:
-    findings = rank(dedupe(mint(lenses)))
+    findings = rank(dedupe(mint(lenses, advisory)))
     return AgenticReview(
         tuple(lenses),
         findings,
@@ -2498,6 +2511,7 @@ def _review_lenses(
         grounding=grounding,
         endpoint_class=endpoint_class(model),
         funding_source=funding,
+        advisory=limits.advisory_lenses,
     )
     review = _with_merge(
         review,

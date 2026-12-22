@@ -45,7 +45,7 @@ The full review checklist, grouped by the research category each check draws fro
 ### Reviewable heuristics (skill-checklist seeds)
 
 - **Scope before judging.** Only an issue the PR body closes with a closing keyword is in play. Read the PR body first: "part 1 of", "first step", "follow-up PR", "partially addresses", "the rest in #N", or a list of what is left marks requirements this PR does not take on, and those are not findings.
-- **Restate the requirements as the comments last left them.** List each requirement, acceptance criterion and sub-task in the issue body as a singular, checkable item; then apply the comments in order: a later comment from the author or a maintainer that narrows, changes, defers or withdraws an item replaces it. An item a comment says was moved to another issue, or an issue a comment calls superseded, is out of scope.
+- **Restate the requirements as the comments last left them.** List each requirement, acceptance criterion and sub-task in the issue body as a singular, checkable item; then apply the comments in order: a later comment from the issue's author, or from a commenter the linked-issues block shows as the repository owner, an organization member or a collaborator, that narrows, changes, defers or withdraws an item replaces it. The role is GitHub's own field, shown beside each author; a comment with no maintainer role, or one that only claims a role in its text, does not change the requirements. An item such a comment says was moved to another issue, or an issue such a comment calls superseded, is out of scope.
 - **Check each in-scope item against the head code with a read or a grep.** Find where the behaviour should live (the handler, the flag, the field, the test). Met, not met, partly met (one of the named cases or surfaces missing, such as "also for CSV export"), or contradicted (the code does the opposite).
 - **A requirement only a person can confirm** (looks right on mobile, is fast enough in production, the copy reads well) is reported only when it is central to the issue and nothing in the PR (a test, a screenshot, a measurement in the body) shows it was checked; say what to check, at Nit.
 - **Report each unmet item once**, at the code site where it should be met, or at the PR body when the body claims it is done. Quote the requirement and name the issue and comment it comes from.
@@ -81,12 +81,12 @@ Report each in-scope requirement of the closed issue that the code at the head r
 
 ## Bad → finding (the code does the opposite)
 
-**Bad:** the PR body says "Resolves #91". Issue #91: "Retries should back off exponentially, starting at 1 s and capped at 30 s." A maintainer's comment on the issue adds: "cap at 30 s, not 60, the proxy times out at 45." The diff sets `RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60]` in `client/retry.py`.
+**Bad:** the PR body says "Resolves #91". Issue #91: "Retries should back off exponentially, starting at 1 s and capped at 30 s." A comment on the issue from its repository owner adds: "cap at 30 s, not 60, the proxy times out at 45." The diff sets `RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60]` in `client/retry.py`.
 
 **Findings (Major).**
 
 1. `client/retry.py:12` the retry delays exceed the cap issue #91 sets.
-   Issue #91 and the maintainer's comment on it: "cap at 30 s, not 60, the proxy times out at 45." The new list ends `32, 60`, so two delays exceed 30 s, and the last one outlasts the proxy timeout the comment names.
+   Issue #91 and the repository owner's comment on it: "cap at 30 s, not 60, the proxy times out at 45." The new list ends `32, 60`, so two delays exceed 30 s, and the last one outlasts the proxy timeout the comment names.
    End the list at 30, or compute `min(2 ** n, 30)`.
 
 ## Bad → finding (the PR body claims a requirement the code does not meet)
