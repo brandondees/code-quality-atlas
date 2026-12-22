@@ -117,6 +117,7 @@ from atlas_reviewer.redact import (
     RedactedText,
     Redactor,
 )
+from atlas_reviewer.rounds import RoundRecord, records_for
 
 CARRY_TARGET_PREFIX = "Carry-forward target (from the controller):"
 """The carry-forward turn's first line, controller-written. The scripted
@@ -330,6 +331,11 @@ class DeltaScope:
     PR-added code is invisible in a net diff where the line exists at
     neither end). Empty when the delta is not established, and when it
     is established but its comparison carried no readable patch."""
+    identical_note: str = ""
+    """Set only by `unchanged_diff_scope` (D1330): the sentence the draft
+    carries when this empty delta was proved by comparing the pull
+    request's own diff at the two heads, not read from a range. Unlike
+    `note` it is not a fallback -- the empty delta stands."""
 
 
 def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
@@ -495,6 +501,125 @@ def _patch_removed(patch: str) -> tuple[tuple[int, str], ...]:
         elif old_side and not line.startswith("+"):
             old_side += 1
     return tuple(removed)
+
+
+def prior_reviewed_head(records: Sequence[RoundRecord], event: PrEvent) -> str:
+    """The head of this pull request's most recent recorded review, when
+    the skip check may be tried against it: "" when there is none, when
+    it is this very head (an explicit re-review of the same head stays a
+    full review), or when that review was not a complete one -- a limit
+    stop or a partial context means lenses did not settle on it, so
+    nothing it recorded can stand in for a new review (D1330)."""
+    mine, _others = records_for(records, event.repo, event.pr_number)
+    if not mine:
+        return ""
+    head = mine[-1].head_sha
+    if head == event.head_sha:
+        return ""
+    at_head = [record for record in mine if record.head_sha == head]
+    if any(
+        record.limit_stop or record.context_partial or record.findings_omitted
+        for record in at_head
+    ):
+        return ""
+    return head
+
+
+def unchanged_diff_scope(
+    github: GitHubReader, event: PrEvent, base_ref: str, prior_head: str
+) -> DeltaScope | None:
+    """An empty delta for a head whose pull request diff equals the
+    earlier reviewed head's (D1330), or None when that is not proved --
+    and None always means an ordinary full review.
+
+    A rebase or a force-push that changes no content shows up as
+    diverged histories, which `delta_scope` reads as no delta at all.
+    Here both heads' net diffs (`base_ref...head`, from the same API)
+    are compared, hunk headers dropped so shifted line numbers do not
+    count, context lines kept so a rebase onto changed neighbouring code
+    does not count as the same. Everything must hold: both file lists
+    complete and every changed file carrying its patch; the two
+    fingerprints equal; and, when the merge base moved, none of the
+    files the pull request touches changed on the base meanwhile. Any
+    fetch failure, cut list or missing patch is not proof. The result is
+    the existing empty-delta scope: no lens is re-run on evidence of
+    change, the earlier findings are carried forward and re-anchored."""
+    if not prior_head or prior_head == event.head_sha:
+        return None
+    try:
+        old = github.get_compare(event.repo, base_ref, prior_head)
+        new = github.get_compare(event.repo, base_ref, event.head_sha)
+        old_print = _diff_fingerprint(old)
+        new_print = _diff_fingerprint(new)
+        if old_print is None or new_print is None or old_print != new_print:
+            return None
+        old_base = _merge_base(old)
+        new_base = _merge_base(new)
+        if not old_base or not new_base:
+            return None
+        if old_base != new_base:
+            moved = github.get_compare(event.repo, old_base, new_base)
+            if _diverged(moved, old_base):
+                return None
+            names, complete = _range_paths(moved)
+            if not complete:
+                return None
+            pr_paths = {entry[0] for entry in old_print} | {
+                entry[1] for entry in old_print if entry[1]
+            }
+            if pr_paths & set(names):
+                return None
+    except BoundaryError:
+        return None
+    return DeltaScope(
+        prior_head,
+        frozenset(),
+        identical_note=(
+            f"the pull request's diff at this head is identical to its diff at "
+            f"{prior_head[:12]} (a rebase or force-push that changed no content), "
+            "so no lens was re-run; the earlier findings are carried forward"
+        ),
+    )
+
+
+def _merge_base(compare: Json) -> str:
+    base = compare.get("merge_base_commit")
+    sha = base.get("sha") if isinstance(base, dict) else None
+    return sha if isinstance(sha, str) else ""
+
+
+def _diff_fingerprint(compare: Json) -> tuple[tuple[str, str, str, str], ...] | None:
+    """The comparison's net diff reduced to what a rebase leaves alone:
+    per file its name, previous name, status and patch with every hunk
+    header collapsed to `@@`. None when the file list is cut, malformed,
+    or a changed file has no patch (binary, or one GitHub declined to
+    serve): such a diff cannot be proved equal."""
+    files = compare.get("files")
+    if not isinstance(files, list) or len(files) >= _COMPARE_FILES_CAP:
+        return None
+    entries: list[tuple[str, str, str, str]] = []
+    for item in files:
+        if not isinstance(item, dict):
+            return None
+        name = item.get("filename")
+        if not isinstance(name, str) or not name:
+            return None
+        patch = item.get("patch")
+        if not isinstance(patch, str):
+            if item.get("changes") != 0:
+                return None
+            patch = ""
+        previous = item.get("previous_filename")
+        lines = ["@@" if line.startswith("@@") else line for line in patch.split("\n")]
+        entries.append(
+            (
+                name,
+                previous if isinstance(previous, str) else "",
+                str(item.get("status", "")),
+                "\n".join(lines),
+            )
+        )
+    return tuple(sorted(entries))
 
 
 _COMPARE_FILES_CAP = 300

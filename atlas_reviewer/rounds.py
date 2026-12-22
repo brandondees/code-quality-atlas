@@ -212,13 +212,15 @@ class RoundLog:
         write_synced(self.path, "a", text)
         sync_dir(self.path.parent)
 
-    def read(self) -> LogRead:
+    def read(self, *, quarantine: bool = True) -> LogRead:
         try:
             if not self.path.exists():
                 return LogRead()
             text = self.path.read_text(encoding="utf-8")
         except UnicodeError:
-            moved = self._quarantine()
+            # `quarantine=False` is for a reader that only looks (the skip
+            # check, D1330): the review's own read names and moves it.
+            moved = self._quarantine() if quarantine else ""
             return LogRead(file_unreadable=True, quarantined_to=moved)
         except OSError:
             # A read that fails for any other reason -- a permission

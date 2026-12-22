@@ -491,6 +491,32 @@ def error_marker_for(key: str) -> str:
     return f"{_MARKER}{key} error -->"
 
 
+def _delta_head(
+    report: ReviewReport, delta_from: str, scrub: Callable[[str], str]
+) -> tuple[str, ...]:
+    """The head lines naming the review a delta review builds on (#702).
+
+    A delta review cites the review it builds on: the head whose review
+    carried these findings forward. The carry forward's own note, when the
+    draft carries one, replaces the carried-forward claim -- an unreadable
+    round record is not a review with no prior findings, and the note is
+    what tells the two apart (round-5 review of #748). D1330: a head whose
+    diff equals the last reviewed head's runs as an empty delta without the
+    service queue knowing, so with no `delta_from` the note is the only
+    record of which review it follows."""
+    if delta_from:
+        if report.delta_note:
+            return (
+                f"Follows the review of `{delta_from[:12]}`; {scrub(report.delta_note)}",
+            )
+        return (
+            f"Follows the review of `{delta_from[:12]}`; the findings it reported are carried forward below.",
+        )
+    if report.delta_note:
+        return (scrub(report.delta_note),)
+    return ()
+
+
 def render_comment(
     report: ReviewReport,
     key: str,
@@ -609,21 +635,7 @@ def render_comment(
         report.files_note,
         *(f"not reviewed in full: {path}" for path in report.files_not_read),
     )
-    if delta_from:
-        # A delta review cites the review it builds on (#702): the head
-        # whose review carried these findings forward. The carry
-        # forward's own note, when the draft carries one, replaces the
-        # carried-forward claim -- an unreadable round record is not a
-        # review with no prior findings, and the note is what tells the
-        # two apart (round-5 review of #748).
-        if report.delta_note:
-            head += (
-                f"Follows the review of `{delta_from[:12]}`; {scrub(report.delta_note)}",
-            )
-        else:
-            head += (
-                f"Follows the review of `{delta_from[:12]}`; the findings it reported are carried forward below.",
-            )
+    head += _delta_head(report, delta_from, scrub)
     head += tuple(settings)
     brief = config.verbosity == POST_VERBOSITY_BRIEF
     tail = (

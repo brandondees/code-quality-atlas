@@ -4539,7 +4539,7 @@ def _with_carryforward(
     error, a spent-out review -- falls back to carrying every prior
     finding as recorded, with the failure named; the composition itself
     never raises."""
-    review = replace(review, delta_note=delta.note)
+    review = replace(review, delta_note=delta.note or delta.identical_note)
     delta_from = delta.delta_from
     prior: list[tuple[str, Finding, str]] = []
     raw_lines: list[str] = []
