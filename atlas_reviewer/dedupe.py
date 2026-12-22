@@ -154,8 +154,8 @@ def stronger(kept: MintedFinding, candidate: MintedFinding) -> MintedFinding:
     ties keeping the incumbent. The dedupe's representatives and the
     merge call's cluster representatives resolve through this, so the
     two passes cannot pick different findings for the same defect."""
-    if candidate.finding.sets_verdict != kept.finding.sets_verdict:
-        return candidate if candidate.finding.sets_verdict else kept
+    if candidate.sets_verdict != kept.sets_verdict:
+        return candidate if candidate.sets_verdict else kept
     if candidate.finding.severity.rank < kept.finding.severity.rank:
         return candidate
     return kept

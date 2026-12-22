@@ -7,11 +7,11 @@ description: 'Reviews the PR itself rather than just the code: size and single p
   Use when reviewing a pull request''s structure, commits, description, changelog,
   or readiness to merge.'
 provenance:
-  taxonomy_version: v0.18
+  taxonomy_version: v0.19
   built_from:
   - category: 24
     source: docs/research/cluster-6-evolution.md#24
-    hash: 7ba96b8ae8b10dc443c956072cb7f7592d18812eaea8ccdb1696862a03299e1e
+    hash: 5ac6180ce93346d60aedc074fc28b327d60a4a579898070de19be9dee42dbf7f
   - category: 22
     source: docs/research/cluster-6-evolution.md#22
     hash: a7e66646fdd831a46d37765f29794abebc92ef33369b97723210bcdc9647d25d

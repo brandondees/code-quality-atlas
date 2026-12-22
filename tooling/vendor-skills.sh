@@ -54,7 +54,7 @@ MARKER_NAME=".atlas-vendored"
 # would misparse (#377) -- the per-line `[a-z0-9-]+` validation below is the
 # actual safety net for that; this is a secondary, explicit signal.
 MARKER_FORMAT=1
-# Which tree to vendor: the 48 standalone skills (default) or the 4 collapsed
+# Which tree to vendor: the 49 standalone skills (default) or the 4 collapsed
 # entrypoints (--collapsed).
 SKILLS_SUBDIR="skills"
 # Destination for --with-lens-coverage-hook's two scripts, relative to the
@@ -78,7 +78,7 @@ Arguments:
 
 Options:
   --collapsed   Vendor the 4 collapsed entrypoints (collapsed/skills/) instead of
-                the 48 standalone skills (skills/)
+                the 49 standalone skills (skills/)
   --prune       Remove skills previously vendored by this tool that are no longer
                 in the suite (safe: only touches names recorded in the marker)
   --force       Overwrite a target directory at a colliding skill name even if

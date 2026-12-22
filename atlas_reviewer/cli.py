@@ -266,6 +266,7 @@ from atlas_reviewer.parity_key import (
     score_parity,
 )
 from atlas_reviewer.picker import (
+    ISSUE_LENS,
     Depth,
     LensPreferences,
     LensSelection,
@@ -296,6 +297,7 @@ from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
 from atlas_reviewer.repo_config import (
     MAX_CHECKED_BYTES,
     REVIEW_MD,
+    LensPreferencesRead,
     RepoConfig,
     parse_run_proposals,
     parse_setup_commands,
@@ -1572,6 +1574,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         limits, tier = _sibling_search(limits, config, tier)
         # D1328: one-click fix suggestions, only when the repo asks.
         limits = _suggestions(limits, config)
+        limits = _issue_requirements(limits, config)
         # A dry run has no provider, so its tier choice moved no model.
         run.tier_model = None if tier_provider is None else tier.model
         # S7 (D88): the repo's proposed additions to the #734
@@ -1624,7 +1627,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # D69: the reviewed repo's lens-selection preference, read from the
         # same merge-base tree the ceiling is read from, so a PR cannot
         # move its own override either.
-        lens_preferences = config.lenses
+        lens_preferences = _issue_check_off(config)
         library = LensLibrary()
         depth = Depth(args.depth)
         conversation_budget = ConversationBudget()
@@ -1660,7 +1663,16 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # (picker.shape_facts' docstring carries the why). The lens names
         # those facts mandate are computed beside them and enforced by the
         # picker itself.
-        shapes, auto_includes = shape_facts(diff_paths(diff), scrub=scrub, diff=diff)
+        # The linked-issue check runs when the body closes an issue, unless
+        # the repo's `review_issue_requirements: off` turned it off.
+        closes_issues = (
+            pull_info is not None
+            and bool(pull_info.issue_refs)
+            and config.model_tier.issue_requirements != "off"
+        )
+        shapes, auto_includes = shape_facts(
+            diff_paths(diff), scrub=scrub, diff=diff, closes_issues=closes_issues
+        )
         # The dependency advisory lookup (D1321): no model call, and no
         # network call unless the diff's added lines pin a package version.
         advisories = _advisories(
@@ -2482,6 +2494,31 @@ def _sibling_search(
         replace(limits, lens_framing=SIBLING_FRAMING),
         replace(tier, note="; ".join(n for n in (tier.note, note) if n)),
     )
+
+
+def _issue_check_off(config: RepoConfig) -> LensPreferencesRead:
+    """The repo's lens preference, with the linked-issue lens excluded when
+    the repo's `review_issue_requirements: off` turned the check off: the
+    shape auto-include is skipped for it, and the exclude also keeps the
+    picker's own pick from running it (exclude wins on every path, D69)."""
+    read = config.lenses
+    if config.model_tier.issue_requirements != "off":
+        return read
+    held = read.preferences or LensPreferences()
+    if ISSUE_LENS in held.exclude:
+        return read
+    return replace(read, preferences=replace(held, exclude=(*held.exclude, ISSUE_LENS)))
+
+
+def _issue_requirements(limits: AgenticLimits, config: RepoConfig) -> AgenticLimits:
+    """The limits with the linked-issue check's findings optional -- shown
+    with their severity, never setting the verdict -- unless the repo's
+    `review_issue_requirements: required` lets them count. A closed issue
+    may be only partly in scope, out of date, or finished by later pull
+    requests, which the lens cannot always tell from the issue alone."""
+    if config.model_tier.issue_requirements == "required":
+        return limits
+    return replace(limits, advisory_lenses=limits.advisory_lenses | {ISSUE_LENS})
 
 
 def _model_tier(

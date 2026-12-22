@@ -107,6 +107,14 @@ Today's keys:
   100, up to 10000); the model can only take a clean result away. Read from
   the merge-base tree.
 
+- `review_issue_requirements:` -- `optional`, `required` or `off`: how
+  the reviews treat findings that the change misses a requirement of the
+  issue its pull request closes. `optional` (the default, also when
+  absent) reports them without letting them set the verdict, since a
+  closed issue may be only partly in scope, out of date, or finished by
+  later pull requests; `required` lets them set it like any other
+  finding; `off` does not run the check. Read from the merge-base tree.
+
 - `review_risk_paths:` / `review_ci_bypass:` (D1301) -- path patterns
   that make a change at least elevated risk, and the repo owner's opt-in
   (`allow`) or refusal (`never`) of the expedited-process recommendation
@@ -217,6 +225,7 @@ from __future__ import annotations
 import io
 import re
 import tarfile
+from collections.abc import Collection
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -273,6 +282,11 @@ SUGGESTIONS_LINE = re.compile(r"^review_suggestions:(?:[ \t]*([^#]*?))?[ \t]*(?:
 ADVISORIES_LINE = re.compile(
     r"^review_dependency_advisories:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
 )
+# The linked-issue requirements line: optional, required or off.
+ISSUE_REQUIREMENTS_LINE = re.compile(
+    r"^review_issue_requirements:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+ISSUE_REQUIREMENTS = ("optional", "required", "off")
 # The risk-policy lines (D1301): extra sensitive path patterns, and the
 # repo owner's opt-in to the expedited-process recommendation.
 RISK_PATHS_LINE = re.compile(r"^review_risk_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
@@ -1221,6 +1235,11 @@ _UNUSABLE_ADVISORIES_NOTE = (
     "review_dependency_advisories: line that is not on or off, or has more "
     "than one; it was ignored and the lookup stays on"
 )
+_UNUSABLE_ISSUE_REQUIREMENTS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a "
+    "review_issue_requirements: line that is not optional, required or off, "
+    "or has more than one; it was ignored and the findings stay optional"
+)
 _UNUSABLE_DEEP_PATHS_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_deep_paths: "
     "line that is not a comma-separated list of path patterns, or has more "
@@ -1252,6 +1271,9 @@ class ModelTierRead:
     dependency_advisories: bool | None = None
     # D1328: the repo's `review_suggestions:` setting, None when unset (off).
     suggestions: bool | None = None
+    # The repo's `review_issue_requirements:` setting, None when unset
+    # (optional).
+    issue_requirements: str | None = None
 
 
 class _PathList:
@@ -1272,99 +1294,92 @@ class _PathList:
         self._seen = True
 
 
+class _Choice:
+    """One key's read whose value is a word from a fixed set: at most one
+    usable line. A second line, or a word outside the set, makes the key
+    unusable, and its value then reads as None (unset)."""
+
+    def __init__(self, allowed: Collection[str]) -> None:
+        self.allowed = allowed
+        self.raw: str | None = None
+        self.bad = False
+
+    def read(self, raw: str | None) -> None:
+        word = (raw or "").strip().lower()
+        if self.raw is not None or self.bad or word not in self.allowed:
+            self.bad = True
+        else:
+            self.raw = word
+
+    @property
+    def value(self) -> str | None:
+        return None if self.bad else self.raw
+
+    @property
+    def on(self) -> bool | None:
+        """An `on`/`off` key's value as a bool, None when unset or unusable."""
+        return None if self.value is None else self.value == "on"
+
+
+_ON_OFF = ("on", "off")
+
+
 def _model_tier(text: str) -> ModelTierRead:
     """The `review_model_tier:`, `review_strong_paths:` and
     `review_fast_paths:` lines' values (D1172, D1175). One line per key.
     Each key is read on its own: an unusable tier line does not drop a
     usable strong list, because that list only ever raises the tier."""
-    tier: str | None = None
-    tier_bad = False
+    tier = _Choice(TIERS)
+    mode = _Choice(MODES)
+    sibling = _Choice(_ON_OFF)
+    advisories = _Choice(_ON_OFF)
+    suggestions = _Choice(_ON_OFF)
+    issues = _Choice(ISSUE_REQUIREMENTS)
     strong = _PathList()
     fast = _PathList()
     deep = _PathList()
-    mode: str | None = None
-    mode_bad = False
-    sibling: bool | None = None
-    sibling_bad = False
-    advisories: bool | None = None
-    advisories_bad = False
-    suggestions: bool | None = None
-    suggestions_bad = False
+    readers: tuple[tuple[re.Pattern[str], _Choice | _PathList], ...] = (
+        (SUGGESTIONS_LINE, suggestions),
+        (ISSUE_REQUIREMENTS_LINE, issues),
+        (ADVISORIES_LINE, advisories),
+        (SIBLING_LINE, sibling),
+        (MODE_LINE, mode),
+        (DEEP_PATHS_LINE, deep),
+        (MODEL_TIER_LINE, tier),
+        (STRONG_PATHS_LINE, strong),
+        (FAST_PATHS_LINE, fast),
+    )
     for line in text.splitlines():
-        match = SUGGESTIONS_LINE.match(line)
-        if match is not None:
-            raw = (match.group(1) or "").strip().lower()
-            if suggestions is not None or suggestions_bad or raw not in ("on", "off"):
-                suggestions_bad = True
-            else:
-                suggestions = raw == "on"
-            continue
-        match = ADVISORIES_LINE.match(line)
-        if match is not None:
-            raw = (match.group(1) or "").strip().lower()
-            if advisories is not None or advisories_bad or raw not in ("on", "off"):
-                advisories_bad = True
-            else:
-                advisories = raw == "on"
-            continue
-        match = SIBLING_LINE.match(line)
-        if match is not None:
-            raw = (match.group(1) or "").strip().lower()
-            if sibling is not None or sibling_bad or raw not in ("on", "off"):
-                sibling_bad = True
-            else:
-                sibling = raw == "on"
-            continue
-        match = MODE_LINE.match(line)
-        if match is not None:
-            raw = (match.group(1) or "").strip().lower()
-            if mode is not None or mode_bad or raw not in MODES:
-                mode_bad = True
-            else:
-                mode = raw
-            continue
-        match = DEEP_PATHS_LINE.match(line)
-        if match is not None:
-            deep.read(match.group(1))
-            continue
-        match = MODEL_TIER_LINE.match(line)
-        if match is not None:
-            raw = (match.group(1) or "").strip().lower()
-            if tier is not None or tier_bad or raw not in TIERS:
-                tier_bad = True
-            else:
-                tier = raw
-            continue
-        match = STRONG_PATHS_LINE.match(line)
-        if match is not None:
-            strong.read(match.group(1))
-            continue
-        match = FAST_PATHS_LINE.match(line)
-        if match is not None:
-            fast.read(match.group(1))
+        for pattern, reader in readers:
+            match = pattern.match(line)
+            if match is not None:
+                reader.read(match.group(1))
+                break
     notes = [
         note
         for bad, note in (
-            (tier_bad, _UNUSABLE_TIER_NOTE),
+            (tier.bad, _UNUSABLE_TIER_NOTE),
             (strong.bad, _UNUSABLE_STRONG_PATHS_NOTE),
             (fast.bad, _UNUSABLE_FAST_PATHS_NOTE),
-            (mode_bad, _UNUSABLE_MODE_NOTE),
+            (mode.bad, _UNUSABLE_MODE_NOTE),
             (deep.bad, _UNUSABLE_DEEP_PATHS_NOTE),
-            (sibling_bad, _UNUSABLE_SIBLING_NOTE),
-            (advisories_bad, _UNUSABLE_ADVISORIES_NOTE),
-            (suggestions_bad, _UNUSABLE_SUGGESTIONS_NOTE),
+            (sibling.bad, _UNUSABLE_SIBLING_NOTE),
+            (advisories.bad, _UNUSABLE_ADVISORIES_NOTE),
+            (suggestions.bad, _UNUSABLE_SUGGESTIONS_NOTE),
+            (issues.bad, _UNUSABLE_ISSUE_REQUIREMENTS_NOTE),
         )
         if bad
     ]
     return ModelTierRead(
-        tier=None if tier_bad else tier,
+        tier=tier.value,
         strong_paths=strong.paths,
         fast_paths=fast.paths,
-        mode=None if mode_bad else mode,
+        mode=mode.value,
         deep_paths=deep.paths,
-        sibling_search=None if sibling_bad else sibling,
-        dependency_advisories=None if advisories_bad else advisories,
-        suggestions=None if suggestions_bad else suggestions,
+        sibling_search=sibling.on,
+        dependency_advisories=advisories.on,
+        suggestions=suggestions.on,
+        issue_requirements=issues.value,
         note=" ".join(notes),
     )
 
@@ -1689,6 +1704,7 @@ _KNOWN_KEYS = frozenset(
         "review_sibling_search",
         "review_dependency_advisories",
         "review_suggestions",
+        "review_issue_requirements",
         "review_risk_paths",
         "review_ci_bypass",
         "review_merge_verdict",
@@ -1867,7 +1883,9 @@ def read_repo_config(
                 "review_fast_paths: lines, if any, were not read; the standard "
                 "model tier stands. Its review_dependency_advisories: line, if "
                 "any, was not read either, so the advisory lookup is off for "
-                "this review and no package name leaves it",
+                "this review and no package name leaves it. Its "
+                "review_issue_requirements: line, if any, was not read, so "
+                "linked-issue findings stay optional",
                 # D1321: a repo's `off` may be in the unread file, so the
                 # lookup fails closed rather than sending names it may have
                 # refused.

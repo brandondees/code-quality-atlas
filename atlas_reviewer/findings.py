@@ -56,3 +56,13 @@ class MintedFinding:
     does not carry (D1210), each with its own statement, in reply order.
     Empty unless a merge cluster folded a same-file member cited at
     other lines."""
+    advisory: bool = False
+    """True when every lens the finding is attributed to is optional for
+    this review (`AgenticLimits.advisory_lenses`): the finding is reported
+    with its own severity, but never sets the verdict."""
+
+    @property
+    def sets_verdict(self) -> bool:
+        """Whether the finding counts toward the verdict: an introduced
+        defect (`Finding.sets_verdict`) that is not optional."""
+        return self.finding.sets_verdict and not self.advisory

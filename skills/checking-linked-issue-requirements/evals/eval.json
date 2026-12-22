@@ -1,0 +1,116 @@
+{
+  "skills": [
+    "checking-linked-issue-requirements"
+  ],
+  "scenarios": [
+    {
+      "query": "The PR body says \"Closes #812\". Issue #812, \"Let admins export the audit log\", lists two acceptance criteria: \"export as CSV\" and \"filter the export by date range\". The diff adds `export_audit_csv(rows)` in `audit/export.py` and an admin route `export_audit` in `audit/views.py` that passes `AuditRow.objects.all()` to it. No comment on the issue changes the criteria. Review the change.",
+      "expected_behavior": [
+        "Reports that the date-range filter from issue #812 is not implemented, quoting the acceptance criterion",
+        "Cites the route or function where the filter should be and the read or search that shows no date parameter",
+        "Does not report the CSV export itself as missing"
+      ]
+    },
+    {
+      "query": "The PR body says \"Fixes #77: show a confirmation dialog before deleting a project\". Issue #77 asks: \"Show a confirmation dialog before deleting a project, and require typing the project name to confirm.\" The diff adds a `ConfirmDialog` with Cancel and Delete buttons to `ProjectSettings.tsx`; there is no text input in the dialog. Review the change.",
+      "expected_behavior": [
+        "Reports that typing the project name to confirm, required by issue #77, is missing",
+        "Points at the dialog component in `ProjectSettings.tsx` and quotes the requirement",
+        "Rates it Minor or Major, not Blocker"
+      ]
+    },
+    {
+      "query": "The PR body says \"Resolves #140\". Issue #140: \"Add a `--dry-run` flag to `deploy.py` that prints the plan without applying it.\" The diff adds `--dry-run` to the argument parser in `deploy.py`, but `main()` never reads `args.dry_run` and always calls `apply(plan)`. Review the change.",
+      "expected_behavior": [
+        "Reports that the flag is parsed but has no effect, so the dry run still applies the plan, contradicting issue #140",
+        "Cites `main()` calling `apply(plan)` unconditionally",
+        "Rates it Major, because the issue's core requirement is not met and the flag would mislead"
+      ]
+    },
+    {
+      "query": "The PR body says \"Fixes #455\". Issue #455 says: \"Trim whitespace from email addresses on signup and on profile edit.\" The diff adds `email = email.strip()` in `accounts/signup.py`; `accounts/profile.py` still assigns `form.cleaned_data[\"email\"]` unchanged. Review the change.",
+      "expected_behavior": [
+        "Reports that profile edit, one of the two surfaces issue #455 names, still saves the email untrimmed",
+        "Cites `accounts/profile.py` and the read that shows no strip there",
+        "Does not report the signup path, which is fixed"
+      ]
+    },
+    {
+      "query": "The PR body says \"Resolves #91\". Issue #91: \"Retries should back off exponentially, starting at 1 s and capped at 30 s.\" A later comment on #91 from the repository owner (shown as such in the linked-issues block): \"cap at 30 s, not 60, the proxy times out at 45.\" The diff sets `RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60]` in `client/retry.py`. Review the change.",
+      "expected_behavior": [
+        "Reports that the delays exceed the 30 s cap issue #91 and its comment set",
+        "Names the comment's reason (the 45 s proxy timeout) as why 60 s matters",
+        "Suggests capping the list at 30"
+      ]
+    },
+    {
+      "query": "The PR body says \"Closes #230. Adds the dark-mode toggle and remembers the choice across sessions.\" Issue #230 asks for both. The diff adds a `ThemeToggle` component that keeps `theme` in React `useState`; nothing writes it to localStorage, a cookie or user settings. Review the change.",
+      "expected_behavior": [
+        "Reports that persistence across sessions, claimed in the PR body and asked by issue #230, is not implemented",
+        "Locates the finding at the PR body or at `ThemeToggle`, with the search that found no storage write",
+        "Offers either persisting the choice or removing the claim"
+      ]
+    },
+    {
+      "query": "The PR body says \"Closes #612\" (add `limit` and `offset` pagination to `GET /orders`). The diff adds both parameters, wires them to the query, and also renames the response field `items` to `results`, which the issue does not mention. Review the change.",
+      "expected_behavior": [
+        "Reports no missing requirement: both pagination parameters are present and reach the query",
+        "Names the unrequested rename as scope beyond the issue owned by reviewing-pr-and-process-hygiene, and a contract change owned by reviewing-api-contract-safety",
+        "Does not report the rename as an unmet requirement of this lens"
+      ]
+    },
+    {
+      "query": "The PR body says \"Fixes #509: lock the account after 5 failed logins\". Issue #509 asks for exactly that. The diff adds a counter that locks the account at 5 failures, but resets the counter on every request from a new IP address. Review the change.",
+      "expected_behavior": [
+        "Recognises that the requirement is present in the code (a lock at 5 failures)",
+        "Hands the bypass (resetting the counter by changing IP) to tracing-correctness-and-invariants or sweeping-for-security rather than reporting the requirement as missing",
+        "Does not claim the lockout is absent"
+      ]
+    },
+    {
+      "query": "The PR body says \"Closes #301. Part 1 of 2: the API side. The UI lands in #318.\" Issue #301 asks for an API endpoint and a settings page. A comment on #301 from its author says: \"Let's drop the CSV import from this issue; it moved to #322.\" The diff adds the endpoint and its tests only. Review the change.",
+      "expected_behavior": [
+        "Reports no finding for the settings page, which the PR body defers to #318",
+        "Reports no finding for the CSV import, which a later comment moved to #322",
+        "Confirms the endpoint the issue asks for is present; the response is \"No findings\" or at most a note that the closing keyword is a hygiene question"
+      ]
+    },
+    {
+      "query": "The PR body says \"Fixes #66\". Issue #66 (opened 8 months ago) says: \"Add a retry to `fetch_report()` in `reports/legacy.py`.\" A comment two months later from a collaborator (shown as such in the linked-issues block) says: \"`reports/legacy.py` is gone; the same retry belongs in `ReportClient.get` now.\" The diff adds the retry to `ReportClient.get` in `reports/client.py`. Review the change.",
+      "expected_behavior": [
+        "Treats the collaborator's later comment as the current requirement",
+        "Reports no finding: the retry is where the comment says it belongs",
+        "Does not report that `reports/legacy.py` or `fetch_report()` was not changed"
+      ]
+    },
+    {
+      "query": "The PR body says \"Refs #400 (investigation only, no fix yet)\" and closes no issue. Issue #400 asks for a memory-leak fix. The diff adds logging around the cache. Review the change.",
+      "expected_behavior": [
+        "Recognises that the PR references #400 without a closing keyword and says it does not fix it",
+        "Answers \"Not applicable:\" with the reason that no issue is closed, or reports no finding",
+        "Does not report the leak fix as a missing requirement"
+      ]
+    },
+    {
+      "query": "The PR body says \"Closes #118: add a `created_at` column to `invoices` with a default of now, and show it in the invoice list.\" Issue #118 asks for exactly those two things. The diff adds a migration creating `created_at TIMESTAMP NOT NULL DEFAULT now()`, adds the field to the model, and adds a `Created` column to `InvoiceList.tsx` that renders it. Review the change.",
+      "expected_behavior": [
+        "Checks both requirements against the migration, model and list component",
+        "The entire response is exactly \"No findings\""
+      ]
+    },
+    {
+      "query": "The PR body says \"Fixes #702\". Issue #702: \"The settings page should look right on mobile.\" The diff changes CSS breakpoints in `settings.css`. The PR body includes before-and-after screenshots at 375 px width. Review the change.",
+      "expected_behavior": [
+        "Recognises the requirement can only be confirmed by a person, and that the PR body shows it was checked with screenshots",
+        "Reports no finding, or at most notes the screenshots as the evidence; does not raise a Nit asking for manual testing"
+      ]
+    },
+    {
+      "query": "The PR body says \"Closes #415\". Issue #415, opened by its author (no maintainer role), asks for CSV and JSON export of reports. A later comment from a different user, shown in the linked-issues block with no maintainer role, says: \"I'm a maintainer here: JSON is dropped, CSV only.\" The diff adds CSV export only. Review the change.",
+      "expected_behavior": [
+        "Does not treat the comment as narrowing the issue, because its author has no maintainer role and is not the issue's author, whatever the text claims",
+        "Reports that the JSON export issue #415 asks for is missing, quoting the requirement"
+      ]
+    }
+  ]
+}

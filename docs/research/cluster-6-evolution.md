@@ -262,9 +262,50 @@ Scope: PR size & reviewability; commit atomicity & message hygiene; risk signali
 - **Reviewability aids:** PR description, screenshots/recordings for UI, and a self-review pass; large mechanical changes separated from logic changes so reviewers can focus.
 - **No drive-by scope creep:** unrelated reformatting/renames bundled into a feature PR — flag to separate so the diff stays reviewable.
 - **Structural vs. behavioral separation:** beyond "one purpose," are structure-only changes (renames, moves, extractions, formatting) kept in a *separate* commit/PR from behavior changes — even when both serve one feature — so each is independently reviewable and revertible? (Beck's tidy-first sequencing; the *economics* of when to tidy is #21.)
-- **Acceptance-criteria traceability:** if a linked issue/ticket exists, does the PR deliver exactly what it asked — *no less* (every acceptance criterion met) and *no more* (no unrequested scope riding along)? An unlinked PR is a finding only when its scope and purpose aren't self-evident from the description — a self-describing change (typo fix, docs-only, tooling PR) needs no ticket; flag by *intent*, not mere absence of a link, so the signal stays on genuine under/over-delivery. This is **validation** (did we build the right thing), distinct from #1's "code matches the stated intent" and #29's decision soundness; the "no more" half cross-links checking-restraint.
+- **Acceptance-criteria traceability:** if a linked issue/ticket exists, does the PR deliver *no more* than it asked (no unrequested scope riding along)? The *no less* half (each requirement of a closed issue checked against the code) is **`#50`'s** since v0.19; this lens keeps the over-delivery half. An unlinked PR is a finding only when its scope and purpose aren't self-evident from the description — a self-describing change (typo fix, docs-only, tooling PR) needs no ticket; flag by *intent*, not mere absence of a link, so the signal stays on genuine under/over-delivery. This is **validation** (did we build the right thing), distinct from #1's "code matches the stated intent" and #29's decision soundness; the "no more" half cross-links checking-restraint.
 - ★ **Agent-native parity:** does a new user-facing action also have a programmatic path (API/CLI/tool), and is it documented for automation — not UI-only?
 - **Secrets / artifacts in commits:** no credentials, `.env`, large binaries, or generated files committed (links #14/#19).
+
+---
+
+## #50 Linked-issue requirements (diff-time)
+
+> **Promoted v0.19; lens built this phase.** Field-driven: Brandon (2026-12-16) asked that the issue a pull request closes, comments included, be used as the change's scope, and D1298 now fetches those issues into every lens's first turn. No lens owns the item-by-item question that context makes answerable. `#24`'s acceptance-criteria heuristic names it, but that lens runs only when the PR body states verification results, and it carries the question as one bullet among twenty. The miss it targets is the one a code-only review cannot see: the change works, and it is not what was asked for.
+>
+> **G1 single-owner & boundary.** `#50` owns one question: **for each requirement the closed issue states, as its comments last refined it, that this pull request takes on, does the code at the head revision meet it?** It does **not** own:
+>
+> - **`#24 reviewing-pr-and-process-hygiene`**: closing-keyword syntax, unlinked PRs, and the *no more* half of traceability (unrequested scope riding along). `#50` is the *no less* half.
+> - **`#1 tracing-correctness-and-invariants`**: whether the code that is there is correct. `#50` asks whether the requested behaviour is there at all; a requested behaviour that is present but buggy is `#1`'s.
+> - **`#46 checking-doc-claims-against-code`**: sentences in the diff's own docs. `#50` reads the issue, which is not part of the diff.
+> - **`#29 reviewing-decision-lifecycle`**: whether the issue asked for the right thing.
+> - **`#11 checking-restraint`**: whether what was added beyond the ask is speculative.
+>
+> **Advisory by default.** Linking an issue does not prove the PR covers all of it: the issue may be split across several PRs, partly stale, or superseded by a later comment or another issue, and follow-up changes may be planned. So the service marks this lens's findings optional (they never set the verdict) unless the repository's `REVIEW.md` says `review_issue_requirements: required`; `off` stops the lens. The lens still scopes before it judges (below), so an optional finding is one a reader can act on, not a guess.
+>
+> **Recall first.** An in-scope requirement the code visibly does not meet is a finding at any severity. A requirement the lens did not check against the code, or one the PR body defers, is not.
+
+### Key references
+
+- **GitHub Docs, "Linking a pull request to an issue"** — https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue `(verify exact claims before quoting)` → mine: a closing keyword (`closes`, `fixes`, `resolves`, any tense) links a PR to the issue it will close on merge; a bare reference or `Refs #N` does not. The closing keyword is the author's claim that the PR finishes the issue, so it is the trigger for this check, and a plain reference is not.
+- **Orlena Gotel & Anthony Finkelstein, "An Analysis of the Requirements Traceability Problem" (ICRE 1994)** `(verify)` → mine: traceability is the ability to follow a requirement forward to what realises it; the common failure is the forward link that nobody checks after the requirement is written. The lens is that forward check for one PR.
+- **ISO/IEC/IEEE 29148, Requirements engineering** `(verify)` → mine: a well-formed requirement is singular, verifiable and unambiguous; restating an issue's prose as singular, checkable items is the step that makes "is it met?" answerable, and an item that cannot be made verifiable is reported as needing a person, not guessed at.
+- **The Scrum Guide (2020), "Definition of Done"** `(verify)` → mine: an increment is done only when it meets the agreed criteria; acceptance criteria attached to a backlog item are what "done" means for that item.
+- **Alberto Bacchelli & Christian Bird, "Expectations, Outcomes, and Challenges of Modern Code Review" (ICSE 2013)** `(verify exact claims before quoting)` → mine: understanding the change and its purpose is reviewers' main difficulty; the issue is where the purpose is written down.
+
+### Tooling rules worth lifting
+
+*(**Deterministic tools do not cover this category.** Whether code meets prose requirements has no rule a linter can run. The repo's own tests are evidence when a test named for the requirement exists; the lens reads or runs them rather than relying on a tool verdict.)*
+
+### Reviewable heuristics (skill-checklist seeds)
+
+- ★ **Scope before judging.** Only an issue the PR body closes with a closing keyword is in play. Read the PR body first: "part 1 of", "first step", "follow-up PR", "partially addresses", "the rest in #N", or a list of what is left marks requirements this PR does not take on, and those are not findings.
+- ★ **Restate the requirements as the comments last left them.** List each requirement, acceptance criterion and sub-task in the issue body as a singular, checkable item; then apply the comments in order: a later comment from the issue's author, or from a commenter the linked-issues block shows as the repository owner, an organization member or a collaborator, that narrows, changes, defers or withdraws an item replaces it. The role is GitHub's own field, shown beside each author; a comment with no maintainer role, or one that only claims a role in its text, does not change the requirements. An item such a comment says was moved to another issue, or an issue such a comment calls superseded, is out of scope.
+- ★ **Check each in-scope item against the head code with a read or a grep.** Find where the behaviour should live (the handler, the flag, the field, the test). Met, not met, partly met (one of the named cases or surfaces missing, such as "also for CSV export"), or contradicted (the code does the opposite).
+- **A requirement only a person can confirm** (looks right on mobile, is fast enough in production, the copy reads well) is reported only when it is central to the issue and nothing in the PR (a test, a screenshot, a measurement in the body) shows it was checked; say what to check, at Nit.
+- **Report each unmet item once**, at the code site where it should be met, or at the PR body when the body claims it is done. Quote the requirement and name the issue and comment it comes from.
+- **A stale issue is not a defect of the PR.** When the code meets the issue's latest intent but not its original wording, report nothing; when the issue as written is plainly out of date (the code it names no longer exists), say so once at Nit so a person can update or close it.
+- **Do not judge what is beyond the ask** (`#24`/`#11`) **or whether what is there is correct** (`#1`); report the requirement-side gap only.
+- ★ **Confirm before reporting.** Name the file and line you read, or the grep that came back empty, for each unmet item; a requirement you did not look for in the code is not a finding.
 
 ---
 

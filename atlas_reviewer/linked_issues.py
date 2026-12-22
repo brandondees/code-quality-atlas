@@ -53,6 +53,27 @@ _HEADER = (
 )
 
 
+# GitHub's `author_association` values that mean the commenter can act for
+# the repository, in the words the block shows. Read from GitHub's own
+# field, never from comment text, so a commenter cannot claim a role; any
+# other value, or none, shows as no role.
+_ROLES = {
+    "OWNER": "repository owner",
+    "MEMBER": "organization member",
+    "COLLABORATOR": "collaborator",
+}
+
+
+NO_ROLE = "no maintainer role"
+
+
+def _role(data: object) -> str:
+    """The commenter's role on the repository, from GitHub's
+    `author_association`, or "no maintainer role"."""
+    value = data.get("author_association") if isinstance(data, dict) else None
+    return _ROLES.get(value, NO_ROLE) if isinstance(value, str) else NO_ROLE
+
+
 @dataclass(frozen=True)
 class _Issue:
     number: int
@@ -168,11 +189,12 @@ def _head(data: Json, number: int, redactor: Redactor) -> str:
     ]
     user = data.get("user")
     author = _text(user, "login") if isinstance(user, dict) else ""
+    shown = _value(redactor(author).text)
     return "\n".join(
         (
             f"## Issue #{number}",
             f"Title: {_value(redactor(_text(data, 'title')).text)}",
-            f"Author: {_value(redactor(author).text)}; state: {_value(state)}",
+            f"Author: {shown} ({_role(data)}); state: {_value(state)}",
             f"Labels: {', '.join(map(_value, names)) or 'none'}",
         )
     )
@@ -208,23 +230,23 @@ def _comments(
                 "first, so the newest comments are the ones missing)",
             )
         )
-    remarks: list[Remark] = []
+    remarks: list[tuple[Remark, str]] = []
     for index, entry in enumerate(listing.items):
         try:
-            remarks.append(parse_issue_comment(entry, event.head_sha))
+            remarks.append((parse_issue_comment(entry, event.head_sha), _role(entry)))
         except BoundaryError as exc:
             omissions.append(
                 Omission(source, "malformed entry", f"entry {index} not shown: {exc}")
             )
     cut = 0
     rendered: list[str] = []
-    for remark in remarks:
+    for remark, role in remarks:
         body = redactor(remark.body, COMMENT_CHARS)
         cut += body.truncated_from is not None
         text = _quote(body.text) if body.text else "> (no text)"
         author = redactor(remark.author).text
         rendered.append(
-            f"### {remark.source_id} by {_value(author)} at "
+            f"### {remark.source_id} by {_value(author)} ({role}) at "
             f"{remark.at or 'an unreported time'}\n{text}"
         )
     if cut:

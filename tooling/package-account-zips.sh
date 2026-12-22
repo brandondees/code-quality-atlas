@@ -24,7 +24,7 @@
 #
 # Usage:
 #   tooling/package-account-zips.sh                 # one ZIP per skill -> dist/account-skills/
-#   tooling/package-account-zips.sh --collapsed     # the 4 collapsed entrypoints instead of the 48 skills
+#   tooling/package-account-zips.sh --collapsed     # the 4 collapsed entrypoints instead of the 49 skills
 #   tooling/package-account-zips.sh --out DIR        # write ZIPs to DIR
 #
 # bash 3.2 compatible (macOS default).
@@ -38,7 +38,7 @@ source "$(cd "$(dirname "$0")" && pwd)/lib/skills-common.sh"
 REQUIRED_PROGRAMS=("zip")
 
 OUT_DIR="dist/account-skills"
-# Which tree to package: the 48 standalone skills (default) or the 4 collapsed
+# Which tree to package: the 49 standalone skills (default) or the 4 collapsed
 # entrypoints (--collapsed). Both live under the repo root.
 SKILLS_SUBDIR="skills"
 
@@ -52,7 +52,7 @@ evals/ is excluded. Run from anywhere inside the repo.
 
 Options:
   --collapsed    Package the 4 collapsed entrypoints (collapsed/skills/) instead
-                 of the 48 standalone skills (skills/)
+                 of the 49 standalone skills (skills/)
   --out DIR      Output directory (default: dist/account-skills)
   -h, --help     Show this help
 
