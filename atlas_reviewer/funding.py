@@ -36,7 +36,8 @@ from atlas_reviewer.pricing import KeyStatus, PricingUnknownError, parse_key_sta
 
 ENV_FUNDING_SOURCES = "ATLAS_FUNDING_SOURCES"
 # The service hands its self-test child every source's key here (the child
-# env is otherwise stripped of them), as a JSON array of {kind, key}.
+# env is otherwise stripped of them), as a JSON array of each source's name,
+# kind, key and route (providers, ZDR setting, ceiling, model filter).
 ENV_SELF_TEST_KEYS = "ATLAS_SELF_TEST_MODEL_KEYS"
 # The chosen source's name and BYOK flag, handed to the one child that
 # runs the review. Settings, not credentials: the key itself travels in

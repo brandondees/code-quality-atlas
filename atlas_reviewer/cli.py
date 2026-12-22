@@ -3507,7 +3507,7 @@ class _SelfTestKey:
 
     name: str
     kind: str
-    key: str
+    key: str = field(repr=False)
     providers: str | None = None
     require_zdr: bool | None = None
     key_ceiling: Decimal | None = None
