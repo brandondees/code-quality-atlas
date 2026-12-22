@@ -84,6 +84,13 @@ _GUIDELINES_LIST = re.compile(
     r"(<!-- BEGIN repository guidelines -->\n).*?(<!-- END repository guidelines -->)",
     re.DOTALL,
 )
+# The seventh allowed difference: the opt-in lines this repo turns on for its
+# own reviews (merge verdict, one-click suggestions). They are live in the
+# root copy and absent from the template, whose copies stay off by default.
+_OWN_OPT_IN_LINES = re.compile(
+    r"^review_(?:merge_verdict|suggestions): on[ \t]+# this repo's own setting[^\n]*\n",
+    re.MULTILINE,
+)
 _NORMALIZED = "<configured line>"
 
 
@@ -93,6 +100,7 @@ def _read(rel: str) -> str:
 
 def _normalized(text: str) -> str:
     text = _GUIDELINES_LIST.sub(rf"\g<1>{_NORMALIZED}\n\g<2>", text)
+    text = _OWN_OPT_IN_LINES.sub("", text)
     text = _CEILING_LINE.sub(_NORMALIZED, _CEILING_EXAMPLE_BLOCK.sub(_NORMALIZED, text))
     text = _SETUP_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
     text = _SKIP_EVENTS_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
