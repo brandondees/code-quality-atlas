@@ -179,7 +179,7 @@ def test_a_multiline_suggestion_survives_the_ledger_round_trip():
     """The first review reads each lens result back from the ledger, so a
     dropped field would mean no suggestion ever reaches the draft. Older
     records without the key load with an empty one."""
-    from atlas_reviewer.attestation import _checked_from, _checked_json
+    from atlas_reviewer.attestation import CheckedFinding, _checked_from, _checked_json
     from atlas_reviewer.lens_contract import (
         Attribution,
         Finding,
@@ -187,7 +187,6 @@ def test_a_multiline_suggestion_survives_the_ledger_round_trip():
         Severity,
         Valence,
     )
-    from atlas_reviewer.attestation import CheckedFinding
     from atlas_reviewer.quotes import QuoteSource
 
     finding = Finding(
