@@ -4823,9 +4823,22 @@ def _tenant_args(tmp_path):
     ), Telemetry(FakeClock())
 
 
-def test_select_provider_builds_the_tenant_client_from_the_environment(tmp_path):
+def test_select_provider_builds_the_tenant_client_from_the_environment(
+    tmp_path, monkeypatch
+):
     from atlas_reviewer.tenant_provider import TenantEndpointProvider
 
+    from .test_tenant_provider import _catalog_doc
+
+    # The live factory is what this test builds, so the fake price table
+    # replaces only the read of the public catalog behind it.
+    asked = []
+
+    def catalog(path):
+        asked.append(path)
+        return _catalog_doc()
+
+    monkeypatch.setattr("atlas_reviewer.tenant_provider._catalog_document", catalog)
     args, telemetry = _tenant_args(tmp_path)
     provider = cli._select_provider(
         args, _TENANT_ENV, args.openrouter_factory, telemetry, CallLimits(max_calls=3)
@@ -4833,6 +4846,7 @@ def test_select_provider_builds_the_tenant_client_from_the_environment(tmp_path)
     assert isinstance(provider, TenantEndpointProvider)
     assert provider.name == "tenant-endpoint:openai/gpt-4o"
     assert provider.model_id == "openai/gpt-4o"
+    assert asked == ["/model/openai/gpt-4o"]
 
 
 def test_select_provider_refuses_a_partial_tenant_environment(tmp_path):
