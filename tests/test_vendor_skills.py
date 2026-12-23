@@ -1096,6 +1096,77 @@ def test_with_lens_coverage_hook_leaves_no_settings_json_when_script_install_fai
     assert not (target / ".claude" / "settings.json").exists()
 
 
+# --- #1341: a run that stops partway still records what it copied ---
+
+COLLAPSED_NAMES = {
+    p.parent.name for p in (ROOT / "collapsed/skills").glob("*/SKILL.md")
+}
+
+
+def test_failed_hook_step_leaves_skills_a_rerun_refreshes_and_uninstall_removes(
+    tmp_path,
+):
+    """Regression for #1341: the marker was written only at the very end, so
+    a first run whose hook step failed on an invalid settings.json left its
+    copied skills unrecorded. After the JSON was fixed, the rerun skipped
+    every one as "not vendored by a prior run of this tool", and --uninstall
+    removed the license files but none of the skills."""
+    target = tmp_path / "target-repo"
+    settings = target / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text("{not json\n")
+    skills_dir = target / ".claude" / "skills"
+    args = ("--collapsed", "--with-lens-coverage-hook")
+
+    failed = run_vendor_raw(target, *args)
+    assert failed.returncode != 0
+    assert "is not valid JSON" in failed.stderr
+    assert settings.read_text() == "{not json\n"
+    assert marker_names(target) == COLLAPSED_NAMES
+
+    settings.write_text("{}\n")
+    # Prove the rerun really refreshes a directory the failed run left.
+    stale = skills_dir / min(COLLAPSED_NAMES) / "stale-file.txt"
+    stale.write_text("from the failed run\n")
+    rerun = run_vendor(target, *args)
+    assert f"Vendored {len(COLLAPSED_NAMES)} skill(s)" in rerun.stdout
+    assert "skipping" not in rerun.stderr
+    assert not stale.exists()
+    marker_lines = (skills_dir / ".atlas-vendored").read_text().splitlines()
+    assert any(line.startswith("# source=") for line in marker_lines)
+    # One line a name: the rerun rewrites the early record, not adds to it.
+    assert sorted(x for x in marker_lines if not x.startswith("#")) == sorted(
+        COLLAPSED_NAMES
+    )
+
+    uninstalled = run_vendor(target, "--uninstall")
+    assert f"Uninstalled {len(COLLAPSED_NAMES)} skill(s)" in uninstalled.stdout
+    assert not skills_dir.exists()
+
+
+def test_uninstall_after_a_run_that_stopped_before_the_attribution_files(tmp_path):
+    """#1341's other interruption points: a run that stops right after the
+    copies, before NOTICE.md or anything later is written, must also leave
+    the copied skills recorded, and never claim a directory it skipped."""
+    target = tmp_path / "target-repo"
+    skills_dir = target / ".claude" / "skills"
+    # A directory where the notice file goes makes its write fail.
+    (skills_dir / "NOTICE.md").mkdir(parents=True)
+    mine = min(COLLAPSED_NAMES)
+    (skills_dir / mine).mkdir()
+    (skills_dir / mine / "SKILL.md").write_text("# hand-authored\n")
+
+    failed = run_vendor_raw(target, "--collapsed")
+    assert failed.returncode != 0
+    assert "NOTICE.md" in failed.stderr
+    assert marker_names(target) == COLLAPSED_NAMES - {mine}
+
+    (skills_dir / "NOTICE.md").rmdir()
+    run_vendor(target, "--uninstall")
+    assert [p.name for p in skills_dir.iterdir()] == [mine]
+    assert (skills_dir / mine / "SKILL.md").read_text() == "# hand-authored\n"
+
+
 def test_collect_skill_names_sorts_under_the_c_locale(tmp_path):
     """`collect_skill_names` is sourced and called directly, against a
     temp skills/ tree and a `sort` shim first on PATH that records the

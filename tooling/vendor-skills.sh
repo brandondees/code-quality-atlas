@@ -299,6 +299,20 @@ append_generated_marker() {
   } >>"$file"
 }
 
+# Record $1=name in $2=dest_root's marker as soon as its directory exists, not
+# only in write_marker_and_summary's full rewrite at the end of the run: a run
+# that stops in between (a failed hook step, a full disk, Ctrl-C) would
+# otherwise leave a directory no rerun refreshes and no --uninstall removes
+# (#1341). On a first run this is a marker with names and no header yet, which
+# load_old_names reads the same way; the end-of-run rewrite adds the header.
+record_vendored_name() {
+  local name=$1 dest_root=$2
+  if [ "${#OLD_NAMES[@]}" -gt 0 ] && contains "$name" "${OLD_NAMES[@]}"; then
+    return 0
+  fi
+  printf '%s\n' "$name" >>"${dest_root:?}/$MARKER_NAME"
+}
+
 vendor_one() {
   local name=$1 dest_root=$2
   local src="$SKILLS_SUBDIR/$name"
@@ -341,6 +355,7 @@ vendor_one() {
   mkdir -p "$dest"
   cp "$src/SKILL.md" "$dest/SKILL.md"
   append_generated_marker "$dest/SKILL.md" "$name" "SKILL.md"
+  record_vendored_name "$name" "$dest_root"
   if [ -f "$src/examples.md" ]; then
     cp "$src/examples.md" "$dest/examples.md"
     append_generated_marker "$dest/examples.md" "$name" "examples.md"
