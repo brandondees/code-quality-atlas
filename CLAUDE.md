@@ -113,8 +113,9 @@ they go stale once merged: list the open PRs and check each one's `.stack`.
 - On a conflict, `gh stack rebase` exits with code 3. Resolve the conflict,
   `git add` the files, and run `gh stack rebase --continue`. If the fix isn't
   mechanical, run `--abort` and report.
-- Merges belong to the owner. PRs land bottom-up, and merging a PR lands every
-  unmerged PR below it.
+- Merges belong to the owner, except Dependabot PRs, which an agent may merge
+  once CI and the atlas review are clear. PRs land bottom-up, and merging a PR
+  lands every unmerged PR below it.
 
 ## Commits and history
 
