@@ -35,8 +35,14 @@ from typing import Self
 # per-runner (`f"{NEUTRAL_DIR}-{name}"`, runner.py:1318) so two runners
 # never collide on it directly -- this regex matches the shared
 # "atlas-neutral" stem regardless of that suffix, which is what lets
-# `exec` recognize a setup-phase script without the `SpritesApi.exec`
-# signature having to carry the run's stage explicitly.
+# `_run_detached_launch` recognize a setup-phase payload without the
+# `SpritesApi.exec` signature having to carry the run's stage
+# explicitly. Checked against the *extracted* payload text
+# (`PAYLOAD_RE`'s match), not `exec`'s own `argv[-1]`: that outer text
+# is `exec_argv`'s framing (`echo <marker>; { <payload>\n}; ...`), which
+# never starts with `mkdir -p` at all (round-2 CodeRabbit finding on
+# #1354's first attempt, which checked that outer, unframed text and so
+# never matched anything).
 _SETUP_SCRIPT_RE = re.compile(
     r"^mkdir -p \S*atlas-neutral\S* && cd \S*atlas-neutral\S* && "
 )
@@ -59,23 +65,28 @@ REAP_TIMEOUT_S = 5.0
 LOCAL_DETACHED_BUDGET_S = 900.0
 
 # Serializes setup-phase subprocesses across every `LocalSprites` this
-# process spawns (issue #1357's round-2 finding on #1354): a live
-# review's runners are separate Sprite machines, each with its own
-# filesystem, so two runners' declared-setup commands (a `pip install`
-# that reinstalls a package the fixture pins at a different version than
-# this process's own interpreter already has) never collide there.
-# `LocalSprites` stands every one of those runners up as a subprocess on
-# THIS one machine instead, sharing this process's single real
-# interpreter and its site-packages -- so two runners' setup commands
-# running at once (the grounding pre-pass and the main lens pool each
-# stage their own) can race each other's `pip install`, corrupting the
-# losing side's `dist-info` (an `INSTALLER*.tmp` ENOENT). Scoped to setup
-# scripts specifically (via `_SETUP_SCRIPT_RE`), not every exec: several
-# tests exercise real concurrent lens/pool execution through this same
-# class, and serializing those too would change their timing, not just
-# their speed. Module-level, not per-instance: the grounding pre-pass and
-# the main pool each get their own `LocalSprites`, so an instance
-# attribute would not coordinate them.
+# process spawns (issue #1357): a live review's runners are separate
+# Sprite machines, each with its own filesystem, so two runners'
+# declared-setup commands (a `pip install` that reinstalls a package
+# the fixture pins at a different version than this process's own
+# interpreter already has) never collide there. `LocalSprites` stands
+# every one of those runners up as a subprocess on THIS one machine
+# instead, sharing this process's single real interpreter and its
+# site-packages -- so two runners' setup commands running at once (the
+# grounding pre-pass and the main lens pool each stage their own) can
+# race each other's `pip install`, corrupting the losing side's
+# `dist-info` (an `INSTALLER*.tmp` ENOENT). Held in `_run_detached_launch`
+# only, not `exec`'s in-band branch: setup commands' budget
+# (SETUP_BUDGET_S=930s) always exceeds the gateway window
+# (GATEWAY_SAFE_S=90s, runner.py), so `_is_detached` always routes them
+# there -- the in-band branch never sees a setup script at all. Scoped
+# to setup payloads specifically (via `_SETUP_SCRIPT_RE`), not every
+# detached exec: several tests exercise real concurrent lens/pool
+# execution through this same class, and serializing those too would
+# change their timing, not just their speed. Module-level, not
+# per-instance: the grounding pre-pass and the main pool each construct
+# their own `LocalSprites`, so an instance attribute would not
+# coordinate between them.
 _LOCAL_EXEC_LOCK = threading.Lock()
 
 
@@ -131,32 +142,26 @@ class LocalSprites(FakeSprites):
         launch = DETACH_LAUNCH_RE.search(script)
         if launch is not None:
             return self._run_detached_launch(launch.group(1), script)
-        lock = (
-            _LOCAL_EXEC_LOCK
-            if _SETUP_SCRIPT_RE.match(script)
-            else contextlib.nullcontext()
-        )
-        with lock:
-            try:
-                proc = subprocess.Popen(
-                    list(argv),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
-                )
-            except OSError as exc:
-                raise BoundaryError(f"local exec could not start: {exc}") from exc
-            try:
-                stdout, _stderr = proc.communicate(stdin, timeout=timeout_s)
-            except subprocess.TimeoutExpired as exc:
-                _kill_process_group(proc)
-                received = exc.stdout or b""
-                raise StreamTimeoutError(
-                    f"local exec did not finish within its {timeout_s}s budget",
-                    received=received,
-                    first_byte=False,
-                ) from exc
+        try:
+            proc = subprocess.Popen(
+                list(argv),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise BoundaryError(f"local exec could not start: {exc}") from exc
+        try:
+            stdout, _stderr = proc.communicate(stdin, timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_group(proc)
+            received = exc.stdout or b""
+            raise StreamTimeoutError(
+                f"local exec did not finish within its {timeout_s}s budget",
+                received=received,
+                first_byte=False,
+            ) from exc
         return b"\x01" + stdout
 
     def _run_detached_launch(self, directory: str, script: str) -> bytes:
@@ -171,11 +176,26 @@ class LocalSprites(FakeSprites):
             return b"\x01" + f"{START_MARKER}\n{EXIT_MARKER}0\n".encode()
         payload = PAYLOAD_RE.search(script)
         command = payload.group(1) if payload is not None else ":"
+        # Setup commands always land here, never in `exec`'s in-band
+        # branch above: `_is_detached` (runner.py) is unconditionally
+        # true for them (SETUP_BUDGET_S=930s > GATEWAY_SAFE_S=90s, fixed
+        # constants, not a per-call choice). So this -- not the removed
+        # check in `exec` -- is where `_SETUP_SCRIPT_RE` and
+        # `_LOCAL_EXEC_LOCK` actually need to apply (round-2 CodeRabbit
+        # finding on #1354: the first attempt matched `argv[-1]`, the
+        # outer `exec_argv`-framed shell command, which never looks like
+        # a setup script at all; this extracted `command` is the raw
+        # `setup_command_script()` text itself).
+        lock = (
+            _LOCAL_EXEC_LOCK
+            if _SETUP_SCRIPT_RE.match(command)
+            else contextlib.nullcontext()
+        )
         try:
             os.makedirs(directory, exist_ok=True)
             with open(f"{directory}/started", "w") as marker:
                 marker.write("started\n")
-            with open(f"{directory}/out", "wb") as handle:
+            with open(f"{directory}/out", "wb") as handle, lock:
                 result = subprocess.run(
                     ["/bin/sh", "-c", command],
                     check=False,
