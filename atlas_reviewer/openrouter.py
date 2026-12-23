@@ -180,6 +180,15 @@ from atlas_reviewer.budget import (
     input_token_bound,
     worst_case_usd,
 )
+from atlas_reviewer.completions import (
+    completion_message as _message,
+)
+from atlas_reviewer.completions import (
+    output_cost as _output_cost,
+)
+from atlas_reviewer.completions import (
+    retry_wait as _retry_wait,
+)
 from atlas_reviewer.http import HttpResponse, Transport, safe_url
 from atlas_reviewer.lens_loop import ReasoningSetting
 from atlas_reviewer.ports import (
@@ -247,11 +256,6 @@ KEY_REFUSAL_CAUSES = {
     402: KEY_OUT_OF_CREDIT,
 }
 _PER_MILLION = Decimal(1_000_000)
-# A numeric Retry-After above this waits this long; the 3-call cap still bounds
-# how many waits a review can make.
-_MAX_RETRY_WAIT = 8.0
-
-
 # OpenRouter's spending caps (its "Budget errors" and "Handling 402
 # errors" docs, read 2026-12-13): a 403 whose `error.metadata.limit_source`
 # names one of these is a spent key limit or budget -- the key itself is
@@ -1444,21 +1448,6 @@ class OpenRouterProvider:
         )
 
 
-def _retry_wait(header: str | None, attempt: int) -> float:
-    """Seconds before the next attempt: a numeric Retry-After, capped, else
-    exponential backoff. An HTTP-date or a negative value is not numeric."""
-    backoff = 2.0**attempt
-    if header is None:
-        return backoff
-    try:
-        seconds = float(header.strip())
-    except ValueError:
-        return backoff
-    if seconds < 0 or not math.isfinite(seconds):
-        return backoff
-    return min(seconds, _MAX_RETRY_WAIT)
-
-
 def _json_object(raw: bytes, where: str, error: type[BoundaryError]) -> Json:
     try:
         data = json.loads(raw)
@@ -1520,15 +1509,6 @@ def _is_configured_model(served: str, model_id: str) -> bool:
     if served == model_id:
         return True
     return re.fullmatch(re.escape(model_id) + r"-\d{8}", served) is not None
-
-
-def _message(data: Json) -> tuple[str, str]:
-    choices = data.get("choices")
-    first: Any = choices[0] if isinstance(choices, list) and choices else {}
-    message = first.get("message") if isinstance(first, dict) else None
-    content = message.get("content") if isinstance(message, dict) else None
-    finish = first.get("finish_reason") if isinstance(first, dict) else None
-    return (content if isinstance(content, str) else ""), str(finish)
 
 
 def _refuse_unless_explicitly_non_byok(
@@ -1606,45 +1586,6 @@ def _prompt_cost(
     )
     cost = fresh * terms.prompt_rate + cached_n * read_rate + written * write_rate
     return cost, f" cache_read={cached_n} cache_write={written}"
-
-
-def _output_cost(
-    completion_t: int, reasoning_t: int | None, terms: ModelTerms
-) -> Decimal | None:
-    """Price the turn's output tokens when `usage.cost` is absent.
-
-    The reported reasoning count is a subset of `completion_tokens` on the
-    providers whose usage OpenRouter normalizes (OpenRouter's
-    reasoning-tokens guide, fetched 2026-11-18: subtract
-    `completion_tokens_details.reasoning_tokens` from `completion_tokens`
-    to get the visible tokens; reasoning tokens "are considered output
-    tokens and charged accordingly"), so a reported count inside the
-    completion count splits it: the rest at the completion rate, the
-    reasoning tokens at the reasoning rate -- or, when the catalog lists
-    no reasoning rate, at the completion rate that absence stands for
-    (reasoning tokens are billed as output tokens; a missing rate is not a
-    free one). A count that claims to be
-    larger than the completion count it sits in is not a usable split and
-    reads as None -- the caller keeps the reservation, the way
-    `_prompt_cost` treats counts that sum past `prompt_tokens`. With no
-    reported count the whole completion count is priced at the higher of
-    the two rates -- an upper bound that never undercounts a reasoning
-    token billed above the completion rate and never exceeds the
-    reservation's own per-token worst case (`budget.worst_case_usd` prices
-    the same maximum), so a call whose reasoning count a response omits
-    settles instead of keeping its full reservation as spent (issue #750:
-    those keeps held the ceiling at a few calls on a large pull
-    request)."""
-    reasoning_rate = (
-        terms.reasoning_rate if terms.reasoning_rate > 0 else terms.completion_rate
-    )
-    if reasoning_t is None:
-        return completion_t * max(terms.completion_rate, reasoning_rate)
-    if reasoning_t > completion_t:
-        return None
-    return (completion_t - reasoning_t) * terms.completion_rate + (
-        reasoning_t * reasoning_rate
-    )
 
 
 def _tokens(usage: Json, key: str) -> int | None:
