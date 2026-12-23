@@ -2098,6 +2098,12 @@ class Worker:
         not run a fourth time: each run is paid for. It ends FAILED with the
         `crash-loop` reason on the pull request, and `/atlas review` starts
         it again (a new request is a new job)."""
+        # The last crashed run's spend is booked first: the settle drops
+        # the run directory that records it, and no later claim will read it.
+        if self._spend is not None:
+            _backfill_crashed_spend(
+                self._spend, self._state_root, job.event, self._telemetry
+            )
         committed = self._settle(job, JobState.FAILED)
         if committed is JobState.SUPERSEDED:
             self._note(job, committed, _fields(job.event))

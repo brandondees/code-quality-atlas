@@ -8351,3 +8351,31 @@ def test_the_events_trail_keeps_the_runs_last_events_cut_to_scalars(tmp_path):
     assert [e["step"] for e in trail] == [f"s{n}" for n in range(20, 60)]
     assert all(len(e["text"]) == 300 and "nest" not in e for e in trail)
     assert events_trail(tmp_path / "absent.jsonl") == ()
+
+
+def test_giving_up_on_a_crashing_head_books_the_last_crashed_runs_spend(tmp_path):
+    """D1359: the give-up path never reaches the pre-runner backfill, and its
+    settle drops the run directory, so it books the third crashed run itself."""
+    path = tmp_path / "queue.json"
+    event = PrEvent(REPO, 7, SHA_A)
+    Board(path).enqueue(event)
+    run = run_dir(tmp_path, event)
+    run.mkdir(parents=True, exist_ok=True)
+    for _ in range(3):
+        assert Board(path).claim() is not None
+    _append_events(
+        run / "events.jsonl", _run_start_record(), _progress_record("2.20", 3)
+    )
+    spend = _spend(tmp_path)
+    ran = []
+    worker = _worker(
+        Board(path),
+        lambda e, cancel: ran.append(e) or ReviewRun(True, REPORT_COST),
+        root=tmp_path,
+        spend=spend,
+    )
+    assert worker.run_one() is True
+    assert ran == []
+    total, gap = spend.committed(REPO)
+    assert gap == "" and total == Decimal("1.10")
+    assert not run.exists()

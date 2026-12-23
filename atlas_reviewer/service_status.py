@@ -147,7 +147,8 @@ POST_REFUSED = "post-refused"
 KILLED = "killed"
 INTERNAL_ERROR = "internal-error"
 # The service died mid-review on this head `MAX_REVIEW_INTERRUPTIONS` times
-# (service_queue.py), so it is not run again until someone asks.
+# (`MAX_REVIEW_INTERRUPTIONS` in service.py), so it is not run again until
+# someone asks.
 CRASH_LOOP = "crash-loop"
 
 _REFUSAL_CLASSES = frozenset(

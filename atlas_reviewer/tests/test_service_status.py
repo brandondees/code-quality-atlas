@@ -2107,3 +2107,54 @@ def test_a_graceful_stop_does_not_use_up_a_replay(tmp_path):
     reloaded = Board(path)
     job = reloaded.claim()
     assert job is not None and job.interruptions == 0
+
+
+def test_a_worker_stop_mid_review_releases_the_claim_and_costs_no_replay(tmp_path):
+    """The deploy-drain path itself, through the worker: a stop that lands
+    during a review puts the job back to queued, so the next boot finds it
+    queued, not running, and the cap never counts it."""
+    path = tmp_path / "queue.json"
+    board = Board(path)
+    board.enqueue(EVENT)
+    holder = []
+
+    def runner(event, cancel):
+        cancel.set()
+        holder[0]._stop.set()
+        return ReviewRun(False, REPORT)
+
+    worker = _worker(board, runner, root=tmp_path)
+    holder.append(worker)
+    for _ in range(4):
+        holder[0]._stop.clear()
+        worker.run_one()
+        reloaded = Board(path)
+        assert reloaded.states() == ((SHA_A, JobState.QUEUED),)
+        board = reloaded
+        worker._board = board
+    job = board.claim()
+    assert job is not None and job.interruptions == 0
+
+
+def test_a_new_request_after_a_crash_loop_starts_with_a_fresh_count(tmp_path):
+    path = tmp_path / "queue.json"
+    Board(path).enqueue(EVENT)
+    board = _crash_and_reload(path, 3)
+    _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    ).run_one()
+    assert board.states() == ((SHA_A, JobState.FAILED),)
+    board.enqueue(replace(EVENT, rerun=1), request_id=1)
+    fresh = Board(path).claim()
+    assert fresh is not None and fresh.interruptions == 0
+
+
+def test_with_several_reviews_running_no_death_is_counted_against_one(tmp_path):
+    path = tmp_path / "queue.json"
+    board = Board(path)
+    board.enqueue(EVENT)
+    board.enqueue(PrEvent(EVENT.repo, EVENT.pr_number + 1, "b" * 40))
+    assert board.claim() is not None
+    assert board.claim() is not None
+    reloaded = Board(path)
+    assert [j.interruptions for j in reloaded._jobs] == [0, 0]

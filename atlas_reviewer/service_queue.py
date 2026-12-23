@@ -76,7 +76,7 @@ class Job:
     attempts: int = 0
     retry_at: float = 0.0
     # How many times a review of this head was found RUNNING when the
-    # queue file loaded -- the process died mid-review (D-replay). A
+    # queue file loaded -- the process died mid-review (D1359). A
     # graceful stop releases its claim back to QUEUED first, so it never
     # counts. Persisted, so the count survives the restarts it counts.
     interruptions: int = 0
@@ -1197,9 +1197,12 @@ def _load(
     if not isinstance(jobs, list):
         raise QueueError(f"review queue {path} has no jobs list")
     loaded: list[Job] = []
-    for item in jobs:
-        job = _job(item, path)
-        if job.state is JobState.RUNNING:
+    parsed = [_job(item, path) for item in jobs]
+    # With several reviews running at once a death cannot be pinned on one
+    # of them, so only a lone running job counts (D1359).
+    lone_running = sum(job.state is JobState.RUNNING for job in parsed) == 1
+    for job in parsed:
+        if lone_running and job.state is JobState.RUNNING:
             job.interruptions += 1
         job.state = _RELOAD.get(job.state, job.state)
         if job.superseded and job.state in {JobState.QUEUED, JobState.POST_PENDING}:
