@@ -3853,7 +3853,8 @@ D41 records the 2026-11-12 probe that did.
     APPROVE on incomplete coverage is COMMENT), `coverage_complete`,
     `coverage_gap` (D1355: why it is false, one of the controller's fixed
     labels in `notes.COVERAGE_GAPS`, such as "the merge step did not apply";
-    "" when it is true; the service's post names it),
+    "" when it is true; the service's post names it in the coverage note, after
+    the unread-file count when files are unread),
     `verified_findings` and `unverified_findings` (the counts of the
     review's findings that are marked verified and that are not),
     `changed_files`, `unreviewed_files`,

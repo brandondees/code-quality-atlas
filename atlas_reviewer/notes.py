@@ -28,7 +28,8 @@ MAX_LISTED_OMISSIONS = 10
 
 # D1355: the fixed causes of an incomplete review, one per way
 # `AgenticReview.coverage_complete` goes false. The status line carries the
-# first that holds and the service's post names it, so an incomplete review
+# first that holds and the service's post names it (after the unread-file
+# count when files are unread), so an incomplete review
 # says why. Controller text only: the post accepts nothing outside this set.
 GAP_PARTIAL_CONTEXT = "partial context"
 GAP_LENS_NOT_RUN = "a picked lens did not run"

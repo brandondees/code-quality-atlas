@@ -10291,3 +10291,12 @@ def test_the_coverage_gap_names_why_a_review_with_clean_lenses_is_incomplete():
     )
     failed = replace(base, runner=runner)
     assert failed.coverage_gap == GAP_RUNNER and not failed.coverage_complete
+
+
+def test_every_gap_label_is_in_the_posted_set():
+    """D1355: a label `coverage_gap` can return but the set leaves out would
+    silently post the generic sentence."""
+    from atlas_reviewer import notes
+
+    labels = {v for k, v in vars(notes).items() if k.startswith("GAP_")}
+    assert labels == notes.COVERAGE_GAPS

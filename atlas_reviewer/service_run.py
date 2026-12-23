@@ -86,7 +86,7 @@ from atlas_reviewer.model_tier import (
     ENV_MODEL_STRONG,
     ENV_STRONG_WALL_FACTOR,
 )
-from atlas_reviewer.notes import COVERAGE_GAPS, RECOVERED_NOTE_PATTERN
+from atlas_reviewer.notes import COVERAGE_GAPS, GAP_UNREAD_FILES, RECOVERED_NOTE_PATTERN
 from atlas_reviewer.openrouter import (
     ENV_ALLOW_SAFETY_RETENTION,
     ENV_KEY_CEILING_USD,
@@ -1587,9 +1587,12 @@ _TRACE_ID = re.compile(r"[0-9a-f]{32}")
 
 def _agentic_coverage_note(status: Mapping[str, object]) -> str:
     """The file-coverage note, from the status line's controller counts.
-    An incomplete note with no unread file names no cause: the counts do
-    not say whether lens coverage, a missing count or an omission is the
-    gap, so the note points at the draft instead of guessing."""
+    An incomplete note names the status line's `coverage_gap` (D1355) when
+    it is one of the controller's fixed labels, after the unread-file count
+    when files are unread and the gap is something else. With no known
+    label the counts do not say whether lens coverage, a missing count or
+    an omission is the gap, so the note points at the draft instead of
+    guessing."""
 
     def count(raw: object) -> int | None:
         return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
@@ -1599,19 +1602,25 @@ def _agentic_coverage_note(status: Mapping[str, object]) -> str:
     if status.get("coverage_complete") is True:
         files = f" ({changed})" if changed is not None else ""
         return f"Agentic file coverage complete: every changed file{files} was read in full."
+    gap = status.get("coverage_gap")
+    known = gap if isinstance(gap, str) and gap in COVERAGE_GAPS else ""
     if unreviewed:
         total = str(changed) if changed is not None else "?"
-        return (
+        note = (
             f"Agentic file coverage incomplete: {unreviewed} of {total} "
             "changed file(s) were not read in full."
         )
+        # The gap ranks the unread files last: when something else holds
+        # too, that cause is named as well.
+        if known and known != GAP_UNREAD_FILES:
+            note += f" Also: {known}."
+        return note
     # No unread file: the status line's `coverage_gap` (D1355) names the
     # cause when it is one of the controller's fixed labels. A draft from
     # before that field, or any other value, names no cause the counts do
     # not show; the draft's own sections do.
-    gap = status.get("coverage_gap")
-    if isinstance(gap, str) and gap in COVERAGE_GAPS:
-        return f"Agentic coverage incomplete: {gap}."
+    if known:
+        return f"Agentic coverage incomplete: {known}."
     return "Agentic coverage incomplete; see the draft's coverage and omission notes."
 
 

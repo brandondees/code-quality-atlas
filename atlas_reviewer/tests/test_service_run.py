@@ -892,6 +892,19 @@ def test_a_coverage_gap_outside_the_fixed_labels_is_not_posted():
         assert _agentic_coverage_note(status) == generic
 
 
+def test_an_unread_file_count_also_names_another_gap_but_not_its_own():
+    from atlas_reviewer.service_run import _agentic_coverage_note
+
+    base = {"coverage_complete": False, "changed_files": 3, "unreviewed_files": 1}
+    plain = "Agentic file coverage incomplete: 1 of 3 changed file(s) were not read in full."
+    assert _agentic_coverage_note({**base, "coverage_gap": "unread files"}) == plain
+    assert _agentic_coverage_note({**base, "coverage_gap": "junk"}) == plain
+    assert (
+        _agentic_coverage_note({**base, "coverage_gap": "partial context"})
+        == plain + " Also: partial context."
+    )
+
+
 def _recovered_draft(reason: str = "Sprites HTTP 502 for POST") -> str:
     """A draft from the real `coordinator.render_draft` in #692's state:
     one lens whose first entry is NOT RUN and whose later clean run
