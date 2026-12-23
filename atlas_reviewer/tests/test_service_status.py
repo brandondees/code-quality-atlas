@@ -1549,6 +1549,14 @@ def test_a_review_that_ran_no_lens_closes_failure_not_success(tmp_path):
     ]
 
 
+class _ListSink:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event) -> None:
+        self.events.append(event)
+
+
 def test_an_incomplete_review_closes_neutral(tmp_path):
     """Some lenses ran and the draft's coverage flag says files were
     left unread: the check run is `neutral` -- partially judged -- the
@@ -1556,12 +1564,14 @@ def test_an_incomplete_review_closes_neutral(tmp_path):
     board = Board(tmp_path / "queue.json")
     board.enqueue(EVENT)
     status = RecordingStatus()
+    sink = _ListSink()
     partial = replace(REPORT, coverage_complete=False)
     _worker(
         board,
         lambda event, cancel: ReviewRun(True, partial),
         publisher=lambda event, report: False,
         status=status,
+        telemetry=Telemetry(SystemClock(), sink=sink, scrub=lambda text: text),
         root=tmp_path,
     ).run_one()
     # Never an empty reason (D1358): the report names no gap, so the
@@ -1569,6 +1579,9 @@ def test_an_incomplete_review_closes_neutral(tmp_path):
     assert status.updates == [
         (SHA_A, STARTED, "", False),
         (SHA_A, INCOMPLETE, "no reason was recorded", False),
+    ]
+    assert "incomplete review without a recorded reason" in [
+        e.step for e in sink.events
     ]
 
 
@@ -2001,3 +2014,37 @@ def test_the_runbook_documents_the_status_mechanism_and_its_permission():
     assert "atlas-reviewer" in runbook and "check run" in runbook
     assert "checks: write" in runbook
     assert "pull_requests: write" in runbook
+
+
+def test_an_unrecorded_gap_is_logged_even_beside_a_shared_skip_cause(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    sink = _ListSink()
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT),
+        telemetry=Telemetry(SystemClock(), sink=sink, scrub=lambda text: text),
+        root=tmp_path,
+    )
+    unrecorded = replace(REPORT, coverage_gap="no reason was recorded")
+    cause = worker._incomplete_cause(job, unrecorded, INCOMPLETE, "some-cause")
+    assert cause == "some-cause"
+    assert "incomplete review without a recorded reason" in [
+        e.step for e in sink.events
+    ]
+
+
+def test_the_refusal_draft_names_its_gap(tmp_path):
+    from atlas_reviewer.verdict import parse_status
+
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    )._save_refusal_draft(job, "model key refused")
+    draft = (run_dir(tmp_path, EVENT) / "draft.md").read_text(encoding="utf-8")
+    status = parse_status(draft)
+    assert status["coverage_complete"] is False
+    assert status["coverage_gap"] == "the review stopped on an error"

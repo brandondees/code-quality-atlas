@@ -2808,7 +2808,7 @@ class Worker:
         if phase != service_status.INCOMPLETE:
             return shared
         cause = shared or report.coverage_gap or GAP_UNRECORDED
-        if cause == GAP_UNRECORDED:
+        if GAP_UNRECORDED in {cause, report.coverage_gap}:
             _record(
                 self._telemetry,
                 "incomplete review without a recorded reason",

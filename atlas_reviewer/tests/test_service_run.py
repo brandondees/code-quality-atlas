@@ -2751,3 +2751,22 @@ def test_an_incomplete_status_line_always_carries_a_gap_label():
         assert (
             _coverage_gap({"coverage_complete": False, "coverage_gap": label}) == label
         )
+
+
+def test_a_oneshot_status_line_names_its_gap_through_summarize_draft():
+    """The one-shot writer's incomplete lines carry a fixed label too, so the
+    reader does not report them as unrecorded (D1358)."""
+    from atlas_reviewer.service_run import _coverage_gap
+    from atlas_reviewer.verdict import (
+        FileCoverage,
+        ReviewEvent,
+        decide,
+        parse_status,
+        status_line,
+    )
+
+    unknown = status_line(decide(ReviewEvent.APPROVE, FileCoverage(None, unknown="x")))
+    assert _coverage_gap(parse_status(unknown)) == "no recorded file coverage"
+    complete = status_line(decide(ReviewEvent.APPROVE, FileCoverage(2)))
+    assert _coverage_gap(parse_status(complete)) == ""
+    assert "coverage_gap" not in complete

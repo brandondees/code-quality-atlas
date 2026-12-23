@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from atlas_reviewer.notes import quote_untrusted
+from atlas_reviewer.notes import GAP_NO_FILE_COVERAGE, GAP_UNREAD_FILES, quote_untrusted
 
 
 class ReviewEvent(StrEnum):
@@ -84,6 +84,14 @@ class Verdict:
     def coverage_complete(self) -> bool:
         return self.coverage.complete
 
+    @property
+    def coverage_gap(self) -> str:
+        """Why coverage is incomplete, one of `notes.COVERAGE_GAPS`, or ""
+        when it is complete (D1358)."""
+        if self.coverage.complete:
+            return ""
+        return GAP_UNREAD_FILES if self.coverage.unreviewed else GAP_NO_FILE_COVERAGE
+
 
 def decide(proposed: ReviewEvent, coverage: FileCoverage) -> Verdict:
     blocked = proposed is ReviewEvent.APPROVE and not coverage.complete
@@ -107,6 +115,8 @@ def status_line(v: Verdict, review_error: str = "") -> str:
         "changed_files": v.coverage.changed,
         "unreviewed_files": len(v.coverage.unreviewed),
     }
+    if v.coverage_gap:
+        fields["coverage_gap"] = v.coverage_gap
     if review_error:
         fields["review_error"] = review_error
     return f"{STATUS_PREFIX}{json.dumps(fields)} -->"
