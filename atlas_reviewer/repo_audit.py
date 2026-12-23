@@ -113,6 +113,43 @@ class AuditSettings:
             )
         shard = _decimal(env, "SHARD_TOKENS", Decimal(40_000), lo=Decimal(1000))
         interval = _decimal(env, "MIN_INTERVAL_HOURS", Decimal(24), lo=Decimal(0))
+        coverage = {
+            t: _decimal(
+                env,
+                f"COVERAGE_{t.upper()}",
+                _DEFAULT_COVERAGE[t],
+                lo=Decimal("0.01"),
+                hi=Decimal(1),
+            )
+            for t in TIERS
+        }
+        lenses = {
+            t: int(
+                _decimal(
+                    env,
+                    f"LENSES_{t.upper()}",
+                    Decimal(_DEFAULT_LENSES[t]),
+                    lo=Decimal(1),
+                    hi=Decimal(60),
+                )
+            )
+            for t in TIERS
+        }
+        # Extra path regexes to leave out (mirrors, generated copies, vendored
+        # code), comma-separated; added to the built-in exclusions.
+        extra = tuple(
+            p.strip()
+            for p in (env.get(ENV_PREFIX + "EXCLUDE") or "").split(",")
+            if p.strip()
+        )
+        for pattern in extra:
+            try:
+                re.compile(pattern)
+            except re.error:
+                raise ValueError(
+                    f"{ENV_PREFIX}EXCLUDE has an invalid regex: {pattern!r}"
+                ) from None
+        defaults = cls()
         return cls(
             tier=tier,
             run_ceiling_usd=_decimal(
@@ -136,6 +173,9 @@ class AuditSettings:
             allow_strong=allow in ("1", "true"),
             shard_tokens=int(shard),
             min_interval_hours=int(interval),
+            coverage=coverage,
+            lenses=lenses,
+            exclude=defaults.exclude + extra,
         )
 
 
@@ -151,6 +191,7 @@ class Shard:
     paths: tuple[str, ...]
     tokens: int
     risk: int  # higher = reviewed first
+    oversize: bool = False  # one file larger than shard_tokens
 
 
 @dataclass(frozen=True)
@@ -174,19 +215,13 @@ class AuditPlan:
 
     @property
     def complete(self) -> bool:
-        """True when nothing relevant was left unreviewed."""
-        return not self.skipped
+        """True only for a run that starts and leaves nothing unreviewed."""
+        return self.start and not self.skipped
 
 
 # --- risk ranking ---------------------------------------------------------
 
 _RISK_RULES: tuple[tuple[re.Pattern[str], int], ...] = (
-    (
-        re.compile(
-            r"(auth|login|session|password|credential|secret|token|crypt|permission|oauth|jwt|csrf|payment|billing|webhook)"
-        ),
-        40,
-    ),
     (
         re.compile(
             r"(^|/)(\.github/workflows/|dockerfile|docker-compose|terraform/|[^/]*\.tf$|k8s/|helm/|deploy|fly\.[^/]*\.toml)"
@@ -202,6 +237,41 @@ _RISK_RULES: tuple[tuple[re.Pattern[str], int], ...] = (
     ),
     (re.compile(r"(^|/)(review\.md|agents\.md|claude\.md|skill\.md)$"), 20),
 )
+_SECURITY_WORDS = frozenset(
+    [
+        "auth",
+        "authn",
+        "authz",
+        "login",
+        "logout",
+        "session",
+        "sessions",
+        "password",
+        "passwords",
+        "passwd",
+        "credential",
+        "credentials",
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
+        "crypto",
+        "oauth",
+        "jwt",
+        "csrf",
+        "permission",
+        "permissions",
+        "rbac",
+        "acl",
+        "payment",
+        "payments",
+        "billing",
+        "webhook",
+        "webhooks",
+    ]
+)
+_SECURITY_PREFIXES = ("crypt", "encrypt", "decrypt", "authent", "authoriz")
+_PROSE = re.compile(r"\.(md|rst|txt|adoc)$")
 _LOW_RISK = re.compile(r"(^|/)(tests?|spec|fixtures?|docs?|examples?)/|\.(md|rst|txt)$")
 
 
@@ -210,6 +280,11 @@ def file_risk(path: str) -> int:
     doc paths rank low but are never excluded: they are audited last."""
     low = path.lower()
     score = 10 + sum(points for rule, points in _RISK_RULES if rule.search(low))
+    if not _PROSE.search(low):
+        # Whole words only: `author` and `tokenizer` are not security paths.
+        words = re.findall(r"[a-z]+", low)
+        if any(w in _SECURITY_WORDS or w.startswith(_SECURITY_PREFIXES) for w in words):
+            score += 40
     if _LOW_RISK.search(low):
         score = max(1, score - 8)
     return min(score, 100)
@@ -243,19 +318,29 @@ def build_shards(files: Iterable[FileEntry], settings: AuditSettings) -> list[Sh
         def flush(chunk: list[FileEntry], key: str = key, part_no: int = 0) -> None:
             if not chunk:
                 return
-            risks = [file_risk(e.path) for e in chunk]
             name = key if part_no == 0 else f"{key}#{part_no + 1}"
             shards.append(
                 Shard(
                     name,
                     tuple(e.path for e in chunk),
                     sum(_tokens(e.size) for e in chunk),
-                    max(risks),
+                    max(file_risk(e.path) for e in chunk),
                 )
             )
 
         for entry in entries:
             t = _tokens(entry.size)
+            if t > settings.shard_tokens:
+                # One file cannot fit a lens context: its own shard, never
+                # planned, and listed as skipped (`too-large`) so the gap shows.
+                flush(chunk, part_no=part)
+                if chunk:
+                    part += 1
+                chunk, used = [], 0
+                shards.append(
+                    Shard(entry.path, (entry.path,), t, file_risk(entry.path), True)
+                )
+                continue
             if chunk and used + t > settings.shard_tokens:
                 flush(chunk, part_no=part)
                 part += 1
@@ -293,6 +378,28 @@ def _select(shards: Sequence[Shard], tier: str, settings: AuditSettings) -> list
     return picked
 
 
+def _trim(
+    selection: Sequence[Shard],
+    lenses: int,
+    settings: AuditSettings,
+    strong: bool,
+    budget: Decimal,
+) -> tuple[list[Shard], list[Skipped], Decimal]:
+    """Keep shards in rank order until one does not fit, then drop it and
+    everything below it: the cut always removes the least valuable work."""
+    kept: list[Shard] = []
+    skipped: list[Skipped] = []
+    spent = Decimal(0)
+    for position, shard in enumerate(selection):
+        cost = _cost(shard.tokens, lenses, settings, strong)
+        if spent + cost > budget:
+            skipped.extend(Skipped(r.name, "budget") for r in selection[position:])
+            break
+        kept.append(shard)
+        spent += cost
+    return kept, skipped, spent
+
+
 def plan_audit(
     files: Iterable[FileEntry],
     settings: AuditSettings,
@@ -302,12 +409,19 @@ def plan_audit(
     spent_month_usd: Decimal = Decimal(0),
     hours_since_last: float | None = None,
     mode_allows_strong: bool | None = None,
+    repo_cap_usd: Decimal | None = None,
 ) -> AuditPlan:
     """Decide what to run. Never raises on a budget shortfall: it steps
     the tier down, then trims shards from the bottom of the ranking, and
     says so. It refuses to start (`start=False`) only when the gate has
     no money for even the top shard, or the minimum interval has not
-    passed, and the reason is in `notes`."""
+    passed, and the reason is in `notes`.
+
+    `repo_cap_usd` is the service's effective daily cap for the repo
+    (`ATLAS_REPO_DAILY_BUDGET_USD` or the installation's own); the audit
+    share is taken from the lower of it and `settings.daily_cap_usd`, so
+    a repo with a small real cap never gives an audit more than its share
+    of that cap. Without it the settings value stands alone."""
     requested = tier or settings.tier
     if requested not in TIERS:
         raise ValueError(f"unknown audit tier {requested!r}; expected one of {TIERS}")
@@ -320,7 +434,7 @@ def plan_audit(
             requested,
             False,
             (),
-            (),
+            tuple(Skipped(s.name, "not-started") for s in ranked),
             Decimal(0),
             Decimal(0),
             0,
@@ -335,7 +449,12 @@ def plan_audit(
             f"last audit was {hours_since_last:.1f}h ago; minimum interval is {settings.min_interval_hours}h"
         )
 
-    day_room = settings.daily_cap_usd * settings.daily_share - spent_today_usd
+    cap = (
+        settings.daily_cap_usd
+        if repo_cap_usd is None
+        else min(settings.daily_cap_usd, repo_cap_usd)
+    )
+    day_room = cap * settings.daily_share - spent_today_usd
     month_room = settings.monthly_backstop_usd - spent_month_usd
     budget = min(settings.run_ceiling_usd, day_room, month_room)
     if budget <= 0:
@@ -351,16 +470,24 @@ def plan_audit(
         if mode_allows_strong is None
         else (settings.allow_strong and mode_allows_strong)
     )
-    order = list(TIERS[: TIERS.index(requested) + 1])
-    chosen = SMOKE
-    selection: list[Shard] = []
-    strong = False
-    for candidate in reversed(order):
-        lenses = settings.lenses[candidate]
-        use_strong = candidate == DEEP and strong_ok
-        picks = _select(ranked, candidate, settings)
+    # Most to least costly: deep on the strong model (if allowed), deep on
+    # the standard model, then each lower tier. Allowing the strong model
+    # therefore never reduces coverage compared with disallowing it.
+    candidates: list[tuple[str, bool]] = []
+    for tier_name in reversed(TIERS[: TIERS.index(requested) + 1]):
+        if tier_name == DEEP and strong_ok:
+            candidates.append((DEEP, True))
+        candidates.append((tier_name, False))
+    plannable = [sh for sh in ranked if not sh.oversize]
+    chosen, selection, strong = SMOKE, _select(plannable, SMOKE, settings), False
+    for candidate, use_strong in candidates:
+        picks = _select(plannable, candidate, settings)
         est = sum(
-            (_cost(s.tokens, lenses, settings, use_strong) for s in picks), Decimal(0)
+            (
+                _cost(sh.tokens, settings.lenses[candidate], settings, use_strong)
+                for sh in picks
+            ),
+            Decimal(0),
         )
         if est <= budget or candidate == SMOKE:
             chosen, selection, strong = candidate, picks, use_strong
@@ -369,25 +496,18 @@ def plan_audit(
         notes.append(
             f"stepped down from {requested} to {chosen}: the {requested} estimate exceeds the ${budget:.2f} budget"
         )
-    if requested == DEEP and not strong_ok and chosen == DEEP:
+    if chosen == DEEP and not strong:
         notes.append(
-            "deep runs on the standard model: the strong model is not allowed for audits"
+            "deep runs on the standard model: the strong model is not allowed for audits or does not fit the budget"
         )
 
     lenses = settings.lenses[chosen]
-    kept: list[Shard] = []
-    spent = Decimal(0)
-    skipped: list[Skipped] = []
-    for shard in selection:
-        c = _cost(shard.tokens, lenses, settings, strong)
-        if spent + c > budget:
-            skipped.append(Skipped(shard.name, "budget"))
-            continue
-        kept.append(shard)
-        spent += c
-    kept_names = {s.name for s in kept} | {s.shard for s in skipped}
+    kept, skipped, spent = _trim(selection, lenses, settings, strong, budget)
+    listed = {s.name for s in kept} | {s.shard for s in skipped}
     skipped.extend(
-        Skipped(s.name, "tier-coverage") for s in ranked if s.name not in kept_names
+        Skipped(s.name, "too-large" if s.oversize else "tier-coverage")
+        for s in ranked
+        if s.name not in listed
     )
     if not kept:
         return refuse(
@@ -409,7 +529,7 @@ def plan_audit(
     )
 
 
-def render_plan(plan: AuditPlan) -> str:
+def render_plan(plan: AuditPlan, *, full: bool = False) -> str:
     """The plan as text for the log or a tracking issue: coverage is always
     stated, so partial coverage never reads as a clean pass."""
     lines = [
@@ -423,13 +543,16 @@ def render_plan(plan: AuditPlan) -> str:
         f"estimate: ${plan.estimate_usd:.2f} of ${plan.budget_usd:.2f} budget",
         f"lenses per shard: {plan.lenses_per_shard}; strong model: {'yes' if plan.strong_model else 'no'}",
         f"shards reviewed: {len(plan.shards)}; not reviewed: {len(plan.skipped)}"
-        + ("" if plan.skipped else " (complete)"),
+        + (" (complete)" if plan.complete else ""),
     ]
     lines += [f"note: {n}" for n in plan.notes]
     lines += [
         f"  review {s.name} (risk {s.risk}, ~{s.tokens} tokens)" for s in plan.shards
     ]
-    lines += [f"  skip {s.shard}: {s.reason}" for s in plan.skipped[:20]]
-    if len(plan.skipped) > 20:
-        lines.append(f"  ... and {len(plan.skipped) - 20} more skipped")
+    shown = plan.skipped if full else plan.skipped[:20]
+    lines += [f"  skip {s.shard}: {s.reason}" for s in shown]
+    if len(shown) < len(plan.skipped):
+        lines.append(
+            f"  ... and {len(plan.skipped) - len(shown)} more skipped (--all-skipped lists them)"
+        )
     return "\n".join(lines) + "\n"

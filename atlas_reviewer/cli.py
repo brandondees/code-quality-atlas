@@ -4229,6 +4229,19 @@ def build_parser() -> argparse.ArgumentParser:
     aplan.add_argument("--tier", choices=repo_audit.TIERS, help="audit tier")
     aplan.add_argument("--spent-today", default="0", help="USD already spent today")
     aplan.add_argument("--spent-month", default="0", help="USD spent this month")
+    aplan.add_argument(
+        "--repo-cap",
+        help="the repo's effective daily cap in USD (default: the audit setting alone)",
+    )
+    aplan.add_argument(
+        "--hours-since-last",
+        help="hours since the repo's last audit, for the minimum-interval gate",
+    )
+    aplan.add_argument(
+        "--all-skipped",
+        action="store_true",
+        help="list every skipped shard, not the first 20",
+    )
     aplan.set_defaults(handler=_cmd_audit_plan)
     snap = sub.add_parser(
         "snapshot-build",
@@ -5563,12 +5576,26 @@ def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
 def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
     """Print the repo-audit plan: tiers, shards, estimate, gate. Reads the
     checkout's tracked files and spends nothing."""
+
+    def _amount(name: str, raw: str | None) -> Decimal | None:
+        if raw is None:
+            return None
+        try:
+            value = Decimal(raw)
+        except ArithmeticError:
+            raise UsageError(f"audit-plan: {name} must be a number") from None
+        if not value.is_finite() or value < 0:
+            raise UsageError(f"audit-plan: {name} must be a non-negative number")
+        return value
+
     try:
         settings = repo_audit.AuditSettings.from_env(run.env)
-        spent_today = Decimal(args.spent_today)
-        spent_month = Decimal(args.spent_month)
-    except (ValueError, ArithmeticError) as exc:
+    except ValueError as exc:
         raise UsageError(f"audit-plan: {exc}") from None
+    spent_today = _amount("--spent-today", args.spent_today) or Decimal(0)
+    spent_month = _amount("--spent-month", args.spent_month) or Decimal(0)
+    repo_cap = _amount("--repo-cap", args.repo_cap)
+    hours = _amount("--hours-since-last", args.hours_since_last)
     root = Path(args.root)
     try:
         listed = (
@@ -5594,9 +5621,12 @@ def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
         tier=args.tier,
         spent_today_usd=spent_today,
         spent_month_usd=spent_month,
+        hours_since_last=None if hours is None else float(hours),
+        repo_cap_usd=repo_cap,
     )
-    run.out.write(repo_audit.render_plan(plan))
-    return EXIT_OK if plan.start else EXIT_USAGE
+    run.out.write(repo_audit.render_plan(plan, full=args.all_skipped))
+    # A refusal is not a usage error: it exits 4 (incomplete), nothing ran.
+    return EXIT_OK if plan.start else EXIT_INCOMPLETE
 
 
 def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:

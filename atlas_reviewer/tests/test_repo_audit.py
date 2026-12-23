@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import io
+import subprocess
 from decimal import Decimal
 
 import pytest
 
+from atlas_reviewer import cli
 from atlas_reviewer.repo_audit import (
     DEEP,
     SMOKE,
@@ -134,3 +137,138 @@ def test_settings_from_env_reads_overrides_and_rejects_bad_values():
 def test_render_states_coverage():
     text = render_plan(plan_audit(_repo(), AuditSettings()))
     assert "shards reviewed" in text and "not reviewed" in text
+
+
+def test_a_file_larger_than_a_shard_is_listed_as_too_large_not_planned():
+    files = [FileEntry("src/huge.py", 900_000), FileEntry("src/auth/a.py", 5_000)]
+    plan = plan_audit(files, AuditSettings(shard_tokens=40_000), tier=DEEP)
+    assert all(not sh.oversize for sh in plan.shards)
+    assert ("src/huge.py", "too-large") in {(x.shard, x.reason) for x in plan.skipped}
+    assert not plan.complete
+
+
+def test_a_refused_plan_is_never_complete_and_lists_every_shard():
+    plan = plan_audit(_repo(), AuditSettings(), spent_today_usd=Decimal(100))
+    assert not plan.start and not plan.complete
+    assert len(plan.skipped) == len(build_shards(_repo(), AuditSettings()))
+    assert "(complete)" not in render_plan(plan)
+
+
+def test_budget_cut_stops_at_the_first_shard_that_does_not_fit():
+    files = [FileEntry("p/auth/big.py", 100_000), FileEntry("p/docs/small.md", 1_000)]
+    settings = AuditSettings(shard_tokens=40_000, run_ceiling_usd=Decimal("0.04"))
+    plan = plan_audit(files, settings, tier=SMOKE)
+    # the top (auth) shard costs ~$0.06 at 2 lenses, so nothing lower is kept
+    assert not plan.start
+    kept_low_after_high_dropped = [s for s in plan.shards if s.name == "p/docs"]
+    assert not kept_low_after_high_dropped
+
+
+def test_allowing_the_strong_model_never_reduces_coverage():
+    files = _repo()
+    base = AuditSettings(
+        run_ceiling_usd=Decimal(12),
+        monthly_backstop_usd=Decimal(1000),
+        daily_cap_usd=Decimal(1000),
+    )
+    off = plan_audit(files, base, tier=DEEP)
+    on = plan_audit(
+        files, AuditSettings(**{**base.__dict__, "allow_strong": True}), tier=DEEP
+    )
+    assert len(on.shards) >= len(off.shards)
+
+
+def test_security_keywords_match_whole_words_only():
+    assert file_risk("src/author.py") < 40
+    assert file_risk("src/tokenizer.py") < 40
+    assert file_risk("skills/reviewing-ai-authored-code/SKILL.md") < 40
+    assert file_risk("docs/session-log.md") < 40
+    assert file_risk("src/auth/login.py") >= 40
+    assert file_risk("src/Encryption.py") >= 40
+
+
+def test_repo_cap_lowers_the_audit_share():
+    settings = AuditSettings()  # 15 * 0.5 = 7.5
+    plan = plan_audit(_repo(), settings, repo_cap_usd=Decimal(4))
+    assert plan.budget_usd == Decimal(2)
+
+
+def test_coverage_lenses_and_excludes_are_operator_settings():
+    s = AuditSettings.from_env(
+        {
+            "ATLAS_AUDIT_COVERAGE_SMOKE": "0.2",
+            "ATLAS_AUDIT_LENSES_DEEP": "12",
+            "ATLAS_AUDIT_EXCLUDE": r"^collapsed/, \.claude/skills/",
+        }
+    )
+    assert s.coverage[SMOKE] == Decimal("0.2") and s.lenses[DEEP] == 12
+    shards = build_shards(
+        [
+            FileEntry("collapsed/x.md", 10),
+            FileEntry(".claude/skills/a/b.md", 10),
+            FileEntry("src/a.py", 10),
+        ],
+        s,
+    )
+    assert [x.name for x in shards] == ["src"]
+    with pytest.raises(ValueError):
+        AuditSettings.from_env({"ATLAS_AUDIT_EXCLUDE": "("})
+
+
+def test_render_all_skipped_lists_every_shard():
+    plan = plan_audit(_repo(60), AuditSettings())
+    assert "--all-skipped" in render_plan(plan)
+    assert render_plan(plan, full=True).count("  skip ") == len(plan.skipped)
+
+
+# --- the audit-plan command ------------------------------------------------
+
+
+def _git_repo(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "login.py").write_text("x = 1\n" * 50)
+    (tmp_path / "README.md").write_text("hi\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+    return tmp_path
+
+
+def _run(*argv, env=None):
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(list(argv), env=env or {}, out=out, err=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_audit_plan_prints_a_plan_for_a_checkout(tmp_path):
+    root = _git_repo(tmp_path)
+    code, out, _ = _run("audit-plan", "--root", str(root))
+    assert code == cli.EXIT_OK and "tier: smoke" in out and "review pkg" in out
+
+
+def test_audit_plan_exits_incomplete_when_refused(tmp_path):
+    root = _git_repo(tmp_path)
+    code, out, _ = _run("audit-plan", "--root", str(root), "--spent-today", "100")
+    assert code == cli.EXIT_INCOMPLETE and "start: no" in out
+    code, _, _ = _run("audit-plan", "--root", str(root), "--hours-since-last", "1")
+    assert code == cli.EXIT_INCOMPLETE
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [("--spent-today", "nan"), ("--spent-month", "-1"), ("--repo-cap", "abc")],
+)
+def test_audit_plan_rejects_unusable_amounts(tmp_path, flag, value):
+    code, _, err = _run("audit-plan", "--root", str(_git_repo(tmp_path)), flag, value)
+    assert code == cli.EXIT_USAGE and "audit-plan" in err
+
+
+def test_audit_plan_reports_a_non_checkout_and_bad_settings(tmp_path):
+    code, _, err = _run("audit-plan", "--root", str(tmp_path / "nowhere"))
+    assert code == cli.EXIT_USAGE and "git checkout" in err
+    code, _, err = _run(
+        "audit-plan",
+        "--root",
+        str(_git_repo(tmp_path)),
+        env={"ATLAS_AUDIT_TIER": "huge"},
+    )
+    assert code == cli.EXIT_USAGE

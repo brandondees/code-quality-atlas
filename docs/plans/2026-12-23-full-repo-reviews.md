@@ -6,10 +6,10 @@ The service reviews pull requests. A full repo review reads code that is already
 
 ## Design
 
-- The unit of work is a **shard**: a directory-sized group of files that fits one lens context. Shards are ranked by path risk, so a budget cut drops the least valuable work first. A shard at the highest risk band is never dropped by a small tier.
+- The unit of work is a **shard**: a directory-sized group of files that fits one lens context. Shards are ranked by path risk, so a budget cut drops the least valuable work first. A shard in the highest risk band is never dropped by a small tier's coverage fraction (only by the budget).
 - Three tiers: `smoke` (top slice, 2 lenses), `standard` (about 40% of tokens, 6 lenses), `deep` (everything, 10 lenses). Coverage fractions and lens counts are settings.
-- Budget gate, in this order: per-run ceiling, the audit share of the repo's daily cap (PR reviews always go first), a monthly backstop for audits alone. The plan steps the tier down when its estimate exceeds the budget, then trims shards from the bottom. It refuses to start only when even the top shard does not fit, or the minimum interval since the last audit has not passed.
-- A plan always states what was not reviewed. Partial coverage is a labelled result, never a clean pass.
+- Budget gate, in this order: per-run ceiling, the audit share of the repo's daily cap (PR reviews always go first), a monthly backstop for audits alone. The plan steps the tier down when its estimate exceeds the budget, then trims shards from the bottom. The trim stops at the first shard that does not fit and drops it and everything below, so a cut never keeps lower-ranked work over a higher-ranked shard. It refuses to start when the top shard does not fit, no budget is left, or the minimum interval since the last audit has not passed. A refused plan lists every shard as not reviewed.
+- A plan always states how many shards were not reviewed and why, and lists the first 20 (`--all-skipped` lists all). A file larger than one shard is skipped as `too-large`, not planned (splitting one file across lenses is not built). Partial coverage is a labelled result, never a clean pass.
 - Triggers, outputs and deploy behaviour (not yet built): `/atlas audit` comment and an operator command first, then an opt-in schedule; one tracking issue per repo updated in place; audits yield to PR reviews and are preemptible at shard boundaries so a deploy is not held up.
 
 ## Every default is a setting
@@ -27,11 +27,16 @@ The service reviews pull requests. A full repo review reads code that is already
 | `SHARD_TOKENS` | 40000 | largest shard |
 | `MIN_INTERVAL_HOURS` | 24 | least time between audits of a repo |
 
+Also settings: `COVERAGE_<TIER>`, `LENSES_<TIER>` and `EXCLUDE` (comma-separated path regexes added to the built-in exclusions, e.g. mirror folders).
+
+`DAILY_CAP_USD` is an audit-only number until the planner is wired to the service: the real per-repo cap (`ATLAS_REPO_DAILY_BUDGET_USD` or the installation's own) is passed in as `repo_cap_usd` (`--repo-cap` on the command) and the lower of the two is used. Before audits run for real, the service must pass that effective cap and the day's spend, or the "PR reviews first" rule does not hold.
+
 Not yet settings, planned: a repo's `REVIEW.md` keys (`audit_tier`, `audit_paths_exclude`, `audit_ceiling_usd`), the output target, and the list of scheduled repos.
 
 ## Known gaps in step 1
 
+- The minimum interval is enforced only when the caller passes the hours since the last audit (`--hours-since-last`); nothing records runs yet.
 - The risk ranking is path-only. Churn and complexity (the hotspots lens's method) are not used yet.
-- Mirrors and generated copies in this repo (`.claude/skills/`, `collapsed/`) rank as ordinary code until a repo exclude setting exists.
+- Mirrors and generated copies in this repo (`.claude/skills/`, `collapsed/`) are excluded only if the operator sets `ATLAS_AUDIT_EXCLUDE`; a repo-level REVIEW.md key is not built.
 - The cost estimate is a flat rate times tokens times lenses, not measured. It must be calibrated against a real smoke run before anything is scheduled.
 - Nothing runs the lenses over shards yet; that needs the lens loop to accept a file set in place of a diff.
