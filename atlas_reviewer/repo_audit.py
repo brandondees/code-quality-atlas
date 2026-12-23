@@ -357,9 +357,8 @@ def build_shards(files: Iterable[FileEntry], settings: AuditSettings) -> list[Sh
 
 def _cost(tokens: int, lenses: int, settings: AuditSettings, strong: bool) -> Decimal:
     rate = settings.usd_per_mtok * (settings.strong_multiplier if strong else 1)
-    return (Decimal(tokens) * lenses * rate / Decimal(1_000_000)).quantize(
-        Decimal("0.0001")
-    )
+    # Unrounded: the gate sums exact costs; only the display rounds.
+    return Decimal(tokens) * lenses * rate / Decimal(1_000_000)
 
 
 def _select(shards: Sequence[Shard], tier: str, settings: AuditSettings) -> list[Shard]:
@@ -410,6 +409,7 @@ def plan_audit(
     hours_since_last: float | None = None,
     mode_allows_strong: bool | None = None,
     repo_cap_usd: Decimal | None = None,
+    unreadable: Sequence[str] = (),
 ) -> AuditPlan:
     """Decide what to run. Never raises on a budget shortfall: it steps
     the tier down, then trims shards from the bottom of the ranking, and
@@ -421,7 +421,11 @@ def plan_audit(
     (`ATLAS_REPO_DAILY_BUDGET_USD` or the installation's own); the audit
     share is taken from the lower of it and `settings.daily_cap_usd`, so
     a repo with a small real cap never gives an audit more than its share
-    of that cap. Without it the settings value stands alone."""
+    of that cap. Without it the settings value stands alone.
+
+    `unreadable` names tracked files the caller could not size; each is
+    listed as skipped (`unreadable`), so an incomplete inventory never
+    reads as complete coverage."""
     requested = tier or settings.tier
     if requested not in TIERS:
         raise ValueError(f"unknown audit tier {requested!r}; expected one of {TIERS}")
@@ -434,7 +438,8 @@ def plan_audit(
             requested,
             False,
             (),
-            tuple(Skipped(s.name, "not-started") for s in ranked),
+            tuple(Skipped(s.name, "not-started") for s in ranked)
+            + tuple(Skipped(path, "unreadable") for path in unreadable),
             Decimal(0),
             Decimal(0),
             0,
@@ -503,12 +508,15 @@ def plan_audit(
 
     lenses = settings.lenses[chosen]
     kept, skipped, spent = _trim(selection, lenses, settings, strong, budget)
-    listed = {s.name for s in kept} | {s.shard for s in skipped}
+    # Shards are told apart by identity, not display name: a split part
+    # ("src/lib#2") can share its name with a real directory.
+    taken = {id(s) for s in kept} | {id(s) for s in selection[len(kept) :]}
     skipped.extend(
         Skipped(s.name, "too-large" if s.oversize else "tier-coverage")
         for s in ranked
-        if s.name not in listed
+        if id(s) not in taken
     )
+    skipped.extend(Skipped(path, "unreadable") for path in unreadable)
     if not kept:
         return refuse(
             f"the budget of ${budget:.2f} cannot cover even the highest-risk shard"
@@ -540,7 +548,7 @@ def render_plan(plan: AuditPlan, *, full: bool = False) -> str:
             else ""
         ),
         f"start: {'yes' if plan.start else 'no'}",
-        f"estimate: ${plan.estimate_usd:.2f} of ${plan.budget_usd:.2f} budget",
+        f"estimate: ${plan.estimate_usd:.4f} of ${plan.budget_usd:.2f} budget",
         f"lenses per shard: {plan.lenses_per_shard}; strong model: {'yes' if plan.strong_model else 'no'}",
         f"shards reviewed: {len(plan.shards)}; not reviewed: {len(plan.skipped)}"
         + (" (complete)" if plan.complete else ""),

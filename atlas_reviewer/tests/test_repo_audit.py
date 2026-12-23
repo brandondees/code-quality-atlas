@@ -272,3 +272,50 @@ def test_audit_plan_reports_a_non_checkout_and_bad_settings(tmp_path):
         env={"ATLAS_AUDIT_TIER": "huge"},
     )
     assert code == cli.EXIT_USAGE
+
+
+def test_split_part_name_colliding_with_a_real_directory_is_still_accounted():
+    files = [
+        FileEntry("src/lib/a.py", 140_000),
+        FileEntry("src/lib/auth.py", 3_500),
+        FileEntry("src/lib#2/z.py", 3_500),
+    ]
+    plan = plan_audit(files, AuditSettings(shard_tokens=40_000), tier=SMOKE)
+    reviewed = {p for sh in plan.shards for p in sh.paths}
+    unreviewed = {x.shard for x in plan.skipped}
+    assert "src/lib#2/z.py" in reviewed or "src/lib#2" in unreviewed
+
+
+def test_unreadable_files_are_listed_as_skipped():
+    plan = plan_audit(_repo(), AuditSettings(), unreadable=["pkg/gone.py"])
+    assert ("pkg/gone.py", "unreadable") in {(x.shard, x.reason) for x in plan.skipped}
+    assert not plan.complete
+
+
+def test_tiny_costs_are_summed_unrounded():
+    files = [FileEntry(f"d{i}/f.py", 4) for i in range(100)]
+    settings = AuditSettings(
+        run_ceiling_usd=Decimal("0.0001"), usd_per_mtok=Decimal(1), shard_tokens=1000
+    )
+    plan = plan_audit(files, settings, tier=DEEP)
+    assert plan.estimate_usd <= plan.budget_usd
+
+
+def test_audit_plan_ignores_git_env_overrides_and_states_its_inputs(
+    tmp_path, monkeypatch
+):
+    root = _git_repo(tmp_path)
+    other = tmp_path.parent / (tmp_path.name + "-other")
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    code, out, _ = _run("audit-plan", "--root", str(root))
+    assert code == cli.EXIT_OK and "review pkg" in out
+    assert "minimum interval not checked" in out
+
+
+def test_audit_plan_lists_a_tracked_file_it_cannot_size(tmp_path):
+    root = _git_repo(tmp_path)
+    (root / "pkg" / "login.py").unlink()
+    _, out, _ = _run("audit-plan", "--root", str(root), "--all-skipped")
+    assert "skip pkg/login.py: unreadable" in out

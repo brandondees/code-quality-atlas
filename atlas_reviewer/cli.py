@@ -5573,6 +5573,18 @@ def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
     return EXIT_OK
 
 
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_NAMESPACE",
+)
+
+
 def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
     """Print the repo-audit plan: tiers, shards, estimate, gate. Reads the
     checkout's tracked files and spends nothing."""
@@ -5597,24 +5609,28 @@ def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
     repo_cap = _amount("--repo-cap", args.repo_cap)
     hours = _amount("--hours-since-last", args.hours_since_last)
     root = Path(args.root)
+    # The checkout's own git state, not any repository the caller's
+    # environment points at (the snapshot builder's rule).
+    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
     try:
-        listed = (
-            subprocess.run(
+        listed = [
+            os.fsdecode(raw)
+            for raw in subprocess.run(
                 ["git", "-C", str(root), "ls-files", "-z"],
                 check=True,
                 capture_output=True,
-            )
-            .stdout.decode()
-            .split("\0")
-        )
+                env=git_env,
+            ).stdout.split(b"\0")
+        ]
     except (OSError, subprocess.CalledProcessError):
         raise UsageError(f"audit-plan: {root} is not a readable git checkout") from None
     entries = []
+    unreadable = []
     for rel in filter(None, listed):
         try:
             entries.append(repo_audit.FileEntry(rel, (root / rel).stat().st_size))
         except OSError:
-            continue
+            unreadable.append(rel)
     plan = repo_audit.plan_audit(
         entries,
         settings,
@@ -5623,6 +5639,18 @@ def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
         spent_month_usd=spent_month,
         hours_since_last=None if hours is None else float(hours),
         repo_cap_usd=repo_cap,
+        unreadable=unreadable,
+    )
+    # A hypothetical plan until the caller supplies real spend and recency:
+    # say which inputs it assumed, so a bare run is never read as a verified gate.
+    interval = (
+        "minimum interval not checked (no --hours-since-last)"
+        if hours is None
+        else f"{hours} h since the last audit"
+    )
+    cap_note = "" if repo_cap is not None else "; repo cap not given"
+    run.out.write(
+        f"inputs: spent today ${spent_today}, this month ${spent_month}, {interval}{cap_note}\n"
     )
     run.out.write(repo_audit.render_plan(plan, full=args.all_skipped))
     # A refusal is not a usage error: it exits 4 (incomplete), nothing ran.

@@ -281,6 +281,7 @@ CHILD_WITHHELD: dict[str, str] = {
     "ATLAS_FUNDING_": "prefix of the operator keys; the parent picks one",
     "ATLAS_FUNDING_SOURCES": "the parent picks the source",
     "ATLAS_TENANT": "prefix check in funding, not a setting",
+    "ATLAS_AUDIT_": "prefix of the repo-audit planner settings; the planner runs in the parent or the audit-plan command, not a review child",
     "ATLAS_SELF_TEST_MODEL_KEYS": "the service sets it on the self-test child only",
     # Set by `child_env` from the installation store, never passed raw.
     "ATLAS_INSTALLATION_REVIEW_CEILING_USD": "set by child_env",
