@@ -426,6 +426,48 @@ def test_a_stop_while_the_review_runs_is_logged(tmp_path):
     assert _stopped_lines(worker) == [{"pr": 7, "sha12": SHA[:12], "repo": REPO}]
 
 
+def test_a_stop_whose_queue_save_fails_once_does_not_fail_the_job(
+    tmp_path, monkeypatch
+):
+    """Issue #672, through ``run_one``: a stop cancels a running review and
+    the one save that puts the job back to queued fails. The next save
+    would work, so an error that reaches the fail-closed settle stores the
+    job FAILED and no restart reviews that head. The job stays running, the
+    failure is logged, and a reload queues it again. Mutant: the guard in
+    ``_release_stopped`` removed."""
+    board = Board(tmp_path / "queue.json")
+    write = board._store.write
+    failures = [OSError("disk")]
+
+    def fail_once(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return write(*args, **kwargs)
+
+    def runner(event, cancel):
+        board.cancel_active()
+        monkeypatch.setattr(board._store, "write", fail_once)
+        return ReviewRun(False, error="cancelled")
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        lambda event, report: False,
+        state_root=tmp_path,
+    )
+    board.enqueue(EVENT)
+    assert worker.run_one() is True
+    assert failures == []
+    assert board.states() == ((SHA, JobState.RUNNING),)
+    assert _stopped_lines(worker) == []
+    assert any(
+        record.step == "worker error" and "stop save failed" in (record.error or "")
+        for record in worker._telemetry.events
+    )
+    assert Board(tmp_path / "queue.json").states() == ((SHA, JobState.QUEUED),)
+
+
 def test_a_stop_line_the_log_cannot_take_leaves_the_job_queued(tmp_path):
     """The stop's log line is written after the claim is released, inside
     the worker's fail-closed scope: a sink that raises on it must not
