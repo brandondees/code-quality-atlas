@@ -2801,7 +2801,7 @@ class Worker:
     def _incomplete_cause(
         self, job: Job, report: ReviewReport, phase: str, shared: str
     ) -> str:
-        """The reason an incomplete review's status update carries (D1357),
+        """The reason an incomplete review's status update carries (D1358),
         never empty: a shared lens skip cause when the lenses have one, else
         the status line's coverage gap, which reads as unrecorded -- and is
         logged -- when the line named none. Other phases keep `shared`."""

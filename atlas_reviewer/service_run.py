@@ -606,7 +606,7 @@ class ReviewReport:
     resolved-section bullets, each the whole line the draft wrote, so the
     posted comment shows what the new commits fixed and why."""
     coverage_gap: str = ""
-    """Why the review is incomplete (D1355, D1357): one of
+    """Why the review is incomplete (D1355, D1358): one of
     `notes.COVERAGE_GAPS`, "" when the status line says coverage is
     complete or does not say. An incomplete status line that names no known
     reason reads as `GAP_UNRECORDED`, never as empty."""
@@ -1600,7 +1600,7 @@ _TRACE_ID = re.compile(r"[0-9a-f]{32}")
 def _coverage_gap(status: Mapping[str, object]) -> str:
     """The status line's fixed `coverage_gap` label for an incomplete
     review, `GAP_UNRECORDED` when it is incomplete and the line carries no
-    known label, "" otherwise (D1357)."""
+    known label, "" otherwise (D1358)."""
     if status.get("coverage_complete") is not False:
         return ""
     gap = status.get("coverage_gap")
@@ -1612,7 +1612,7 @@ def _agentic_coverage_note(status: Mapping[str, object]) -> str:
     An incomplete note names the status line's `coverage_gap` (D1355) when
     it is one of the controller's fixed labels, after the unread-file count
     when files are unread and the gap is something else. With no known
-    label the note says so (`GAP_UNRECORDED`, D1357) rather than guess
+    label the note says so (`GAP_UNRECORDED`, D1358) rather than guess
     which of lens coverage, a missing count or an omission is the gap."""
 
     def count(raw: object) -> int | None:

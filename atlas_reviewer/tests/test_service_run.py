@@ -878,7 +878,7 @@ def test_an_incomplete_coverage_with_no_unread_file_names_the_controllers_cause(
 def test_a_coverage_gap_outside_the_fixed_labels_is_posted_as_unrecorded():
     """A draft from before the field, or one carrying any other text, names
     no cause: only the controller's own labels reach a post, and the rest
-    say plainly that no reason was recorded (D1357)."""
+    say plainly that no reason was recorded (D1358)."""
     from atlas_reviewer.service_run import _agentic_coverage_note
 
     generic = "Agentic coverage incomplete: no reason was recorded."
@@ -2732,7 +2732,7 @@ def test_a_suggestion_span_round_trips_through_the_draft_line():
 
 
 def test_an_incomplete_status_line_always_carries_a_gap_label():
-    """D1357: the report's `coverage_gap` is a fixed label whenever the
+    """D1358: the report's `coverage_gap` is a fixed label whenever the
     status line says incomplete, `GAP_UNRECORDED` when it names none, and
     empty only for a complete or unsaid line."""
     from atlas_reviewer.notes import COVERAGE_GAPS, GAP_UNRECORDED

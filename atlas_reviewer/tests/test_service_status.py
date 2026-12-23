@@ -1564,7 +1564,7 @@ def test_an_incomplete_review_closes_neutral(tmp_path):
         status=status,
         root=tmp_path,
     ).run_one()
-    # Never an empty reason (D1357): the report names no gap, so the
+    # Never an empty reason (D1358): the report names no gap, so the
     # update says none was recorded.
     assert status.updates == [
         (SHA_A, STARTED, "", False),
