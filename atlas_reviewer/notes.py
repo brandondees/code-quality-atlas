@@ -42,6 +42,12 @@ GAP_LENS_UNFINISHED = "a lens did not finish clean"
 GAP_NO_FILE_COVERAGE = "no recorded file coverage"
 GAP_MERGE = "the merge step did not apply"
 GAP_RUNNER = "the runner did not complete"
+GAP_REVIEW_ERROR = "the review stopped on an error"
+# The one label the reader of a status line mints, never the controller:
+# the line says the review is incomplete and names no known reason (a draft
+# from before the field, or a value outside this set). It makes the gap
+# itself visible instead of letting a missing reason pass as no reason.
+GAP_UNRECORDED = "no reason was recorded"
 COVERAGE_GAPS = frozenset(
     {
         GAP_PARTIAL_CONTEXT,
@@ -55,6 +61,8 @@ COVERAGE_GAPS = frozenset(
         GAP_NO_FILE_COVERAGE,
         GAP_MERGE,
         GAP_RUNNER,
+        GAP_REVIEW_ERROR,
+        GAP_UNRECORDED,
     }
 )
 MAX_QUOTED_CHARS = 200

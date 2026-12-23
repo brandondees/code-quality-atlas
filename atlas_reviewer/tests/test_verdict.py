@@ -78,6 +78,7 @@ def test_the_status_line_round_trips_and_holds_no_path():
         "coverage_complete": False,
         "changed_files": 3,
         "unreviewed_files": 1,
+        "coverage_gap": "unread files",
     }
     assert parse_status("# heading\n" + line) is None
 

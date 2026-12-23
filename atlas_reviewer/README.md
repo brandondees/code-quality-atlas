@@ -3854,7 +3854,9 @@ D41 records the 2026-11-12 probe that did.
     `coverage_gap` (D1355: why it is false, one of the controller's fixed
     labels in `notes.COVERAGE_GAPS`, such as "the merge step did not apply";
     "" when it is true; the service's post names it in the coverage note, after
-    the unread-file count when files are unread),
+    the unread-file count when files are unread; D1358: a reader of an
+    incomplete line with no known label reports "no reason was recorded",
+    and the check run's `incomplete` update always carries a reason),
     `verified_findings` and `unverified_findings` (the counts of the
     review's findings that are marked verified and that are not),
     `changed_files`, `unreviewed_files`,

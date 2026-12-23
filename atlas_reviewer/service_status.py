@@ -88,6 +88,7 @@ from atlas_reviewer.github_auth import (
     normalize_pem_key,
 )
 from atlas_reviewer.http import HttpResponse, Transport
+from atlas_reviewer.notes import COVERAGE_GAPS
 from atlas_reviewer.ports import (
     BoundaryError,
     Clock,
@@ -405,6 +406,8 @@ def _cause_sentence(cause: str) -> str:
     """The shared skip cause a partial or no-lens review names, when most
     lenses that did not run stopped for one cause. Only a label from the
     fixed vocabulary is named; anything else adds nothing."""
+    if cause in COVERAGE_GAPS:
+        return f" Why it is incomplete: {cause}."
     if cause not in skip_causes.CAUSES:
         return ""
     return f" Most lenses that did not run stopped for one cause: `{cause}`."
