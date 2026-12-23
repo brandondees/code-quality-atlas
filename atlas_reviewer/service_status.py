@@ -146,6 +146,10 @@ POST_FAILED = "post-failed"
 POST_REFUSED = "post-refused"
 KILLED = "killed"
 INTERNAL_ERROR = "internal-error"
+# The service died mid-review on this head `MAX_REVIEW_INTERRUPTIONS` times
+# (`MAX_REVIEW_INTERRUPTIONS` in service.py), so it is not run again until
+# someone asks.
+CRASH_LOOP = "crash-loop"
 
 _REFUSAL_CLASSES = frozenset(
     {
@@ -376,6 +380,12 @@ _REASON_SENTENCES = {
         "The review of head `{sha12}` was killed by the host before it "
         "finished, most likely because it ran out of memory. It posted no "
         "findings; nothing here is a judgment of this pull request."
+    ),
+    CRASH_LOOP: (
+        "The review of head `{sha12}` was stopped without finishing: the "
+        "service died during it repeatedly, so it was not run again. "
+        "Comment `/atlas review` to start it again. It posted no findings; "
+        "nothing here is a judgment of this pull request."
     ),
     INTERNAL_ERROR: (
         "The review of head `{sha12}` stopped on an internal error. It "

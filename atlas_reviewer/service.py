@@ -1913,6 +1913,11 @@ def _posted_phase(report: ReviewReport) -> str:
     return service_status.COMPLETED
 
 
+# Times the service may die mid-review on one head before it stops paying to
+# run it again (the replay cap).
+MAX_REVIEW_INTERRUPTIONS = 3
+
+
 class Worker:
     """Claims queued jobs and runs them. A publisher, when set, is called
     only after a review that was not superseded and did not fail."""
@@ -2080,10 +2085,36 @@ class Worker:
             self._release_stopped(job, _fields(job.event))
             return False
         try:
-            self._execute(job)
+            if job.interruptions >= MAX_REVIEW_INTERRUPTIONS:
+                self._give_up_crashing(job)
+            else:
+                self._execute(job)
         except Exception as exc:  # noqa: BLE001 -- one job must not kill the worker
             self._fail_closed(job, exc)
         return True
+
+    def _give_up_crashing(self, job: Job) -> None:
+        """A head the service died on `MAX_REVIEW_INTERRUPTIONS` times is
+        not run a fourth time: each run is paid for. It ends FAILED with the
+        `crash-loop` reason on the pull request, and `/atlas review` starts
+        it again (a new request is a new job)."""
+        # The last crashed run's spend is booked first: the settle drops
+        # the run directory that records it, and no later claim will read it.
+        if self._spend is not None:
+            _backfill_crashed_spend(
+                self._spend, self._state_root, job.event, self._telemetry
+            )
+        committed = self._settle(job, JobState.FAILED)
+        if committed is JobState.SUPERSEDED:
+            self._note(job, committed, _fields(job.event))
+            return
+        self._telemetry.record(
+            "service",
+            "review not rerun after repeated crashes",
+            {**_fields(job.event), "interruptions": job.interruptions},
+            status=ERROR,
+        )
+        self._status_update(job.event, service_status.FAILED, service_status.CRASH_LOOP)
 
     def _loop(self) -> None:
         while not self._stop.is_set():

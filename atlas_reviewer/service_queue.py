@@ -75,6 +75,11 @@ class Job:
     superseded: bool = False
     attempts: int = 0
     retry_at: float = 0.0
+    # How many times a review of this head was found RUNNING when the
+    # queue file loaded -- the process died mid-review (D1359). A
+    # graceful stop releases its claim back to QUEUED first, so it never
+    # counts. Persisted, so the count survives the restarts it counts.
+    interruptions: int = 0
     cancel: threading.Event = field(default_factory=threading.Event)
     # The pending review-request identity a native trigger named for
     # this head (issue #1052): the decoy login, or ``team:<org>/<slug>``
@@ -103,6 +108,7 @@ class Job:
             "superseded": self.superseded,
             "attempts": self.attempts,
             "retry_at": self.retry_at,
+            "interruptions": self.interruptions,
             "delta_from": self.event.delta_from,
             "requested_reviewer": self.requested_reviewer,
             "rerun": self.event.rerun,
@@ -1191,8 +1197,13 @@ def _load(
     if not isinstance(jobs, list):
         raise QueueError(f"review queue {path} has no jobs list")
     loaded: list[Job] = []
-    for item in jobs:
-        job = _job(item, path)
+    parsed = [_job(item, path) for item in jobs]
+    # With several reviews running at once a death cannot be pinned on one
+    # of them, so only a lone running job counts (D1359).
+    lone_running = sum(job.state is JobState.RUNNING for job in parsed) == 1
+    for job in parsed:
+        if lone_running and job.state is JobState.RUNNING:
+            job.interruptions += 1
         job.state = _RELOAD.get(job.state, job.state)
         if job.superseded and job.state in {JobState.QUEUED, JobState.POST_PENDING}:
             job.state = JobState.SUPERSEDED
@@ -1268,6 +1279,9 @@ def _job(item: object, path: str) -> Job:
     attempts = item.get("attempts", 0)
     retry_at = item.get("retry_at", 0)
     requested_reviewer = item.get("requested_reviewer", "")
+    interruptions = item.get("interruptions", 0)
+    if isinstance(interruptions, bool) or not isinstance(interruptions, int):
+        raise QueueError(f"review queue {path} holds a job with a bad retry record")
     if (
         isinstance(attempts, bool)
         or not isinstance(attempts, int)
@@ -1285,6 +1299,7 @@ def _job(item: object, path: str) -> Job:
         superseded,
         attempts,
         float(retry_at),
+        interruptions=interruptions,
         requested_reviewer=requested_reviewer,
     )
 
