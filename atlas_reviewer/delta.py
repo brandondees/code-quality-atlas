@@ -775,6 +775,11 @@ class LensDecision:
     not recorded in the round record's `clean_lenses` and the next delta
     re-runs it. A reused lens the re-assessment left unchanged stays
     recorded, and the reuse chain does not decay."""
+    dropped: tuple[str, ...] = ()
+    """The findings the reused lens's re-assessment reported with an
+    unknown severity (D54, issue #680). As for a lens that ran, one holds
+    the review's coverage incomplete and keeps the lens out of the round
+    record's `clean_lenses`."""
 
 
 def decision_system(nonce: str) -> str:

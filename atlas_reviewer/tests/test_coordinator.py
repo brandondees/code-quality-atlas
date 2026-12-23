@@ -9981,6 +9981,70 @@ def test_a_first_pass_whose_continuation_never_ran_is_not_reuse_eligible(
     assert log.read().records[-1].clean_lenses == ()
 
 
+def test_a_lens_that_dropped_a_finding_is_not_reused_on_an_empty_delta(tmp_path):
+    """Issue #680: round 1 drops a finding for an unknown severity and is
+    held at COMMENT. The record's finding lines do not carry the drop, so a
+    content-free push that reused the lens would approve with no gap named.
+    The lens runs again instead. Mutant: `clean_lenses` taken from entry
+    states alone."""
+    from atlas_reviewer.rounds import RoundLog
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    bad = finding(severity="urgent", finding="this one is dropped")
+    first, _ = _lenses(
+        tmp_path,
+        [LENS],
+        ScriptedLensModel([READ_ALL, final(bad)]),
+        round_log=log,
+        event=replace(EVENT, head_sha=OLD),
+    )
+    assert first.lenses[0].state is LensState.CLEAN
+    assert first.event is ReviewEvent.COMMENT
+    assert log.read().records[-1].clean_lenses == ()
+
+    second, _ = _lenses(
+        tmp_path,
+        [LENS],
+        ScriptedLensModel([READ_ALL, final(bad)]),
+        round_log=log,
+        delta=_delta_scope(range_diff="", resolution_paths=frozenset()),
+    )
+    assert [(d.lens, d.reuse) for d in second.lens_decisions] == [(LENS, False)]
+    assert second.event is ReviewEvent.COMMENT
+
+
+def test_a_reassessment_that_drops_a_finding_blocks_approval_and_reuse(tmp_path):
+    """Issue #680 on the reused-lens path: the drop rides on the lens's
+    decision, not in `review.lenses`, and holds the review the same way.
+    Mutant: `LensDecision.dropped` left unset, which approves."""
+    log = _round_log_with_prior(tmp_path, line=PRIOR_LINE.replace(" major ", " nit "))
+    model = ScriptedLensModel(
+        [
+            _carry_reply((_restated(severity="nit"),)),
+            _reassess_reply(finding(severity="urgent", finding="this one is dropped")),
+        ]
+    )
+    result, _ = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        delta=_delta_scope(range_diff="", resolution_paths=frozenset()),
+        evidence_digest="b" * 64,
+    )
+    (decision,) = result.lens_decisions
+    assert decision.reuse
+    assert decision.reassessed
+    assert "urgent" in decision.dropped[0]
+    assert result.verdict is Verdict.APPROVE
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
+    assert log.read().records[-1].clean_lenses == ()
+    draft = render_draft(result, Redactor())
+    assert "## Dropped findings (left out of this review)" in draft
+    assert "a finding was dropped" in draft
+
+
 def test_a_fully_covered_pass_split_lens_stays_reuse_eligible(tmp_path, monkeypatch):
     from atlas_reviewer.coordinator import DOC_CLAIMS_PASS_ENV
     from atlas_reviewer.picker import DOC_CLAIMS_LENS

@@ -5512,9 +5512,9 @@ def _reassess_reused_lens(
         )
         effective, withdrawn, note = effective_outcome(settled, ledger.attempts(key))
         reassessed = True
-    dropped = [
-        note_text for note_text in effective.dropped if note_text not in settled.dropped
-    ]
+    # `settled` is built from carried findings and drops nothing itself, so
+    # every entry here is the re-assessment's own.
+    dropped = effective.dropped
     if dropped:
         note = f"{note}; " + "; ".join(dropped) if note else "; ".join(dropped)
     settled_keys = {_finding_key(checked.finding) for checked in settled.findings}
@@ -5571,6 +5571,7 @@ def _reassess_reused_lens(
             reassess_note=note,
             withdrawn=withdrawn,
             gained_findings=bool(additions),
+            dropped=dropped,
         ),
         swaps,
         additions,
@@ -6059,10 +6060,19 @@ def _round_record(
     # otherwise reuse it and drop the unread obligation.
     if review.changed is not None:
         clean -= set(_pending_by_lens(review.lenses, review.changed))
+    # Nor is a lens with a finding dropped for an unknown severity, in any
+    # of its entries (D54, issue #680). The drop held this round at COMMENT,
+    # but the record's finding lines do not carry it: a later empty delta
+    # that reused the lens would approve over it.
+    clean -= {
+        result.lens
+        for result in review.lenses
+        if result.outcome is not None and result.outcome.dropped
+    }
     clean |= {
         decision.lens
         for decision in review.lens_decisions
-        if decision.reuse and not decision.gained_findings
+        if decision.reuse and not decision.gained_findings and not decision.dropped
     }
     stop = _first_limit_stop(review)
     slow, skipped, ran = _grounding_slow(review.grounding)
@@ -7478,12 +7488,15 @@ def _dropped_lines(review: AgenticReview, scrub: Callable[[str], str]) -> list[s
 
 
 def _dropped_notes(review: AgenticReview) -> tuple[str, ...]:
+    """The findings dropped for an unknown severity: the lens runs' own,
+    then those of the reused lenses' re-assessments, which are no entry in
+    `review.lenses` and ride on their decisions (issue #680)."""
     return tuple(
         note
         for result in review.lenses
         if result.outcome is not None
         for note in result.outcome.dropped
-    )
+    ) + tuple(note for decision in review.lens_decisions for note in decision.dropped)
 
 
 def _withdrawn_count(review: AgenticReview) -> int:
