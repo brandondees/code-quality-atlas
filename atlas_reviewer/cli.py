@@ -41,7 +41,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO, cast
 
-from atlas_reviewer import skip_causes
+from atlas_reviewer import repo_audit, skip_causes
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
 from atlas_reviewer.approval import (
@@ -4220,6 +4220,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="UTC day YYYY-MM-DD (default: today)",
     )
     funding.set_defaults(handler=_cmd_funding_spend)
+
+    aplan = sub.add_parser(
+        "audit-plan",
+        help="print what a full repo audit would cover and cost (no model calls)",
+    )
+    aplan.add_argument("--root", default=".", help="repository checkout to plan for")
+    aplan.add_argument("--tier", choices=repo_audit.TIERS, help="audit tier")
+    aplan.add_argument("--spent-today", default="0", help="USD already spent today")
+    aplan.add_argument("--spent-month", default="0", help="USD spent this month")
+    aplan.set_defaults(handler=_cmd_audit_plan)
     snap = sub.add_parser(
         "snapshot-build",
         help="build a recorded eval fixture at a PR's anchor head "
@@ -5548,6 +5558,45 @@ def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
     for source, amount in groups:
         run.out.write(f"{source or '(unset)'} {format(amount, 'f')}\n")
     return EXIT_OK
+
+
+def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
+    """Print the repo-audit plan: tiers, shards, estimate, gate. Reads the
+    checkout's tracked files and spends nothing."""
+    try:
+        settings = repo_audit.AuditSettings.from_env(run.env)
+        spent_today = Decimal(args.spent_today)
+        spent_month = Decimal(args.spent_month)
+    except (ValueError, ArithmeticError) as exc:
+        raise UsageError(f"audit-plan: {exc}") from None
+    root = Path(args.root)
+    try:
+        listed = (
+            subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z"],
+                check=True,
+                capture_output=True,
+            )
+            .stdout.decode()
+            .split("\0")
+        )
+    except (OSError, subprocess.CalledProcessError):
+        raise UsageError(f"audit-plan: {root} is not a readable git checkout") from None
+    entries = []
+    for rel in filter(None, listed):
+        try:
+            entries.append(repo_audit.FileEntry(rel, (root / rel).stat().st_size))
+        except OSError:
+            continue
+    plan = repo_audit.plan_audit(
+        entries,
+        settings,
+        tier=args.tier,
+        spent_today_usd=spent_today,
+        spent_month_usd=spent_month,
+    )
+    run.out.write(repo_audit.render_plan(plan))
+    return EXIT_OK if plan.start else EXIT_USAGE
 
 
 def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
