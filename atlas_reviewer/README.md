@@ -3851,7 +3851,7 @@ D41 records the 2026-11-12 probe that did.
     `review_event` and `proposed_event` (the event the verdict maps to
     is `proposed_event`; `review_event` is that event, except that an
     APPROVE on incomplete coverage is COMMENT), `coverage_complete`,
-    `coverage_gap` (D1351: why it is false, one of the controller's fixed
+    `coverage_gap` (D1355: why it is false, one of the controller's fixed
     labels in `notes.COVERAGE_GAPS`, such as "the merge step did not apply";
     "" when it is true; the service's post names it),
     `verified_findings` and `unverified_findings` (the counts of the

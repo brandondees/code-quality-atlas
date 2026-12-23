@@ -10267,7 +10267,7 @@ def test_continuation_rounds_stop_after_a_bounded_round_that_read_nothing(
 
 
 def test_the_coverage_gap_names_why_a_review_with_clean_lenses_is_incomplete():
-    """D1351: a failed merge step or a runner that did not complete makes
+    """D1355: a failed merge step or a runner that did not complete makes
     the review incomplete with every lens clean; the status line says which."""
     from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
     from atlas_reviewer.notes import GAP_MERGE, GAP_RUNNER

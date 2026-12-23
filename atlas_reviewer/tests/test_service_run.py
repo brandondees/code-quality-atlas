@@ -866,7 +866,7 @@ def test_the_runners_failure_note_is_not_a_limit_stop():
 
 
 def test_an_incomplete_coverage_with_no_unread_file_names_the_controllers_cause():
-    """D1351: the status line's `coverage_gap` is a fixed controller label,
+    """D1355: the status line's `coverage_gap` is a fixed controller label,
     and the post's coverage note names it."""
     draft = _renderer_draft()
     report = summarize_draft(draft, expect=MODE_AGENTIC)

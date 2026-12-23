@@ -1605,7 +1605,7 @@ def _agentic_coverage_note(status: Mapping[str, object]) -> str:
             f"Agentic file coverage incomplete: {unreviewed} of {total} "
             "changed file(s) were not read in full."
         )
-    # No unread file: the status line's `coverage_gap` (D1351) names the
+    # No unread file: the status line's `coverage_gap` (D1355) names the
     # cause when it is one of the controller's fixed labels. A draft from
     # before that field, or any other value, names no cause the counts do
     # not show; the draft's own sections do.

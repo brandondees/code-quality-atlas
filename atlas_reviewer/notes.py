@@ -26,7 +26,7 @@ from atlas_reviewer.runner import ToolAbsent, ToolRan, ToolResult
 
 MAX_LISTED_OMISSIONS = 10
 
-# D1351: the fixed causes of an incomplete review, one per way
+# D1355: the fixed causes of an incomplete review, one per way
 # `AgenticReview.coverage_complete` goes false. The status line carries the
 # first that holds and the service's post names it, so an incomplete review
 # says why. Controller text only: the post accepts nothing outside this set.

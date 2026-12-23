@@ -802,7 +802,7 @@ class AgenticReview:
     @property
     def coverage_gap(self) -> str:
         """Why `coverage_complete` is false, one of `notes.COVERAGE_GAPS`,
-        or "" when it is true (D1351). The first that holds, in the order
+        or "" when it is true (D1355). The first that holds, in the order
         the rule checks them."""
         if gap := _lens_gap(self):
             return gap
