@@ -1161,10 +1161,32 @@ def test_uninstall_after_a_run_that_stopped_before_the_attribution_files(tmp_pat
     assert "NOTICE.md" in failed.stderr
     assert marker_names(target) == COLLAPSED_NAMES - {mine}
 
+    # A second run that stops at the same point adds no duplicate lines.
+    assert run_vendor_raw(target, "--collapsed").returncode != 0
+    marker_lines = (skills_dir / ".atlas-vendored").read_text().splitlines()
+    assert sorted(marker_lines) == sorted(COLLAPSED_NAMES - {mine})
+
     (skills_dir / "NOTICE.md").rmdir()
     run_vendor(target, "--uninstall")
     assert [p.name for p in skills_dir.iterdir()] == [mine]
     assert (skills_dir / mine / "SKILL.md").read_text() == "# hand-authored\n"
+
+
+def test_uninstalling_a_partial_run_keeps_a_license_that_was_already_there(tmp_path):
+    """A run that stopped before the attribution files never wrote the
+    license, so --uninstall must not delete one the target repo had."""
+    target = tmp_path / "target-repo"
+    skills_dir = target / ".claude" / "skills"
+    (skills_dir / "NOTICE.md").mkdir(parents=True)
+    license_file = skills_dir / "LICENSE-CC-BY-4.0"
+    license_file.write_text("the target repo's own copy\n")
+
+    assert run_vendor_raw(target, "--collapsed").returncode != 0
+    assert license_file.read_text() == "the target repo's own copy\n"
+    (skills_dir / "NOTICE.md").rmdir()
+    result = run_vendor(target, "--uninstall")
+    assert "leaving" in result.stderr
+    assert [p.name for p in skills_dir.iterdir()] == ["LICENSE-CC-BY-4.0"]
 
 
 def test_collect_skill_names_sorts_under_the_c_locale(tmp_path):

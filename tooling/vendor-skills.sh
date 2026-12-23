@@ -299,12 +299,14 @@ append_generated_marker() {
   } >>"$file"
 }
 
-# Record $1=name in $2=dest_root's marker as soon as its directory exists, not
-# only in write_marker_and_summary's full rewrite at the end of the run: a run
-# that stops in between (a failed hook step, a full disk, Ctrl-C) would
+# Record $1=name in $2=dest_root's marker as soon as its SKILL.md is written
+# and stamped, not only in write_marker_and_summary's full rewrite at the end
+# of the run: a run that stops in between (a failed hook step, say) would
 # otherwise leave a directory no rerun refreshes and no --uninstall removes
-# (#1341). On a first run this is a marker with names and no header yet, which
-# load_old_names reads the same way; the end-of-run rewrite adds the header.
+# (#1341). A run cut off before that one file is finished still leaves a
+# directory only --force replaces. On a first run this is a marker with names
+# and no header yet, which load_old_names reads the same way; the end-of-run
+# rewrite adds the header.
 record_vendored_name() {
   local name=$1 dest_root=$2
   if [ "${#OLD_NAMES[@]}" -gt 0 ] && contains "$name" "${OLD_NAMES[@]}"; then
@@ -370,9 +372,11 @@ vendor_one() {
 # self-contained and doesn't depend on a live fetch from GitHub to see the
 # terms it's actually operating under (issue #1157, filed against a consumer
 # repo whose copy had only the link).
+#
+# NOTICE.md goes first: do_uninstall takes a license with no notice beside it,
+# after a run that never finished, for the target repo's own file.
 write_attribution() {
   local dest_root=$1 sha=$2
-  cp "LICENSE-CC-BY-4.0" "$dest_root/LICENSE-CC-BY-4.0"
   if [ "$sha" = "<self>" ]; then
     # Self-vendoring (main()'s marker_sha): there is no separate upstream
     # commit to pin a link to -- the content and this notice are written by
@@ -401,6 +405,7 @@ this repo's own maintainers placed here directly, not through this tool)
 is not covered by this notice and carries its own license/attribution —
 see that subdirectory's own files, not this one (issue #375).
 EOF
+    cp "LICENSE-CC-BY-4.0" "$dest_root/LICENSE-CC-BY-4.0"
     return 0
   fi
   cat >"$dest_root/NOTICE.md" <<EOF
@@ -425,6 +430,7 @@ the target repo's own maintainers placed here directly, not through this
 tool) is not covered by this notice and carries its own license/attribution
 — see that subdirectory's own files, not this one (issue #375).
 EOF
+  cp "LICENSE-CC-BY-4.0" "$dest_root/LICENSE-CC-BY-4.0"
 }
 
 # Ensure one PostToolUse/PreToolUse hook entry exists in a settings.json
@@ -649,6 +655,16 @@ do_uninstall() {
   if [ -e "$notice" ] && ! grep -qF 'by `tooling/vendor-skills.sh`.' "$notice" 2>/dev/null; then
     attribution_is_ours=0
   fi
+  # A missing notice normally means someone removed it after a finished run,
+  # so the license beside it is still this tool's. A marker with no source=
+  # line is from a run that stopped partway (#1341): with no notice yet, that
+  # run never reached the license, so one that is there was there before.
+  if [ ! -e "$notice" ] && [ -e "$license" ] && [ "$FORCE" -ne 1 ] &&
+    ! grep -q '^# source=' "$marker"; then
+    printf 'Warning: leaving %s in place -- the run being removed stopped before it wrote one, so this looks like your own file; delete it by hand if not.\n' \
+      "$license" >&2
+    license=
+  fi
   local clear_attribution=0
   if [ "${#skipped_names[@]}" -eq 0 ] && { [ "$attribution_is_ours" -eq 1 ] || [ "$FORCE" -eq 1 ]; }; then
     clear_attribution=1
@@ -657,7 +673,7 @@ do_uninstall() {
   if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$clear_attribution" -eq 1 ]; then
       [ -e "$notice" ] && printf '  - (dry-run) would remove: %s\n' "$notice"
-      [ -e "$license" ] && printf '  - (dry-run) would remove: %s\n' "$license"
+      [ -n "$license" ] && [ -e "$license" ] && printf '  - (dry-run) would remove: %s\n' "$license"
       printf '  - (dry-run) would remove marker: %s\n' "$marker"
     elif [ "$attribution_is_ours" -ne 1 ]; then
       printf 'Warning: %s does not look like something this tool wrote (missing its attribution signature)%s; pass --force to remove it anyway, or delete it by hand if you are sure.\n' \
@@ -701,7 +717,7 @@ do_uninstall() {
     return 1
   fi
 
-  rm -f "$notice" "$license" "$marker"
+  rm -f "$notice" ${license:+"$license"} "$marker"
   # Remove the vendored root itself only if uninstalling emptied it -- other,
   # non-tool-managed content may share the same .claude/skills/ directory.
   if [ -d "$dest_root" ] && [ -z "$(ls -A "$dest_root" 2>/dev/null)" ]; then
