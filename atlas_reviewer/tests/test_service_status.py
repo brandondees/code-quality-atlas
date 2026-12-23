@@ -1564,10 +1564,41 @@ def test_an_incomplete_review_closes_neutral(tmp_path):
         status=status,
         root=tmp_path,
     ).run_one()
+    # Never an empty reason (D1357): the report names no gap, so the
+    # update says none was recorded.
     assert status.updates == [
         (SHA_A, STARTED, "", False),
-        (SHA_A, INCOMPLETE, "", False),
+        (SHA_A, INCOMPLETE, "no reason was recorded", False),
     ]
+
+
+def test_an_incomplete_review_names_its_coverage_gap(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    partial = replace(
+        REPORT, coverage_complete=False, coverage_gap="the merge step did not apply"
+    )
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, partial),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates[-1] == (
+        SHA_A,
+        INCOMPLETE,
+        "the merge step did not apply",
+        False,
+    )
+
+
+def test_the_incomplete_check_summary_states_the_gap():
+    from atlas_reviewer.service_status import check_summary
+
+    text = check_summary(EVENT, INCOMPLETE, "the merge step did not apply")
+    assert "Why it is incomplete: the merge step did not apply." in text
 
 
 def test_a_draft_that_does_not_say_coverage_still_completes(tmp_path):

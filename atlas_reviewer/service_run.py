@@ -86,7 +86,12 @@ from atlas_reviewer.model_tier import (
     ENV_MODEL_STRONG,
     ENV_STRONG_WALL_FACTOR,
 )
-from atlas_reviewer.notes import COVERAGE_GAPS, GAP_UNREAD_FILES, RECOVERED_NOTE_PATTERN
+from atlas_reviewer.notes import (
+    COVERAGE_GAPS,
+    GAP_UNREAD_FILES,
+    GAP_UNRECORDED,
+    RECOVERED_NOTE_PATTERN,
+)
 from atlas_reviewer.openrouter import (
     ENV_ALLOW_SAFETY_RETENTION,
     ENV_KEY_CEILING_USD,
@@ -600,6 +605,11 @@ class ReviewReport:
     """A delta review's resolved findings (#702): the draft's
     resolved-section bullets, each the whole line the draft wrote, so the
     posted comment shows what the new commits fixed and why."""
+    coverage_gap: str = ""
+    """Why the review is incomplete (D1355, D1357): one of
+    `notes.COVERAGE_GAPS`, "" when the status line says coverage is
+    complete or does not say. An incomplete status line that names no known
+    reason reads as `GAP_UNRECORDED`, never as empty."""
     coverage_complete: bool | None = None
     """The draft status line's coverage flag: True when the review read
     every changed file, False when it did not, None when the draft's
@@ -1128,6 +1138,7 @@ def _oneshot_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         recommended if isinstance(recommended, str) else "",
         findings=_findings(draft),
         coverage_complete=_status_flag(status, "coverage_complete"),
+        coverage_gap=_coverage_gap(status),
         delta_note=_status_flag(status, "delta_note"),
         review_error=_review_error(status),
     )
@@ -1261,6 +1272,7 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         carried_unverified=tuple(_bullets(section(draft, "Carried, not re-verified"))),
         lens_decisions=tuple(_bullets(section(draft, "Lens decisions (delta review)"))),
         coverage_complete=_status_flag(status, "coverage_complete"),
+        coverage_gap=_coverage_gap(status),
         delta_note=_status_flag(status, "delta_note"),
         review_error=_review_error(status),
         trace_id=_trace_id(raw_trace),
@@ -1585,14 +1597,23 @@ def _trace_id(raw: object) -> str:
 _TRACE_ID = re.compile(r"[0-9a-f]{32}")
 
 
+def _coverage_gap(status: Mapping[str, object]) -> str:
+    """The status line's fixed `coverage_gap` label for an incomplete
+    review, `GAP_UNRECORDED` when it is incomplete and the line carries no
+    known label, "" otherwise (D1357)."""
+    if status.get("coverage_complete") is not False:
+        return ""
+    gap = status.get("coverage_gap")
+    return gap if isinstance(gap, str) and gap in COVERAGE_GAPS else GAP_UNRECORDED
+
+
 def _agentic_coverage_note(status: Mapping[str, object]) -> str:
     """The file-coverage note, from the status line's controller counts.
     An incomplete note names the status line's `coverage_gap` (D1355) when
     it is one of the controller's fixed labels, after the unread-file count
     when files are unread and the gap is something else. With no known
-    label the counts do not say whether lens coverage, a missing count or
-    an omission is the gap, so the note points at the draft instead of
-    guessing."""
+    label the note says so (`GAP_UNRECORDED`, D1357) rather than guess
+    which of lens coverage, a missing count or an omission is the gap."""
 
     def count(raw: object) -> int | None:
         return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
@@ -1618,10 +1639,10 @@ def _agentic_coverage_note(status: Mapping[str, object]) -> str:
     # No unread file: the status line's `coverage_gap` (D1355) names the
     # cause when it is one of the controller's fixed labels. A draft from
     # before that field, or any other value, names no cause the counts do
-    # not show; the draft's own sections do.
+    # not show, and is named as unrecorded.
     if known:
         return f"Agentic coverage incomplete: {known}."
-    return "Agentic coverage incomplete; see the draft's coverage and omission notes."
+    return f"Agentic coverage incomplete: {GAP_UNRECORDED}."
 
 
 def section(text: str, heading: str) -> str:

@@ -875,14 +875,13 @@ def test_an_incomplete_coverage_with_no_unread_file_names_the_controllers_cause(
     )
 
 
-def test_a_coverage_gap_outside_the_fixed_labels_is_not_posted():
+def test_a_coverage_gap_outside_the_fixed_labels_is_posted_as_unrecorded():
     """A draft from before the field, or one carrying any other text, names
-    no cause: only the controller's own labels reach a post."""
+    no cause: only the controller's own labels reach a post, and the rest
+    say plainly that no reason was recorded (D1357)."""
     from atlas_reviewer.service_run import _agentic_coverage_note
 
-    generic = (
-        "Agentic coverage incomplete; see the draft's coverage and omission notes."
-    )
+    generic = "Agentic coverage incomplete: no reason was recorded."
     for status in (
         {"coverage_complete": False},
         {"coverage_complete": False, "coverage_gap": ""},
@@ -2730,3 +2729,25 @@ def test_a_suggestion_span_round_trips_through_the_draft_line():
     assert parsed.suggestion == suggestion and parsed.evidence == "z"
     assert parsed.relocated is False
     assert quote_code("x" * 300, 200, scrub=lambda t: t) == "``"
+
+
+def test_an_incomplete_status_line_always_carries_a_gap_label():
+    """D1357: the report's `coverage_gap` is a fixed label whenever the
+    status line says incomplete, `GAP_UNRECORDED` when it names none, and
+    empty only for a complete or unsaid line."""
+    from atlas_reviewer.notes import COVERAGE_GAPS, GAP_UNRECORDED
+    from atlas_reviewer.service_run import _coverage_gap
+
+    assert _coverage_gap({"coverage_complete": True}) == ""
+    assert _coverage_gap({}) == ""
+    for status in (
+        {"coverage_complete": False},
+        {"coverage_complete": False, "coverage_gap": ""},
+        {"coverage_complete": False, "coverage_gap": "injected text"},
+        {"coverage_complete": False, "coverage_gap": 7},
+    ):
+        assert _coverage_gap(status) == GAP_UNRECORDED
+    for label in COVERAGE_GAPS:
+        assert (
+            _coverage_gap({"coverage_complete": False, "coverage_gap": label}) == label
+        )

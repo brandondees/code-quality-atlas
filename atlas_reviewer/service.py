@@ -100,6 +100,7 @@ from atlas_reviewer.model_tier import (
     tier_wall_factors,
     tiers_fit_sources,
 )
+from atlas_reviewer.notes import GAP_REVIEW_ERROR, GAP_UNRECORDED
 from atlas_reviewer.openrouter import MODEL_ID
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
@@ -2794,7 +2795,26 @@ class Worker:
                 if phase != service_status.COMPLETED
                 else ""
             )
+            cause = self._incomplete_cause(job, report, phase, cause)
             self._status_update(job.event, phase, cause)
+
+    def _incomplete_cause(
+        self, job: Job, report: ReviewReport, phase: str, shared: str
+    ) -> str:
+        """The reason an incomplete review's status update carries (D1357),
+        never empty: a shared lens skip cause when the lenses have one, else
+        the status line's coverage gap, which reads as unrecorded -- and is
+        logged -- when the line named none. Other phases keep `shared`."""
+        if phase != service_status.INCOMPLETE:
+            return shared
+        cause = shared or report.coverage_gap or GAP_UNRECORDED
+        if cause == GAP_UNRECORDED:
+            _record(
+                self._telemetry,
+                "incomplete review without a recorded reason",
+                _fields(job.event),
+            )
+        return cause
 
     def _cleanup_request(
         self, job: Job, report: ReviewReport, fields: dict[str, str | int]
@@ -3002,6 +3022,7 @@ class Worker:
         make_private_dirs(path.parent)
         status = {
             "coverage_complete": False,
+            "coverage_gap": GAP_REVIEW_ERROR,
             "mode": MODE_AGENTIC,
             "review_error": cause,
         }
