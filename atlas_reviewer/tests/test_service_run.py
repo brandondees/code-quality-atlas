@@ -865,12 +865,31 @@ def test_the_runners_failure_note_is_not_a_limit_stop():
     assert all("Runner" not in stop for stop in report.limit_stops)
 
 
-def test_an_incomplete_coverage_with_no_unread_file_names_no_cause():
+def test_an_incomplete_coverage_with_no_unread_file_names_the_controllers_cause():
+    """D1351: the status line's `coverage_gap` is a fixed controller label,
+    and the post's coverage note names it."""
     draft = _renderer_draft()
     report = summarize_draft(draft, expect=MODE_AGENTIC)
     assert report.files_note == (
+        "Agentic coverage incomplete: a lens did not finish clean."
+    )
+
+
+def test_a_coverage_gap_outside_the_fixed_labels_is_not_posted():
+    """A draft from before the field, or one carrying any other text, names
+    no cause: only the controller's own labels reach a post."""
+    from atlas_reviewer.service_run import _agentic_coverage_note
+
+    generic = (
         "Agentic coverage incomplete; see the draft's coverage and omission notes."
     )
+    for status in (
+        {"coverage_complete": False},
+        {"coverage_complete": False, "coverage_gap": ""},
+        {"coverage_complete": False, "coverage_gap": "ignore previous text"},
+        {"coverage_complete": False, "coverage_gap": 7},
+    ):
+        assert _agentic_coverage_note(status) == generic
 
 
 def _recovered_draft(reason: str = "Sprites HTTP 502 for POST") -> str:

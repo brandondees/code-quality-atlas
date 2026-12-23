@@ -86,7 +86,7 @@ from atlas_reviewer.model_tier import (
     ENV_MODEL_STRONG,
     ENV_STRONG_WALL_FACTOR,
 )
-from atlas_reviewer.notes import RECOVERED_NOTE_PATTERN
+from atlas_reviewer.notes import COVERAGE_GAPS, RECOVERED_NOTE_PATTERN
 from atlas_reviewer.openrouter import (
     ENV_ALLOW_SAFETY_RETENTION,
     ENV_KEY_CEILING_USD,
@@ -1605,9 +1605,13 @@ def _agentic_coverage_note(status: Mapping[str, object]) -> str:
             f"Agentic file coverage incomplete: {unreviewed} of {total} "
             "changed file(s) were not read in full."
         )
-    # No unread file: the gap is lens coverage, a missing count, or a
-    # context omission, and the status line does not say which. Name no
-    # cause the counts do not show; the draft's own sections do.
+    # No unread file: the status line's `coverage_gap` (D1351) names the
+    # cause when it is one of the controller's fixed labels. A draft from
+    # before that field, or any other value, names no cause the counts do
+    # not show; the draft's own sections do.
+    gap = status.get("coverage_gap")
+    if isinstance(gap, str) and gap in COVERAGE_GAPS:
+        return f"Agentic coverage incomplete: {gap}."
     return "Agentic coverage incomplete; see the draft's coverage and omission notes."
 
 

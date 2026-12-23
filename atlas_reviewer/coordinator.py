@@ -236,6 +236,17 @@ from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.merge_verdict import MergeVerdict
 from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import (
+    GAP_DELTA_FILE,
+    GAP_FINDING_DROPPED,
+    GAP_LENS_NOT_RUN,
+    GAP_LENS_UNFINISHED,
+    GAP_MERGE,
+    GAP_NO_FILE_COVERAGE,
+    GAP_NO_LENS,
+    GAP_PARTIAL_CONTEXT,
+    GAP_PRIOR_FINDING,
+    GAP_RUNNER,
+    GAP_UNREAD_FILES,
     quote_code,
     quote_untrusted,
     recovered_note,
@@ -786,15 +797,24 @@ class AgenticReview:
         having already held every changed file read; with no clean lens
         anywhere it blocks, its partial verdict being the only coverage
         the review has."""
-        if _lens_gap(self):
-            return False
+        return not self.coverage_gap
+
+    @property
+    def coverage_gap(self) -> str:
+        """Why `coverage_complete` is false, one of `notes.COVERAGE_GAPS`,
+        or "" when it is true (D1351). The first that holds, in the order
+        the rule checks them."""
+        if gap := _lens_gap(self):
+            return gap
         if self.merge is not None and not self.merge.applied:
             # The merge/verify call could not run or did not reconcile
             # (the plan's step 7): the synthesis the review claims is
             # then not the synthesis it ran, so the review fails closed
             # with the refusal named, exactly as a lens gap does.
-            return False
-        return self.runner is None or self.runner.status is RunnerStatus.COMPLETED
+            return GAP_MERGE
+        if self.runner is not None and self.runner.status is not RunnerStatus.COMPLETED:
+            return GAP_RUNNER
+        return ""
 
     @property
     def proposed_event(self) -> ReviewEvent:
@@ -6270,6 +6290,7 @@ def status_line(review: AgenticReview) -> str:
         "review_event": review.event.value,
         "proposed_event": review.proposed_event.value,
         "coverage_complete": review.coverage_complete,
+        "coverage_gap": review.coverage_gap,
         "lenses": counts,
         "verified_findings": len(review.verified),
         "unverified_findings": len(review.unverified),
@@ -6941,11 +6962,11 @@ def _lens_gap(review: AgenticReview) -> str:
     round can have read, so `_delta_uncovered`'s paths gate first, and
     the per-lens and unread-file gates run over the lenses that ran."""
     if review.context_omissions:
-        return "partial context"
+        return GAP_PARTIAL_CONTEXT
     if review.not_picked:
-        return "a picked lens did not run"
+        return GAP_LENS_NOT_RUN
     if _dropped_notes(review):
-        return "a finding was dropped"
+        return GAP_FINDING_DROPPED
     if review.carried_raw or review.carried_omitted:
         # A prior finding the delta could not assess -- a line that
         # parses only as raw text (a legacy unquoted whole-file location
@@ -6956,23 +6977,23 @@ def _lens_gap(review: AgenticReview) -> str:
         # coverage stays incomplete instead, and no plain approval rides
         # on it. A complete record with no standing findings still
         # approves.
-        return "a prior finding the delta could not assess"
+        return GAP_PRIOR_FINDING
     if not review.lenses and not review.reused_lenses:
-        return "no lens selected"
+        return GAP_NO_LENS
     if _delta_uncovered(review):
-        return "a delta-touched file no lens read"
+        return GAP_DELTA_FILE
     if _unread_paths(review):
-        return "unread files"
+        return GAP_UNREAD_FILES
     if _scoped(review.lenses):
         if _uncovered_lens(review.lenses):
-            return "a lens did not finish clean"
+            return GAP_LENS_UNFINISHED
         return ""
     if any(
         r.outcome is not None and r.outcome.changed_files is None for r in review.lenses
     ):
-        return "no recorded file coverage"
+        return GAP_NO_FILE_COVERAGE
     if _uncovered_lens(review.lenses):
-        return "a lens did not finish clean"
+        return GAP_LENS_UNFINISHED
     return ""
 
 
