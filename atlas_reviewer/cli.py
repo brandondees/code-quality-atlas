@@ -41,7 +41,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO, cast
 
-from atlas_reviewer import skip_causes
+from atlas_reviewer import repo_audit, skip_causes
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
 from atlas_reviewer.approval import (
@@ -4220,6 +4220,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="UTC day YYYY-MM-DD (default: today)",
     )
     funding.set_defaults(handler=_cmd_funding_spend)
+
+    aplan = sub.add_parser(
+        "audit-plan",
+        help="print what a full repo audit would cover and cost (no model calls)",
+    )
+    aplan.add_argument("--root", default=".", help="repository checkout to plan for")
+    aplan.add_argument("--tier", choices=repo_audit.TIERS, help="audit tier")
+    aplan.add_argument("--spent-today", default="0", help="USD already spent today")
+    aplan.add_argument("--spent-month", default="0", help="USD spent this month")
+    aplan.add_argument(
+        "--repo-cap",
+        help="the repo's effective daily cap in USD (default: the audit setting alone)",
+    )
+    aplan.add_argument(
+        "--hours-since-last",
+        help="hours since the repo's last audit, for the minimum-interval gate",
+    )
+    aplan.add_argument(
+        "--all-skipped",
+        action="store_true",
+        help="list every skipped shard, not the first 20",
+    )
+    aplan.set_defaults(handler=_cmd_audit_plan)
     snap = sub.add_parser(
         "snapshot-build",
         help="build a recorded eval fixture at a PR's anchor head "
@@ -5548,6 +5571,90 @@ def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
     for source, amount in groups:
         run.out.write(f"{source or '(unset)'} {format(amount, 'f')}\n")
     return EXIT_OK
+
+
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_NAMESPACE",
+)
+
+
+def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
+    """Print the repo-audit plan: tiers, shards, estimate, gate. Reads the
+    checkout's tracked files and spends nothing."""
+
+    def _amount(name: str, raw: str | None) -> Decimal | None:
+        if raw is None:
+            return None
+        try:
+            value = Decimal(raw)
+        except ArithmeticError:
+            raise UsageError(f"audit-plan: {name} must be a number") from None
+        if not value.is_finite() or value < 0:
+            raise UsageError(f"audit-plan: {name} must be a non-negative number")
+        return value
+
+    try:
+        settings = repo_audit.AuditSettings.from_env(run.env)
+    except ValueError as exc:
+        raise UsageError(f"audit-plan: {exc}") from None
+    spent_today = _amount("--spent-today", args.spent_today) or Decimal(0)
+    spent_month = _amount("--spent-month", args.spent_month) or Decimal(0)
+    repo_cap = _amount("--repo-cap", args.repo_cap)
+    hours = _amount("--hours-since-last", args.hours_since_last)
+    root = Path(args.root)
+    # The checkout's own git state, not any repository the caller's
+    # environment points at (the snapshot builder's rule).
+    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    try:
+        listed = [
+            os.fsdecode(raw)
+            for raw in subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            ).stdout.split(b"\0")
+        ]
+    except (OSError, subprocess.CalledProcessError):
+        raise UsageError(f"audit-plan: {root} is not a readable git checkout") from None
+    entries = []
+    unreadable = []
+    for rel in filter(None, listed):
+        try:
+            entries.append(repo_audit.FileEntry(rel, (root / rel).stat().st_size))
+        except OSError:
+            unreadable.append(rel)
+    plan = repo_audit.plan_audit(
+        entries,
+        settings,
+        tier=args.tier,
+        spent_today_usd=spent_today,
+        spent_month_usd=spent_month,
+        hours_since_last=None if hours is None else float(hours),
+        repo_cap_usd=repo_cap,
+        unreadable=unreadable,
+    )
+    # A hypothetical plan until the caller supplies real spend and recency:
+    # say which inputs it assumed, so a bare run is never read as a verified gate.
+    interval = (
+        "minimum interval not checked (no --hours-since-last)"
+        if hours is None
+        else f"{hours} h since the last audit"
+    )
+    cap_note = "" if repo_cap is not None else "; repo cap not given"
+    run.out.write(
+        f"inputs: spent today ${spent_today}, this month ${spent_month}, {interval}{cap_note}\n"
+    )
+    run.out.write(repo_audit.render_plan(plan, full=args.all_skipped))
+    # A refusal is not a usage error: it exits 4 (incomplete), nothing ran.
+    return EXIT_OK if plan.start else EXIT_INCOMPLETE
 
 
 def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
