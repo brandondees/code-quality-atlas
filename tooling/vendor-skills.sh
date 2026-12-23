@@ -695,9 +695,14 @@ do_uninstall() {
       printf 'Warning: %s does not look like something this tool wrote (missing its attribution signature) -- leaving it and %s in place; pass --force to remove them anyway, or delete them by hand if you are sure.\n' \
         "$notice" "$license" >&2
     fi
+    # Read before the redirect below truncates the marker. Without this line
+    # the next --uninstall takes a finished run for one that stopped partway.
+    local source_line
+    source_line=$(grep -m1 '^# source=' "$marker") || source_line=
     {
       printf '# code-quality-atlas vendored skills — do not hand-edit; regenerate with tooling/vendor-skills.sh\n'
       printf '# format=%s\n' "$MARKER_FORMAT"
+      [ -z "$source_line" ] || printf '%s\n' "$source_line"
       local old
       # Guarded on count (same bash-3.2 "${ARR[@]}" nounset hazard as the
       # OLD_NAMES loop above) -- skipped_names is legitimately empty right

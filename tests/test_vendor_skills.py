@@ -1189,6 +1189,23 @@ def test_uninstalling_a_partial_run_keeps_a_license_that_was_already_there(tmp_p
     assert [p.name for p in skills_dir.iterdir()] == ["LICENSE-CC-BY-4.0"]
 
 
+def test_uninstalling_again_after_a_kept_notice_still_removes_the_license(tmp_path):
+    """An --uninstall that leaves an edited NOTICE.md rewrites the marker.
+    That marker still says the run finished, so once the notice is gone the
+    next --uninstall removes the license this tool wrote."""
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target)
+    skills_dir = target / ".claude" / "skills"
+    (skills_dir / "NOTICE.md").write_text("edited\n")
+    assert run_vendor_raw(target, "--uninstall").returncode == 1
+
+    (skills_dir / "NOTICE.md").unlink()
+    result = run_vendor(target, "--uninstall")
+    assert "leaving" not in result.stderr
+    assert not skills_dir.exists()
+
+
 def test_collect_skill_names_sorts_under_the_c_locale(tmp_path):
     """`collect_skill_names` is sourced and called directly, against a
     temp skills/ tree and a `sort` shim first on PATH that records the
