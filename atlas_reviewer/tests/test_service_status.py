@@ -2048,3 +2048,62 @@ def test_the_refusal_draft_names_its_gap(tmp_path):
     status = parse_status(draft)
     assert status["coverage_complete"] is False
     assert status["coverage_gap"] == "the review stopped on an error"
+
+
+def _crash_and_reload(path, times):
+    """Simulate the process dying mid-review `times` times: claim the job
+    (RUNNING is saved), then reload the queue file as a fresh boot does."""
+    for _ in range(times):
+        board = Board(path)
+        assert board.claim() is not None
+    return Board(path)
+
+
+def test_a_head_the_service_died_on_three_times_is_not_run_again(tmp_path):
+    """The replay cap: three interrupted runs end the head with the
+    `crash-loop` reason, and the runner is never started a fourth time."""
+    path = tmp_path / "queue.json"
+    Board(path).enqueue(EVENT)
+    board = _crash_and_reload(path, 3)
+    status = RecordingStatus()
+    ran = []
+    assert _worker(
+        board,
+        lambda event, cancel: ran.append(event) or ReviewRun(True, REPORT),
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert ran == []
+    assert status.updates == [(SHA_A, FAILED, "crash-loop", False)]
+    assert "`/atlas review`" in check_summary(EVENT, FAILED, "crash-loop")
+
+
+def test_two_interrupted_runs_are_still_replayed(tmp_path):
+    path = tmp_path / "queue.json"
+    Board(path).enqueue(EVENT)
+    board = _crash_and_reload(path, 2)
+    status = RecordingStatus()
+    ran = []
+    _worker(
+        board,
+        lambda event, cancel: ran.append(event) or ReviewRun(True, REPORT),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert len(ran) == 1
+
+
+def test_a_graceful_stop_does_not_use_up_a_replay(tmp_path):
+    """A stop releases the claim back to queued before the process exits,
+    so a deploy restart never counts as a crash."""
+    path = tmp_path / "queue.json"
+    Board(path).enqueue(EVENT)
+    for _ in range(4):
+        board = Board(path)
+        job = board.claim()
+        assert job is not None
+        board.release_claim(job)
+    reloaded = Board(path)
+    job = reloaded.claim()
+    assert job is not None and job.interruptions == 0
