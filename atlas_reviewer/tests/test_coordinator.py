@@ -2187,6 +2187,7 @@ def test_the_status_line_is_the_drafts_first_line_and_only_controller_values():
         "review_event": "APPROVE",
         "proposed_event": "APPROVE",
         "coverage_complete": True,
+        "coverage_gap": "",
         "lenses": {"clean": 1, "partial": 0, "failed": 0, "not_run": 0},
         "verified_findings": 0,
         "unverified_findings": 0,
@@ -10263,3 +10264,39 @@ def test_continuation_rounds_stop_after_a_bounded_round_that_read_nothing(
     result, _ = _lenses(tmp_path, [LENS], model, diff=diff, the_trees=trees())
     assert not result.coverage_complete
     assert len(result.lenses) <= 3
+
+
+def test_the_coverage_gap_names_why_a_review_with_clean_lenses_is_incomplete():
+    """D1355: a failed merge step or a runner that did not complete makes
+    the review incomplete with every lens clean; the status line says which."""
+    from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
+    from atlas_reviewer.notes import GAP_MERGE, GAP_RUNNER
+    from atlas_reviewer.synthesis import MergeResult
+
+    clean = [lens_result(AttemptOutcome(Attestation.ATTESTED, changed_files=1))]
+    base = synthesize(clean)
+    assert base.coverage_gap == "" and base.coverage_complete
+
+    merge = replace(
+        base, merge=MergeResult(applied=False, note="the reply did not parse")
+    )
+    assert merge.coverage_gap == GAP_MERGE and not merge.coverage_complete
+    assert parse_status(render_draft(merge, Redactor()))["coverage_gap"] == GAP_MERGE
+
+    runner = RunnerReport(
+        RunnerStatus.FAILED,
+        CleanupStatus.DESTROYED_VERIFIED,
+        "cqa-rev-pr7-abcdef",
+        "failed",
+    )
+    failed = replace(base, runner=runner)
+    assert failed.coverage_gap == GAP_RUNNER and not failed.coverage_complete
+
+
+def test_every_gap_label_is_in_the_posted_set():
+    """D1355: a label `coverage_gap` can return but the set leaves out would
+    silently post the generic sentence."""
+    from atlas_reviewer import notes
+
+    labels = {v for k, v in vars(notes).items() if k.startswith("GAP_")}
+    assert labels == notes.COVERAGE_GAPS
