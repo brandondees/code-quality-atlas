@@ -1027,6 +1027,7 @@ def _eval_run(
     return code, err.getvalue()
 
 
+@pytest.mark.xdist_group(name="eval_run_stages_live_interpreter")
 def test_the_anchor_fixture_runs_offline_through_eval_run(tmp_path, monkeypatch):
     """The honest offline stage-0 (the parity brief's slice E criterion):
     the real `eval-run` over the committed anchor, the scripted reviewer
@@ -1079,6 +1080,7 @@ def _scale_the_declared_commands(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("fixture_dir", [PR640, PR661])
+@pytest.mark.xdist_group(name="eval_run_stages_live_interpreter")
 def test_the_anchor_fixtures_run_offline_through_a_scaled_eval_run(
     tmp_path, fixture_dir, monkeypatch
 ):
@@ -1213,6 +1215,7 @@ def test_a_fixture_missing_either_history_file_is_the_no_history_gap(tmp_path, m
     assert fixture_history(tmp_path) is None
 
 
+@pytest.mark.xdist_group(name="eval_run_stages_live_interpreter")
 def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
     """The real `eval-run` over a committed anchor hands the fixture's
     own history to the bridge's staging: the bundle uploader receives the
