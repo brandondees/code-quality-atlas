@@ -19,6 +19,7 @@ directory and closes it when the review ends.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -28,6 +29,17 @@ import subprocess
 import threading
 from pathlib import Path
 from typing import Self
+
+# Matches `setup_command_script`'s literal wrapper (runner.py): `mkdir -p
+# <neutral_dir> && cd <neutral_dir> && ...`. The neutral dir is suffixed
+# per-runner (`f"{NEUTRAL_DIR}-{name}"`, runner.py:1318) so two runners
+# never collide on it directly -- this regex matches the shared
+# "atlas-neutral" stem regardless of that suffix, which is what lets
+# `exec` recognize a setup-phase script without the `SpritesApi.exec`
+# signature having to carry the run's stage explicitly.
+_SETUP_SCRIPT_RE = re.compile(
+    r"^mkdir -p \S*atlas-neutral\S* && cd \S*atlas-neutral\S* && "
+)
 
 from atlas_reviewer.fakes import DETACH_LAUNCH_RE, PAYLOAD_RE, FakeSprites
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
@@ -45,6 +57,26 @@ REAP_TIMEOUT_S = 5.0
 # completion under this bound, so the polls that follow read a finished
 # run instead of sleeping out real intervals on this machine.
 LOCAL_DETACHED_BUDGET_S = 900.0
+
+# Serializes setup-phase subprocesses across every `LocalSprites` this
+# process spawns (issue #1357's round-2 finding on #1354): a live
+# review's runners are separate Sprite machines, each with its own
+# filesystem, so two runners' declared-setup commands (a `pip install`
+# that reinstalls a package the fixture pins at a different version than
+# this process's own interpreter already has) never collide there.
+# `LocalSprites` stands every one of those runners up as a subprocess on
+# THIS one machine instead, sharing this process's single real
+# interpreter and its site-packages -- so two runners' setup commands
+# running at once (the grounding pre-pass and the main lens pool each
+# stage their own) can race each other's `pip install`, corrupting the
+# losing side's `dist-info` (an `INSTALLER*.tmp` ENOENT). Scoped to setup
+# scripts specifically (via `_SETUP_SCRIPT_RE`), not every exec: several
+# tests exercise real concurrent lens/pool execution through this same
+# class, and serializing those too would change their timing, not just
+# their speed. Module-level, not per-instance: the grounding pre-pass and
+# the main pool each get their own `LocalSprites`, so an instance
+# attribute would not coordinate them.
+_LOCAL_EXEC_LOCK = threading.Lock()
 
 
 class LocalSprites(FakeSprites):
@@ -99,26 +131,32 @@ class LocalSprites(FakeSprites):
         launch = DETACH_LAUNCH_RE.search(script)
         if launch is not None:
             return self._run_detached_launch(launch.group(1), script)
-        try:
-            proc = subprocess.Popen(
-                list(argv),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            raise BoundaryError(f"local exec could not start: {exc}") from exc
-        try:
-            stdout, _stderr = proc.communicate(stdin, timeout=timeout_s)
-        except subprocess.TimeoutExpired as exc:
-            _kill_process_group(proc)
-            received = exc.stdout or b""
-            raise StreamTimeoutError(
-                f"local exec did not finish within its {timeout_s}s budget",
-                received=received,
-                first_byte=False,
-            ) from exc
+        lock = (
+            _LOCAL_EXEC_LOCK
+            if _SETUP_SCRIPT_RE.match(script)
+            else contextlib.nullcontext()
+        )
+        with lock:
+            try:
+                proc = subprocess.Popen(
+                    list(argv),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise BoundaryError(f"local exec could not start: {exc}") from exc
+            try:
+                stdout, _stderr = proc.communicate(stdin, timeout=timeout_s)
+            except subprocess.TimeoutExpired as exc:
+                _kill_process_group(proc)
+                received = exc.stdout or b""
+                raise StreamTimeoutError(
+                    f"local exec did not finish within its {timeout_s}s budget",
+                    received=received,
+                    first_byte=False,
+                ) from exc
         return b"\x01" + stdout
 
     def _run_detached_launch(self, directory: str, script: str) -> bytes:
