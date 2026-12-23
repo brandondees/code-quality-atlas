@@ -1985,8 +1985,9 @@ live calls committed (a call with no reported cost counts at its
 reservation), and `input_tokens` and `output_tokens`, the counts the
 replies reported (a call that reported none adds nothing). The vendor
 section's cover that dataset version's judge calls, a failed run's
-included. All three are `null` when no live model ran the step, and the
-token counts are also `null` when no call reported any. The verify step
+included. All three are `null` when no live provider
+exists. When the ceiling left the live verify step no room, `cost_usd` is
+`0.0`. The token counts are also `null` when no call reported any. The verify step
 feeds the golden comments
 through the quote check and the merge/verify call as if lenses had
 reported them, and scores what survives against the labels; a refused
