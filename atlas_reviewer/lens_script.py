@@ -455,9 +455,13 @@ def _merge(path: Path, raw: object) -> MergeScript:
             f"lens script {path}: merge clusters and dispositions must be lists"
         )
     try:
-        parse_merge_reply(
+        parsed = parse_merge_reply(
             json.dumps({"clusters": clusters, "dispositions": dispositions})
         )
+        if parsed.ignored:
+            # A review reads past one bad entry; a script holding one is a
+            # mistake in the fixture.
+            raise ContractError(parsed.ignored[0])
     except ContractError as exc:
         raise LensScriptError(
             f"lens script {path}: merge breaks the merge reply's shape: {exc}"

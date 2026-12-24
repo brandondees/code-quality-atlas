@@ -3978,7 +3978,11 @@ D41 records the 2026-11-12 probe that did.
     and never verdict input. A `## Synthesis merge` section names what
     the call did; a call the review's limits refused, or a reply that
     does not reconcile, fails the review closed — REVIEW INCOMPLETE, the
-    findings stand unmerged, and the section names the cause.
+    findings stand unmerged, and the section names the cause. One entry
+    that is wrong on its own is ignored, or repaired when its meaning is
+    plain, and named in the section (D1287, #1376); only a reply that is
+    not one JSON object, or an entry that gives no reason, refuses the
+    rest.
   - **Prompt cache.** When the live adapters reported prompt-cache
     sessions (#695, D63), a `## Prompt cache` section follows the model
     calls line: one line per session — a conversation, bounded by its

@@ -2972,6 +2972,56 @@ def test_a_downgrade_that_is_not_lower_is_ignored_and_the_review_stays_complete(
     assert "not below its own" in draft
 
 
+@pytest.mark.parametrize(
+    ("entry", "shown"),
+    [
+        (
+            {"action": "downgrade", "severity": "nit", "reason": "x" * 601},
+            "merge proposal: downgrade to nit",
+        ),
+        (
+            {"action": "drop", "severity": "nit", "reason": "x"},
+            "disposition 1: a drop carries no severity",
+        ),
+        (
+            {"action": "downgrade", "severity": "Nit ", "reason": "x"},
+            "merge proposal: downgrade to nit",
+        ),
+        ({"ids": ["L1-F1"], "reason": "x"}, "cluster 1: a cluster merges two or more"),
+        (
+            {"action": "drop", "reason": "x", "note": "y"},
+            "disposition 1: has keys outside the contract",
+        ),
+        ({"action": "keep", "reason": "x"}, "disposition 1: action must be exactly"),
+    ],
+    ids=["long-reason", "drop-severity", "case", "lone-cluster", "key", "action"],
+)
+def test_one_bad_merge_entry_leaves_the_review_complete_and_the_rest_applied(
+    tmp_path, entry, shown
+):
+    """Issue #1376: each of these refused the whole merge reply, and a
+    review whose lenses had all run was posted as REVIEW INCOMPLETE."""
+    other = finding(
+        location="config/keys.py:1",
+        evidence=f'TOKEN = "{TOKEN}"',
+        finding="a credential ships in the config file",
+    )
+    sibling = {"id": "L1-F2", "action": "downgrade", "severity": "nit", "reason": "r"}
+    merge = {"dispositions": [sibling]}
+    if "ids" in entry:
+        merge["clusters"] = [entry]
+    else:
+        merge["dispositions"].insert(0, {"id": "L1-F1", **entry})
+    model = merge_model([READ_ALL, final(finding(), other)], merge=merge)
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.coverage_complete
+    assert result.merge is not None and result.merge.applied
+    assert ("L1-F2", "merge proposal: downgrade to nit -- r") in result.merge.proposals
+    draft = render_draft(result, Redactor())
+    assert "REVIEW INCOMPLETE" not in draft
+    assert shown in draft
+
+
 def test_a_merge_reply_that_names_a_finding_a_second_time_still_applies(tmp_path):
     """r3's shape (issue #1011): a disposition naming a finding the
     reply's cluster already named no longer refuses the whole merge --
