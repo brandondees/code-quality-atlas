@@ -350,8 +350,8 @@ _REASON_SENTENCES = {
     ),
     LEDGER_UNREADABLE: (
         "The review of head `{sha12}` was refused before it ran: the "
-        "service cannot read its record of what this repository's reviews "
-        "cost today, so it cannot tell what is left of the day's budget. "
+        "service cannot read its record of what today's reviews cost, so "
+        "it cannot tell what is left of the day's budget. "
         "Its operator has to repair the record. Nothing here is a judgment "
         "of this pull request."
     ),

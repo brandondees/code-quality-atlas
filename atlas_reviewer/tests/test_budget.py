@@ -4,9 +4,12 @@ append-only per-repo-per-day ledger, its percent-encoded file names, the
 UTC reset, the stricter-of-the-two refusal, and the named, bounded
 check-then-act race. Offline: temp files only."""
 
+import contextlib
 import errno
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -346,7 +349,7 @@ def test_another_repos_unreadable_file_holds_the_cap_and_not_the_budget(tmp_path
     damaged = spend_file(tmp_path, "org/b", DAY)
     damaged.write_text("garbage\n", encoding="utf-8")
     message, gap = spend.refusal("org/a", "42")
-    assert message == CAP_REACHED
+    assert message == LEDGER_UNREADABLE
     assert damaged.name in gap and "unreadable record" in gap
     # No cap: only the repo's own file matters.
     uncapped = _spend(tmp_path)
@@ -436,6 +439,29 @@ def test_a_once_only_bill_is_not_held_and_written_both(tmp_path, monkeypatch):
     undo()
     assert spend.record_once("o/r", Decimal("60.0000"), 1, "attempt") == (True, "")
     assert spend.refusal("o/r", "") == ("", "")
+    assert spend.committed("o/r") == (Decimal("60.0000"), "")
+
+
+def test_two_workers_settling_one_attempt_write_it_once(tmp_path, monkeypatch):
+    spend = _spend(tmp_path)
+    both = threading.Barrier(2)
+    real = DailySpend._has_key
+
+    def has_key(self, repo, key):
+        found = real(self, repo, key)
+        # Without the lock both workers get here before either appends.
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both.wait(timeout=0.3)
+        return found
+
+    monkeypatch.setattr(DailySpend, "_has_key", has_key)
+    with ThreadPoolExecutor(2) as pool:
+        settled = [
+            pool.submit(spend.record_once, "o/r", Decimal("60.0000"), 1, "attempt")
+            for _ in range(2)
+        ]
+        wrote = sorted(done.result()[0] for done in settled)
+    assert wrote == [False, True]
     assert spend.committed("o/r") == (Decimal("60.0000"), "")
 
 

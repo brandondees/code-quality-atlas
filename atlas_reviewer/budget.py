@@ -680,6 +680,11 @@ class DailySpend:
     _unwritten_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
+    # Held over the key check and the append of `record_once`, so two workers
+    # settling one attempt can't both write it, or hold it and write it.
+    _once_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
     today: Callable[[], date] = field(default_factory=lambda: _utc_today)
     installation: str = ""
 
@@ -795,21 +800,18 @@ class DailySpend:
         total, gap = self.committed(repo)
         if total is None:
             return False, gap
-        if self._has_key(repo, key):
-            return False, ""
-        self._append(
-            repo,
-            {
-                "recorded_at": (
-                    at if at is not None else datetime.now(UTC)
-                ).isoformat(),
-                "calls": calls,
-                "committed_usd": str(amount_usd),
-                "key": key,
-                **self._installation_fields(),
-                **_source_fields(source),
-            },
-        )
+        record: dict[str, str | int] = {
+            "recorded_at": (at if at is not None else datetime.now(UTC)).isoformat(),
+            "calls": calls,
+            "committed_usd": str(amount_usd),
+            "key": key,
+            **self._installation_fields(),
+            **_source_fields(source),
+        }
+        with self._once_lock:
+            if self._has_key(repo, key):
+                return False, ""
+            self._append(repo, record)
         return True, ""
 
     def _installation_fields(self) -> dict[str, str]:
@@ -911,7 +913,7 @@ class DailySpend:
             return "", ""
         spent, gap = self.installation_committed(installation)
         if spent is None:
-            return CAP_REACHED, gap
+            return LEDGER_UNREADABLE, gap
         spent += self._held_today(installation)
         return (CAP_REACHED, "") if spent >= cap else ("", "")
 

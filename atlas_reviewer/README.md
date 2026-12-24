@@ -901,8 +901,9 @@ per installation:
   day's committed spend of all the installation's repositories together:
   each ledger line names the installation it was spent for, and a line
   from before lines did counts as this one's. A spend file of any of its
-  repositories that cannot be read holds the cap (the gap names the
-  file), but not another repository's daily budget. When no cap is set, none
+  repositories that cannot be read holds the cap (refused as
+  "skipped: spend ledger unreadable", and the gap names the file), but not
+  another repository's daily budget. When no cap is set, none
   applies and the per-repo budgets remain the bound. Its value is S10's
   installation store (see the next section); the store-backed provider
   replaces S9's always-none one wherever the store is configured, and a

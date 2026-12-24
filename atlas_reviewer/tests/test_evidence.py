@@ -212,6 +212,21 @@ def test_pull_parsing_keeps_only_a_usable_changed_file_count(value, parsed):
         # not escape the backtick after it.
         ("\\`Closes #5\\`", (5,)),
         ("\\\\`Closes #99`", ()),
+        ("\\\\\\`Closes #5\\`", (5,)),
+        # An indented block is code, and opens neither a fence nor a comment.
+        ("Text:\n\n    ```\n\nCloses #1", (1,)),
+        ("Text:\n\n    <!--\n\nCloses #1", (1,)),
+        ("Text:\n\n    Closes #99\n\nCloses #1", (1,)),
+        # A fence ends with the list item it is in, and only on its own marks.
+        ("- Example:\n  ```\n  code\n\nCloses #1", (1,)),
+        ("- Example:\n\n  ```\n  Closes #99\n  ```\n- Closes #1", (1,)),
+        ("```\n```~\nCloses #99\n```\nCloses #1", (1,)),
+        # A code span stays in its own block.
+        ("- Use `foo\n- Closes #1\n- Use bar`", (1,)),
+        ("# The `x\nCloses #1\n\nand y`", (1,)),
+        ("Use `a\nCloses #99\nb` here", ()),
+        ("A <!-- note\n\nCloses #99\n--> Closes #1", (1,)),
+        ("Mind the `<!--` mark.\n\nCloses #1", (1,)),
     ],
 )
 def test_closing_references_are_read_as_github_reads_them(body, refs):

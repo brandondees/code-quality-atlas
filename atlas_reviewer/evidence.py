@@ -47,15 +47,16 @@ _CLOSING_REF = re.compile(
     r"(?:https?://(?:www\.)?github\.com/(?P<url>[\w.-]+/[\w.-]+)/issues/"
     r"|(?P<repo>[\w.-]+/[\w.-]+)?#)(?P<number>\d{1,9})\b"
 )
-# What GitHub shows as no reference: an HTML comment (a template's example),
-# a fenced block, and a code span, which a blank line ends and an escaped
-# backtick doesn't open.
-_NOT_PROSE = re.compile(
-    r"<!--.*?(?:-->|\Z)"
-    r"|^[ \t]*(?P<fence>`{3,}(?=[^`\n]*$)|~{3,}).*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
-    r"|(?<!`)(?<!(?<!\\)\\)(?P<ticks>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=ticks)(?!`)",
-    re.DOTALL | re.MULTILINE,
+# What hides text inside a paragraph: a comment, and a code span, which an
+# escaped backtick doesn't open.
+_NOT_SHOWN = re.compile(
+    r"<!--.*?-->"
+    r"|(?<![`\\])(?:\\\\)*(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)",
+    re.DOTALL,
 )
+_FENCE = re.compile(r"(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
+_LIST_ITEM = re.compile(r" *(?:[-*+]|\d{1,9}[.)])(?: +|$)")
+_HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
 MAX_ISSUE_REFS = 3
 _SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -190,11 +191,82 @@ def issue_refs(body: str, repo: str = "") -> tuple[int, ...]:
     return _closing_refs(body, repo)[:MAX_ISSUE_REFS]
 
 
+def _in_fence(line: str, fence: str, column: int) -> tuple[bool, str]:
+    """Whether `line` is in the code block `fence` opened in a list item at
+    `column`, and the fence that is open after it."""
+    text = line.strip()
+    if text and len(line) - len(line.lstrip()) < column:
+        return False, ""
+    closes = len(text) >= len(fence) and not text.strip(fence[0])
+    return True, "" if closes else fence
+
+
+def _prose(body: str) -> str:
+    """`body` without what GitHub shows as no reference: comments, code
+    blocks and code spans. It reads as much Markdown as that takes, and
+    where the two could differ it keeps the text: a reference too many costs
+    one lookup, and one too few leaves the issue unread."""
+    shown: list[str] = []
+    block: list[str] = []
+    # The fence a code block is in, and the column its list item starts at.
+    fence, fence_column = "", 0
+    in_comment = False
+    column = 0
+
+    def end_block() -> None:
+        shown.append(_NOT_SHOWN.sub("\0", "\n".join(block)))
+        block.clear()
+
+    for raw in body.splitlines():
+        line = raw.expandtabs(4)
+        indent = len(line) - len(line.lstrip())
+        if fence:
+            inside, fence = _in_fence(line, fence, fence_column)
+            if inside:
+                continue
+        if in_comment:
+            # With no end in it, nothing of the line is left.
+            _, closed, line = line.partition("-->")
+            in_comment = not closed
+        if not line.strip():
+            end_block()
+            continue
+        if item := _LIST_ITEM.match(line):
+            if block or indent < column + 4:
+                end_block()
+                column = item.end()
+                line = " " * column + line[column:]
+                indent = len(line) - len(line.lstrip()) if line.strip() else column
+        elif not block and indent < column:
+            column = 0
+        if not block and indent >= column + 4:
+            continue
+        opened = _FENCE.match(line.lstrip())
+        if opened and indent < column + 4:
+            end_block()
+            fence, fence_column = opened["fence"], column
+            continue
+        if _HEADING.match(line):
+            end_block()
+        block.append(line)
+        before, opened_comment, _ = _NOT_SHOWN.sub("\0", "\n".join(block)).partition(
+            "<!--"
+        )
+        if opened_comment:
+            shown.append(before)
+            block.clear()
+            in_comment = True
+        elif _HEADING.match(line):
+            end_block()
+    end_block()
+    return "\n".join(shown)
+
+
 def _closing_refs(body: str, repo: str) -> tuple[int, ...]:
     """Every issue the body closes, once, in order. A reference that names
     another repository is left out (D1298)."""
     refs: dict[int, None] = {}
-    for m in _CLOSING_REF.finditer(_NOT_PROSE.sub("\0", body.replace("\r\n", "\n"))):
+    for m in _CLOSING_REF.finditer(_prose(body)):
         named = m["url"] or m["repo"]
         if named is None or named.casefold() == repo.casefold():
             refs[int(m["number"])] = None
