@@ -1256,7 +1256,34 @@ jobs:
         # per-context markers and facts are reset per test), which is what
         # makes worker parallelism safe here; the shuffle runs are also
         # what surfaced and pinned the reset_events gap a past PR fixed in
-        # call_facts.py.
+        # call_facts.py. One documented exception: the `eval-run` tests in
+        # test_snapshot.py stage `sys.executable` (D98 -- the eval's own
+        # interpreter by design, not a test artifact), and each test's
+        # grounding pre-pass AND its main lens pool each stage their OWN
+        # runner over `LocalSprites` (local_runner.py), which runs every
+        # staged runner as a real subprocess on THIS one host instead of a
+        # separate Sprite machine the way a live review does -- so both
+        # runners' declared-setup `pip install` writes into the SAME
+        # shared interpreter's site-packages, within one test, not just
+        # across tests. `atlas_reviewer/fixtures/{pr640,pr661}/requirements.txt`
+        # already pin older ruff/pyyaml/types-pyyaml than main's own, so
+        # that install was never actually a no-op (#1354's mypy bump just
+        # added one more divergent package) -- two such installs running
+        # at once corrupt each other's `dist-info` (an `INSTALLER*.tmp`
+        # ENOENT; #1357). `local_runner.py`'s `_LOCAL_EXEC_LOCK` is the
+        # actual fix (97fc9c3): it serializes setup-phase subprocesses
+        # specifically, scoped by a regex over `setup_command_script()`'s
+        # literal wrapper, so it doesn't also serialize the genuine
+        # concurrent execution `test_keepalive.py`/`test_lens_loop.py`/
+        # `test_review_wide.py` exercise through the same class.
+        # `--dist loadgroup` plus each affected test's `xdist_group` mark
+        # (29a592c) is a secondary, narrower defense: it keeps any of
+        # these four tests that land in the same shard off the same
+        # worker at the same time too, the same way the `liveness` job's
+        # fully-serial carve-out handles its own unrelated shared-state
+        # race (a mutant spec splicing a shared worktree) -- but alone it
+        # could not have fixed this failure, since the race is inside one
+        # test's own two runners, not between sibling tests.
         #
         # The pull-request arm deselects the honest anchor eval-run: the
         # pre-pass's real declared-command executions it alone carries are
@@ -1272,7 +1299,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: >-
           python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer
-          --cov-fail-under=0 --cov-report= -n auto --shard=${{ matrix.shard }}/6
+          --cov-fail-under=0 --cov-report= -n auto --dist loadgroup --shard=${{ matrix.shard }}/6
           --deselect "atlas_reviewer/tests/test_snapshot.py::test_the_anchor_fixture_runs_offline_through_eval_run"
       - name: reviewer service tests (atlas_reviewer, with the honest anchor eval-run)
         # The full-suite arm: every non-PR trigger (pushes to main,
@@ -1282,7 +1309,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: >-
           python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer
-          --cov-fail-under=0 --cov-report= -n auto --shard=${{ matrix.shard }}/6
+          --cov-fail-under=0 --cov-report= -n auto --dist loadgroup --shard=${{ matrix.shard }}/6
       - name: Rename the shard's coverage data file for upload
         # The un-prefixed `.coverage` is a dotfile, which artifact upload
         # skips unless told otherwise -- renaming sidesteps the flag and
