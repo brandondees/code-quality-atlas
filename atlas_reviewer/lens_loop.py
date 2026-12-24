@@ -1149,9 +1149,9 @@ _DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
         "run_tests": "run the head tree's pytest suite, or the named test selector, on a disposable copy; the result is evidence at the head SHA",
         "mutate": "apply one mutant (an operator at one line of one file) to a disposable copy of the head tree and report whether the selected tests still pass after it: survived means the guard the mutant stands for is unpinned",
         "run_probe": "write one throwaway test file into a disposable copy of the head tree and run it under the same sandbox as run_tests; the copy is thrown away, so nothing you write survives or reaches the repository",
-        "git_log": "the pull request's commit range as git log --oneline: every commit the pull request adds over its base",
+        "git_log": "the pull request's commit range as git log --oneline: every commit the pull request adds over its base, with the full id git_show takes",
         "git_show": "one commit's patch from the pull request's range or base's history (optionally one path's patch within it), read-only",
-        "git_blame": "who last touched each line of a path's cited span, as of the pull request's head: read-only pre-existing/introduced context",
+        "git_blame": "who last touched each line of a path's cited span, as of the pull request's head, with the full commit id git_show takes: read-only pre-existing/introduced context",
         "bash": "run one shell command of your own in the disposable copy -- a ruff check, a mypy run, a git log over the staged history -- under the same sandbox as run_tests; the copy is thrown away, so nothing you write survives",
     }
 )

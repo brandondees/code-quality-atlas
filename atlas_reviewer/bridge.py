@@ -626,12 +626,14 @@ def history_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
     """One history tool's exec, framed like the other git tools'. The rev
     guard runs first inside the exec: a revision neither the head nor the
     base tip reaches exits 99, which the controller reports as a rejected
-    call carrying the guard's own text."""
+    call carrying the guard's own text. The log and the blame print full
+    commit ids, the only form `git_show` accepts (issue #1455); without
+    `--root`, a blame cuts a root commit's id by one to mark it with `^`."""
     git = " ".join((quote(staged.git), "--git-dir=repo.git", *GIT_OPTIONS))
     head = quote(staged.history_head)
     base = quote(staged.history_base)
     if call.tool == "git_log":
-        argv = f"log --oneline --no-decorate {base}..{head}"
+        argv = f"log --oneline --no-abbrev-commit --no-decorate {base}..{head}"
         precheck = "true"
     elif call.tool == "git_show":
         rev = quote(call.get("rev"))
@@ -649,7 +651,7 @@ def history_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
         path = quote(call.get("path"))
         start = call.get("line")
         end = call.get("end_line") or start
-        argv = f"blame --date=short -L {start},{end} {head} -- {path}"
+        argv = f"blame -l --root --date=short -L {start},{end} {head} -- {path}"
         precheck = "true"
     shown_source = (
         f"head -n {limits.max_lines} out | head -c {limits.max_bytes}"

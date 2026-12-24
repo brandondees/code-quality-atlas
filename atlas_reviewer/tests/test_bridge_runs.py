@@ -5605,6 +5605,49 @@ def test_the_history_tools_read_the_staged_bundle(tmp_path):
     assert "outside the pull request" in outside.content.text
 
 
+def test_a_lens_can_show_the_commits_the_log_and_the_blame_name(tmp_path):
+    """Issue #1455: the log and the blame printed short ids, and `git_show`
+    takes only a full one. Line 1 is from the root commit, whose id `git
+    blame` cuts to make room for a `^`."""
+    _repo, base, head, bundle = _seed_history(tmp_path)
+    tree = source_tarball(
+        {"calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n"}
+    )
+    named, shown = [], []
+
+    def body(bridge):
+        log = bridge.call("git_log", {}).content.text
+        blame = bridge.call(
+            "git_blame", {"path": "calc.py", "line": 1, "end_line": 2}
+        ).content.text
+        named.extend(re.findall(r"^([0-9a-f^]+) ", f"{log}\n{blame}", re.MULTILINE))
+        shown.extend(bridge.call("git_show", {"rev": rev}) for rev in named)
+        shown.extend(
+            bridge.call("git_show", {"rev": rev}) for rev in (head[:12], "main", "HEAD")
+        )
+        return "done"
+
+    report = run_bridge(
+        LocalSprites(),
+        MemoryLedger(),
+        SourceTrees(tree, tree, base, head),
+        body,
+        redactor=Redactor(),
+        changed=frozenset({"calc.py"}),
+        name="cqa-history-test",
+        deadline_s=300,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        history_bundle=bundle,
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert named == [head, base, head]
+    assert [result.status for result in shown] == [Status.OK] * 3 + [
+        Status.REJECTED
+    ] * 3
+
+
 def test_the_history_tools_report_a_run_with_no_bundle(tmp_path):
     (no_log,) = calls(tmp_path, ("git_log", {}))[0]
     assert no_log.status is Status.UNAVAILABLE

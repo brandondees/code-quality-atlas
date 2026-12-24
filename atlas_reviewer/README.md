@@ -1394,7 +1394,8 @@ not fit), overridable with `ATLAS_TEST_TIMEOUT_S` (30 to 600).
 ## The read-only history tools (D80's git-history update)
 
 The lenses can read the pull request's own history now: `git_log` (the
-commit range as `git log --oneline`), `git_show` (one commit's patch, or
+commit range as `git log --oneline`, with full commit ids), `git_show`
+(one commit's patch, by a full id as the other two print it, or
 one path's patch within it), and `git_blame` (who last touched each line
 of a cited span, as of the pull request's head — the pre-existing/
 introduced context a finding's attribution needs). The history reaches
