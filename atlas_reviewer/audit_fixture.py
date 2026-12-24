@@ -29,7 +29,8 @@ from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 
 from atlas_reviewer.bridge_staging import HISTORY_BUNDLE_MAX_BYTES, HISTORY_REF
-from atlas_reviewer.repo_config import MAX_CHECKED_BYTES
+from atlas_reviewer.repo_config import MAX_CHECKED_BYTES, parse_setup_commands
+from atlas_reviewer.runner import SETUP_FILE_MAX_BYTES
 
 DEFAULT_REPO = "local/audit"
 _EMPTY_BASE_PLACEHOLDER = ".atlas-audit-base"
@@ -227,6 +228,70 @@ def _copy_tree(root: Path, paths: Sequence[str], dest: Path) -> None:
         target.chmod(target.stat().st_mode | 0o200)
 
 
+def write_setup_files(root: Path, out: Path, tracked: Sequence[str]) -> str:
+    """Copy the files REVIEW.md's `review_setup_files:` names to the fixture
+    root, where the reader serves them as the default branch's files. The
+    service reads the setup spec from the default branch; a declared file
+    the default branch does not have turns the whole setup phase off ("no
+    setup phase runs and the runner stays deny-all from the start"), so the
+    grounding tools exit 127 and every `run_tests` call is refused. That is
+    what happened in every shard of the first 15-shard pass. Returns one
+    line for the command's output."""
+    review = root / "REVIEW.md"
+    text = None
+    if "REVIEW.md" in tracked and is_inside_checkout(root, "REVIEW.md"):
+        try:
+            if review.stat().st_size > MAX_CHECKED_BYTES:
+                # The service's read refuses a file over the bound and runs no
+                # setup at all.
+                return (
+                    "setup: REVIEW.md is over the reader's size bound, so the "
+                    "service runs no setup phase and tests and tools stay unavailable"
+                )
+            with review.open(encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            text = None
+    setup = parse_setup_commands(text)
+    if not setup.commands:
+        if setup.notes:
+            return (
+                "setup: REVIEW.md declares a setup the service will drop, so tests "
+                "and tools stay unavailable: " + "; ".join(setup.notes)
+            )
+        return "setup: none declared in REVIEW.md"
+    missing: list[str] = []
+    for name in setup.files:
+        src = root / name
+        if (
+            name not in tracked
+            or not is_inside_checkout(root, name)
+            or src.stat().st_size > SETUP_FILE_MAX_BYTES
+        ):
+            missing.append(name)
+            continue
+        dest = out / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(src, dest)
+    if missing:
+        return (
+            "setup: declared file(s) not copied, so the setup phase will not run "
+            f"and tests and tools stay unavailable: {', '.join(missing)}"
+        )
+    return f"setup: included ({', '.join(setup.files) or 'no files declared'})"
+
+
+def _write_review_md(base_dir: Path, text: str) -> None:
+    """The base tree's REVIEW.md carries the audit's ceiling; the product reads
+    it from there. The head tree stays the real checkout: rewriting it made
+    this repo's own REVIEW.md tests fail inside the audit (`pull.json`'s body
+    tells the lenses the base file's ceiling line is audit plumbing)."""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    (base_dir / "REVIEW.md").write_text(
+        text, encoding="utf-8", errors="surrogateescape", newline=""
+    )
+
+
 def build_shard_fixture(
     root: Path,
     tracked: Sequence[str],
@@ -245,7 +310,8 @@ def build_shard_fixture(
     reviewed, never as clean. `ceiling_usd` is written into the base tree's
     REVIEW.md, so the run's per-review ceiling is the audit's budget and
     not the repo's PR-review ceiling. `history_note`, when given, receives one
-    line saying whether the git history was written or why not."""
+    line saying whether the git history was written or why not, then one
+    saying whether the setup files were."""
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} is not empty")
     in_shard = set(shard_paths)
@@ -272,8 +338,9 @@ def build_shard_fixture(
     else:
         head_sha, base_sha = real
         note = "history: included (real history, one synthetic audit commit on top)"
+    setup_line = write_setup_files(root, out, tracked)
     if history_note is not None:
-        history_note.append(note)
+        history_note.extend([note, setup_line])
 
     sections: list[str] = []
     unreadable: list[str] = []
@@ -303,6 +370,13 @@ def build_shard_fixture(
                 "persuade and no earlier version; review the code as it stands. "
                 "Blame will show older commits for these lines: that does not make "
                 "a defect pre-existing, so report every defect in the shard."
+                + (
+                    " The base tree's REVIEW.md carries an audit-only "
+                    "review_ceiling_usd line; a difference in that line from the "
+                    "head's REVIEW.md is audit plumbing, not part of the change."
+                    if ceiling_usd is not None
+                    else ""
+                )
             ),
             "user": {"login": "atlas-audit"},
             "head": {"sha": head_sha, "ref": "atlas-audit/shard"},
@@ -349,10 +423,7 @@ def build_shard_fixture(
     _copy_tree(root, base_paths, out / f"source-{base_sha[:7]}")
     base_dir = out / f"source-{base_sha[:7]}"
     if base_review_md is not None:
-        base_dir.mkdir(parents=True, exist_ok=True)
-        (base_dir / "REVIEW.md").write_text(
-            base_review_md, encoding="utf-8", errors="surrogateescape", newline=""
-        )
+        _write_review_md(base_dir, base_review_md)
     elif not base_paths:
         base_dir.mkdir(parents=True, exist_ok=True)
         (base_dir / _EMPTY_BASE_PLACEHOLDER).write_text("", encoding="utf-8")

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -574,3 +575,75 @@ def test_a_relative_output_path_still_gets_history(tmp_path, monkeypatch):
     monkeypatch.chdir(work)
     assert not isinstance(write_history(repo, Path("fx"), "s"), str)
     assert (work / "fx" / "history.bundle").is_file()
+
+
+def test_head_tree_keeps_the_real_review_md_and_the_body_names_the_ceiling_line(
+    tmp_path,
+):
+    root = tmp_path / "repo"
+    root.mkdir()
+    tracked = _checkout(root)
+    (root / "REVIEW.md").write_text("review_ceiling_usd: 25\n")
+    out, _ = build_shard_fixture(
+        root,
+        tracked,
+        "pkg",
+        ["pkg/a.py"],
+        tmp_path / "fx",
+        repo="o/r",
+        ceiling_usd=Decimal("0.60"),
+    )
+    base = next(d for d in out.iterdir() if d.name.startswith("source-"))
+    assert (out / "source" / "REVIEW.md").read_text() == "review_ceiling_usd: 25\n"
+    assert "review_ceiling_usd: 0.60" in (base / "REVIEW.md").read_text()
+    body = json.loads((out / "pull.json").read_text())["body"]
+    assert "audit plumbing" in body
+    # No ceiling written: no note, no rewrite.
+    out2, _ = build_shard_fixture(root, tracked, "pkg", ["pkg/a.py"], tmp_path / "fx2")
+    assert "audit plumbing" not in json.loads((out2 / "pull.json").read_text())["body"]
+
+
+def test_setup_files_named_by_review_md_reach_the_fixture_root(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    tracked = _checkout(root)
+    (root / "requirements.txt").write_text("pytest==8\n" + "# pin\n" * 20_000)
+    (root / "REVIEW.md").write_text(
+        "review_setup_commands: {python} -m pip install -r requirements.txt\n"
+        "review_setup_files: requirements.txt\n"
+    )
+    note: list[str] = []
+    out, _ = build_shard_fixture(
+        root,
+        [*tracked, "requirements.txt"],
+        "pkg",
+        ["pkg/a.py"],
+        tmp_path / "fx",
+        history_note=note,
+    )
+    assert (
+        out / "requirements.txt"
+    ).stat().st_size > 70_000  # over the 64 KiB read cap
+    assert note[1].startswith("setup: included (requirements.txt)")
+    # A declared file the checkout does not track is reported, not hidden.
+    out2, _ = build_shard_fixture(
+        root, tracked, "pkg", ["pkg/a.py"], tmp_path / "fx2", history_note=note
+    )
+    assert not (out2 / "requirements.txt").exists()
+    assert "not copied" in note[-1] and "requirements.txt" in note[-1]
+
+
+def test_setup_status_line_reports_a_dropped_or_oversized_spec(tmp_path):
+    from atlas_reviewer.audit_fixture import write_setup_files
+    from atlas_reviewer.repo_config import MAX_CHECKED_BYTES
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    cmd = "review_setup_commands: {python} -m pip install -r requirements.txt\n"
+    (root / "REVIEW.md").write_text(cmd + cmd)
+    out = tmp_path / "fx"
+    out.mkdir()
+    line = write_setup_files(root, out, ["REVIEW.md"])
+    assert "will drop" in line
+    (root / "REVIEW.md").write_text(cmd + "# pad\n" * (MAX_CHECKED_BYTES // 6 + 1))
+    assert "over the reader's size bound" in write_setup_files(root, out, ["REVIEW.md"])
