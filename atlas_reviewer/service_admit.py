@@ -115,6 +115,16 @@ class Ignored:
     reason: str
 
 
+def signature_well_formed(header: str | None) -> bool:
+    """True when ``header`` has the shape GitHub signs with: ``sha256=``
+    and an ASCII digest of the right length. It needs no body, and it
+    says nothing about whether the digest is the right one."""
+    if header is None or not header.startswith(_SHA256_PREFIX):
+        return False
+    presented = header[len(_SHA256_PREFIX) :]
+    return len(presented) == _DIGEST_CHARS and presented.isascii()
+
+
 def signature_matches(body: bytes, header: str | None, secret: str) -> bool:
     """True when ``header`` is the lowercase hex HMAC-SHA256 of ``body``.
 
@@ -124,11 +134,9 @@ def signature_matches(body: bytes, header: str | None, secret: str) -> bool:
     of any other length, or one with a non-ASCII character (which
     ``hmac.compare_digest`` raises on), is rejected before that compare.
     """
-    if not secret or not header or not header.startswith(_SHA256_PREFIX):
+    if not secret or header is None or not signature_well_formed(header):
         return False
     presented = header[len(_SHA256_PREFIX) :]
-    if len(presented) != _DIGEST_CHARS or not presented.isascii():
-        return False
     digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(presented, digest)
 

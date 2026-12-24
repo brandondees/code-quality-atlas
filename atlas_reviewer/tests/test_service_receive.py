@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -29,6 +30,10 @@ from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import event_runner_name
 from atlas_reviewer.service import (
+    _BODY_BUDGET_S,
+    _HEADER_BUDGET_S,
+    _MAX_BODY_READS,
+    _MAX_CLIENT_BODY_READS,
     _MAX_HTTP_HANDLERS,
     PostAuthError,
     PostNotCurrent,
@@ -464,13 +469,16 @@ def test_health_and_the_socket_refuse_a_bad_signature(tmp_path):
         good.close()
         sock = socket.create_connection((host, port), timeout=2)
         sock.sendall(
-            b"POST /webhook HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            b"POST /webhook HTTP/1.1\r\nHost: localhost\r\n"
+            b"X-Hub-Signature-256: sha256=" + b"0" * 64 + b"\r\n"
+            b"Connection: close\r\n\r\n"
         )
         assert b"411" in sock.recv(200)
         sock.close()
         huge = socket.create_connection((host, port), timeout=2)
         huge.sendall(
             b"POST /webhook HTTP/1.1\r\nHost: localhost\r\n"
+            b"X-Hub-Signature-256: sha256=" + b"0" * 64 + b"\r\n"
             b"Content-Length: 99999999\r\nConnection: close\r\n\r\n"
         )
         assert b"413" in huge.recv(200)
@@ -2738,6 +2746,7 @@ def test_a_continuous_trickle_is_refused_before_the_body_ends(tmp_path, monkeypa
             b"Host: localhost\r\n"
             b"Content-Length: 20\r\n"
             b"X-GitHub-Event: pull_request\r\n"
+            b"X-Hub-Signature-256: sha256=" + b"0" * 64 + b"\r\n"
             b"\r\n"
         )
         sock.settimeout(0.05)
@@ -2785,6 +2794,7 @@ def test_a_trickled_body_is_refused_on_the_socket(tmp_path, monkeypatch):
             b"Host: localhost\r\n"
             b"Content-Length: 8\r\n"
             b"X-GitHub-Event: pull_request\r\n"
+            b"X-Hub-Signature-256: sha256=" + b"0" * 64 + b"\r\n"
             b"\r\nx"
         )
         started = time.monotonic()
@@ -2805,6 +2815,193 @@ def test_a_trickled_body_is_refused_on_the_socket(tmp_path, monkeypatch):
         server.shutdown()
         listener.join(timeout=2)
         server.server_close()
+
+
+def _post_head(client: str, *, path: str = "/webhook", signature: str = "") -> bytes:
+    """The headers of a POST whose body is not sent yet."""
+    return (
+        f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n"
+        f"Fly-Client-IP: {client}\r\n"
+        f"X-Hub-Signature-256: {signature or 'sha256=' + '0' * 64}\r\n\r\n"
+    ).encode()
+
+
+def _status_line(sock: socket.socket) -> bytes:
+    """The response's first line, or empty when none came in time."""
+    data = b""
+    try:
+        while b"\r\n" not in data:
+            chunk = sock.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+    except (TimeoutError, ConnectionResetError):
+        pass
+    return data.split(b"\r\n", 1)[0]
+
+
+def _until(condition) -> None:
+    deadline = time.monotonic() + 2
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+@contextmanager
+def _listening(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    server = ReviewServer(_config(tmp_path), board, lambda line: None)
+    listener = threading.Thread(target=server.serve_forever, daemon=True)
+    listener.start()
+    socks: list[socket.socket] = []
+
+    def send(data: bytes) -> socket.socket:
+        sock = socket.create_connection(server.server_address, timeout=2)
+        socks.append(sock)
+        sock.sendall(data)
+        return sock
+
+    try:
+        yield server, send
+    finally:
+        for sock in socks:
+            sock.close()
+        server.shutdown()
+        listener.join(timeout=2)
+        server.server_close()
+
+
+def _get_health(server) -> int:
+    conn = HTTPConnection(*server.server_address, timeout=2)
+    try:
+        conn.request("GET", "/health")
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def _post_delivery(server, client: str) -> int:
+    body = _body()
+    conn = HTTPConnection(*server.server_address, timeout=2)
+    try:
+        conn.request(
+            "POST",
+            "/webhook",
+            body=body,
+            headers={
+                "Fly-Client-IP": client,
+                "X-Hub-Signature-256": _sign(body),
+                "X-GitHub-Event": "pull_request",
+            },
+        )
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def test_unfinished_bodies_leave_room_for_other_requests(tmp_path):
+    with _listening(tmp_path) as (server, send):
+        for _ in range(16):
+            send(_post_head("203.0.113.7"))
+        assert _post_delivery(server, "192.0.2.1") == 202
+        assert _get_health(server) == 200
+
+
+def test_one_client_is_held_to_its_share_of_body_reads(tmp_path):
+    with _listening(tmp_path) as (server, send):
+        held = [send(_post_head("203.0.113.7")) for _ in range(_MAX_CLIENT_BODY_READS)]
+        _until(lambda: server.body_reads.total() == _MAX_CLIENT_BODY_READS)
+        assert b" 429 " in _status_line(send(_post_head("203.0.113.7")))
+        # A place comes back when its request ends.
+        held[0].close()
+        _until(lambda: server.body_reads.total() < _MAX_CLIENT_BODY_READS)
+        assert _post_delivery(server, "203.0.113.7") == 202
+
+
+def test_health_answers_while_every_body_read_is_taken(tmp_path):
+    with _listening(tmp_path) as (server, send):
+        for n in range(_MAX_BODY_READS):
+            send(_post_head(f"203.0.113.{n // _MAX_CLIENT_BODY_READS}"))
+        _until(lambda: server.body_reads.total() == _MAX_BODY_READS)
+        assert b" 429 " in _status_line(send(_post_head("192.0.2.1")))
+        assert _get_health(server) == 200
+
+
+@pytest.mark.parametrize(
+    ("head", "status"),
+    [
+        (_post_head("192.0.2.1", path="/elsewhere"), b" 404 "),
+        (_post_head("192.0.2.1", signature="sha256=abc"), b" 401 "),
+        (_post_head("192.0.2.1", signature="sha1=" + "0" * 64), b" 401 "),
+    ],
+)
+def test_a_post_its_headers_rule_out_is_answered_without_its_body(
+    tmp_path, head, status
+):
+    with _listening(tmp_path) as (_server, send):
+        assert status in _status_line(send(head))
+
+
+def test_headers_that_keep_trickling_are_cut_off(tmp_path, monkeypatch):
+    """Each byte lands well inside the socket's idle timeout, so only the
+    deadline on the headers as a whole can end the request."""
+    import atlas_reviewer.service as service_mod
+
+    monkeypatch.setattr(service_mod, "_HEADER_BUDGET_S", 0.4)
+    with _listening(tmp_path) as (_server, send):
+        sock = send(b"GET /health HTTP/1.1\r\nX-Slow: ")
+        sock.settimeout(0.05)
+        started = time.monotonic()
+        closed = False
+        while not closed and time.monotonic() - started < 3:
+            try:
+                sock.sendall(b"x")
+                closed = sock.recv(1024) == b""
+            except TimeoutError:
+                continue
+            except OSError:
+                closed = True
+        assert closed
+        assert time.monotonic() - started < 2
+
+
+def test_a_body_after_slow_headers_still_gets_its_own_time(tmp_path, monkeypatch):
+    import atlas_reviewer.service as service_mod
+
+    monkeypatch.setattr(service_mod, "_HEADER_BUDGET_S", 0.5)
+    body = _body()
+    head = (
+        f"POST /webhook HTTP/1.1\r\nContent-Length: {len(body)}\r\n"
+        f"X-Hub-Signature-256: {_sign(body)}\r\n"
+        "X-GitHub-Event: pull_request\r\n\r\n"
+    ).encode()
+    with _listening(tmp_path) as (_server, send):
+        sock = send(head)
+        time.sleep(0.7)
+        sock.sendall(body)
+        assert b" 202 " in _status_line(sock)
+
+
+def test_a_request_is_given_less_time_than_github_waits():
+    assert _HEADER_BUDGET_S + _BODY_BUDGET_S < 10
+
+
+@pytest.mark.parametrize(
+    ("named", "client"),
+    [
+        ("203.0.113.7", "203.0.113.7"),
+        ("2001:db8:1:2:3::4", "2001:db8:1:2::/64"),
+        ("2001:db8:1:2:ffff::", "2001:db8:1:2::/64"),
+        ("::ffff:203.0.113.7", "203.0.113.7"),
+        ("not an address", "127.0.0.1"),
+        (None, "127.0.0.1"),
+    ],
+)
+def test_the_client_a_request_is_counted_under(named, client):
+    handler = _Handler.__new__(_Handler)
+    handler.headers = {} if named is None else {"Fly-Client-IP": named}
+    handler.client_address = ("127.0.0.1", 4321)
+    assert handler._client() == client
 
 
 def test_the_module_entry_shares_the_poster_hook():
