@@ -1804,6 +1804,70 @@ def test_a_bad_line_charges_nobody_it_cannot_tie_to_the_current_head(tmp_path):
     assert own.coverage_complete
 
 
+def _merge_priors(tmp_path, *lines_by_round):
+    from atlas_reviewer.coordinator import _priors_block
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    for number, lines in enumerate(lines_by_round):
+        log.append(
+            RoundRecord(
+                EVENT.repo,
+                EVENT.pr_number,
+                str(number) * 40,
+                LENS,
+                "COMMENT",
+                lines,
+                False,
+            )
+        )
+    block = _priors_block(log, EVENT)
+    assert block is not None
+    return block.content.text
+
+
+def _round_lines(number, count=10, width=180):
+    return tuple(
+        f'L1-F{i} major "calc.py:{i}" ROUND{number} ' + "x" * width
+        for i in range(1, count + 1)
+    )
+
+
+def test_the_merge_call_sees_the_newest_rounds_whole(tmp_path):
+    """Issue #1509: the block was cut from the end, so a long history hid the
+    round the author had just answered."""
+    from atlas_reviewer.synthesis import MERGE_PRIORS_CHARS
+
+    text = _merge_priors(tmp_path, *(_round_lines(n) for n in range(6)))
+    assert len(text) <= MERGE_PRIORS_CHARS
+    assert [n for n in range(6) if f"ROUND{n} " in text] == [3, 4, 5]
+    assert [text.count(f"ROUND{n} ") for n in (3, 4, 5)] == [10, 10, 10]
+    assert text.index("ROUND3") < text.index("ROUND4") < text.index("ROUND5")
+    assert text.startswith("(3 older rounds left out of this block for room)\n")
+
+
+def test_a_newest_round_over_the_merge_budget_is_cut_not_lost(tmp_path):
+    from atlas_reviewer.redact import TRUNCATION_MARKER
+    from atlas_reviewer.synthesis import MERGE_PRIORS_CHARS
+
+    big = _round_lines(1, count=3, width=2_700)
+    text = _merge_priors(tmp_path, _round_lines(0, count=1), big)
+    assert len(text) <= MERGE_PRIORS_CHARS
+    assert text.startswith(
+        "(1 older round left out of this block for room)\nround at 111111111111: COMMENT"
+    )
+    assert "ROUND1 " in text and text.endswith(TRUNCATION_MARKER)
+
+
+def test_a_history_that_fits_the_merge_budget_has_no_note(tmp_path):
+    text = _merge_priors(tmp_path, ("one",), (), ("two", "three"))
+    assert text == (
+        "round at 000000000000: COMMENT\n  one\n"
+        "round at 111111111111: COMMENT\n"
+        "round at 222222222222: COMMENT\n  two\n  three"
+    )
+
+
 def test_a_log_write_failure_keeps_the_review(tmp_path):
     from atlas_reviewer.rounds import RoundLog
 

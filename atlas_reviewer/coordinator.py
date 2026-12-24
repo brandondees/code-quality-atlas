@@ -299,6 +299,7 @@ from atlas_reviewer.rounds import (
     RoundRecord,
     UnreadableLine,
     fit_record,
+    pack_newest,
     prior_blocks,
     records_for,
     slow_commands,
@@ -5495,7 +5496,9 @@ def _plural(n: int) -> str:
 def _priors_block(round_log: RoundLog | None, event: PrEvent) -> UntrustedBlock | None:
     """The pull request's prior rounds' recorded findings, as one fenced
     block the merge call checks disputes and repeat findings against.
-    An unreadable log or a pull request with no records carries no
+    When they do not all fit, the newest rounds are kept whole and the
+    block says how many older ones it left out (issue #1509): the last
+    round is the one the author has just answered. An unreadable log or a pull request with no records carries no
     block: the call then judges against the conversation alone, and no
     prior round is claimed that the log cannot show."""
     if round_log is None:
@@ -5504,15 +5507,29 @@ def _priors_block(round_log: RoundLog | None, event: PrEvent) -> UntrustedBlock 
     if loaded.file_unreadable:
         return None
     mine, _others = records_for(loaded.records, event.repo, event.pr_number)
-    lines = []
-    for record in mine:
-        lines.append(f"round at {record.head_sha[:12]}: {record.event}")
-        lines.extend(f"  {line}" for line in record.findings)
-    if not lines:
+    if not mine:
         return None
-    return UntrustedBlock(
-        "prior-rounds", RepoText(capped("\n".join(lines), MERGE_PRIORS_CHARS))
-    )
+    rounds = [
+        "\n".join(
+            (
+                f"round at {record.head_sha[:12]}: {record.event}",
+                *(f"  {line}" for line in record.findings),
+            )
+        )
+        for record in mine
+    ]
+    text = "\n".join(rounds)
+    if len(text) > MERGE_PRIORS_CHARS:
+        room = MERGE_PRIORS_CHARS - len(_rounds_left_out(len(rounds)))
+        kept = pack_newest(rounds, room, 1)
+        shown = [rounds[index] for index in kept] or [capped(rounds[-1], room)]
+        left_out = len(rounds) - len(shown)
+        text = (_rounds_left_out(left_out) if left_out else "") + "\n".join(shown)
+    return UntrustedBlock("prior-rounds", RepoText(text))
+
+
+def _rounds_left_out(count: int) -> str:
+    return f"({count} older round{_plural(count)} left out of this block for room)\n"
 
 
 def _grounding_slow(
