@@ -553,12 +553,17 @@ reservation, and the paths still being read):
 - otherwise the review is kept and a follow-up review of the new head
   queues behind it.
 
-The classification reads GitHub's comparison of the two heads plus the
-pull request's base (`classify_delivery` in `head_change.py`), and the
+The classification reads GitHub's comparison of the two heads and its
+comparison of the base branch with the new head (`classify_delivery` in
+`head_change.py`). The second one lists the pull request's own commits.
+The commits a merge brought in from the base are not judged, and the push
+is a merge of the base branch when every own commit it adds is a
+two-parent merge whose second parent came from the base. The
 benign kinds are claimed only on evidence: a failed fetch, a cut commit
-list (a comparison at GitHub's files cap may be cut, and a comparison
-with no `files` array is refused outright), or a merge whose base side
-cannot be identified reads as code; an empty, untruncated range changes
+list on either side (a comparison at GitHub's files cap may be cut, and a
+comparison
+with no `files` array is refused outright), or a commit whose origin
+cannot be told reads as code; an empty, untruncated range changes
 nothing the review reads and is benign. A push no evidence classified
 at all keeps the review — the owner's default — and the gap is on the
 decision's telemetry with an error status: a deployment whose App

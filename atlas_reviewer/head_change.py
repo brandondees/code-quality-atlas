@@ -14,16 +14,18 @@ or budget spent -- so most of its remaining spend would be on stale code.
 Three inputs drive the decision, each degraded safely:
 
 - **What the push changes.** The parent fetches GitHub's comparison of
-  the reviewed head and the new head, plus the pull request's base, and
-  `classify_push` reduces it to one of three kinds: a merge of the base
-  branch, a docs-or-tests-only change, or code. Every commit of the
-  range whose second parent is not the newest base commit the range
-  carries counts as code, so a merge of a feature branch is never read
-  as a base merge. Where the evidence is missing -- a fetch that failed,
-  a comparison whose commit list was cut, a merge whose base side cannot
-  be identified -- the kind is `CODE`: the benign kinds are claimed only
-  on evidence, never by default. An undecidable push therefore keeps the
-  running review (the owner's default), and the gap is recorded.
+  the reviewed head and the new head, and of the base branch and the new
+  head, and `classify_push` reduces them to one of three kinds: a merge
+  of the base branch, a docs-or-tests-only change, or code. The second
+  comparison names the pull request's own commits. The commits a merge
+  brought in from the base are not among them and are not judged; every
+  own commit of the range must be a merge from the base, so an ordinary
+  commit or a merge of a feature branch is never read as a base merge.
+  Where the evidence is missing -- a fetch that failed, a comparison
+  whose commit list was cut or cannot be read -- the kind is `CODE`: the
+  benign kinds are claimed only on evidence, never by default. An
+  undecidable push therefore keeps the running review (the owner's
+  default), and the gap is recorded.
 - **What the review is still reading.** The review child records one
   telemetry event per settled lens in the run directory's events file
   (`progress` / `lens settled`), carrying the lens count, the spend so
@@ -51,7 +53,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -171,47 +173,49 @@ def classify_push(
     commits: Sequence[Mapping[str, object]],
     paths: Sequence[str],
     *,
-    base_tip: str | None,
+    own: Collection[str] | None,
     truncated: bool = False,
 ) -> PushClass:
     """The push's kind from the range's commits and changed paths.
 
     `commits` is GitHub's comparison listing, each entry carrying
-    `sha` and `parents`. A merge commit (`parents` longer than one) is a
-    base merge only when `base_tip` is known and its second parent is
-    that tip -- `merge_base(base, new)`, the newest base commit the new
-    head carries. Two base merges in one range misclassify the older one
-    as code: the conservative direction, a cancel-eligible push. A cut
+    `sha` and `parents`. It lists what `git log old..new` lists, so a base
+    merge arrives with every base commit it brought in. `own` is the pull
+    request's own commits -- the SHAs reachable from the new head and not
+    from the base branch, None when they are not known. Only the own
+    commits of the range are judged, and each must be a merge from the
+    base, so any number of base merges in one push is recognised. A cut
     commit list is unprovable either way and reads as code.
 
     An empty, untruncated range changes nothing the review reads and is
     benign by the same rule as a merge-only push."""
     if truncated:
         return PushClass(PushKind.CODE, tuple(paths))
-    if not commits:
-        return PushClass(PushKind.MERGE_ONLY, tuple(paths))
-    if all(_is_base_merge(commit, base_tip) for commit in commits):
+    if all(_from_base(commit, own) for commit in commits):
         return PushClass(PushKind.MERGE_ONLY, tuple(paths))
     if all(risk_tier(path) in (TESTS, DOCS) for path in paths):
         return PushClass(PushKind.DOCS_TESTS, tuple(paths))
     return PushClass(PushKind.CODE, tuple(paths))
 
 
-def _is_base_merge(commit: Mapping[str, object], base_tip: str | None) -> bool:
-    """True only for a merge commit whose second parent is `base_tip`.
+def _from_base(commit: Mapping[str, object], own: Collection[str] | None) -> bool:
+    """True for a commit of the base branch, and for a merge commit of the
+    pull request that merges the base branch in: two parents, the second
+    one not the pull request's own.
 
-    A regular commit (one parent) is never a base merge: it is a commit
-    of the pull request itself, and its paths decide the kind. A merge
-    whose base side cannot be identified -- `base_tip` unknown -- is not
-    a provable base merge either, so it reads as code."""
+    Any other own commit is work of the pull request, and its paths decide
+    the kind. With `own` unknown, or an entry whose SHAs cannot be read,
+    nothing proves where the commit came from, so it reads as code."""
+    sha = commit.get("sha")
+    if own is None or not isinstance(sha, str):
+        return False
+    if sha not in own:
+        return True
     parents = commit.get("parents")
-    if not isinstance(parents, list) or len(parents) <= 1:
+    if not isinstance(parents, list) or len(parents) != 2:
         return False
-    if base_tip is None:
-        return False
-    second = parents[1]
-    sha = second.get("sha") if isinstance(second, Mapping) else None
-    return isinstance(sha, str) and sha == base_tip
+    merged = parents[1].get("sha") if isinstance(parents[1], Mapping) else None
+    return isinstance(merged, str) and merged not in own
 
 
 @dataclass(frozen=True)
@@ -578,9 +582,9 @@ def classify_delivery(
 
     Three reads: the pull request (for its base ref), the comparison of
     the two heads (commits and changed paths), and the comparison of the
-    base ref against the new head (its merge base is the newest base
-    commit the new head carries, which is what identifies a base merge's
-    second parent). Any boundary failure -- a 404, a rate limit, a
+    base ref against the new head (its commits are the pull request's own,
+    which is what tells a base merge and the commits it brought in from the
+    pull request's work). Any boundary failure -- a 404, a rate limit, a
     transport error -- propagates: the caller keeps the running review
     and records the gap, it does not guess a kind.
 
@@ -600,9 +604,9 @@ def classify_delivery(
         # histories diverge, and the base-side read would classify
         # nothing useful; the code kind is the honest answer.
         return PushClass(PushKind.CODE, paths)
-    base_tip = _merge_base(github.get_compare(running.repo, ref, new_event.head_sha))
+    own = _own_commits(github.get_compare(running.repo, ref, new_event.head_sha))
     return classify_push(
-        commits, paths, base_tip=base_tip, truncated=truncated or not files_complete
+        commits, paths, own=own, truncated=truncated or not files_complete
     )
 
 
@@ -664,7 +668,13 @@ def _diverged(compare: Json, running_sha: str) -> bool:
     return not (isinstance(sha, str) and sha == running_sha)
 
 
-def _merge_base(compare: Json) -> str | None:
-    base = compare.get("merge_base_commit")
-    sha = base.get("sha") if isinstance(base, dict) else None
-    return sha if isinstance(sha, str) and sha else None
+def _own_commits(compare: Json) -> frozenset[str] | None:
+    """The SHAs of the commits on the new head that are not on the base
+    branch, or None when the comparison does not list them all: one left
+    out would read as a commit of the base."""
+    commits = compare.get("commits") if isinstance(compare, dict) else None
+    if not isinstance(commits, list) or compare.get("total_commits") != len(commits):
+        return None
+    shas = [c.get("sha") if isinstance(c, dict) else None for c in commits]
+    own = frozenset(sha for sha in shas if isinstance(sha, str))
+    return own if None not in shas else None
