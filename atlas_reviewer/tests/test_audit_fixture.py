@@ -631,3 +631,19 @@ def test_setup_files_named_by_review_md_reach_the_fixture_root(tmp_path):
     )
     assert not (out2 / "requirements.txt").exists()
     assert "not copied" in note[-1] and "requirements.txt" in note[-1]
+
+
+def test_setup_status_line_reports_a_dropped_or_oversized_spec(tmp_path):
+    from atlas_reviewer.audit_fixture import write_setup_files
+    from atlas_reviewer.repo_config import MAX_CHECKED_BYTES
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    cmd = "review_setup_commands: {python} -m pip install -r requirements.txt\n"
+    (root / "REVIEW.md").write_text(cmd + cmd)
+    out = tmp_path / "fx"
+    out.mkdir()
+    line = write_setup_files(root, out, ["REVIEW.md"])
+    assert "will drop" in line
+    (root / "REVIEW.md").write_text(cmd + "# pad\n" * (MAX_CHECKED_BYTES // 6 + 1))
+    assert "over the reader's size bound" in write_setup_files(root, out, ["REVIEW.md"])

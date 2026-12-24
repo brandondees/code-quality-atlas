@@ -241,12 +241,24 @@ def write_setup_files(root: Path, out: Path, tracked: Sequence[str]) -> str:
     text = None
     if "REVIEW.md" in tracked and is_inside_checkout(root, "REVIEW.md"):
         try:
+            if review.stat().st_size > MAX_CHECKED_BYTES:
+                # The service's read refuses a file over the bound and runs no
+                # setup at all.
+                return (
+                    "setup: REVIEW.md is over the reader's size bound, so the "
+                    "service runs no setup phase and tests and tools stay unavailable"
+                )
             with review.open(encoding="utf-8", errors="replace") as fh:
-                text = fh.read(MAX_CHECKED_BYTES)
+                text = fh.read()
         except OSError:
             text = None
     setup = parse_setup_commands(text)
     if not setup.commands:
+        if setup.notes:
+            return (
+                "setup: REVIEW.md declares a setup the service will drop, so tests "
+                "and tools stay unavailable: " + "; ".join(setup.notes)
+            )
         return "setup: none declared in REVIEW.md"
     missing: list[str] = []
     for name in setup.files:
