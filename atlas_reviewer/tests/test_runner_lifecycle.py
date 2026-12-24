@@ -1789,6 +1789,9 @@ def test_watchdog_destroys_a_hung_exec_at_the_deadline():
 
 
 def test_watchdog_and_final_destroys_are_told_apart_and_a_404_is_not_an_error():
+    """The final destroy asks nothing again for a Sprite the watchdog
+    already saw gone (#1458); a sweep of a name that is already absent
+    still gets its 404, and that is not an error."""
     api = FakeSprites(rules=OK_RULES, hang_on="ruff check")
     _, events = run_traced(api, deadline_s=0.05)
     destroys = [e for e in events if e.phase in {"destroy", "verify"}]
@@ -1804,11 +1807,17 @@ def test_watchdog_and_final_destroys_are_told_apart_and_a_404_is_not_an_error():
             ("outcome", "ok", None),
         ],
         "final": [
-            ("delete attempt 1", "ok", "already absent"),
-            ("existence check", "ok", None),
+            ("already verified absent", "ok", None),
             ("outcome", "ok", None),
         ],
     }
+    telemetry = Telemetry(FakeClock())
+    destroy_runner(api, MemoryLedger(), NAME, telemetry)
+    assert [(e.step, e.status, e.fields.get("result")) for e in telemetry.events] == [
+        ("delete attempt 1", "ok", "already absent"),
+        ("existence check", "ok", None),
+        ("outcome", "ok", None),
+    ]
 
 
 def test_a_late_create_after_the_watchdog_is_never_reported_completed():
@@ -1930,7 +1939,9 @@ class _WatchdogDone:
             self.done.set()
 
 
-def _run_with_create_held_past_the_watchdog(on_created=None):
+def _run_with_create_held_past_the_watchdog(
+    on_created=None, clock=None, deadline_s=0.01
+):
     """The run's own deadline uses a clock that never moves, so only the
     wall-clock watchdog fires. `create` blocks until the watchdog's destroy
     has finished, then lands -- the late create the watchdog cannot see."""
@@ -1950,7 +1961,7 @@ def _run_with_create_held_past_the_watchdog(on_created=None):
     telemetry = Telemetry(SystemClock(), signal, scrub=_no_secrets)
     outcome = run_disposable(
         api, ledger, RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
-        deadline_s=0.01, clock=FakeClock(), telemetry=telemetry,
+        deadline_s=deadline_s, clock=clock or FakeClock(), telemetry=telemetry,
     )  # fmt: skip
     return api, ledger, outcome, seen, telemetry.events
 
@@ -5698,6 +5709,62 @@ def test_the_final_destroy_stops_waiting_for_a_hung_watchdog_destroy():
     assert ledger.pending() == (NAME,)
     assert sweep(api, ledger) == {NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, True)}
     assert api.live_names() == ()
+
+
+def test_a_base_disposed_long_after_its_watchdog_deleted_it_is_verified():
+    """The watchdog deleted the base and saw it gone; the review's own
+    dispose comes after the merge call, past the cleanup budget. It asks
+    nothing again and clears the ledger, instead of naming a Sprite that is
+    gone as left behind (#1458)."""
+    clock, signal = FakeClock(), _WatchdogDone()
+    api, ledger = FakeSprites(rules=OK_RULES), MemoryLedger()
+    prepared = prepare_sprite(
+        api, ledger, lambda session: "staged", name=NAME, deadline_s=1.0,
+        clock=clock, telemetry=Telemetry(SystemClock(), signal, scrub=_no_secrets),
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.COMPLETED, prepared.note
+    assert signal.done.wait(_SYNC_WAIT_S), "the watchdog never finished"
+    assert api.live_names() == ()
+    assert ledger.pending() == (prepared.name,)
+    clock.advance(CLEANUP_BUDGET_S + 1)
+    asked = len(api.calls)
+    assert prepared.dispose().cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert len(api.calls) == asked
+    assert ledger.pending() == ()
+
+
+def test_a_create_that_outlives_the_deadline_by_the_cleanup_budget_is_deleted():
+    """The watchdog had nothing to delete while the create was in flight,
+    so it spent none of the cleanup budget: the Sprite that lands more than
+    a budget later is still deleted and verified (#1458)."""
+    clock = FakeClock()
+    api, ledger, outcome, seen, _ = _run_with_create_held_past_the_watchdog(
+        on_created=lambda api: clock.advance(CLEANUP_BUDGET_S + 1),
+        clock=clock,
+        deadline_s=1.0,
+    )
+    assert seen["live"] == (NAME,)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+
+
+def test_a_retried_create_that_settles_gets_a_whole_cleanup_budget():
+    """A watchdog that fires between two create attempts checks the cleaned
+    name and starts the budget; the retry already on its way can still
+    settle, and its Sprite's cleanup starts from the whole budget (#1458)."""
+    clock, api, ledger = FakeClock(), FakeSprites(), MemoryLedger()
+    ledger.record(NAME)
+    create = _Create("cleaned")
+    destroyer = _Destroyer(api, ledger, NAME, Telemetry(clock), create, clock)
+    destroyer.destroy("watchdog")
+    clock.advance(CLEANUP_BUDGET_S + 1)
+    api.create(NAME)
+    create.outcome = "settled"
+    assert destroyer.destroy("final") is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
 
 
 def test_the_watchdog_timer_captures_the_runners_span_context(monkeypatch):

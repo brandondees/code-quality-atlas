@@ -4,9 +4,11 @@
 Lifecycle, in order, every step checked against the deadline before it
 starts and recorded as a telemetry event (`atlas_reviewer.telemetry`).
 Execs get the remaining deadline as their window; a control-plane call is
-bounded by the client's own window (`sprites_api`, 30s by default), and
-all of a runner's cleanup by `CLEANUP_BUDGET_S` from its first destroy, so
-cleanup ends at most that plus one call window after it starts:
+bounded by the client's own window (`sprites_api`, 30s by default; a
+create's is longer, and is not cut to the remaining deadline), and all of a
+runner's cleanup by `CLEANUP_BUDGET_S` from the first destroy that has a
+Sprite to end, so cleanup ends at most that plus one call window after it
+starts:
 
 0. refuse a source archive over the upload cap, or one that is
    unreadable or unpacks past its size or member cap (`source_archive`)
@@ -343,9 +345,10 @@ STDIN_SEND_MIN_BYTES_S = 256 * 1024
 # the review wall still bounds the phase as a whole.
 SETUP_BOUND_S = 900
 SETUP_BUDGET_S = SETUP_BOUND_S + 30.0
-# From the first destroy of a runner, shared by the watchdog's and the
-# final one: no control-plane call starts after it, so cleanup ends
-# within this plus one call window (`SpritesClient` timeout_s, 30s).
+# From the first destroy of a runner that has a Sprite to end, shared by
+# the watchdog's and the final one: no control-plane call starts after it,
+# so cleanup ends within this plus one call window (`SpritesClient`
+# timeout_s, 30s).
 CLEANUP_BUDGET_S = 60.0
 # The read-after-delete lag some backends show: a delete the control
 # plane confirmed can still be followed by an existence check that
@@ -1042,7 +1045,11 @@ class _Destroyer:
         self.deleted = False
         # Set once the runner's own thread is past its last destroy.
         self.ended = threading.Event()
+        # Set once the Sprite this run's settled create made was deleted
+        # and verified absent: nothing of this run's can appear after it.
+        self._verified_gone = False
         self._budget_start: float | None = None
+        self._budget_of: CreateOutcome = "not started"
 
     @property
     def gone(self) -> bool:
@@ -1055,8 +1062,19 @@ class _Destroyer:
             self._name = name
 
     def _budget_left(self) -> float:
-        if self._budget_start is None:
+        """Seconds in which cleanup may still start a call. The budget
+        starts with the first destroy that has a Sprite to end, so one that
+        ran while the create was in flight spends none of it, and it starts
+        again when a retried create settles after an earlier attempt's
+        `cleaned` name was checked."""
+        outcome = self._create.outcome
+        if outcome not in ("settled", "cleaned"):
+            return CLEANUP_BUDGET_S
+        if self._budget_start is None or (
+            outcome == "settled" and self._budget_of != "settled"
+        ):
             self._budget_start = self._clock.monotonic()
+            self._budget_of = outcome
         return CLEANUP_BUDGET_S - (self._clock.monotonic() - self._budget_start)
 
     def destroy(self, trigger: Trigger) -> CleanupStatus:
@@ -1064,8 +1082,10 @@ class _Destroyer:
         while `create` is still in flight. Any other trigger destroys
         again even after one of them did, because a create in flight then
         can settle after it; for the same reason neither clears the ledger
-        entry. No trigger deletes unless this process's create settled or
-        was cleaned: with the create refused or never started nothing was
+        entry. Once a settled create's Sprite was deleted and verified
+        absent, a later destroy sends nothing and only clears that entry.
+        No trigger deletes unless this process's create settled or was
+        cleaned: with the create refused or never started nothing was
         made here, so the result is NOT_CREATED; with its outcome unknown
         the Sprite may be another review's, so the entry stays for a
         `sweep --force-live` the operator runs and the result is
@@ -1073,10 +1093,11 @@ class _Destroyer:
         cleanup, so cleanup is redone untraced and
         the error re-raised, carrying the cleanup result as a note.
 
-        Cleanup has `CLEANUP_BUDGET_S` from the first destroy: a destroy
-        waits for another one only that long, and starts no call once it
-        is spent. Cut short, it reports DESTROY_UNVERIFIED and leaves the
-        ledger entry for `sweep --force-live`."""
+        Cleanup has `CLEANUP_BUDGET_S` from the first destroy that has a
+        Sprite to end (`_budget_left`): a destroy waits for another one
+        only that long, and starts no call once it is spent. Cut short, it
+        reports DESTROY_UNVERIFIED and leaves the ledger entry for
+        `sweep --force-live`."""
         if not self._lock.acquire(timeout=max(self._budget_left(), 0.0)):
             if trigger not in _OUTSIDE:
                 self.ended.set()
@@ -1111,6 +1132,9 @@ class _Destroyer:
     def _destroy(self, telemetry: Telemetry, trigger: Trigger) -> CleanupStatus:
         if trigger == "watchdog":
             telemetry.record("watchdog", "fired", {"runner": self._name})
+        if self._verified_gone:
+            telemetry.record("destroy", "already verified absent", {"trigger": trigger})
+            return self._outcome(telemetry, trigger, self._absent(trigger))
         outcome = self._create.outcome
         if outcome == "cleaned":
             # The success-stall create had already completed server-side
@@ -1137,9 +1161,9 @@ class _Destroyer:
             return self._outcome(telemetry, trigger, CleanupStatus.DESTROY_UNVERIFIED)
         if self._budget_left() <= 0:
             return self._budget_spent(telemetry, trigger, "before the existence check")
-        return self._outcome(
-            telemetry, trigger, self._verified_status(telemetry, trigger)
-        )
+        status = self._verified_status(telemetry, trigger)
+        self._verified_gone = status is CleanupStatus.DESTROYED_VERIFIED
+        return self._outcome(telemetry, trigger, status)
 
     def _outcome(
         self, telemetry: Telemetry, trigger: Trigger, status: CleanupStatus
@@ -1164,6 +1188,9 @@ class _Destroyer:
     def _verified_status(self, telemetry: Telemetry, trigger: Trigger) -> CleanupStatus:
         if not self._verified_absent(telemetry, trigger):
             return CleanupStatus.DESTROY_UNVERIFIED
+        return self._absent(trigger)
+
+    def _absent(self, trigger: Trigger) -> CleanupStatus:
         if trigger not in _OUTSIDE:
             self._ledger.clear(self._name)
         return CleanupStatus.DESTROYED_VERIFIED

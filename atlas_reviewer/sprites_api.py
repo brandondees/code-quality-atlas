@@ -47,7 +47,8 @@ check could otherwise hold cleanup (and the lock the watchdog and the
 final destroy share) open indefinitely. Each call is bounded on its own,
 not by the review's remaining deadline; `runner.CLEANUP_BUDGET_S` bounds
 a runner's cleanup as a whole, so it ends within that budget plus one
-such window.
+such window, counted from the create's answer when the create outlives the
+review's deadline.
 
 The token is sent only to the control plane; no method here can pass an
 environment, a connector, or caller-controlled bytes anywhere but the
