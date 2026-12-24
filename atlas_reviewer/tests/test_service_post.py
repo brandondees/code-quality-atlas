@@ -3770,3 +3770,23 @@ def test_a_relocated_finding_gets_no_suggestion_block(tmp_path):
     poster.post(EVENT, _inline_report(relocated))
     (comment,) = _posted_body(github)["comments"]
     assert "suggestion" not in comment["body"]
+
+
+def test_a_suggestion_the_scrub_would_change_gets_no_block(tmp_path):
+    """Item 4 of #1416: the suggestion block gets the poster's own
+    redaction, as the prose does. A replacement the scrub would change is
+    a different edit, so it is left out and the written fix stays.
+    Mutant: the block posted with the secret in it."""
+    github = GitHub(diff=SERVICE_DIFF)
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text.replace("SEKRET123", "[REDACTED]"),
+        bot_login="code-quality-atlas[bot]",
+    )
+    poster.post(EVENT, _inline_report(_suggested("cleaned = SEKRET123")))
+    (comment,) = _posted_body(github)["comments"]
+    assert "SEKRET123" not in comment["body"]
+    assert "suggestion" not in comment["body"]
+    assert "Fix: sum first, round last" in comment["body"]
