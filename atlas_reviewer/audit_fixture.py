@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import shutil
 from collections.abc import Sequence
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
+
+from atlas_reviewer.repo_config import MAX_CHECKED_BYTES
 
 DEFAULT_REPO = "local/audit"
 _EMPTY_BASE_PLACEHOLDER = ".atlas-audit-base"
@@ -58,24 +59,39 @@ def added_file_diff(path: str, text: str) -> str:
     return f"{head}@@ -0,0 +1,{len(lines)} @@\n{body}"
 
 
-_CEILING_LINE = re.compile(r"^review_ceiling_usd:.*(?:\n|$)", re.MULTILINE)
+def round_ceiling(ceiling_usd: Decimal) -> Decimal:
+    """The ceiling as the fixture stores it: rounded down to whole cents. A
+    ceiling under one cent is refused, because the product reads `0.00` as
+    unusable and would fall back to its default."""
+    rounded = ceiling_usd.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    if rounded <= 0:
+        raise ValueError("the audit budget is under one cent; no run is allowed")
+    return rounded
 
 
 def with_ceiling(review_md: str, ceiling_usd: Decimal) -> str:
-    """`review_md` with its `review_ceiling_usd:` line replaced by this
-    one, rounded down to whole cents. The product reads the line from the
-    merge-base REVIEW.md, lets it win over the operator's own ceiling and
-    clamps it only to the operator max, so the caller must pass a value
-    that is already no higher than the operator's ceiling. A ceiling under
-    one cent is refused: the product reads `0.00` as unusable and would
-    fall back to its default."""
-    ceiling_usd = ceiling_usd.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-    if ceiling_usd <= 0:
-        raise ValueError("the audit budget is under one cent; no run is allowed")
-    rest = _CEILING_LINE.sub("", review_md)
+    """`review_md` with its `review_ceiling_usd:` lines replaced by one. The
+    product reads the line from the merge-base REVIEW.md, lets it win over the
+    operator's own ceiling and clamps it only to the operator max, so the
+    caller passes a value already no higher than the operator's ceiling. Lines
+    are split as the reader splits them (`splitlines`, so a Unicode line
+    separator counts), and a result over the reader's size bound is refused:
+    the reader would drop the whole file, ceiling included."""
+    ceiling_usd = round_ceiling(ceiling_usd)
+    kept = [
+        line
+        for line in review_md.splitlines(keepends=True)
+        if not line.startswith("review_ceiling_usd:")
+    ]
+    rest = "".join(kept)
     if rest and not rest.endswith("\n"):
         rest += "\n"
-    return f"{rest}review_ceiling_usd: {ceiling_usd:.2f}\n"
+    out = f"{rest}review_ceiling_usd: {ceiling_usd:.2f}\n"
+    if len(out.encode("utf-8", "surrogateescape")) > MAX_CHECKED_BYTES:
+        raise ValueError(
+            "REVIEW.md would exceed the reader's size bound with the ceiling line"
+        )
+    return out
 
 
 def _write_json(path: Path, value: object) -> None:
@@ -208,12 +224,16 @@ def build_shard_fixture(
         text = ""
         if "REVIEW.md" in base_paths and is_inside_checkout(root, "REVIEW.md"):
             try:
-                text = (root / "REVIEW.md").read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+                text = (root / "REVIEW.md").read_text(
+                    encoding="utf-8", errors="surrogateescape"
+                )
+            except OSError:
                 text = ""
         base_dir.mkdir(parents=True, exist_ok=True)
         (base_dir / "REVIEW.md").write_text(
-            with_ceiling(text, ceiling_usd), encoding="utf-8"
+            with_ceiling(text, ceiling_usd),
+            encoding="utf-8",
+            errors="surrogateescape",
         )
     elif not base_paths:
         base_dir.mkdir(parents=True, exist_ok=True)
