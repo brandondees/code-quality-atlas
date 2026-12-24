@@ -16,6 +16,7 @@ tell", and the record is kept.
 
 from __future__ import annotations
 
+import http.client
 import json
 from collections.abc import Callable
 
@@ -98,7 +99,8 @@ class UninstallCheck:
                 None,
                 self._timeout_s,
             )
-        except BoundaryError as exc:
+        except (BoundaryError, OSError, http.client.HTTPException) as exc:
+            # A reply that is not HTTP, or is cut short, is no answer either.
             self.reason = f"GitHub could not be asked ({type(exc).__name__})"
             return None
         return resp.status, resp.body

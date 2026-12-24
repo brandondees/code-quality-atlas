@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from http.client import HTTPConnection
+from http.client import BadStatusLine, HTTPConnection, IncompleteRead
 from pathlib import Path
 from typing import Any
 
@@ -6971,13 +6971,27 @@ def test_the_sweep_asks_github_before_it_deletes_a_record(tmp_path):
             _AppApi({"/app": 200, _INSTALLATION_PATH: BoundaryError("timed out")}),
             "could not be asked",
         ),
+        (
+            _AppApi({"/app": 200, _INSTALLATION_PATH: BadStatusLine("garbage")}),
+            "could not be asked (BadStatusLine)",
+        ),
+        (_AppApi({"/app": IncompleteRead(b"")}), "could not be asked"),
         (_AppApi({"/app": 401}), "HTTP 401 for the App itself"),
         (_AppApi({"/app": BoundaryError("timed out")}), "could not be asked"),
         # The credentials work, for some other App: its 404 says nothing.
         (_AppApi({"/app": 200}, app_id=78), "did not confirm the configured App"),
         (None, "no usable App credentials"),
     ],
-    ids=["500", "timeout", "app 401", "app timeout", "another app", "no credentials"],
+    ids=[
+        "500",
+        "timeout",
+        "garbled",
+        "app cut",
+        "app 401",
+        "app timeout",
+        "another app",
+        "no credentials",
+    ],
 )
 def test_the_sweep_keeps_a_record_when_github_cannot_tell(tmp_path, api, reason):
     from atlas_reviewer.service import _retention_sweep
