@@ -21,10 +21,13 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import subprocess
+import tempfile
 from collections.abc import Sequence
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 
+from atlas_reviewer.bridge_staging import HISTORY_BUNDLE_MAX_BYTES, HISTORY_REF
 from atlas_reviewer.repo_config import MAX_CHECKED_BYTES
 
 DEFAULT_REPO = "local/audit"
@@ -33,6 +36,57 @@ _EMPTY_BASE_PLACEHOLDER = ".atlas-audit-base"
 
 def _sha(label: str) -> str:
     return hashlib.sha1(label.encode(), usedforsecurity=False).hexdigest()
+
+
+def _git(root: Path, *args: str) -> str | None:
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def write_history(root: Path, out: Path) -> tuple[str, str] | None:
+    """Write the checkout's real git history as the fixture's history bundle,
+    so the lenses' `git_log`, `git_show` and `git_blame` answer instead of
+    reporting the no-history gap. Returns (head, base): the checkout's HEAD
+    commit and its root commit (the tools' `base..head` range, so every
+    commit but the root). None, with nothing written, when there is no usable
+    history: not a git checkout, a shallow clone (its bundle could not be
+    fetched), a single commit, or a bundle over the runner's cap. The caller
+    then keeps the synthetic commits and the review reports the gap."""
+    if _git(root, "rev-parse", "--is-shallow-repository") != "false":
+        return None
+    head = _git(root, "rev-parse", "HEAD")
+    roots = _git(root, "rev-list", "--max-parents=0", "HEAD")
+    if not head or not roots:
+        return None
+    base = roots.splitlines()[-1]
+    if base == head:
+        return None
+    bundle = out / "history.bundle"
+    with tempfile.TemporaryDirectory(prefix="atlas-audit-history-") as tmp:
+        side = Path(tmp)
+        if _git(side, "init", "--bare", "-q") is None:
+            return None
+        if (
+            _git(side, "fetch", "-q", str(root.resolve()), f"HEAD:{HISTORY_REF}")
+            is None
+        ):
+            return None
+        if _git(side, "bundle", "create", str(bundle), HISTORY_REF) is None:
+            return None
+    if bundle.stat().st_size > HISTORY_BUNDLE_MAX_BYTES:
+        bundle.unlink()
+        return None
+    (out / "history-base.txt").write_text(base + "\n", encoding="utf-8")
+    return head, base
 
 
 def added_file_diff(path: str, text: str) -> str:
@@ -163,6 +217,9 @@ def build_shard_fixture(
     out.mkdir(parents=True, exist_ok=True)
     head_sha = _sha(f"audit-head:{repo}:{shard_name}")
     base_sha = _sha(f"audit-base:{repo}:{shard_name}")
+    real = write_history(root, out)
+    if real is not None:
+        head_sha, base_sha = real
 
     sections: list[str] = []
     unreadable: list[str] = []

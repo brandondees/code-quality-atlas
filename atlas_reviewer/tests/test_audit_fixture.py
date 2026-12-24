@@ -10,7 +10,11 @@ import subprocess
 import pytest
 
 from atlas_reviewer import cli
-from atlas_reviewer.audit_fixture import added_file_diff, build_shard_fixture
+from atlas_reviewer.audit_fixture import (
+    added_file_diff,
+    build_shard_fixture,
+    write_history,
+)
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.repo_audit import repo_excludes
 
@@ -397,3 +401,55 @@ def test_executable_bits_survive_in_both_trees(tmp_path):
     assert len(trees) == 2
     assert all(os.access(d / "run.sh", os.X_OK) for d in trees)
     assert all(os.access(d / "REVIEW.md", os.W_OK) for d in trees if d.name != "source")
+
+
+def _repo_with_commits(path, n):
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    for i in range(n):
+        (path / "a.py").write_text(f"x = {i}\n")
+        subprocess.run(["git", "-C", str(path), "add", "a.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(path), "commit", "-qm", f"c{i}"], check=True, env=env
+        )
+    return path
+
+
+def test_real_history_becomes_the_fixture_history_bundle(tmp_path):
+    repo = _repo_with_commits(tmp_path / "r", 3)
+    out = tmp_path / "fx"
+    out.mkdir()
+    head, base = write_history(repo, out) or ("", "")
+    real_head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert head == real_head and base != head
+    assert (out / "history-base.txt").read_text().strip() == base
+    verify = subprocess.run(
+        ["git", "-C", str(repo), "bundle", "verify", str(out / "history.bundle")],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert verify.returncode == 0
+
+
+def test_no_usable_history_leaves_the_synthetic_commits(tmp_path):
+    one = _repo_with_commits(tmp_path / "one", 1)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for root in (one, plain):
+        out = tmp_path / f"fx-{root.name}"
+        out.mkdir()
+        assert write_history(root, out) is None
+        assert list(out.iterdir()) == []
