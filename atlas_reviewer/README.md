@@ -699,6 +699,14 @@ call** judges the earlier review's findings — the round log's records at
   line without it (#1476). A withdrawal without that evidence is recorded as the proposal
   it is and the finding stands carried — a withdrawal never removes a
   finding on the model's say-so alone, the D73 path's rule;
+- a finding about the pull request's own description
+  (`pull_request.body`) is in no patch (#1426). The turn shows the
+  description as it reads now, and a restatement's quote is checked
+  against it. The round record keeps the quote the finding was verified
+  with, and a proposed resolution is accepted only when those words are
+  gone from the description. With no stored quote (an older record), no
+  description, or a range that could not be established, the finding
+  stands;
 - the carry turn shows the range's own patches, so the assessor quotes
   what the commits between the heads actually changed; a comparison with
   no readable merge base is untrusted like every other malformed shape

@@ -130,6 +130,7 @@ from atlas_reviewer.committed_secrets import DiffSecrets, scan_diff
 from atlas_reviewer.dedupe import dedupe
 from atlas_reviewer.delta import (
     DELTA_DIFF_CHARS,
+    DESCRIPTION_CHARS,
     CarryResult,
     DeltaScope,
     LensDecision,
@@ -199,7 +200,13 @@ from atlas_reviewer.head_change import (
 )
 from atlas_reviewer.history_source import HistoryBundle
 from atlas_reviewer.keepalive import SOCKET_PATH, LensHold, lens_hold
-from atlas_reviewer.lens_contract import ContractError, Finding, LineRange, Severity
+from atlas_reviewer.lens_contract import (
+    ContractError,
+    Finding,
+    LineRange,
+    PullBody,
+    Severity,
+)
 from atlas_reviewer.lens_loop import (
     GAP_STATUSES,
     AgenticLimits,
@@ -4660,6 +4667,7 @@ def _with_carryforward(
         return replace(review, delta_note=_merge_note(review.delta_note, note))
     scrubber = Redactor(redactor.known_secrets, redactor.sources)
     lens_trace = trace.with_scrub(lambda text: scrubber(text).text)
+    describes = any(isinstance(f.location, PullBody) for _id, f, _lens in prior)
     try:
         result = _carry_call(
             event,
@@ -4681,6 +4689,14 @@ def _with_carryforward(
             contract,
             lens_trace.wrap_model(model),
             unpack=unpack,
+            pr_body=pr_body,
+            description=(
+                UntrustedBlock(
+                    "pull-request-description", scrubber(pr_body, DESCRIPTION_CHARS)
+                )
+                if describes and pr_body.strip()
+                else None
+            ),
         )
     except Exception as exc:  # noqa: BLE001 -- a failed carry-forward keeps every prior finding
         result = CarryResult(
@@ -4718,9 +4734,14 @@ def _prior_findings(
     two records can hold one finding. The same location, severity and text
     is one prior under one label (issue #1425): with two, fixing the defect
     would clear only the copy the reply named. A finding only one record
-    holds is kept, whichever record that is."""
+    holds is kept, whichever record that is.
+
+    A finding about the description carries its stored quote as its evidence
+    (issue #1426), unless the records hold different ones: words that are
+    gone say nothing about the others."""
     lenses: dict[tuple[str, Severity, str], list[str]] = {}
     findings: dict[tuple[str, Severity, str], Finding] = {}
+    quotes: dict[tuple[str, Severity, str], set[str]] = {}
     raw: dict[str, None] = {}
     for record in records:
         for position, line in enumerate(record.findings):
@@ -4733,9 +4754,15 @@ def _prior_findings(
             finding = found[1]
             key = (str(finding.location), finding.severity, finding.finding)
             findings.setdefault(key, finding)
+            if isinstance(finding.location, PullBody) and position < len(record.quotes):
+                quotes.setdefault(key, set()).add(record.quotes[position])
             lenses.setdefault(key, []).append(
                 _prior_attribution(record, position, line)
             )
+    for key, held in quotes.items():
+        known = held - {""}
+        if len(known) == 1:
+            findings[key] = replace(findings[key], evidence=known.pop())
     # The carry-forward labels the priors by position (P1, P2, ...), the
     # labels `prior_findings_block` renders and the reply's
     # `revises`/`withdrawn` entries resolve against; the record's own
@@ -4937,6 +4964,8 @@ def _carry_call(
     contract: str,
     traced_model: LensModel,
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    pr_body: str = "",
+    description: UntrustedBlock | None = None,
 ) -> CarryResult:
     """One bounded carry-forward call (#702): the prior findings and the
     incremental diff in, one final reply out, quote-checked through the
@@ -4953,7 +4982,10 @@ def _carry_call(
     the full diff only on the fallback, where no delta was established.
     The removed-line evidence the reply's proposals quote is checked
     against that range's pool, span-bounded to the finding's citation
-    (round-2 review of #748, Major A, a2)."""
+    (round-2 review of #748, Major A, a2). `pr_body` is the pull request's
+    description, what a finding about it is checked against, and
+    `description` the same text as the assessor is shown it (issue
+    #1426)."""
     # The assessor's readable content and the judge's quote sources are
     # the payload: a re-statement quoting the payload's added lines
     # verifies against the head tree (they are head content), and its
@@ -4971,7 +5003,9 @@ def _carry_call(
         carry_system(contract, fence_nonce),
         (
             UserText(
-                carry_turn(event, prior_findings_block(checked_prior), delta_block, fence_nonce)
+                carry_turn(
+                    event, prior_findings_block(checked_prior), delta_block, fence_nonce, description
+                )
             ),
         ),
         (),
@@ -4992,7 +5026,7 @@ def _carry_call(
         raise CarryCallRefused(str(exc)) from None
     parsed = parse_carry_reply(reply.text)
     checked, revises = judged_carry(
-        parsed, prior, sources, trees.head, resolved.quote_tolerance
+        parsed, prior, sources, trees.head, resolved.quote_tolerance, pr_body, unpack
     )
     result = apply_carry(
         prior,
@@ -5003,6 +5037,7 @@ def _carry_call(
         range_removed,
         gate_reason,
         resolved.quote_tolerance,
+        pr_body,
     )
     if parsed.dropped:
         # The parser's dropped entries are named where the draft reads
@@ -6099,6 +6134,11 @@ def _round_record(
         )
         + ("",) * len(review.carried_raw)
     )
+    quotes = (
+        *(_description_quote(item.finding, scrub) for item in review.verified),
+        *(_description_quote(f, scrub) for _id, f, _lens in review.carried_unverified),
+        *("" for _line in review.carried_raw),
+    )
     # The lenses of this round that settled clean, in the lens list's own
     # order, so a later delta review offers a reuse only for a settled
     # result. Two rules put a name here: D76's clean-run rule (some entry
@@ -6153,6 +6193,7 @@ def _round_record(
             grounding_skipped=skipped,
             grounding_ran=ran,
             base_sha=base_sha,
+            quotes=quotes if any(quotes) else (),
         )
     )
     if review.carried_omitted:
@@ -6165,6 +6206,15 @@ def _round_record(
             record, findings_omitted=record.findings_omitted + review.carried_omitted
         )
     return record
+
+
+def _description_quote(finding: Finding, scrub: Callable[[str], str]) -> str:
+    """What a finding about the description quoted from it, for the round
+    record (issue #1426). A quote the scrub would change is not stored: its
+    scrubbed form is in no description, and would read as fixed."""
+    if not isinstance(finding.location, PullBody):
+        return ""
+    return finding.evidence if scrub(finding.evidence) == finding.evidence else ""
 
 
 DECISIONS_CHARS = 4_096

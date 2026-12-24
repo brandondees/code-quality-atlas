@@ -6974,6 +6974,107 @@ def test_a_finding_carried_as_recorded_is_stored_at_this_heads_lines(tmp_path):
         )
 
 
+BODY_TEXT = "the description says tests pass but CI is red"
+BODY_LINE = f'L1-F1 major "pull_request.body" {BODY_TEXT}'
+
+
+def _description_round(tmp_path, reply, pr_body: str, quotes=("All tests pass",)):
+    """One follow-up over a prior finding about the description."""
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    log.append(
+        RoundRecord(
+            EVENT.repo, EVENT.pr_number, OLD, LENS, "COMMENT", (BODY_LINE,), False,
+            quotes=quotes,
+        )
+    )  # fmt: skip
+    model = ScriptedLensModel([READ_ALL, final(), reply])
+    result, _sprites = _lenses(
+        tmp_path, [LENS], model, round_log=log, delta=_delta_scope(), pr_body=pr_body
+    )
+    turn = next(
+        r.messages[0].text
+        for r in model.requests
+        if r.messages[0].text.startswith("Carry-forward target")
+    )
+    return result, log.read().records[-1], turn
+
+
+def test_a_finding_about_the_description_is_re_checked_against_it(tmp_path):
+    """Issue #1426: the assessor sees the description, its restated quote is
+    checked there, and the new record keeps the quote for the next round."""
+    restated = _restated(
+        location="pull_request.body", evidence="All tests pass", finding=BODY_TEXT
+    )
+    result, record, turn = _description_round(
+        tmp_path, _carry_reply((restated,)), "Intro\nAll tests pass\n", quotes=()
+    )
+    ((kept),) = result.findings
+    assert (kept.id, str(kept.finding.location)) == ("P1", "pull_request.body")
+    assert result.carried_unverified == ()
+    assert record.quotes == ("All tests pass",)
+    assert "pull-request-description" in turn and "Intro" in turn
+
+
+def test_a_corrected_description_resolves_its_finding(tmp_path):
+    fixed = _carry_reply((), (("P1", "it names the red job now", "All tests pass"),))
+    result, record, _turn = _description_round(tmp_path, fixed, "CI is red on lint\n")
+    assert [identifier for identifier, _r, _f in result.resolved] == ["P1"]
+    assert result.verdict is Verdict.APPROVE and record.findings == ()
+
+
+@pytest.mark.parametrize(
+    ("quotes", "pr_body", "why"),
+    [
+        (("All tests pass",), "Intro\nAll tests pass\n", "are still in"),
+        ((), "CI is red on lint\n", "holds no quote"),
+        (("All tests pass",), "", "was not available"),
+    ],
+)
+def test_a_description_finding_stands_without_proof_it_was_corrected(
+    tmp_path, quotes, pr_body, why
+):
+    """It stands, sets the verdict, and goes on with the quote it had."""
+    fixed = _carry_reply((), (("P1", "corrected", "All tests pass"),))
+    result, record, _turn = _description_round(tmp_path, fixed, pr_body, quotes)
+    assert result.resolved == () and why in result.delta_note
+    assert result.verdict is Verdict.APPROVE_WITH_CHANGES
+    assert record.findings == (f'P1 major "pull_request.body" {BODY_TEXT}',)
+    assert record.quotes == quotes
+
+
+def test_two_records_different_quotes_prove_nothing_about_one_finding():
+    from atlas_reviewer.coordinator import _prior_findings
+    from atlas_reviewer.rounds import RoundRecord
+
+    def held(*quotes: str) -> str:
+        records = [
+            RoundRecord(
+                EVENT.repo, EVENT.pr_number, OLD, LENS, "COMMENT", (BODY_LINE,), False,
+                quotes=(quote,) if quote else (),
+            )
+            for quote in quotes
+        ]  # fmt: skip
+        ((_id, finding, _lens),), _raw = _prior_findings(records, frozenset())
+        return finding.evidence
+
+    assert held("All tests pass", "") == held("", "All tests pass") == "All tests pass"
+    assert held("All tests pass", "CI is green") == ""
+
+
+def test_a_quote_the_scrub_changes_is_not_stored():
+    """Its scrubbed form is in no description, so it would read as gone."""
+    from atlas_reviewer.coordinator import _description_quote
+    from atlas_reviewer.lens_contract import PullBody
+
+    about = replace(
+        checked(Severity.MAJOR).finding, location=PullBody(), evidence="key is hunter2"
+    )
+    assert _description_quote(about, str) == "key is hunter2"
+    assert _description_quote(about, lambda t: t.replace("hunter2", "[x]")) == ""
+
+
 def _twice_reviewed(tmp_path, first: tuple[str, ...], second: tuple[str, ...], **kw):
     """A round log whose delta base was reviewed twice (D1160)."""
     from atlas_reviewer.rounds import RoundLog, RoundRecord

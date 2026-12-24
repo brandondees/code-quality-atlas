@@ -80,6 +80,7 @@ from typing import Any
 from atlas_reviewer.attestation import CheckedFinding
 from atlas_reviewer.domain import Omission, PrEvent
 from atlas_reviewer.lens_contract import (
+    BODY_LOCATION,
     MAX_FINDINGS,
     MAX_TEXT_CHARS,
     NO_OBJECT,
@@ -89,6 +90,7 @@ from atlas_reviewer.lens_contract import (
     Finding,
     LineRange,
     Location,
+    PullBody,
     Route,
     Severity,
     UnknownSeverity,
@@ -99,7 +101,7 @@ from atlas_reviewer.lens_contract import (
 )
 from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
 from atlas_reviewer.prompt import UntrustedBlock, fence, fence_rule
-from atlas_reviewer.quotes import QuoteSource, SourceText
+from atlas_reviewer.quotes import QuoteSource, SourceText, still_described
 from atlas_reviewer.reassess import (
     PRIOR_LABEL_CHARS,
     ReassessFinding,
@@ -118,6 +120,7 @@ from atlas_reviewer.redact import (
     Redactor,
 )
 from atlas_reviewer.rounds import RoundRecord, records_for
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 CARRY_TARGET_PREFIX = "Carry-forward target (from the controller):"
 """The carry-forward turn's first line, controller-written. The scripted
@@ -159,6 +162,12 @@ each against the incremental diff:
   commits never touched, a quote that is not among the removed lines or
   not near the citation -- the resolution is recorded as your proposal
   and the finding stands.
+- A prior finding at `pull_request.body` is about the pull request's
+  description, not a file. When there is one, the description as it reads
+  now is fenced below as `pull-request-description`. Re-state the finding
+  with a quote from that text. When the description no longer says what the
+  finding quoted, name it in `withdrawn` with those words as `evidence`;
+  the controller accepts that only when they are gone from it.
 - A prior finding you cannot judge: say nothing about it. It is carried
   in its original wording, never silently dropped.
 
@@ -194,14 +203,18 @@ def carry_turn(
     prior: UntrustedBlock,
     delta: UntrustedBlock | None,
     nonce: str,
+    description: UntrustedBlock | None = None,
 ) -> str:
     """The carry-forward call's one user turn: the controller's subject,
     then the prior findings and -- when the delta is not empty -- the
-    delta diff, each fenced with the review's one nonce."""
+    delta diff, then the pull request's description when a prior finding
+    is about it, each fenced with the review's one nonce."""
     subject = f"{event.repo}#{event.pr_number} at {event.head_sha}"
     parts = [f"{CARRY_TARGET_PREFIX}{subject}", fence(prior, nonce)]
     if delta is not None:
         parts.append(fence(delta, nonce))
+    if description is not None:
+        parts.append(fence(description, nonce))
     return "\n\n".join(parts)
 
 
@@ -281,7 +294,10 @@ def _line_range(text: str) -> LineRange | None:
 
 def _parse_location(text: str) -> Location | None:
     """A location as the Finding contract accepts it: `path:span`, a
-    whole file's path, or a `boundary:`/`component:` reference."""
+    whole file's path, a `boundary:`/`component:` reference, or the pull
+    request's description."""
+    if text == BODY_LOCATION:
+        return PullBody()
     if text.startswith(_DESIGN_PREFIXES):
         return DesignRef(text)
     span = _line_range(text)
@@ -790,6 +806,10 @@ def _diverged(compare: Json, delta_from: str) -> bool:
     return not (isinstance(sha, str) and sha == delta_from)
 
 
+DESCRIPTION_CHARS = 16_384
+"""The description's cap in the carry-forward turn. The checks read it
+whole; only what the assessor sees is cut, with the marker."""
+
 DELTA_DIFF_CHARS = 32_768
 """The incremental diff's cap, wherever it travels: the coordinator's
 decision turn, the lenses' delta highlight block and the carry-forward
@@ -1205,6 +1225,8 @@ def judged_carry(
     sources: SourceText,
     head_tree: bytes,
     tolerance: int,
+    pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> tuple[tuple[CheckedFinding, ...], tuple[tuple[int, str, str], ...]]:
     """The reply's findings quote-checked and its resolution labels
     resolved, through the re-assessment judge itself (the finding shape
@@ -1226,7 +1248,9 @@ def judged_carry(
         ),
         reply.dropped,
     )
-    judged = judge_reply(shim, checked_prior, sources, head_tree, tolerance)
+    judged = judge_reply(
+        shim, checked_prior, sources, head_tree, tolerance, pr_body, unpack
+    )
     return judged.checked, judged.revises
 
 
@@ -1264,6 +1288,7 @@ def apply_carry(
     removed_lines: Mapping[str, tuple[tuple[int, str], ...]],
     gate_reason: str = "",
     tolerance: int = 0,
+    description: str = "",
 ) -> CarryResult:
     """The reply's judgment composed over the prior findings.
 
@@ -1287,6 +1312,11 @@ def apply_carry(
     the file, down to a one-line brace, used to clear the gate).
     Without any one of the three the finding stays carried, and the
     refusal is named.
+
+    A finding about the pull request's description cites no file (issue
+    #1426). Its resolution is accepted only when the words the earlier
+    review quoted, which the round record keeps, are gone from
+    `description`, the text as it reads now.
 
     An entry with no `revises` key is not a re-statement and is not a
     prior disposition; it is dropped from the buckets and named in the
@@ -1354,6 +1384,19 @@ def apply_carry(
                 if label == identifier
             )
             _label, reason, evidence = proposal
+            if isinstance(finding.location, PullBody):
+                stands = gate_reason or _description_stands(
+                    finding.evidence, description
+                )
+                if not stands:
+                    resolved.append((identifier, reason, finding))
+                    continue
+                unanchored.append((identifier, finding))
+                notes.append(
+                    f"{identifier}: a resolution was proposed, but {stands}, "
+                    "so it stands"
+                )
+                continue
             path = _cited_path(finding.location)
             quoted = _quoted_removed(
                 evidence, finding.location, path, removed_lines, tolerance
@@ -1379,6 +1422,18 @@ def apply_carry(
         if label not in {identifier for identifier, _finding in prior}:
             notes.append(f"{label}: the resolution named no prior finding")
     return CarryResult(tuple(carried), tuple(unanchored), tuple(resolved), tuple(notes))
+
+
+def _description_stands(quote: str, description: str) -> str:
+    """Why a finding about the description is not shown fixed, "" when it is:
+    the words the earlier review verified there are no longer in it."""
+    if not quote.strip():
+        return "the earlier review's record holds no quote of the description"
+    if not description.strip():
+        return "the pull request's description was not available to check"
+    if still_described(quote, description):
+        return "the words it quoted are still in the pull request's description"
+    return ""
 
 
 def _quoted_removed(

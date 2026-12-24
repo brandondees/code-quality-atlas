@@ -28,6 +28,7 @@ from atlas_reviewer.delta import (
     delta_scope,
     fallback_decisions,
     followed_to_head,
+    judged_carry,
     parse_carry_reply,
     parse_decision_reply,
     parse_prior_line,
@@ -38,6 +39,7 @@ from atlas_reviewer.lens_contract import (
     ContractError,
     Finding,
     LineRange,
+    PullBody,
     Route,
     Severity,
     Valence,
@@ -45,8 +47,11 @@ from atlas_reviewer.lens_contract import (
 )
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
-from atlas_reviewer.quotes import QuoteSource
+from atlas_reviewer.quotes import QuoteSource, SourceText
 from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
+from atlas_reviewer.source_archive import UnpackLimits
+
+from .helpers import source_tarball
 
 OLD = "a" * 40
 NEW = "b" * 40
@@ -1369,3 +1374,95 @@ def test_a_finding_follows_a_renamed_file():
     assert str(result.unanchored[0][1].location) == "sums.py:10"
     copied = _push(BEFORE, ["x", *BEFORE], **{**renamed, "status": "copied"})
     assert copied.moves == {}
+
+
+# ------------------------------------------ findings about the description (#1426)
+
+
+def _described(quote: str) -> tuple[str, Finding]:
+    return "P1", Finding(PullBody(), Severity.MAJOR, Valence.DEFECT, Route.ENG,
+                         Attribution.INTRODUCED, "says CI is green", "", quote)  # fmt: skip
+
+
+def test_the_descriptions_location_parses_to_the_description():
+    found = parse_prior_line(_line("P1", "major", '"pull_request.body"', "is stale"))
+    assert found is not None and found[1].location == PullBody()
+
+
+@pytest.mark.parametrize(
+    ("quote", "description", "gate", "why"),
+    [
+        ("All tests pass", "Intro\nCI is red, see #12\n", "", ""),
+        ("All tests pass", "Intro\nAll tests pass\n", "", "are still in"),
+        # A reflow, emphasis, another case or a hidden character is no fix.
+        ("All tests pass", "Intro. all **tests**\r\n  pass.", "", "are still in"),
+        ("All tests pass", "All te\u200bsts pass", "", "are still in"),
+        ("One\nTwo", "One\n\nTwo", "", "are still in"),
+        ("**", "nothing like it", "", "are still in"),
+        ("", "Intro\n", "", "holds no quote"),
+        ("All tests pass", " \n", "", "was not available"),
+        ("All tests pass", "Intro\n", "the range is unknown", "range is unknown"),
+    ],
+)
+def test_a_description_finding_is_fixed_only_when_its_words_are_gone(
+    quote, description, gate, why
+):
+    """Issue #1426: the description is in no diff, so the proof of a fix is
+    that the words the earlier review verified are no longer in it."""
+    prior = [_described(quote)]
+    result = apply_carry(
+        prior,
+        [],
+        [],
+        [("P1", "the description was corrected", "All tests pass")],
+        frozenset(),
+        {},
+        gate,
+        description=description,
+    )
+    if why:
+        assert result.resolved == () and result.unanchored == tuple(prior)
+        assert why in result.notes[0]
+    else:
+        assert result.resolved == (
+            ("P1", "the description was corrected", prior[0][1]),
+        )
+        assert result.notes == ()
+
+
+def test_the_carry_turn_fences_the_description_after_the_rest():
+    block = UntrustedBlock("pull-request-description", RepoText("All tests pass"))
+    prior = UntrustedBlock("prior-findings", RepoText("P1"))
+    turn = carry_turn(EVENT, prior, None, NONCE, block)
+    assert turn.endswith(carry_turn(EVENT, block, None, NONCE).split("\n\n", 1)[1])
+    assert "pull-request-description" not in carry_turn(EVENT, prior, None, NONCE)
+
+
+def test_a_restatement_is_checked_at_the_runs_own_limits_and_description():
+    """Issue #1426: both reach the re-assessment judge. A finding on a file
+    the range left alone is read from the head tree, under the operator's
+    limits; one about the description is read against it."""
+    head = source_tarball({"calc.py": b"def total(xs):\n    return sum(xs)\n"})
+    prior = [("P1", _finding("rounds early")), _described("")]
+    prior[1] = ("P2", prior[1][1])
+    reply = parse_carry_reply(
+        _carry(
+            [
+                _restated(evidence="return sum(xs)"),
+                _restated(
+                    location="pull_request.body",
+                    evidence="All tests pass",
+                    revises="P2",
+                ),
+            ]
+        )
+    )
+    empty = SourceText({})
+
+    def verified(**kw: object) -> list[bool]:
+        checked, _revises = judged_carry(reply, prior, empty, head, 3, **kw)
+        return [c.verified for c in checked]
+
+    assert verified(pr_body="Intro\nAll tests pass\n") == [True, True]
+    assert verified() == [True, False]
+    assert verified(unpack=UnpackLimits(max_archive_bytes=1)) == [False, False]
