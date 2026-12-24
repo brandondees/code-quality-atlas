@@ -467,8 +467,9 @@ sends.
 
 **The post says how the repo's settings were read (#1415).** A **Review
 settings** section lists each merge-base or default-branch setting line
-the review could not use, the model tier and review mode it ran on and
-any cap on them, the risk level, the merge verdict's reasons when the
+the review could not use (the lines that decide whether a review starts
+at all, such as `review_skip_events:`, are named on the telemetry only),
+the model tier and review mode it ran on and any cap on them, the risk level, the merge verdict's reasons when the
 repo opted in, and each declared command the grounding pass had no time
 for. It is controller text, at most 20 notes, absent when there is
 nothing to say, and the first thing left out of a post over the length
@@ -594,8 +595,11 @@ comment on it, makes it the head again. A commit whose review never
 finished is queued like any new head; if its cancelled run has not ended
 yet, it waits for that run. A commit that was already reviewed is not run
 again, and `/atlas review` then asks for a re-review as on any head. The
-running review of the dropped commit gets the decision above. An older or
-equally old delivery of a known commit is a replay and stays `stale`.
+running review of the dropped commit gets the decision above, with two
+exceptions that cancel it without one: going back to a commit whose own
+review failed, and an `/atlas review` comment on a commit that was already
+reviewed. An older or equally old delivery of a known commit is a replay
+and stays `stale`.
 
 A kept head does not hold a queue slot while it waits: the queue records
 it as the pull request's pending follow-up, and queues it when the
