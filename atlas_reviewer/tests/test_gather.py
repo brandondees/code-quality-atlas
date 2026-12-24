@@ -510,6 +510,101 @@ def test_skipped_jobs_never_spend_the_log_cap():
     assert not [f for f in out.failures if "per-review cap" in f.reason]
 
 
+class _SupersededRun(FixtureGitHub):
+    """Run 5001 at the head with `green` passing jobs, and run 4002 at the
+    PR's earlier commit with `jobs`, field overrides over a cancelled job.
+    Only the logs named in `logs` exist."""
+
+    def __init__(self, green: int, *jobs: dict, logs: tuple[int, ...] = ()) -> None:
+        super().__init__(FIXTURE)
+        self._green, self._jobs, self._logs = green, jobs, logs
+
+    def list_run_jobs(self, repo, run_id):
+        self.calls.append(("list_run_jobs", repo, str(run_id)))
+        done = {"status": "completed"}
+        if run_id == 5001:
+            passed = {**done, "head_sha": HEAD, "conclusion": "success"}
+            jobs = [
+                {**passed, "id": 8000 + i, "name": f"green-{i}"}
+                for i in range(self._green)
+            ]
+        elif run_id == 4002:
+            cancelled = {**done, "head_sha": OLD, "conclusion": "cancelled"}
+            jobs = [
+                {**cancelled, "id": 7900 + i, "name": f"old-{i}", **job}
+                for i, job in enumerate(self._jobs)
+            ]
+        else:
+            jobs = []
+        return Listing(tuple(jobs), False, 1)
+
+    def get_job_logs(self, repo, job_id, max_bytes):
+        self.calls.append(("get_job_logs", repo, str(job_id)))
+        if job_id < 8000 and job_id not in self._logs:
+            raise NotFoundError("GitHub 404 for the log")
+        return b"log"
+
+
+UNSTARTED = {"steps": [], "runner_id": 0}
+STARTED = {"steps": [{"name": "Set up job", "number": 1}], "runner_id": 12}
+
+
+def log_gaps(out):
+    return [o for o in out.omissions if "log" in o.source] + [
+        f for f in out.failures if f.key.kind.value == "workflow_log"
+    ]
+
+
+def test_passing_jobs_at_the_head_never_crowd_out_an_older_cancelled_jobs_log():
+    """12 green jobs at the head and one job cancelled mid-run at the
+    commit before it: the cancelled job's log takes a slot ahead of the
+    passing ones, so nothing that is a gap goes unread."""
+    gh = _SupersededRun(12, STARTED, logs=(7900,))
+    out = gather(gh)
+    fetched = [c[2] for c in calls(gh, "get_job_logs")]
+    assert fetched[0] == "7900" and len(fetched) == 10
+    assert log_gaps(out) == []
+    assert any("3 passing job log(s) were not read" in n for n in out.notes)
+
+
+def test_a_failing_job_is_read_before_a_cancelled_and_a_passing_one():
+    gh = _SupersededRun(
+        2, STARTED, {**STARTED, "conclusion": "failure"}, logs=(7900, 7901)
+    )
+    gather(gh)
+    assert [c[2] for c in calls(gh, "get_job_logs")] == ["7901", "7900", "8000", "8001"]
+
+
+@pytest.mark.parametrize("green", [3, 12])
+def test_an_older_job_cancelled_before_it_started_is_a_note(green):
+    """A job a newer push cancelled while it was queued ran nothing, so
+    GitHub holds no log for it: it is not fetched and is no gap."""
+    gh = _SupersededRun(green, UNSTARTED, {"steps": []})
+    out = gather(gh)
+    assert not {"7900", "7901"} & {c[2] for c in calls(gh, "get_job_logs")}
+    assert log_gaps(out) == []
+    assert any("2 job(s) at earlier commits were cancelled" in n for n in out.notes)
+    assert {"job:7900", "job:7901"} <= {i.provenance.source_id for i in out.items}
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        pytest.param(STARTED, id="it ran a step"),
+        pytest.param({}, id="the listing does not say whether it ran"),
+        pytest.param({"steps": [], "runner_id": 12}, id="a runner took it"),
+        pytest.param({**UNSTARTED, "head_sha": HEAD}, id="at the head commit"),
+        pytest.param({**UNSTARTED, "conclusion": "failure"}, id="it failed"),
+        pytest.param({**UNSTARTED, "conclusion": "stale"}, id="it went stale"),
+    ],
+)
+def test_any_other_job_whose_log_cannot_be_read_is_still_a_gap(job):
+    out = gather(_SupersededRun(3, job))
+    assert missing_reasons(out)["docs-lint / old-0"].startswith(
+        "could not fetch: GitHub 404"
+    )
+
+
 def test_a_completed_jobs_missing_log_is_still_a_fetch_failure():
     """A completed job whose log answers 404 is real lost evidence -- an
     expired or never-stored log of a job that ran -- and stays the fetch

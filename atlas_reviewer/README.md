@@ -287,6 +287,8 @@ names — cannot be expressed (the text from there on reads as a comment
 or the next entry, which can only match differently, never wider than
 the operator envelope), and a leading byte-order mark is not prose — it
 is stripped, so a BOM'd first key line still parses or is still named.
+A line inside a fenced code block is an example and is not applied; a key
+set only inside a fence is named on the telemetry the same way (#1436).
 These are this schema's
 own bounds, not GitHub's: an entry is at most 64 characters, a line
 carries at most 32 entries, and a `review_skip_events:` entry must be one
@@ -454,15 +456,26 @@ preference-tier findings.
 **The verbosity dial may be lowered only.** `brief` drops the lens
 bookkeeping (Lenses run, Lenses not run, Lens decisions) and the Cost
 section, and keeps the Findings section, the coverage note, the Limit
-stops, and a delta review's resolved and carried sections. One
+stops, a delta review's resolved and carried sections, and the Review
+settings section. One
 exception, from the #757 composition (r1 review of #770): on an
 **incomplete** review the brief post keeps `Lenses not run` too, because
 the REVIEW INCOMPLETE banner and the Findings section's incomplete note
 point the reader at that section by name — the pointer resolves, never
-dangles. The Findings section and the coverage note are never
-suppressible at any verbosity; there is no value above `full`, so no
-setting can make the post more verbose than the body the service already
-sends.
+dangles. The Findings section, the coverage note and the possible
+committed secrets are never suppressible at any verbosity; there is no
+value above `full`, so no setting can make the post more verbose than
+the body the service already sends.
+
+**The post says how the repo's settings were read (#1415).** A **Review
+settings** section lists each merge-base or default-branch setting line
+the review could not use (the lines that decide whether a review starts
+at all, such as `review_skip_events:`, are named on the telemetry only),
+the model tier and review mode it ran on and any cap on them, the risk level, the merge verdict's reasons when the
+repo opted in, and each declared command the grounding pass had no time
+for. It is controller text, at most 20 notes, absent when there is
+nothing to say, and the first thing left out of a post over the length
+limit.
 
 **An unusable line fails open to its key's default and is named.** A
 `review_severity_floor:` line that is not one of the four severity names
@@ -511,9 +524,13 @@ this post in any form.
 **No repeats, and no thread the service resolves.** Before the inline
 comments are built, the poster reads the pull request's existing review
 comments: an inline comment the service's own bot has already posted
-over the same path, side and lines is skipped, and its finding stays in
+over the same path, side and lines for the same finding is skipped, and
+the finding stays in
 the summary body marked as already raised -- a person's comment and
-another bot's never suppress anything. The same post also reads the
+another bot's never suppress anything. The poster knows its comment's
+finding by a hidden last line, `<!-- atlas-finding: <sha256> -->`, the
+hash of the finding's text; a comment posted before that line existed is
+compared by its text. The same post also reads the
 pull request's review threads and **reports** the bot's own ones GitHub
 marks outdated, that no human has replied to, and that no finding of
 this review still covers -- the lines go to the service log and the
@@ -551,12 +568,17 @@ reservation, and the paths still being read):
 - otherwise the review is kept and a follow-up review of the new head
   queues behind it.
 
-The classification reads GitHub's comparison of the two heads plus the
-pull request's base (`classify_delivery` in `head_change.py`), and the
+The classification reads GitHub's comparison of the two heads and its
+comparison of the base branch with the new head (`classify_delivery` in
+`head_change.py`). The second one lists the pull request's own commits.
+The commits a merge brought in from the base are not judged, and the push
+is a merge of the base branch when every own commit it adds is a
+two-parent merge whose second parent came from the base. The
 benign kinds are claimed only on evidence: a failed fetch, a cut commit
-list (a comparison at GitHub's files cap may be cut, and a comparison
-with no `files` array is refused outright), or a merge whose base side
-cannot be identified reads as code; an empty, untruncated range changes
+list on either side (a comparison at GitHub's files cap may be cut, and a
+comparison
+with no `files` array is refused outright), or a commit whose origin
+cannot be told reads as code; an empty, untruncated range changes
 nothing the review reads and is benign. A push no evidence classified
 at all keeps the review — the owner's default — and the gap is on the
 decision's telemetry with an error status: a deployment whose App
@@ -567,6 +589,21 @@ classification's evidence comes from the same party the review judges —
 a crafted merge commit can present a code push as a merge of the base —
 and every consequence of that lands on the keep side, since the
 follow-up reviews the new head regardless (round-1 F18).
+
+A push can also go **back** to a commit the queue already knows, as when
+a bad commit is dropped by force-push (#1469). A delivery that names such
+a commit and is newer than the current head's, or an `/atlas review`
+comment on it, makes it the head again. A commit whose review never
+finished is queued like any new head; if its cancelled run has not ended
+yet, it waits for that run. A commit that was already reviewed is not run
+again, and `/atlas review` then asks for a re-review as on any head. The
+running review of the dropped commit gets the decision above, with two
+exceptions that cancel it without one: going back to a commit whose own
+review failed, and an `/atlas review` comment on a commit that was already
+reviewed. An older or equally old delivery of a known commit is a replay
+and is refused: `duplicate` if that commit's review finished, else `stale`.
+The exception is a commit whose review failed: any redelivery of it is
+queued as a retry, an old one too.
 
 A kept head does not hold a queue slot while it waits: the queue records
 it as the pull request's pending follow-up, and queues it when the
@@ -803,7 +840,9 @@ protocol review, then lists the draft's verified findings -- each finding
 line exactly as the controller rendered it in the draft (every
 model-authored field already an inert code span, the line uncapped so a
 long finding's `Fix:` and `Evidence:` survive), placed right after the
-recommendation; a comment cut to the post limit drops whole findings
+recommendation, after any possible committed secrets the scan found in
+the diff (path, line and pattern, never the value; at most 20, the rest
+counted; #1417); a comment cut to the post limit drops whole findings
 from the end (the draft lists them most severe first) and names the
 drops in the Findings section, rather than slicing a finding mid-span --
 then the lenses
@@ -866,7 +905,12 @@ per installation:
   is posted for it.
 - **The per-installation daily cap** — set by the installation admin on
   S10's settings page, enforced alongside the per-repo budget with the
-  stricter of the two governing each admission. When no cap is set, none
+  stricter of the two governing each admission. It is held against the
+  day's committed spend of all the installation's repositories together:
+  each ledger line names the installation it was spent for, and a line
+  from before lines did counts as this one's. A spend file of any of its
+  repositories that cannot be read holds the cap (the gap names the
+  file), but not another repository's daily budget. When no cap is set, none
   applies and the per-repo budgets remain the bound. Its value is S10's
   installation store (see the next section); the store-backed provider
   replaces S9's always-none one wherever the store is configured, and a
@@ -975,13 +1019,23 @@ refusal, unknown price, or store failure fails the review with the
 failure named plainly in fixed phrases — never a clean-looking
 "Findings: None" — and the key is never echoed in any of them.
 
-**Retention.** The `installation.deleted` webhook deletes the
-installation's stored state — credentials, cap and consent. A delivery
-the service cannot honor right now (a store it cannot read) is answered
-500, which GitHub re-delivers, so the deletion is retried rather than
-lost, with the gap named on the telemetry. A retention-window sweep at
-boot deletes records unrefreshed past `ATLAS_INSTALLATION_RETENTION_DAYS`
-(default 30), catching a missed webhook.
+**Retention.** The uninstall webhook (`X-GitHub-Event: installation`
+with `"action": "deleted"`) deletes the installation's stored state —
+credentials, cap and consent — and any temp file a crashed write of it
+left behind. No other `installation` action deletes anything. A delivery
+the service cannot honor right now (a store it cannot read) is a 500,
+with the gap named on the telemetry. GitHub does not send it again by
+itself: with the intake inbox on (the default), the intake thread retries
+it for about 34 minutes; with the inbox off, the next boot's redelivery
+pass asks GitHub for it again. A retention sweep catches a missed
+webhook. It runs once per boot, on its own thread after the service starts
+listening, so a slow GitHub delays no webhook. For each record unrefreshed
+past `ATLAS_INSTALLATION_RETENTION_DAYS` (default 30) it asks GitHub, as the App, whether the installation still exists
+(`GET /app/installations/{id}`, after `GET /app` has confirmed the App's
+own id), and deletes the record only on a 404. An installation that is
+still there keeps its key, cap and limits however long ago they were
+saved. When GitHub cannot tell — any other status, a timeout, no App
+credentials — the record is kept and the service log says how many.
 
 **Not yet set in any deployment.** `ATLAS_INSTALLATION_STORE_KEY`,
 `ATLAS_INSTALLATION_RETENTION_DAYS`, and the three `ATLAS_TENANT_*`
@@ -2371,6 +2425,15 @@ the result. Otherwise the stop ends the review right then, before any
 further GitHub or model work. The cleanup budget bounds the delete, and
 SIGKILL still ends the process.
 
+In an agentic review the stop also ends the lenses, which run on other
+threads: no further model call is made, no queued lens starts, and every
+runner is destroyed at once, a background sweep's and grounding pass's
+included. A model call already in flight cannot be recalled. The review
+waits for it within the same budget and then ends without it, but the
+process may stay until that call returns or SIGKILL ends it. A lens attempt
+the stop cut short is left open, so the next review of that head may retry
+it.
+
 `--state-dir DIR` is a top-level option, so it goes before the subcommand.
 Every file the controller creates (the `--out` draft, telemetry and an
 `--events` file's lock, the runner ledger and the review lock) is created
@@ -2439,7 +2502,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_HEAD_CHANGE_CANCEL_FRACTION` | webhook service | The "early" threshold the cancel branch compares the lenses-settled and budget-spent fractions against, 0.0 to 1.0 (default 0.5). A code push under it on both measures cancels the running review |
 | `ATLAS_REPO_DAILY_BUDGET_USD` | webhook service | The per-repo daily budget (config slice S9, D81; default $100 per repo per UTC day). Once a repo's day has spent this much committed model spend, further reviews are refused at admission and re-checked at preflight, and the record says plainly "skipped: daily budget reached" -- never a clean-looking review. The total is one append-only `<state dir>/spend/<owner>-<repo>-<UTC date>.jsonl` file per repo per day; see the spend-bounds section below |
 | `ATLAS_INSTALLATION_STORE_KEY` | webhook service | The Fernet key the installation store's records are encrypted at rest under (config slice S10, part A; **not yet set in any deployment**). Unset with no records on disk is the unconfigured store: no tenant path, no caps. Unset with records on disk, or set to a value that is not a valid Fernet key, is the broken store: every read raises, reviews refuse, and the cap check refuses with "skipped: installation store unavailable". The key is a service secret and never reaches a child, a Sprite, or the log |
-| `ATLAS_INSTALLATION_RETENTION_DAYS` | webhook service | The retention sweep's window in days (config slice S10, part A; default 30; **not yet set in any deployment**). At boot, stored installation state unrefreshed past the window is deleted, catching a missed `installation.deleted` webhook |
+| `ATLAS_INSTALLATION_RETENTION_DAYS` | webhook service | The retention sweep's window in days (config slice S10, part A; default 30; **not yet set in any deployment**). At boot, stored installation state unrefreshed past the window is deleted when GitHub confirms the App is no longer installed, catching a missed uninstall webhook |
 | `ATLAS_TENANT_MODEL_KEY` | tenant review child | The installation's own model API key (config slice S10, part A; **not yet set in any deployment**). The one credential variable the child env allowlist gains; it travels only on a tenant-path run, is scrubbed like the other secrets, and never reaches a Sprite |
 | `ATLAS_TENANT_BASE_URL` | tenant review child | The installation's own endpoint base URL (config slice S10, part A; **not yet set in any deployment**). HTTPS only; every connection's resolved addresses are checked against the egress blocklist and pinned (see the installation-store section) |
 | `ATLAS_TENANT_MODEL` | tenant review child | The model the installation chose, within what its own endpoint serves (config slice S10, part A; **not yet set in any deployment**). Priced from the operator's price table; a model with no entry there is refused, a zero-priced model is allowed |
@@ -2505,8 +2568,11 @@ draft's **Omissions and limits hit** table. Whatever they left unread is
 UNKNOWN, except a passing (success or neutral) job's log left unread by the
 10-log cap: that is one note in the CI evidence block, not an omission
 (D1322), because failing jobs are read first and the job's conclusion is
-already in the evidence. Job logs are fetched for every ingested run's jobs, whatever
-commit they ran at, failing jobs first within the count cap -- one
+already in the evidence. A job cancelled at an earlier commit before it
+started wrote no log and is one note too; at the head commit it is
+UNKNOWN. Job logs are fetched for every ingested run's jobs, whatever
+commit they ran at, failing jobs first and passing jobs last within the
+count cap -- one
 shared budget spent once against the whole branch, so an earlier
 run's passing jobs cannot crowd a later run's failing job out of it
 (the lifted-context decision, 2026-11-26); artifact ZIPs are fetched only for
@@ -3310,17 +3376,19 @@ a `Bridge` to the caller.
   output of its session, plus one whole read of the diff it is scoped to
   (#693, D1084): the coordinator starts that budget over
   for each attempt, so a retry begins whole, and a refusal names the
-  attempt that spent it. When three refusals have accumulated, the
-  turn's results go back and one finalize turn asks the model to
+  attempt that spent it. When three calls have been refused because that
+  budget is spent, the turn's results go back and one finalize turn asks the model to
   finalize with what it has; the tools stay on the request, because
   tool history next to an empty tools array is a shape the pinned
   Bedrock route is documented to reject, and the spent bridge refuses
   whatever the model still calls; the stop rides on what the attempt
   then delivers, naming the lens, the attempt and the cap. The two
   execution tools (D80) have caps of their own, per attempt: 8
-  `run_tests` calls and 8 `mutate` calls (provisional, below the call
-  cap, so executions cannot be the whole of an attempt's budget), each
-  refused like any other spent budget.
+  `run_tests` calls (`run_probe` counts as one) and 8 `mutate` calls
+  (provisional, below the call cap, so executions cannot be the whole of
+  an attempt's budget). The tools' descriptions state them. A call past
+  one is refused and leaves the lens partial, but the other tools still
+  run, so it does not count towards the finalize turn above (#1456).
 - **Exec.** Each read is a fixed git argv with every value shell-quoted,
   under `env -i`, `timeout` and `ulimit -f`. The `-c` options, environment
   and repository attributes disable config, hooks, pagers, transports,
@@ -3699,6 +3767,16 @@ D41 records the 2026-11-12 probe that did.
   contract-refused reply reaches the gate and is held like any other),
   and a finalize turn a stop or a limit injected never earns it -- those
   turns imply a placed tool call.
+  Both nudges show the lens its own reply, and what that reply carried is
+  kept (#1454): its verified findings merge into the next one through the
+  same merge a quote repair uses, a finding dropped for an unreadable
+  severity stays named, and a next reply that is refused leaves the
+  earlier findings standing, with one exception. When the refused reply
+  still has its one contract repair to come and the attempt stops before
+  the model answers that repair (a turn, call or time limit, or a failed
+  call), the attempt fails without the earlier findings. A finding whose
+  quote failed is named in the nudge instead, for the lens to give again
+  or drop.
 - **Checking the reply.** The reply must meet the finding contract
   (`lens_contract.py`) and name the lens and its body digest. Each quote is
   checked against the head file at the cited lines. The cited span is the
@@ -3975,8 +4053,12 @@ D41 records the 2026-11-12 probe that did.
     per-review merge/verify call reconciles what that exact key cannot
     (the plan's step 7). The verdict comes from verified, introduced
     defects only. Unverified findings are listed apart and never counted.
-    Possible committed secrets that the tools read are controller
-    findings.
+    Possible committed secrets are controller findings: every hit of the
+    pattern scan of the whole diff, whatever the lenses read (#1417), one
+    line per path and line, then any other the tools met. Only the scan's
+    hits are posted: a tool's may sit on a line the pull request never
+    shows, so it stays in the draft. A hit is a warning and does not
+    change the verdict.
   - **Synthesis merge.** A review with findings runs one bounded
     merge/verify call after the lenses (the plan's step 7), which reads
     the head tree through three read-only tools (`read_file`, a
@@ -3990,7 +4072,11 @@ D41 records the 2026-11-12 probe that did.
     and never verdict input. A `## Synthesis merge` section names what
     the call did; a call the review's limits refused, or a reply that
     does not reconcile, fails the review closed — REVIEW INCOMPLETE, the
-    findings stand unmerged, and the section names the cause.
+    findings stand unmerged, and the section names the cause. One entry
+    that is wrong on its own is ignored, or repaired when its meaning is
+    plain, and named in the section (D1287, #1376); only a reply that is
+    not one JSON object, or an entry that gives no reason, refuses the
+    rest.
   - **Prompt cache.** When the live adapters reported prompt-cache
     sessions (#695, D63), a `## Prompt cache` section follows the model
     calls line: one line per session — a conversation, bounded by its
@@ -4072,6 +4158,7 @@ D41 records the 2026-11-12 probe that did.
 | `head_change.py` | the keep-or-cancel decision for a push that lands mid-review (#702, D79): the range's classification, the progress read back from the run's events file, the pure decision, and the live classification reads | GitHub (classification reads) |
 | `delta.py` | the delta review a kept head's follow-up runs (#702, D83): the delta scope — what is new and the resolution gate, not a lens scope — the coordinator's per-lens re-run/reuse decision, the incremental-diff highlight block, the prior findings parsed from the round record, the carry-forward turn's pieces and the composition | GitHub (the range comparison) |
 | `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
+| `uninstall_check.py` | ask GitHub, as the App, whether an installation is gone, before the retention sweep deletes its record | GitHub (`/app`, `/app/installations/{id}`) |
 | `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
 | `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
 | `service_dispatch.py` | review runs handed to worker processes through Postgres behind `ATLAS_REVIEW_DISPATCH=postgres` (D1230): the coordinator's `RemoteRunner`, the worker loop, and the run files streamed back as chunks | the `atlas_runs` and `atlas_run_chunks` tables |

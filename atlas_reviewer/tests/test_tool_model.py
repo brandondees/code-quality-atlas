@@ -1493,9 +1493,11 @@ def test_the_loop_refuses_an_unknown_tool_and_sends_the_fence_back(tmp_path):
     )
     assert outcome.tools == (ToolUse(UNKNOWN_TOOL, "", Status.REJECTED.name),)
     messages = json.loads(fake.chat_requests()[-1][3])["messages"]
-    # The last request also carries the unread-files nudge (D58) after the
-    # tool result; the fenced refusal is the message before it.
-    tool = messages[-2]
+    # The last request also carries the lens's own reply and the
+    # unread-files nudge about it (D58, #1454) after the tool result; the
+    # fenced refusal is the message before them.
+    assert messages[-2] == {"role": "assistant", "content": done.text}
+    tool = messages[-3]
     assert tool["role"] == "tool"
     assert tool["content"].startswith(f'<untrusted-data id="{NONCE}"')
     assert tool["content"].endswith(f'</untrusted-data id="{NONCE}">')

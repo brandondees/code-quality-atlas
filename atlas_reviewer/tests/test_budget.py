@@ -284,6 +284,72 @@ def test_the_stricter_of_cap_and_budget_governs_each_check(tmp_path):
     assert loose.refusal("o/r", "1234") == (BUDGET_REACHED, "")
 
 
+def _for_installation(tmp_path, installation, *, cap="5.00", budget="100.00"):
+    return DailySpend(
+        tmp_path,
+        Decimal(budget),
+        cap_for=lambda _installation: Decimal(cap),
+        today=lambda: DAY,
+        installation=installation,
+    )
+
+
+def test_the_cap_holds_the_installations_repos_together(tmp_path):
+    """Issue #1380: the cap read one repo's total, so three repos could
+    each spend a $5 cap in a day."""
+    spend = _for_installation(tmp_path, "42")
+    spend.record("org/a", Decimal("3.00"), 1)
+    assert spend.refusal("org/b", "42") == ("", "")
+    assert spend.record_once("org/b", Decimal("2.00"), 1, "k") == (True, "")
+    for repo in ("org/a", "org/b", "org/c"):
+        assert spend.refusal(repo, "42") == (CAP_REACHED, "")
+
+
+def test_the_daily_budget_still_counts_one_repo_only(tmp_path):
+    spend = _for_installation(tmp_path, "42", cap="500.00", budget="10.00")
+    spend.record("org/a", Decimal("10.00"), 1)
+    assert spend.refusal("org/a", "42") == (BUDGET_REACHED, "")
+    assert spend.refusal("org/b", "42") == ("", "")
+
+
+def test_the_cap_leaves_out_another_installation_and_another_day(tmp_path):
+    _for_installation(tmp_path, "7").record("other/repo", Decimal("5.00"), 1)
+    yesterday = DailySpend(
+        tmp_path, today=lambda: date(2026, 11, 18), installation="42"
+    )
+    yesterday.record("org/a", Decimal("5.00"), 1)
+    spend = _for_installation(tmp_path, "42")
+    assert spend.refusal("org/a", "42") == ("", "")
+    assert spend.refusal("other/repo", "7") == (CAP_REACHED, "")
+
+
+def test_a_line_that_names_no_installation_counts_against_the_cap(tmp_path):
+    """Lines written before the field existed stay valid, and count: the
+    change can only make the cap refuse earlier."""
+    old = DailySpend(tmp_path, today=lambda: DAY)
+    old.record("org/a", Decimal("3.00"), 1)
+    assert "installation" not in old.file("org/a").read_text(encoding="utf-8")
+    spend = _for_installation(tmp_path, "42")
+    spend.record("org/b", Decimal("2.00"), 1)
+    assert '"installation": "42"' in spend.file("org/b").read_text(encoding="utf-8")
+    assert spend.refusal("org/c", "42") == (CAP_REACHED, "")
+    assert spend.committed("org/a") == (Decimal("3.00"), "")
+
+
+def test_another_repos_unreadable_file_holds_the_cap_and_not_the_budget(tmp_path):
+    spend = _for_installation(tmp_path, "42")
+    spend.record("org/a", Decimal("1.00"), 1)
+    damaged = spend_file(tmp_path, "org/b", DAY)
+    damaged.write_text("garbage\n", encoding="utf-8")
+    message, gap = spend.refusal("org/a", "42")
+    assert message == CAP_REACHED
+    assert damaged.name in gap and "unreadable record" in gap
+    # No cap: only the repo's own file matters.
+    uncapped = _spend(tmp_path)
+    assert uncapped.refusal("org/a", "42") == ("", "")
+    assert uncapped.refusal("org/b", "42")[0] == BUDGET_REACHED
+
+
 def test_an_unknown_total_refuses_and_carries_the_gap(tmp_path):
     path = spend_file(tmp_path, "o/r", DAY)
     path.parent.mkdir(parents=True)

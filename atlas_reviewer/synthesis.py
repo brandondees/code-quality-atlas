@@ -39,7 +39,11 @@ and the composition fails closed (D31, D54):
   review holds, a downgrade to a severity that is not strictly lower,
   and a cluster of findings that do not share the claim's shape -- the
   same verification standing, valence and attribution the mechanical
-  dedupe requires (D1287). A
+  dedupe requires (D1287). So is an entry the parser cannot read: a
+  cluster of one, an unknown key, action or severity (#1376). What a
+  reader would see past is repaired instead of ignored: a reason over
+  the cap is cut, a severity's case and aliases read as a lens reply's
+  do, and a severity on a drop is left out and named. A
   finding named a second time is not a refusal (issue #1011): the
   second mention is dropped or uniqued, the rest of the reply applies,
   and the result names what was ignored. A merge never drops a
@@ -81,6 +85,7 @@ from atlas_reviewer.lens_contract import (
     Location,
     Severity,
     WholeFile,
+    _severity,
     last_fenced_object,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
@@ -99,7 +104,8 @@ move the classifier with it, not silently turn drops into kepts."""
 MERGE_REASON_CHARS = 600
 """A merge reason's cap, matched to the draft's quoting default: a
 reason the model cannot state in one sentence is not one sentence, and
-the draft quotes it with the same bound."""
+the draft quotes it with the same bound. Both prompts state it, and a
+longer reason is cut to it."""
 
 MERGE_EVIDENCE_CHARS = 600
 """How much of a finding's quoted evidence the merge turn carries: the
@@ -192,7 +198,7 @@ your dispositions:
   propose dropping a finding whose line-numbered evidence does not
   hold up, add an entry with `action` "drop" and the `reason`. Every
   downgrade and drop carries its stated reason; one without is
-  refused.
+  refused. A `reason` is at most 600 characters; a longer one is cut.
 - Each finding ID gets at most one disposition across your whole
   reply, and a cluster and a disposition never both name one: the
   controller ignores a second mention.
@@ -243,8 +249,12 @@ class MergeDisposition:
 
 @dataclass(frozen=True)
 class MergeReply:
+    """The entries the reply's shape allows. `ignored` names the ones it
+    does not, and is where the result's own `ignored` starts."""
+
     clusters: tuple[MergeCluster, ...]
     dispositions: tuple[MergeDisposition, ...]
+    ignored: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -256,7 +266,8 @@ class MergeResult:
     cause named in `note`. `merged` maps each representative's id to the
     ids merged away under it, and `proposals` carries the downgrade and
     drop annotations as `(id, text)` pairs the draft appends to the
-    finding's line. `ignored` names the reply's second mentions and the
+    finding's line. `ignored` names the entries the reply's shape does
+    not allow (#1376), its second mentions and the
     clusters the controller could not apply without dropping a
     citation (a member in another file, D1210), which it dropped while
     the rest applied (issue #1011)."""
@@ -287,7 +298,8 @@ the way a reviewer checks a claim before keeping it:
   When it says something is wrong, read the code that would make it
   right or wrong.
 - A claim the code you read contradicts is a drop or downgrade whose
-  `reason` names the file and lines you read. A claim you checked and
+  `reason` names the file and lines you read, in at most 600
+  characters. A claim you checked and
   confirmed stands: say nothing about it. A claim your tools could not
   settle (it needs a run, or code you could not find) stands too:
   never propose a drop for what you could not check.
@@ -413,13 +425,20 @@ def _cut(text: str, cap: int) -> str:
     return text[: cap - 3] + "..."
 
 
+class _BadEntry(Exception):
+    """One entry the reply's shape does not allow. The message is
+    controller text: it names what is wrong, never the model's words."""
+
+
 def parse_merge_reply(text: str) -> MergeReply:
     """The merge reply: one JSON object `{"clusters": [...],
     "dispositions": [...]}` -- both keys optional -- bare or as the last
-    fenced object. Every id, action, severity and reason is validated
-    against the shape here; whether the ids name findings the review
-    holds is the caller's check (`reconcile`), which knows the minted
-    set."""
+    fenced object. An entry with a bad shape is left out and named in
+    `ignored` while the others stand (D1287, #1376). Two things still
+    refuse the reply whole: text that is not one such object, and a
+    cluster, downgrade or drop that states no reason. Whether the ids name
+    findings the review holds is the caller's check (`reconcile`), which
+    knows the minted set."""
     stripped = text.strip()
     try:
         data = json.loads(stripped)
@@ -427,93 +446,110 @@ def parse_merge_reply(text: str) -> MergeReply:
         data = last_fenced_object(stripped)
         if data is NO_OBJECT:
             raise ContractError("the reply is not one JSON object") from None
-    if not isinstance(data, dict) or not {"clusters", "dispositions"} >= set(data):
+    known = {"clusters", "dispositions"}
+    if not isinstance(data, dict) or (data and not known & set(data)):
         raise ContractError(
             "the reply must be an object with the keys clusters and dispositions"
         )
-    clusters = tuple(
-        _cluster(index, raw) for index, raw in enumerate(data.get("clusters", []), 1)
-    )
-    dispositions = tuple(
-        _disposition(index, raw)
-        for index, raw in enumerate(data.get("dispositions", []), 1)
-    )
-    return MergeReply(clusters, dispositions)
+    ignored: list[str] = []
+    if set(data) - known:
+        ignored.append("the reply has keys outside clusters and dispositions")
+    clusters: list[MergeCluster] = []
+    for index, raw in enumerate(_entries(data, "clusters"), 1):
+        try:
+            clusters.append(_cluster(index, raw))
+        except _BadEntry as exc:
+            ignored.append(f"cluster {index}: {exc} -- that cluster is ignored")
+    dispositions: list[MergeDisposition] = []
+    for index, raw in enumerate(_entries(data, "dispositions"), 1):
+        try:
+            dispositions.append(_disposition(index, raw, ignored))
+        except _BadEntry as exc:
+            ignored.append(f"disposition {index}: {exc} -- that disposition is ignored")
+    return MergeReply(tuple(clusters), tuple(dispositions), tuple(ignored))
+
+
+def _entries(data: Mapping[str, Any], key: str) -> list[Any]:
+    """An optional list of the merge reply. A `null` is a model's way to
+    write "none", so it reads as an absent key does (issue #1377)."""
+    entries = data.get(key)
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise ContractError(f"{key} must be a list")
+    if len(entries) > MAX_FINDINGS:
+        raise ContractError(f"more than {MAX_FINDINGS} {key}")
+    return entries
+
+
+def _reason(raw: dict[str, Any], where: str, what: str) -> str:
+    """The entry's reason, cut to the cap. An entry with none refuses the
+    whole reply (D1287): that breaks the contract itself."""
+    reason = raw.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ContractError(f"{where}: {what}")
+    return _cut(reason, MERGE_REASON_CHARS)
+
+
+def _check_keys(raw: dict[str, Any], allowed: set[str]) -> None:
+    unknown = len(set(raw) - allowed)
+    if unknown:
+        raise _BadEntry(f"has keys outside the contract ({unknown})")
 
 
 def _cluster(index: int, raw: Any) -> MergeCluster:
-    if not isinstance(raw, dict) or set(raw) != {"ids", "reason"}:
-        raise ContractError(
-            f"cluster {index}: must be an object with exactly the keys ids and reason"
-        )
-    ids, reason = raw["ids"], raw["reason"]
+    if not isinstance(raw, dict):
+        raise _BadEntry("must be an object with exactly the keys ids and reason")
+    reason = _reason(
+        raw,
+        f"cluster {index}",
+        "a merge carries the reason the findings are one defect",
+    )
+    _check_keys(raw, {"ids", "reason"})
+    ids = raw.get("ids")
     if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
-        raise ContractError(f"cluster {index}: ids must be a list of strings")
+        raise _BadEntry("ids must be a list of strings")
     if len(ids) < 2:
-        raise ContractError(
-            f"cluster {index}: a cluster merges two or more findings; "
-            "a finding alone needs no entry"
+        raise _BadEntry(
+            "a cluster merges two or more findings; a finding alone needs no entry"
         )
     if len(ids) > MAX_FINDINGS:
-        raise ContractError(
-            f"cluster {index}: ids must name at most {MAX_FINDINGS} findings"
-        )
-    if not isinstance(reason, str) or not reason.strip():
-        raise ContractError(
-            f"cluster {index}: a merge carries the reason the findings are one defect"
-        )
-    if len(reason) > MERGE_REASON_CHARS:
-        raise ContractError(
-            f"cluster {index}: reason is over {MERGE_REASON_CHARS} characters"
-        )
+        raise _BadEntry(f"ids must name at most {MAX_FINDINGS} findings")
     return MergeCluster(tuple(ids), reason)
 
 
-def _disposition(index: int, raw: Any) -> MergeDisposition:
-    if not isinstance(raw, dict) or not {"id", "action", "reason"} <= set(raw):
-        raise ContractError(
-            f"disposition {index}: must be an object with the keys id, "
-            "action and reason"
-        )
-    unknown = set(raw) - {"id", "action", "reason", "severity"}
-    if unknown:
-        raise ContractError(
-            f"disposition {index}: unknown key(s) {', '.join(sorted(unknown))}"
-        )
-    identifier, action, reason = raw["id"], raw["action"], raw["reason"]
-    if not all(isinstance(value, str) for value in (identifier, action, reason)):
-        raise ContractError(
-            f"disposition {index}: id, action and reason must be strings"
-        )
+def _disposition(index: int, raw: Any, notes: list[str]) -> MergeDisposition:
+    """The entry as a disposition; `notes` gains what it carried that the
+    controller left out without ignoring the entry."""
+    if not isinstance(raw, dict):
+        raise _BadEntry("must be an object with the keys id, action and reason")
+    action = raw.get("action")
     if action not in ("downgrade", "drop"):
-        raise ContractError(
-            f"disposition {index}: action must be exactly 'downgrade' or 'drop'"
-        )
-    if not identifier.strip() or not reason.strip():
-        raise ContractError(
-            f"disposition {index}: a downgrade or drop carries the stated "
-            "reason the evidence does not support the finding"
-        )
-    if len(reason) > MERGE_REASON_CHARS:
-        raise ContractError(
-            f"disposition {index}: reason is over {MERGE_REASON_CHARS} characters"
-        )
-    severity = raw.get("severity")
-    if action == "downgrade":
-        if not isinstance(severity, str):
-            raise ContractError(
-                f"disposition {index}: a downgrade names the severity its "
-                "evidence supports"
+        raise _BadEntry("action must be exactly 'downgrade' or 'drop'")
+    reason = _reason(
+        raw,
+        f"disposition {index}",
+        "a downgrade or drop carries the stated reason the evidence does "
+        "not support the finding",
+    )
+    _check_keys(raw, {"id", "action", "reason", "severity"})
+    identifier, severity = raw.get("id"), raw.get("severity")
+    if not isinstance(identifier, str) or not identifier.strip():
+        raise _BadEntry("id must name a finding")
+    if action == "drop":
+        if severity is not None:
+            notes.append(
+                f"disposition {index}: a drop carries no severity -- the "
+                "severity is ignored"
             )
-        if severity not in {s.value for s in Severity}:
-            raise ContractError(
-                f"disposition {index}: severity is not one of blocker, "
-                "major, minor or nit"
-            )
-        return MergeDisposition(identifier, action, reason, Severity(severity))
-    if severity is not None:
-        raise ContractError(f"disposition {index}: a drop carries no severity")
-    return MergeDisposition(identifier, action, reason)
+        return MergeDisposition(identifier, action, reason)
+    supported = _severity(severity) if isinstance(severity, str) else None
+    if supported is None:
+        raise _BadEntry(
+            "a downgrade names the severity its evidence supports, one of "
+            "blocker, major, minor or nit"
+        )
+    return MergeDisposition(identifier, action, reason, supported)
 
 
 def reconcile(
@@ -550,7 +586,7 @@ def reconcile(
     verified set is never lowered by model output (D73's rule)."""
     held = {f.id: f for f in findings}
     named: dict[str, str] = {}
-    ignored: list[str] = []
+    ignored = list(reply.ignored)
     merged: list[tuple[str, tuple[str, ...]]] = []
     away: set[str] = set()
     applied = 0

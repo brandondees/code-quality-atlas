@@ -6,6 +6,7 @@ the usual review of the pull request's current head; every other
 import hashlib
 import hmac
 import json
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -650,6 +651,25 @@ def test_a_comment_while_the_re_review_runs_is_a_duplicate(tmp_path):
     third = _deliver(config, board, _comment_body(comment_id=12), head_reader=reader)
     assert third.body == b"duplicate\n"
     assert _jobs(board) == [(SHA_B, JobState.RUNNING, 11)]
+
+
+def test_a_comment_reviews_the_head_a_force_push_went_back_to(tmp_path):
+    """Push A, push B, force-push back to A, and the comment that is the
+    documented way to ask for a review: the head GitHub names is A, which
+    was superseded and never reviewed (#1469)."""
+    board = Board(tmp_path / "queue.json")
+    at = datetime(2026, 12, 2, 19, 0, tzinfo=UTC)
+    board.enqueue(PrEvent(REPO, 7, SHA_A), at=at)
+    board.enqueue(PrEvent(REPO, 7, SHA_B), at=at + timedelta(minutes=5))
+    result = _deliver(
+        _config(tmp_path),
+        board,
+        _comment_body(comment_id=99),
+        head_reader=_reader(head_sha=SHA_A),
+    )
+    assert result.body == b"queued\n"
+    job = board.claim()
+    assert job is not None and job.event.head_sha == SHA_A
 
 
 def test_the_re_review_survives_a_restart(tmp_path):

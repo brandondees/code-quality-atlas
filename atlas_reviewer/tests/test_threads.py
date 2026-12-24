@@ -2,12 +2,18 @@
 """The existing-comments dedupe and the stale-thread report, against the
 recorded response shapes the two reads serve."""
 
+import pytest
+
+from atlas_reviewer import threads
 from atlas_reviewer.inline import InlinePosition, Side
+from atlas_reviewer.lens_contract import Severity
 from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.service_post import inline_body
+from atlas_reviewer.service_run import ParsedFinding
 from atlas_reviewer.threads import (
     Coverage,
     ExistingComment,
-    covering,
+    finding_marker,
     parse_comments,
     parse_threads,
     stale_threads,
@@ -15,6 +21,22 @@ from atlas_reviewer.threads import (
 )
 
 BOT = "code-quality-atlas[bot]"
+CLAIM = "the sum rounds before it accumulates"
+
+
+def as_is(text: str) -> str:
+    return text
+
+
+def posted(finding: str = CLAIM, **fields: str) -> str:
+    """The body the poster writes for a finding, from the poster itself."""
+    return inline_body(
+        ParsedFinding("L1-F0", Severity.MINOR, "calc.py:2", finding, **fields), as_is
+    )
+
+
+def covering(position, prior, bot_login, claim):
+    return threads.covering(position, prior, bot_login, claim, as_is)
 
 
 def comment(**overrides: object) -> dict[str, object]:
@@ -28,8 +50,7 @@ def comment(**overrides: object) -> dict[str, object]:
         "line": 2,
         "start_line": None,
         "in_reply_to_id": None,
-        "body": 'an earlier finding: **L1-F0** (minor): `"the sum rounds '
-        'before it accumulates"` Fix: `"sum first, round last"`',
+        "body": posted(fix="sum first, round last"),
     }
     shape.update(overrides)
     return shape
@@ -436,6 +457,72 @@ def test_a_comment_with_no_readable_claim_never_suppresses():
     assert (
         covering(POSITION, prior, BOT, "the sum rounds before it accumulates") is None
     )
+
+
+def unkeyed(body: str) -> str:
+    """A body as the poster wrote it before it ended comments with a key."""
+    text, _, key = body.rpartition("\n\n")
+    assert key.startswith("<!-- atlas-finding: ")
+    return text
+
+
+HARD_CLAIMS = (
+    CLAIM,
+    "`compute` returns None when `a` is empty",
+    "a_b < c * d and [x](y) stay as written",
+    "one ` unmatched backtick",
+    "word",
+    "a lone surrogate \ud800 in the reply",
+    "x" * 700,
+)
+
+
+@pytest.mark.parametrize("claim", HARD_CLAIMS)
+@pytest.mark.parametrize("fields", [{}, {"fix": "do it"}, {"also_cited_at": "b.py:3"}])
+def test_a_posted_comment_covers_its_own_finding(claim, fields):
+    """The reader knows the writer's own body, with the key and without it."""
+    body = posted(claim, **fields)
+    for shown in (body, body.replace("\n", "\r\n"), unkeyed(body)):
+        prior = parse_comments([comment(body=shown)])
+        assert covering(POSITION, prior, BOT, claim) is prior[0]
+        assert covering(POSITION, prior, BOT, "again " + claim) is None
+        assert covering(POSITION, prior, BOT, "None") is None
+        assert covering(POSITION, prior, BOT, "compute") is None
+
+
+def test_a_longer_finding_never_reads_as_the_one_it_starts_with():
+    for body in (posted(CLAIM + " twice"), unkeyed(posted(CLAIM + " twice"))):
+        assert (
+            covering(POSITION, parse_comments([comment(body=body)]), BOT, CLAIM) is None
+        )
+
+
+def test_the_key_decides_when_a_comment_has_one():
+    """A key that names another finding outranks matching text, and a key
+    anywhere but on the last line is only text."""
+    other = posted("another finding").rpartition("\n")[2]
+    wrong = parse_comments([comment(body=f"{unkeyed(posted())}\n\n{other}")])
+    assert covering(POSITION, wrong, BOT, CLAIM) is None
+    quoted = parse_comments([comment(body=f"{posted()}\n\nmore text")])
+    assert covering(POSITION, quoted, BOT, "another finding") is None
+
+
+def test_a_comment_from_before_rendered_markdown_still_covers():
+    """The JSON-span body posted before D1207."""
+    body = f'**L1-F0** (minor): `"{CLAIM}"` Fix: `"sum first, round last"`'
+    prior = parse_comments([comment(body=body)])
+    assert covering(POSITION, prior, BOT, CLAIM) is prior[0]
+
+
+def test_the_key_holds_no_text_the_scrub_removes():
+    def scrub(text: str) -> str:
+        return text.replace("hunter2", "[redacted]")
+
+    shown = ParsedFinding("L1-F0", None, "calc.py:2", "logs hunter2")
+    body = inline_body(shown, scrub)
+    assert body.endswith(finding_marker("logs [redacted]", as_is))
+    prior = parse_comments([comment(body=body)])
+    assert threads.covering(POSITION, prior, BOT, "logs hunter2", scrub) is prior[0]
 
 
 def test_the_bot_login_spelling_is_normalized_on_both_sides():
