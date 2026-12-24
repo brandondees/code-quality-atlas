@@ -600,6 +600,36 @@ def test_a_cancelled_runs_directory_goes_before_its_settle_is_stored(
     assert found == [False]
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_a_newer_head_during_a_failed_save_still_clears_the_directory_first(
+    tmp_path, monkeypatch, published
+):
+    """The settle's first save fails and a newer head lands before the
+    retry. The directory goes before the retry is stored."""
+    monkeypatch.setattr("atlas_reviewer.service.SAVE_BACKOFF_S", 0.001)
+    board = Board(tmp_path / "queue.json")
+    found: list[bool] = []
+    settle = board.settle
+
+    def flaky(job, state, **kwargs):
+        found.append(run_dir(tmp_path, job.event).is_dir())
+        if len(found) == 1:
+            board.enqueue(B, at=_at(1))
+            raise OSError("queue store is down")
+        return settle(job, state, **kwargs)
+
+    def runner(event, cancel):
+        run_dir(tmp_path, event).mkdir(parents=True)
+        # A failed run settles through `_settle`; a good one with no
+        # publisher settles in `_publish`.
+        return ReviewRun(True, REPORT) if published else ReviewRun(False, None, "x")
+
+    monkeypatch.setattr(board, "settle", flaky)
+    board.enqueue(A, at=_at(0))
+    assert _worker(board, runner, root=tmp_path).run_one() is True
+    assert found == [True, False]
+
+
 def test_two_workers_run_a_head_gone_back_to_in_a_clean_directory(tmp_path):
     """The cancelled run's directory is gone before the head's new review
     starts, and nothing removes the new one's directory under it."""

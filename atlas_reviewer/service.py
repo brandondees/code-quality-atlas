@@ -2252,7 +2252,8 @@ class Worker:
 
         A failed save says nothing about the review: the Board has rolled
         the change back, so the job, its run directory and the state it was
-        headed for all stand. The worker waits here rather than going on:
+        headed for all stand (a job that a newer head replaced meanwhile
+        settles as superseded, its directory gone). The worker waits here rather than going on:
         with the store down it could claim nothing else, and ``/health``
         reports the store meanwhile. A stop ends the wait after one last
         try, and the job then stays as it was, for the next boot."""
@@ -2280,7 +2281,8 @@ class Worker:
 
     def _left_unsaved(self, job: Job, exc: _StoppedUnsaved) -> None:
         """The service stopped with a job's last change unsaved. The job
-        and its run directory are left alone: a restart queues a running
+        and its run directory are left alone, except that a job a newer head
+        replaced may have lost its directory: a restart queues a running
         job again, and posts a posting one from its draft, unless the
         review is already on the pull request."""
         _record(
@@ -2792,14 +2794,10 @@ class Worker:
             # Keep the draft. This process publishes nothing, and the
             # draft is the record of the review. The child's stderr is
             # not: it can hold a secret the log scrubber would remove.
-            committed, follow_up = self._saved(
-                job,
-                lambda: self._board.settle(
-                    job, JobState.DONE, covered=report.coverage_complete is True
-                ),
+            committed, follow_up, _ = self._saved_settle(
+                job, JobState.DONE, covered=report.coverage_complete is True
             )
             if committed is JobState.SUPERSEDED:
-                self._drop_run_dir(job)
                 self._telemetry.record("service", "review superseded", fields)
                 return
             if follow_up is not None:
@@ -3210,7 +3208,7 @@ class Worker:
         that the review stays unpublished and the job is failed, so a
         dead endpoint cannot spin the worker. A rate-limit wait replaces
         the schedule when it is longer."""
-        if job.superseded or job.cancel.is_set():
+        if self._superseded(job) or job.cancel.is_set():
             self._stopped_or_superseded(job, _fields(job.event))
             return
         job.attempts += 1
@@ -3323,14 +3321,7 @@ class Worker:
         that did not read every changed file queues its follow-up as an
         ordinary full review, not as a delta on top of it (round-5
         review of #748)."""
-        dropped = job.superseded
-        if dropped:
-            # Its head can be the pull request's again (#1469), and once the
-            # settle is stored another worker may start it in this directory.
-            self._drop_run_dir(job)
-        committed, follow_up = self._saved(
-            job, lambda: self._board.settle(job, state, covered=covered)
-        )
+        committed, follow_up, dropped = self._saved_settle(job, state, covered=covered)
         if committed in {JobState.DONE, JobState.FAILED, JobState.SUPERSEDED}:
             self._forget_head_cause(job)
             if not dropped:
@@ -3338,6 +3329,37 @@ class Worker:
         if follow_up is not None:
             self._telemetry.record("service", "follow-up queued", _fields(follow_up))
         return committed
+
+    def _saved_settle(
+        self, job: Job, state: JobState, *, covered: bool
+    ) -> tuple[JobState, PrEvent | None, bool]:
+        """`Board.settle` through `_saved`, a superseded job's run directory
+        removed first; the last value says the directory is already gone.
+
+        Its head can be the pull request's again (#1469), and once the
+        settle is stored another worker may start it in that directory. A
+        newer head can also land while a failed save is waited out, so each
+        try looks again."""
+        dropped = False
+
+        def settle() -> tuple[JobState, PrEvent | None]:
+            nonlocal dropped
+            if not dropped and self._superseded(job):
+                self._drop_run_dir(job)
+                dropped = True
+            return self._board.settle(job, state, covered=covered)
+
+        committed, follow_up = self._saved(job, settle)
+        if committed is JobState.SUPERSEDED and not dropped:
+            self._drop_run_dir(job)
+            dropped = True
+        return committed, follow_up, dropped
+
+    def _superseded(self, job: Job) -> bool:
+        """Whether a newer head replaced this job for good. The Board marks
+        the job before it saves and takes the mark back when the save fails,
+        so a mark seen here is checked again under the Board's lock."""
+        return job.superseded and not self._board.still_current(job)
 
     def _stored_supersede(self, job: Job, stored: JobState | None) -> None:
         """The Board settled a supersede the worker had not seen yet.
