@@ -695,7 +695,8 @@ call** judges the earlier review's findings — the round log's records at
   quoted line must sit within the finding's cited span widened by the
   quote tolerance, so any removed line in the file does not clear the
   gate (round-2 a2) — alongside the file being one the established delta
-  touched. A withdrawal without that evidence is recorded as the proposal
+  touched. A line copied with the diff's own `-` marker counts as the
+  line without it (#1476). A withdrawal without that evidence is recorded as the proposal
   it is and the finding stands carried — a withdrawal never removes a
   finding on the model's say-so alone, the D73 path's rule;
 - the carry turn shows the range's own patches, so the assessor quotes
@@ -705,7 +706,11 @@ call** judges the earlier review's findings — the round log's records at
   truncation marker (round-2 a4);
 - everything else is carried as the record stored it, in the draft's
   `Carried, not re-verified` section and back into the round record, so
-  the next review re-offers it — including a line that does not parse,
+  the next review re-offers it. Only its place is brought up to date: the
+  range's hunks move the line numbers, and a rename the path, to this
+  head, which the next follow-up's removed lines are measured from. Lines
+  that cannot be followed keep the old numbers, and the note says so
+  (#1476). That covers everything not re-anchored — including a line that does not parse,
   which travels as the record's raw text verbatim (round-1 review of
   #748, M3), and a record whose finding lines did not fit the record
   cap, whose `findings_omitted` count the draft states rather than

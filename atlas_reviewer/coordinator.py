@@ -141,6 +141,7 @@ from atlas_reviewer.delta import (
     decision_system,
     decision_turn,
     fallback_decisions,
+    followed_to_head,
     judged_carry,
     parse_carry_reply,
     parse_decision_reply,
@@ -4698,7 +4699,7 @@ def _with_carryforward(
     return _compose_carry(
         review,
         prior,
-        result,
+        followed_to_head(result, delta),
         delta_from,
         spend,
         raw_lines,

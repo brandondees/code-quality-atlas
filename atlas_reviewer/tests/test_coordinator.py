@@ -6953,6 +6953,27 @@ def test_two_records_carrying_the_same_finding_post_it_once(tmp_path):
     assert [(f.id, f.carried) for f in result.findings] == [("P1", True)]
 
 
+def test_a_finding_carried_as_recorded_is_stored_at_this_heads_lines(tmp_path):
+    """Issue #1476: a finding the reply said nothing about goes into this
+    head's record at this head's line numbers, also when the carry-forward
+    call itself failed, because the next follow-up measures from here."""
+    from atlas_reviewer.delta import FileMove, _Hunk
+
+    moves = {"calc.py": FileMove("calc.py", (_Hunk(1, 0, 40, {}),))}
+    for name, reply in (("silent", _carry_reply(())), ("failed", _carry_raw("no"))):
+        log = _round_log_with_prior(tmp_path / name)
+        _lenses(
+            tmp_path / name,
+            [LENS],
+            ScriptedLensModel([READ_ALL, final(), reply]),
+            round_log=log,
+            delta=replace(_delta_scope(), moves=moves),
+        )
+        assert log.read().records[-1].findings == (
+            f'P1 major "calc.py:42" {PRIOR_TEXT}',
+        )
+
+
 def _twice_reviewed(tmp_path, first: tuple[str, ...], second: tuple[str, ...], **kw):
     """A round log whose delta base was reviewed twice (D1160)."""
     from atlas_reviewer.rounds import RoundLog, RoundRecord

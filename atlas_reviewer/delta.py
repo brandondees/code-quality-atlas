@@ -152,12 +152,13 @@ each against the incremental diff:
   quoting the line or lines of the prior finding's code that the
   commits between the two heads removed -- the `-` lines of the
   incremental diff's patches for that file, at a position within the
-  finding's cited lines. The controller accepts a resolution only when
-  every line you quote is among those removed lines, near where the
-  finding cited: that is the evidence the new commits took the cited
-  code out. Anywhere else -- a file the new commits never touched, a
-  quote that is not among the removed lines or not near the citation --
-  the resolution is recorded as your proposal and the finding stands.
+  finding's cited lines, each without its leading `-`. The controller
+  accepts a resolution only when every line you quote is among those
+  removed lines, near where the finding cited: that is the evidence the
+  new commits took the cited code out. Anywhere else -- a file the new
+  commits never touched, a quote that is not among the removed lines or
+  not near the citation -- the resolution is recorded as your proposal
+  and the finding stands.
 - A prior finding you cannot judge: say nothing about it. It is carried
   in its original wording, never silently dropped.
 
@@ -293,6 +294,38 @@ def _parse_location(text: str) -> Location | None:
 
 
 @dataclass(frozen=True)
+class _Hunk:
+    """One hunk's old lines: the first, how many, how many new lines stand
+    for them, and the new number of each line the hunk keeps."""
+
+    first: int
+    count: int
+    added: int
+    kept: Mapping[int, int]
+
+
+@dataclass(frozen=True)
+class FileMove:
+    """Where one file's lines went between the two heads: its path at the
+    new head and its patch's hunks, in order."""
+
+    path: str
+    hunks: tuple[_Hunk, ...] = ()
+
+    def line(self, number: int) -> int | None:
+        """An old line's number at the new head, None when a hunk took the
+        line out."""
+        shift = 0
+        for hunk in self.hunks:
+            if number < hunk.first:
+                break
+            if number < hunk.first + hunk.count:
+                return hunk.kept.get(number)
+            shift += hunk.added - hunk.count
+        return number + shift
+
+
+@dataclass(frozen=True)
 class DeltaScope:
     """What is new since the earlier review, and what a resolution may
     be accepted for -- not a lens scope (D83).
@@ -336,6 +369,11 @@ class DeltaScope:
     carries when this empty delta was proved by comparing the pull
     request's own diff at the two heads, not read from a range. Unlike
     `note` it is not a fallback -- the empty delta stands."""
+    moves: Mapping[str, FileMove] = field(default_factory=dict)
+    """How the range moved each touched file's lines, by the path at
+    `delta_from`: what a finding carried without a new anchor is followed
+    by (`followed_to_head`). A touched file whose comparison entry shows no
+    complete patch is not here, so nothing is moved on a guess."""
 
 
 def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
@@ -411,7 +449,69 @@ def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
         frozenset(names),
         removed=removed,
         range_diff=range_diff,
+        moves=_range_moves(compare),
     )
+
+
+def _range_moves(compare: Json) -> Mapping[str, FileMove]:
+    """Each touched file's `FileMove`, by its path at the old head. An added
+    or copied file has no old lines there, and a file whose patch is missing
+    or does not add up is left out: its lines cannot be followed. A rename
+    that changed nothing has no patch and needs none."""
+    moves: dict[str, FileMove] = {}
+    files = compare.get("files")
+    for item in files if isinstance(files, list) else ():
+        if not isinstance(item, dict) or item.get("status") in ("added", "copied"):
+            continue
+        name, previous = item.get("filename"), item.get("previous_filename")
+        if not isinstance(name, str) or not name:
+            continue
+        old_name = previous if isinstance(previous, str) and previous else name
+        patch = item.get("patch")
+        if isinstance(patch, str):
+            hunks = _patch_hunks(patch)
+        else:
+            unchanged = old_name != name and item.get("changes") == 0
+            hunks = () if unchanged else None
+        if hunks is not None:
+            moves[old_name] = FileMove(name, hunks)
+    return moves
+
+
+_HUNK_SPANS = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _patch_hunks(patch: str) -> tuple[_Hunk, ...] | None:
+    """The patch's hunks, or None when it holds none or one whose lines do
+    not match its header's counts: a cut patch moves nothing."""
+    hunks: list[_Hunk] = []
+    lines = iter(patch.split("\n"))
+    line = next(lines, None)
+    while line is not None:
+        header = _HUNK_SPANS.match(line)
+        line = next(lines, None)
+        if header is None:
+            continue
+        count = int(header[2] or 1)
+        added = int(header[4] or 1)
+        # A side with no lines names the line before it.
+        first = old = int(header[1]) + (count == 0)
+        new = int(header[3]) + (added == 0)
+        old_end, new_end = old + count, new + added
+        kept: dict[int, int] = {}
+        while line is not None and (old < old_end or new < new_end):
+            if line.startswith("-"):
+                old += 1
+            elif line.startswith("+"):
+                new += 1
+            elif not line.startswith("\\"):
+                kept[old] = new
+                old, new = old + 1, new + 1
+            line = next(lines, None)
+        if (old, new) != (old_end, new_end):
+            return None
+        hunks.append(_Hunk(first, count, added, kept))
+    return tuple(hunks) or None
 
 
 def _range_removals(
@@ -1295,20 +1395,74 @@ def _quoted_removed(
     on both sides: the model quotes the code, the diff holds it with its
     indentation. A whole-file location has no span to bound, so any
     removed line of the file is in bounds; a design reference cites no
-    file and is refused by the caller's path check."""
-    if path is None or not evidence.strip():
+    file and is refused by the caller's path check.
+
+    A line copied with the diff's own `-` marker is tried once more without
+    it (issue #1476), after the line as quoted: removed code can itself
+    start with `-`. A marker with nothing after it quotes a blank line, which
+    is no evidence, as an unmarked blank line is not."""
+    if path is None:
         return False
-    entries = removed_lines.get(path, ())
-    if not entries:
-        return False
-    quoted = [line.strip() for line in evidence.splitlines() if line.strip()]
-    for line in quoted:
-        if not any(
-            text.strip() == line and _in_span(number, location, tolerance)
-            for number, text in entries
-        ):
-            return False
-    return True
+    removed = {
+        text.strip()
+        for number, text in removed_lines.get(path, ())
+        if _in_span(number, location, tolerance)
+    }
+    evident = False
+    for line in map(str.strip, evidence.splitlines()):
+        if line and line not in removed:
+            line = line.removeprefix("-").strip()
+            if line and line not in removed:
+                return False
+        evident = evident or bool(line)
+    return evident
+
+
+def followed_to_head(result: CarryResult, delta: DeltaScope) -> CarryResult:
+    """The carry's result with each finding that was not re-anchored moved
+    to where its cited lines stand at the new head (issue #1476). The next
+    follow-up measures its removed lines from this head, so a finding kept at
+    the older head's numbers could never be shown fixed.
+
+    Only the numbers and a renamed file's path change, and only when the
+    range's own hunks keep both ends of the citation at the distance they
+    had. Otherwise -- a cited line the range took out, a file with no
+    complete patch, a range that was not established -- the finding keeps its
+    recorded place, and the notes say so."""
+    kept: list[tuple[str, Finding]] = []
+    lost: list[str] = []
+    for identifier, finding in result.unanchored:
+        place = finding.location
+        path = _cited_path(place)
+        if path is not None and (delta.gate_reason or path in delta.resolution_paths):
+            moved = _moved(place, delta.moves.get(path))
+            if moved is not None:
+                finding = replace(finding, location=moved)
+            elif isinstance(place, LineRange):
+                lost.append(identifier)
+        kept.append((identifier, finding))
+    notes = result.notes
+    if lost:
+        note = (
+            f"{', '.join(lost)}: the cited lines could not be followed to this "
+            "head, so the line numbers are the earlier review's"
+        )
+        notes = (*notes, note)
+    return replace(result, unanchored=tuple(kept), notes=notes)
+
+
+def _moved(place: Location, move: FileMove | None) -> Location | None:
+    if move is None or '"' in move.path:
+        # The round record quotes a location, so it cannot hold this path.
+        return None
+    if isinstance(place, WholeFile):
+        return WholeFile(move.path)
+    if not isinstance(place, LineRange):
+        return None
+    start, end = move.line(place.start), move.line(place.end)
+    if start is None or end is None or end - start != place.end - place.start:
+        return None
+    return LineRange(move.path, start, end)
 
 
 def _in_span(number: int, location: Location, tolerance: int) -> bool:
