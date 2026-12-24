@@ -99,6 +99,7 @@ from atlas_reviewer.env_paths import (
     toolchain_path_preamble,
 )
 from atlas_reviewer.grounding import (
+    OUT_OF_TIME_NOTE,
     TIMED_OUT_NOTE,
     GroundingCommand,
     GroundingPlan,
@@ -3075,8 +3076,7 @@ class Bridge:
                     GroundingResult(
                         command,
                         note=(
-                            "the grounding pass's remaining wall could "
-                            f"not fit this command ({max(remaining, 0.0):.0f}s "
+                            f"{OUT_OF_TIME_NOTE} ({max(remaining, 0.0):.0f}s "
                             f"left of a {budget_s:.0f}s budget, "
                             f"{per_command:.0f}s needed per command); the "
                             "budget (the repo's merge-base REVIEW.md "

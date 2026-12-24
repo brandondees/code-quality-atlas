@@ -388,6 +388,311 @@ def test_an_older_redelivery_does_not_cancel_the_newer_head(tmp_path):
     assert hooked.states() == ((SHA_B, JobState.QUEUED),)
 
 
+# ------------------------------------------ a head gone back to (#1469)
+
+A, B, C = (PrEvent(REPO, 7, sha) for sha in (SHA_A, SHA_B, SHA_C))
+
+
+def _at(minute: int) -> datetime:
+    return datetime(2026, 12, 1, 12, minute, tzinfo=UTC)
+
+
+def test_a_push_back_to_a_superseded_head_reviews_it(tmp_path):
+    """Push A, push B, force-push back to A: A was never reviewed and is
+    the commit that will be merged, so it is queued and B is not run."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    board.enqueue(B, at=_at(1))
+    superseded: list[Any] = []
+    assert board.enqueue(A, at=_at(2), superseded=superseded) is Enqueue.QUEUED
+    assert [job.event for job in superseded] == [B]
+    assert board.states() == (
+        (SHA_B, JobState.SUPERSEDED),
+        (SHA_A, JobState.QUEUED),
+    )
+    # And back again, after a restart: B is as unreviewed as A was.
+    board = Board(tmp_path / "queue.json")
+    assert board.enqueue(A, at=_at(2)) is Enqueue.DUPLICATE
+    assert board.enqueue(B, at=_at(3)) is Enqueue.QUEUED
+    job = board.claim()
+    assert job is not None and job.event == B
+    assert board.claim() is None
+
+
+@pytest.mark.parametrize("at", [None, _at(0), _at(1)])
+def test_a_replay_of_a_superseded_head_stays_stale(tmp_path, at):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    board.enqueue(B, at=_at(1))
+    assert board.enqueue(A, at=at) is Enqueue.STALE
+    assert board.keep_head(A, at=at) is Enqueue.STALE
+    assert board.head_change_candidate(A, at=at) is None
+    # A comment older than the head the queue accepted read an older head.
+    assert board.enqueue(A, at=_at(0), request_id=9) is Enqueue.STALE
+    assert board.states()[1] == (SHA_B, JobState.QUEUED)
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_a_push_back_to_a_reviewed_head_does_not_review_it_twice(tmp_path, cancelled):
+    """The running review of the dropped head goes through the ordinary
+    keep-or-cancel decision, and the head returned to has its review."""
+    board = Board(tmp_path / "queue.json")
+    config = _config(tmp_path)
+    telemetry = Telemetry(SystemClock())
+
+    def deliver(sha: str, minute: int) -> bytes:
+        return _deliver(
+            config,
+            board,
+            _body(sha=sha, updated_at=_at(minute).isoformat()),
+            classifier=_code_push if cancelled else _docs_push,
+            telemetry=telemetry,
+        ).body
+
+    assert deliver(SHA_A, 0) == b"queued\n"
+    first = board.claim()
+    assert first is not None
+    board.settle(first, JobState.DONE)
+    assert deliver(SHA_B, 1) == b"queued\n"
+    second = board.claim()
+    assert second is not None
+    assert deliver(SHA_A, 2) == b"duplicate\n"
+    assert second.cancel.is_set() is cancelled
+    (decision,) = [e for e in telemetry.events if e.step == "head change"]
+    assert decision.fields["from"] == SHA_B[:12]
+    board.settle(second, JobState.DONE)
+    assert board.claim() is None
+    # A comment can now review it again, as it can any current head.
+    assert board.enqueue(A, at=_at(3), request_id=9) is Enqueue.QUEUED
+    again = board.claim()
+    assert again is not None and again.event == dataclass_replace(A, rerun=9)
+
+
+def test_a_comment_on_a_reviewed_head_gone_back_to_reviews_it_again(tmp_path):
+    """The comment is the first delivery to name the head: no push event
+    moved the queue back to it."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    first = board.claim()
+    assert first is not None
+    board.settle(first, JobState.DONE)
+    board.enqueue(B, at=_at(1))
+    running = board.claim()
+    assert running is not None
+    assert board.head_change_candidate(A, at=_at(2), request_id=9) is None
+    assert board.enqueue(A, at=_at(2), request_id=9) is Enqueue.QUEUED
+    assert running.cancel.is_set()
+    again = board.claim()
+    assert again is not None and again.event == dataclass_replace(A, rerun=9)
+    assert board.enqueue(A, at=_at(2), request_id=9) is Enqueue.DUPLICATE
+
+
+def test_a_push_back_to_the_running_head_drops_the_follow_up(tmp_path):
+    """A is running and B waits as its follow-up. Back at A, A's review is
+    the one the pull request needs, and B is not reviewed after it."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    running = board.claim()
+    assert running is not None
+    assert board.keep_head(B, at=_at(1)) is Enqueue.KEPT
+    assert board.head_change_candidate(A, at=_at(2)) is None
+    assert board.enqueue(A, at=_at(2)) is Enqueue.DUPLICATE
+    assert board.pending_heads() == ()
+    assert board.still_current(running)
+    assert board.settle(running, JobState.DONE) == (JobState.DONE, None)
+    assert board.recover_pending() == ()
+
+
+def test_a_push_back_to_a_follow_up_a_newer_push_replaced_queues_it(tmp_path):
+    """B waited behind A, then C cancelled A. Going back to B before A has
+    settled queues B: the entry that held it back went with C's push."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    running = board.claim()
+    assert running is not None
+    board.keep_head(B, at=_at(1))
+    assert board.enqueue(C, at=_at(2)) is Enqueue.QUEUED
+    assert board.pending_heads() == ()
+    assert board.enqueue(B, at=_at(3)) is Enqueue.QUEUED
+    board.settle(running, JobState.SUPERSEDED)
+    job = board.claim()
+    assert job is not None and job.event == B
+    assert board.claim() is None
+
+
+@pytest.mark.parametrize("b_runs", [False, True])
+def test_a_head_whose_cancelled_run_is_ending_waits_for_it(tmp_path, b_runs):
+    """The cancelled run of A still has A's run directory, so the new
+    review of A starts only once that run has settled."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    ending = board.claim()
+    assert ending is not None
+    board.enqueue(B, at=_at(1))
+    second = board.claim() if b_runs else None
+    # Asked twice, the way a redelivery would.
+    assert board.enqueue(A, at=_at(2)) is Enqueue.KEPT
+    assert board.enqueue(A, at=_at(2)) is Enqueue.DUPLICATE
+    if second is not None:
+        assert second.cancel.is_set()
+        board.settle(second, JobState.DONE)
+    assert board.claim() is None
+    assert board.recover_pending() == ()
+    assert board.pending_heads() == ((REPO, 7, SHA_A),)
+    board.settle(ending, JobState.DONE)
+    assert board.recover_pending() == (A,)
+    job = board.claim()
+    assert job is not None and job.event == A
+    assert [sha for sha, _state in board.states()].count(SHA_A) == 1
+
+
+def test_a_kept_review_settling_first_leaves_the_waiting_head_waiting(tmp_path):
+    """Two workers: A's cancelled run is still ending when the review of B,
+    kept through the push back to A, settles."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    ending = board.claim()
+    board.enqueue(B, at=_at(1))
+    kept = board.claim()
+    assert ending is not None and kept is not None
+    assert board.head_change_candidate(A, at=_at(2)) is kept
+    assert board.keep_head(A, at=_at(2)) is Enqueue.KEPT
+    assert board.settle(kept, JobState.DONE) == (JobState.DONE, None)
+    assert board.pending_heads() == ((REPO, 7, SHA_A),)
+    board.settle(ending, JobState.SUPERSEDED)
+    assert board.recover_pending() == (A,)
+
+
+def test_a_kept_review_queues_the_head_gone_back_to_as_its_follow_up(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    board.enqueue(B, at=_at(1))
+    kept = board.claim()
+    assert kept is not None and kept.event == B
+    assert board.keep_head(A, at=_at(2)) is Enqueue.KEPT
+    assert not kept.cancel.is_set()
+    _state, follow_up = board.settle(kept, JobState.DONE)
+    assert follow_up == dataclass_replace(A, delta_from=SHA_B)
+
+
+def test_a_cancelled_runs_directory_goes_before_its_settle_is_stored(
+    tmp_path, monkeypatch
+):
+    """From the settle on, another worker may start the same head."""
+    board = Board(tmp_path / "queue.json")
+    found: list[bool] = []
+    settle = board.settle
+
+    def recorded(job, state, **kwargs):
+        found.append(run_dir(tmp_path, job.event).is_dir())
+        return settle(job, state, **kwargs)
+
+    def runner(event, cancel):
+        run_dir(tmp_path, event).mkdir(parents=True)
+        board.enqueue(B, at=_at(1))
+        return ReviewRun(True, REPORT)
+
+    monkeypatch.setattr(board, "settle", recorded)
+    board.enqueue(A, at=_at(0))
+    assert _worker(board, runner, root=tmp_path).run_one() is True
+    assert found == [False]
+
+
+def test_two_workers_run_a_head_gone_back_to_in_a_clean_directory(tmp_path):
+    """The cancelled run's directory is gone before the head's new review
+    starts, and nothing removes the new one's directory under it."""
+    board = Board(tmp_path / "queue.json")
+    started = threading.Event()
+    finish = threading.Event()
+    seen: list[tuple[str, list[str]]] = []
+    kept: list[bool] = []
+
+    def runner(event, cancel):
+        run = run_dir(tmp_path, event)
+        seen.append((event.head_sha, sorted(p.name for p in run.glob("*"))))
+        run.mkdir(parents=True, exist_ok=True)
+        (run / f"run-{len(seen)}").touch()
+        if len(seen) == 1:
+            started.set()
+            finish.wait(5)
+        else:
+            time.sleep(0.05)
+            kept.append(run.is_dir())
+        return ReviewRun(True, REPORT)
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        None,
+        state_root=tmp_path,
+        concurrency=2,
+    )
+    worker.start()
+    try:
+        board.enqueue(A, at=_at(0))
+        assert started.wait(5)
+        board.enqueue(B, at=_at(1))
+        assert board.enqueue(A, at=_at(2)) is Enqueue.KEPT
+        finish.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (
+            (SHA_A, JobState.DONE) not in board.states()
+        ):
+            time.sleep(0.01)
+    finally:
+        finish.set()
+        worker.stop()
+    assert [files for sha, files in seen if sha == SHA_A] == [[], []]
+    assert kept and all(kept)
+
+
+def test_a_failed_save_does_not_go_back(tmp_path, monkeypatch):
+    """Each way back rolls back to the accepted head: a reviewed head, one
+    that is queued again, and one whose cancelled run is ending."""
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk")
+
+    for reviewed, ending in ((True, False), (False, False), (False, True)):
+        path = tmp_path / f"queue-{reviewed}-{ending}.json"
+        board = Board(path)
+        board.enqueue(A, at=_at(0))
+        if reviewed or ending:
+            first = board.claim()
+            assert first is not None
+            if reviewed:
+                board.settle(first, JobState.DONE)
+        board.enqueue(B, at=_at(1))
+        with monkeypatch.context() as patch:
+            patch.setattr(board._store, "write", boom)
+            with pytest.raises(OSError, match="disk"):
+                board.enqueue(A, at=_at(2))
+        assert board.pending_heads() == ()
+        assert board._heads[(REPO, 7)] == (SHA_B, _at(1))
+        board._save_retry_at = 0.0
+        # The retried delivery is accepted, and until then B is the head.
+        assert (SHA_B, JobState.QUEUED) in board.states()
+        assert board.enqueue(A, at=_at(2)) is not Enqueue.STALE
+
+
+def test_a_full_queue_refuses_the_head_gone_back_to(tmp_path):
+    board = Board(tmp_path / "queue.json", max_remembered=1)
+    board.enqueue(A, at=_at(0))
+    board.enqueue(B, at=_at(1))
+    job = board.claim()
+    assert job is not None
+    board.settle(job, JobState.DONE)
+    assert board.enqueue(PrEvent(REPO, 8, SHA_C), at=_at(1)) is Enqueue.QUEUED
+    assert board.enqueue(A, at=_at(2)) is Enqueue.FULL
+    other = board.claim()
+    assert other is not None
+    board.settle(other, JobState.DONE)
+    # Its superseded record has been trimmed by now. It was never reviewed,
+    # so the delivery is still a new head and not a duplicate.
+    assert board.enqueue(A, at=_at(2)) is Enqueue.QUEUED
+
+
 def test_a_failed_review_is_recorded_and_not_published(tmp_path):
     board = Board(tmp_path / "queue.json")
     published: list[str] = []

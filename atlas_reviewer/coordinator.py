@@ -613,6 +613,12 @@ class AgenticReview:
     runners: tuple[RunnerReport, ...] = ()
     """Every lens runner's report, so an unverified delete is named."""
     selection_note: str = ""
+    settings_notes: tuple[str, ...] = ()
+    """What the review did with the repo's settings (#1415): the lines it
+    could not use, the tier and mode it ran on and any cap, the risk level,
+    the merge verdict's reasons and the declared commands it had no time
+    for. Controller text only, unlike `selection_note`, which quotes the
+    lens picker's reply too, so the post can show it."""
     not_picked: tuple[tuple[str, str], ...] = ()
     """Picked names that did not run, with why."""
     planned_lenses: tuple[str, ...] = ()
@@ -6470,6 +6476,8 @@ def status_line(review: AgenticReview) -> str:
         # synthesis ran from one where it did not, the way it reads the
         # lens states.
         fields["merge"] = "applied" if review.merge.applied else "not_applied"
+    if review.settings_notes:
+        fields["settings_notes"] = list(review.settings_notes)
     if review.trace_id:
         fields["trace_id"] = review.trace_id
     if review.merge_verdict is not None:

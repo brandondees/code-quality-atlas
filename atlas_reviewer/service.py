@@ -1602,7 +1602,9 @@ def _admit_to_queue(
     already-reviewed head again on that explicit request (#1112)."""
     settled: list[Job] = []
     candidate = (
-        board.head_change_candidate(decision.event, at=decision.updated_at)
+        board.head_change_candidate(
+            decision.event, at=decision.updated_at, request_id=request_id
+        )
         if config.head_change_policy == POLICY_KEEP
         else None
     )
@@ -1637,6 +1639,7 @@ def _admit_to_queue(
                 at=decision.updated_at,
                 superseded=settled,
                 requested_reviewer=requested_reviewer,
+                request_id=request_id,
             )
     if worker is not None:
         for job in settled:
@@ -3254,10 +3257,16 @@ class Worker:
         that did not read every changed file queues its follow-up as an
         ordinary full review, not as a delta on top of it (round-5
         review of #748)."""
+        dropped = job.superseded
+        if dropped:
+            # Its head can be the pull request's again (#1469), and once the
+            # settle is stored another worker may start it in this directory.
+            self._drop_run_dir(job)
         committed, follow_up = self._board.settle(job, state, covered=covered)
         if committed in {JobState.DONE, JobState.FAILED, JobState.SUPERSEDED}:
             self._forget_head_cause(job)
-            self._drop_run_dir(job)
+            if not dropped:
+                self._drop_run_dir(job)
         if follow_up is not None:
             self._telemetry.record("service", "follow-up queued", _fields(follow_up))
         return committed

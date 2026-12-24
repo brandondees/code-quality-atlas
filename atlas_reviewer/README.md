@@ -287,6 +287,8 @@ names — cannot be expressed (the text from there on reads as a comment
 or the next entry, which can only match differently, never wider than
 the operator envelope), and a leading byte-order mark is not prose — it
 is stripped, so a BOM'd first key line still parses or is still named.
+A line inside a fenced code block is an example and is not applied; a key
+set only inside a fence is named on the telemetry the same way (#1436).
 These are this schema's
 own bounds, not GitHub's: an entry is at most 64 characters, a line
 carries at most 32 entries, and a `review_skip_events:` entry must be one
@@ -452,7 +454,8 @@ preference-tier findings.
 **The verbosity dial may be lowered only.** `brief` drops the lens
 bookkeeping (Lenses run, Lenses not run, Lens decisions) and the Cost
 section, and keeps the Findings section, the coverage note, the Limit
-stops, and a delta review's resolved and carried sections. One
+stops, a delta review's resolved and carried sections, and the Review
+settings section. One
 exception, from the #757 composition (r1 review of #770): on an
 **incomplete** review the brief post keeps `Lenses not run` too, because
 the REVIEW INCOMPLETE banner and the Findings section's incomplete note
@@ -461,6 +464,16 @@ dangles. The Findings section, the coverage note and the possible
 committed secrets are never suppressible at any verbosity; there is no
 value above `full`, so no setting can make the post more verbose than
 the body the service already sends.
+
+**The post says how the repo's settings were read (#1415).** A **Review
+settings** section lists each merge-base or default-branch setting line
+the review could not use (the lines that decide whether a review starts
+at all, such as `review_skip_events:`, are named on the telemetry only),
+the model tier and review mode it ran on and any cap on them, the risk level, the merge verdict's reasons when the
+repo opted in, and each declared command the grounding pass had no time
+for. It is controller text, at most 20 notes, absent when there is
+nothing to say, and the first thing left out of a post over the length
+limit.
 
 **An unusable line fails open to its key's default and is named.** A
 `review_severity_floor:` line that is not one of the four severity names
@@ -509,9 +522,13 @@ this post in any form.
 **No repeats, and no thread the service resolves.** Before the inline
 comments are built, the poster reads the pull request's existing review
 comments: an inline comment the service's own bot has already posted
-over the same path, side and lines is skipped, and its finding stays in
+over the same path, side and lines for the same finding is skipped, and
+the finding stays in
 the summary body marked as already raised -- a person's comment and
-another bot's never suppress anything. The same post also reads the
+another bot's never suppress anything. The poster knows its comment's
+finding by a hidden last line, `<!-- atlas-finding: <sha256> -->`, the
+hash of the finding's text; a comment posted before that line existed is
+compared by its text. The same post also reads the
 pull request's review threads and **reports** the bot's own ones GitHub
 marks outdated, that no human has replied to, and that no finding of
 this review still covers -- the lines go to the service log and the
@@ -549,12 +566,17 @@ reservation, and the paths still being read):
 - otherwise the review is kept and a follow-up review of the new head
   queues behind it.
 
-The classification reads GitHub's comparison of the two heads plus the
-pull request's base (`classify_delivery` in `head_change.py`), and the
+The classification reads GitHub's comparison of the two heads and its
+comparison of the base branch with the new head (`classify_delivery` in
+`head_change.py`). The second one lists the pull request's own commits.
+The commits a merge brought in from the base are not judged, and the push
+is a merge of the base branch when every own commit it adds is a
+two-parent merge whose second parent came from the base. The
 benign kinds are claimed only on evidence: a failed fetch, a cut commit
-list (a comparison at GitHub's files cap may be cut, and a comparison
-with no `files` array is refused outright), or a merge whose base side
-cannot be identified reads as code; an empty, untruncated range changes
+list on either side (a comparison at GitHub's files cap may be cut, and a
+comparison
+with no `files` array is refused outright), or a commit whose origin
+cannot be told reads as code; an empty, untruncated range changes
 nothing the review reads and is benign. A push no evidence classified
 at all keeps the review — the owner's default — and the gap is on the
 decision's telemetry with an error status: a deployment whose App
@@ -565,6 +587,21 @@ classification's evidence comes from the same party the review judges —
 a crafted merge commit can present a code push as a merge of the base —
 and every consequence of that lands on the keep side, since the
 follow-up reviews the new head regardless (round-1 F18).
+
+A push can also go **back** to a commit the queue already knows, as when
+a bad commit is dropped by force-push (#1469). A delivery that names such
+a commit and is newer than the current head's, or an `/atlas review`
+comment on it, makes it the head again. A commit whose review never
+finished is queued like any new head; if its cancelled run has not ended
+yet, it waits for that run. A commit that was already reviewed is not run
+again, and `/atlas review` then asks for a re-review as on any head. The
+running review of the dropped commit gets the decision above, with two
+exceptions that cancel it without one: going back to a commit whose own
+review failed, and an `/atlas review` comment on a commit that was already
+reviewed. An older or equally old delivery of a known commit is a replay
+and is refused: `duplicate` if that commit's review finished, else `stale`.
+The exception is a commit whose review failed: any redelivery of it is
+queued as a retry, an old one too.
 
 A kept head does not hold a queue slot while it waits: the queue records
 it as the pull request's pending follow-up, and queues it when the
@@ -2514,8 +2551,11 @@ draft's **Omissions and limits hit** table. Whatever they left unread is
 UNKNOWN, except a passing (success or neutral) job's log left unread by the
 10-log cap: that is one note in the CI evidence block, not an omission
 (D1322), because failing jobs are read first and the job's conclusion is
-already in the evidence. Job logs are fetched for every ingested run's jobs, whatever
-commit they ran at, failing jobs first within the count cap -- one
+already in the evidence. A job cancelled at an earlier commit before it
+started wrote no log and is one note too; at the head commit it is
+UNKNOWN. Job logs are fetched for every ingested run's jobs, whatever
+commit they ran at, failing jobs first and passing jobs last within the
+count cap -- one
 shared budget spent once against the whole branch, so an earlier
 run's passing jobs cannot crowd a later run's failing job out of it
 (the lifted-context decision, 2026-11-26); artifact ZIPs are fetched only for

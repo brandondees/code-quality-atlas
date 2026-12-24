@@ -646,6 +646,10 @@ class ReviewReport:
     """The run's trace id, from the draft status line, when the review ran
     traced (issue #926): the one handle a posted comment may carry to look
     the run up by, in place of the failure text it must not carry."""
+    notes: tuple[str, ...] = ()
+    """What the review did with the repo's settings (#1415), from the draft
+    status line's `settings_notes`: controller text, bounded in count and
+    length. Empty on a draft from before the field existed."""
     merge_verdict: Mapping[str, object] | None = None
     """The draft status line's rule-based `merge_verdict` (D1326), present
     only when the repo opted in. The poster publishes it as a commit
@@ -1285,7 +1289,23 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         trace_id=_trace_id(raw_trace),
         lens_summaries=_lens_summaries(status),
         merge_verdict=_merge_verdict(status),
+        notes=_settings_notes(status),
     )
+
+
+MAX_SETTINGS_NOTES = 20
+SETTINGS_NOTE_CHARS = 1_000
+
+
+def _settings_notes(status: Mapping[str, object]) -> tuple[str, ...]:
+    raw = status.get("settings_notes")
+    if not isinstance(raw, list):
+        return ()
+    notes = [note for note in raw if isinstance(note, str) and note]
+    shown = tuple(note[:SETTINGS_NOTE_CHARS] for note in notes[:MAX_SETTINGS_NOTES])
+    if len(notes) > len(shown):
+        shown += (f"{len(notes) - len(shown)} more note(s) are not shown",)
+    return shown
 
 
 def _merge_verdict(status: Mapping[str, object]) -> Mapping[str, object] | None:

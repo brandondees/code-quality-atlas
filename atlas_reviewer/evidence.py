@@ -424,6 +424,9 @@ class Job:
     job_id: int
     item: EvidenceItem
     check_run_id: int | None = None
+    never_started: bool = False
+    """GitHub's own listing says no step ran and no runner took the job, so
+    it wrote no log. False when the listing does not say."""
 
 
 def parse_jobs(
@@ -449,7 +452,15 @@ def _job(job: Json, run: WorkflowRun, fetched_at: datetime, redactor: Redactor) 
         ),
         detail=redactor(f"workflow_run={run.run_id}", DETAIL_CHARS),
     )
-    return Job(job_id, item, _check_run_id(job))
+    return Job(job_id, item, _check_run_id(job), _never_started(job))
+
+
+def _never_started(job: Json) -> bool:
+    return (
+        job.get("status") == "completed"
+        and job.get("steps") == []
+        and job.get("runner_id") in (None, 0)
+    )
 
 
 def _check_run_id(job: Json) -> int | None:

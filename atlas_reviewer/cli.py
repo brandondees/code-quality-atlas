@@ -193,7 +193,11 @@ from atlas_reviewer.github_auth import (
     normalize_pem_key,
 )
 from atlas_reviewer.github_fixture import FixtureGitHub
-from atlas_reviewer.grounding import grounding_backing, listing_completeness
+from atlas_reviewer.grounding import (
+    grounding_backing,
+    listing_completeness,
+    out_of_time_notes,
+)
 from atlas_reviewer.harness import SkillBundleHarness, load_bundle
 from atlas_reviewer.history_source import (
     HISTORY_PHASE,
@@ -259,6 +263,7 @@ from atlas_reviewer.model_tier import (
     price_factor,
     tier_wall_factors,
 )
+from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
     MODEL_ID,
@@ -1731,8 +1736,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     args, depth, run_picker, library, scrub, pr_text,
                     lens_preferences.preferences, shapes, event, auto_includes,
                 )  # fmt: skip
-                selection = _with_preference_note(
-                    selection,
+                settings_notes = _settings_notes(
                     config,
                     (
                         config.model_tier.note,
@@ -1744,6 +1748,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                         toolchain_note,
                     ),
                 )
+                selection = _with_preference_note(selection, settings_notes)
                 names = tuple(loaded.name for loaded in plan.loaded)
                 picker_spend = _picker_spend(picker_provider)
                 ledger = AttemptLedger(
@@ -1971,6 +1976,16 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     selection_note=" ".join(
                         n for n in (selection.note, advisories.note, advisory_note) if n
                     ),
+                    settings_notes=tuple(
+                        scrub(note)
+                        for note in (
+                            *settings_notes,
+                            *out_of_time_notes(
+                                review.grounding,
+                                lambda text: quote_untrusted(text, scrub=scrub),
+                            ),
+                        )
+                    ),
                     not_picked=not_picked,
                     planned_lenses=names,
                     suggest_fixes=limits.suggest_fixes,
@@ -2088,7 +2103,12 @@ def _with_merge_verdict(
         print(f"merge verdict: not computed: {type(exc).__name__}", file=sys.stderr)
         return review
     note = " ".join(n for n in (review.selection_note, verdict.note) if n)
-    return replace(review, merge_verdict=verdict, selection_note=note)
+    return replace(
+        review,
+        merge_verdict=verdict,
+        selection_note=note,
+        settings_notes=(*review.settings_notes, scrub(verdict.note)),
+    )
 
 
 def _delta_input(
@@ -2390,10 +2410,10 @@ def _advisories(
     return found
 
 
-def _with_preference_note(
-    selection: LensSelection, config: RepoConfig, extra_notes: Sequence[str] = ()
-) -> LensSelection:
-    """The selection with the config parse's notes appended (D69; S1; S5;
+def _settings_notes(
+    config: RepoConfig, extra_notes: Sequence[str] = ()
+) -> tuple[str, ...]:
+    """The config parse's notes (D69; S1; S5;
     S7): a seen-but-unusable preference line's note, a seen-but-unusable
     path-ranking line's note, the unsupported keys' named notes, and the
     default-branch proposal read's own notes, so "lines present but
@@ -2406,12 +2426,18 @@ def _with_preference_note(
         *config.unsupported_notes,
         *extra_notes,
     ]
-    extra = " ".join(note for note in notes if note)
-    if not extra:
+    return tuple(note for note in notes if note)
+
+
+def _with_preference_note(
+    selection: LensSelection, notes: Sequence[str]
+) -> LensSelection:
+    """The selection with the settings' notes appended, for the draft."""
+    if not notes:
         return selection
     return LensSelection(
         selection.choices,
-        f"{selection.note} {extra}",
+        " ".join((selection.note, *notes)),
         selection.used_call,
         selection.skipped,
     )
