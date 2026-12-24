@@ -202,6 +202,7 @@ from atlas_reviewer.grounding import (
     grounding_evidence,
     merge_grounding_results,
     scoped_results,
+    skip_own_environment,
     skip_slow,
     workflows_touched_in_diff,
 )
@@ -3147,6 +3148,9 @@ class SharedGrounding:
     # rounds (D1244), `command_key` -> not-run note; every pass of the
     # review applies it, whichever runner runs the pass.
     slow: Mapping[str, str] = field(default_factory=dict)
+    # The repo declares a setup, which may prepare the environment a
+    # `uv run` command needs (`skip_own_environment`).
+    repo_setup: bool = False
     _background: bool = False
 
     def outcome(
@@ -3283,6 +3287,7 @@ def grounding_pass(
     budget_s: float | None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None,
     slow: Mapping[str, str] | None = None,
+    repo_setup: bool = False,
 ) -> GroundingOutcome:
     """The grounding pass itself, on `bridge`: the declared commands the
     head's CI runs did not back, run in the runner's disposable copies,
@@ -3323,6 +3328,9 @@ def grounding_pass(
         # rounds is named as skipped, not run again (D1244): it would
         # spend its whole bound and still show nothing.
         skipped, remaining = skip_slow(remaining, slow or {})
+        own_environment, remaining = skip_own_environment(
+            remaining, repo_setup and not bridge.setup_failed
+        )
         executed = (
             scoped_results(
                 remaining,
@@ -3338,7 +3346,7 @@ def grounding_pass(
             else ()
         )
         results = merge_grounding_results(
-            plan.commands, {**backed, **skipped}, executed
+            plan.commands, {**backed, **skipped, **own_environment}, executed
         )
         if note is not None:
             if skipped:
@@ -3414,16 +3422,11 @@ def _grounding_evidence(
             shared.budget_s if shared is not None else None,
             ci_backing,
             shared.slow if shared is not None else None,
+            shared is not None and shared.repo_setup,
         )
 
     outcome = run() if shared is None else shared.outcome(run, wait_s)
-    if (
-        not outcome.plan.configured
-        and not outcome.plan.unparseable
-        and not outcome.plan.dropped
-        and not outcome.plan.unreproducible
-        and not outcome.failure
-    ):
+    if outcome.plan.silent and not outcome.failure:
         return ""
     # A review whose selection the shared memo does not carry -- a
     # single-lens review (`review_lens` passes no shared memo) -- has one

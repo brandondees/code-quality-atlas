@@ -180,6 +180,7 @@ from atlas_reviewer.grounding import (
     grounding_plan,
     merge_grounding_results,
     scope_commands,
+    skip_own_environment,
     skip_slow,
     workflows_touched_in_diff,
 )
@@ -2034,6 +2035,7 @@ def _grounding_preflight(
     changed: frozenset[str],
     ci_backing: Mapping[tuple[str, str], Conclusion] | None,
     slow: Mapping[str, str] | None = None,
+    repo_setup: bool = False,
 ) -> GroundingOutcome | None:
     """Whether the review's grounding pass has work for a runner (D1242):
     a declared command the head's CI runs do not back and that the pass's
@@ -2055,6 +2057,7 @@ def _grounding_preflight(
     backed, remaining = ci_backed_results(plan.commands, backing)
     # The commands the pass skips for being slow (D1244) need no runner.
     skipped, remaining = skip_slow(remaining, slow or {})
+    own_environment, remaining = skip_own_environment(remaining, repo_setup)
     scoped = scope_commands(remaining, changed, exists=lambda path: path in head)
     if not any(command.scope is not None for command in scoped):
         return None
@@ -2062,7 +2065,10 @@ def _grounding_preflight(
         GroundingResult(command, note=GROUNDING_RUNNER_ENDED) for command in remaining
     )
     return GroundingOutcome(
-        plan, merge_grounding_results(plan.commands, {**backed, **skipped}, not_run)
+        plan,
+        merge_grounding_results(
+            plan.commands, {**backed, **skipped, **own_environment}, not_run
+        ),
     )
 
 
@@ -2109,7 +2115,12 @@ def _start_background_grounding(
     if spend.halted:
         return
     fallback = _grounding_preflight(
-        diff, trees, changed, ci_backing, shared_grounding.slow
+        diff,
+        trees,
+        changed,
+        ci_backing,
+        shared_grounding.slow,
+        shared_grounding.repo_setup,
     )
     if fallback is None or not shared_grounding.claim_background():
         return
@@ -2125,6 +2136,7 @@ def _start_background_grounding(
             shared_grounding.budget_s,
             ci_backing,
             shared_grounding.slow,
+            shared_grounding.repo_setup,
         )
         shared_grounding.complete(outcome)
         if telemetry is not None:
@@ -2388,6 +2400,7 @@ def _review_lenses(
         lenses=frozenset(names),
         budget_s=grounding_budget_s,
         slow=slow,
+        repo_setup=setup is not None and bool(setup.commands),
     )
     # The prompt-cache write barrier (speed item 4): the review's one
     # barrier, so the lenses' identical first calls converge on one write.

@@ -10157,6 +10157,19 @@ def test_a_command_skipped_for_being_slow_needs_no_runner():
     assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None, {}) is not None
 
 
+def test_a_command_with_its_own_environment_needs_a_runner_only_with_a_setup():
+    from atlas_reviewer.coordinator import _grounding_preflight
+
+    from .agentic import BASE_FILES
+
+    workflow = b"name: ci\njobs:\n  gate:\n    steps:\n      - run: uv run pytest\n"
+    tree = _workflow_trees()
+    files = {**BASE_FILES, ".github/workflows/ci.yml": workflow}
+    tree = replace(tree, base=source_tarball(files, TOP))
+    assert _grounding_preflight(DIFF, tree, CHANGED, None) is None
+    assert _grounding_preflight(DIFF, tree, CHANGED, None, repo_setup=True) is not None
+
+
 def test_the_round_record_names_the_commands_that_were_slow():
     """D1244: the record keeps, by opaque key of the plan's own command,
     each command the bound killed or the review skipped for being slow,
@@ -10340,7 +10353,9 @@ def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
         "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
     )
 
-    def recorded_pass(bridge, diff, changed, clock, budget_s, ci_backing, slow):
+    def recorded_pass(
+        bridge, diff, changed, clock, budget_s, ci_backing, slow, repo_setup
+    ):
         ran_on.append("background")
         return GroundingOutcome(
             GroundingPlan((command,)),

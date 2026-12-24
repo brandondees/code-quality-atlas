@@ -1452,7 +1452,14 @@ workflows** (Brandon's Nov 26 decision): the merge-base tree's
 line and classified into the lint, type and test families by the tool
 each line names (ruff/eslint/shellcheck-style linters, mypy/pyright/tsc
 type checkers, pytest/jest-style runners, and a package manager's or
-`make` target's own `lint`/`type`/`test` entry point). Lines that
+`make` target's own `lint`/`type`/`test` entry point). A check behind an
+assignment (`PYTHONPATH=. pytest`), `coverage run`, or a tool that
+prepares its own environment (`uv run`, `poetry run`, `pipenv run`,
+`hatch run`, `bundle exec`) is found too. The last kind needs a network
+the sandbox does not have: its CI result counts, and without one it is
+named as not run, unless the repo declares `review_setup_commands:`. A line
+that names a known tool in any other form is reported as not recognised,
+not as nothing configured. Lines that
 install, fetch or change state are never classified: the pass reproduces
 what CI checks, not what it provisions, and nothing is installed that
 the repo has not adopted. A line carrying a GitHub Actions expression
