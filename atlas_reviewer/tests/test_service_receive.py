@@ -5838,8 +5838,8 @@ def test_an_unset_cap_leaves_the_budget_the_only_bound(tmp_path):
 
 def test_an_unreadable_spend_file_refuses_and_names_the_gap(tmp_path):
     """Fail closed: a spend file the service cannot parse holds the
-    budget until it is repaired, and the record names the ledger gap
-    beside the plain refusal."""
+    budget until it is repaired, and the record names the ledger, not a
+    spent budget, with the gap beside it (issue #1381)."""
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
     telemetry = Telemetry(SystemClock())
@@ -5849,10 +5849,10 @@ def test_an_unreadable_spend_file_refuses_and_names_the_gap(tmp_path):
     result = _deliver(
         config, board, _body(), telemetry=telemetry, spend=_spend(tmp_path)
     )
-    assert result.detail == "ignored:daily-budget"
+    assert result.detail == "ignored:spend-ledger"
     assert board.states() == ()
     skips = [e for e in telemetry.events if e.step == "review skipped"]
-    assert "skipped: daily budget reached" in skips[0].error
+    assert "skipped: spend ledger unreadable" in skips[0].error
     assert "unreadable record" in skips[0].error
 
 

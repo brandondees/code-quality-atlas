@@ -692,7 +692,8 @@ never arrived:
 - **Refused or failed.** A review that did not run, or ran and stopped,
   closes its status with one reason class, each a fixed sentence in the
   service's own text: the source archive over the upload cap, a source
-  tree the archive limits refused, the day's budget spent, a refused
+  tree the archive limits refused, the day's budget spent, an unreadable
+  record of the day's spend, a refused
   model key, no funding source available to the review, an
   unresolvable tenant credential, an unmintable read
   token, the wall-clock deadline, a comment that never landed, or an

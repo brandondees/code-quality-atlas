@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from atlas_reviewer import service_status
 from atlas_reviewer.budget import (
     DEFAULT_REPO_DAILY_BUDGET_USD,
+    LEDGER_UNREADABLE,
     DailySpend,
     SourceNameError,
     repo_daily_budget_usd,
@@ -2394,7 +2395,12 @@ class Worker:
         if committed is JobState.SUPERSEDED:
             self._note(job, committed, fields)
             return True
-        self._status_update(job.event, service_status.REFUSED, service_status.BUDGET)
+        reason = (
+            service_status.LEDGER_UNREADABLE
+            if refusal == LEDGER_UNREADABLE
+            else service_status.BUDGET
+        )
+        self._status_update(job.event, service_status.REFUSED, reason)
         return True
 
     def _note_skipped_sources(self, fields: dict[str, str | int]) -> None:
@@ -2622,7 +2628,9 @@ class Worker:
         either records
         nothing: the amount is never guessed, and the gap the cost event
         carries is where the miss stays visible. A write failure is a
-        named gap and leaves the total short rather than wrong. When the
+        named gap and leaves the total short rather than wrong, and
+        `DailySpend.refusal` still counts the bill while this process
+        runs. When the
         attempt has progress evidence, the bill is recorded once under
         that evidence's key. An unreadable ledger is not appended to:
         its total is unknown, the gap is logged as spend not recorded,

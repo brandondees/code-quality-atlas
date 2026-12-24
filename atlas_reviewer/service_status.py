@@ -135,6 +135,8 @@ SIZE_CAP = "size-cap"
 STAGING_REFUSED = "staging-refused"
 DEADLINE = "deadline"
 BUDGET = "budget"
+# The day's spend file cannot be read, so its total is unknown (issue #1381).
+LEDGER_UNREADABLE = "ledger-unreadable"
 KEY_REFUSED = "key-refused"
 TENANT_REFUSED = "tenant-refused"
 CREDENTIALS_REFUSED = "credentials-refused"
@@ -156,6 +158,7 @@ _REFUSAL_CLASSES = frozenset(
         SIZE_CAP,
         STAGING_REFUSED,
         BUDGET,
+        LEDGER_UNREADABLE,
         KEY_REFUSED,
         TENANT_REFUSED,
         CREDENTIALS_REFUSED,
@@ -338,6 +341,13 @@ _REASON_SENTENCES = {
         "The review of head `{sha12}` was refused before it ran: the "
         "repository's review budget for the day is spent, so no review "
         "ran. Nothing here is a judgment of this pull request."
+    ),
+    LEDGER_UNREADABLE: (
+        "The review of head `{sha12}` was refused before it ran: the "
+        "service cannot read its record of what this repository's reviews "
+        "cost today, so it cannot tell what is left of the day's budget. "
+        "Its operator has to repair the record. Nothing here is a judgment "
+        "of this pull request."
     ),
     KEY_REFUSED: (
         "The review of head `{sha12}` was refused: the review's model "

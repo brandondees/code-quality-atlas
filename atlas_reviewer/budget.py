@@ -69,9 +69,11 @@ sent.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import string
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -546,7 +548,12 @@ CAP_REACHED = "skipped: installation daily cap reached"
 # unreadable store is not a spent cap -- it is an unknown one, and an
 # unknown cap refuses (nothing falls back).
 STORE_UNAVAILABLE = "skipped: installation store unavailable"
+# The day's spend file cannot be read (issue #1381). The review is refused
+# all the same, because the day's total is unknown, but not in the words of
+# a spent budget: the remedy is the file, not the setting.
+LEDGER_UNREADABLE = "skipped: spend ledger unreadable"
 # The fixed telemetry reason labels, the way S4's skips carry theirs.
+SKIP_LEDGER_REASON = "spend-ledger"
 SKIP_BUDGET_REASON = "daily-budget"
 SKIP_STORE_REASON = "installation-store"
 
@@ -554,8 +561,10 @@ SKIP_STORE_REASON = "installation-store"
 def skip_reason(refusal: str) -> str:
     """The fixed reason label for one refusal text: the budget and the
     cap share the daily-budget label (the same bound, the same ledger),
-    and a store failure carries its own, so the two kinds of refusal are
-    told apart on the telemetry."""
+    and an unreadable ledger and a store failure each carry their own, so
+    the kinds of refusal are told apart on the telemetry."""
+    if refusal == LEDGER_UNREADABLE:
+        return SKIP_LEDGER_REASON
     return SKIP_STORE_REASON if refusal == STORE_UNAVAILABLE else SKIP_BUDGET_REASON
 
 
@@ -659,6 +668,15 @@ class DailySpend:
     state_root: Path
     daily_budget_usd: Decimal = DEFAULT_REPO_DAILY_BUDGET_USD
     cap_for: InstallationCap = no_installation_cap
+    # The bills no append could write, by file and attempt key ("" without
+    # one). They hold the bounds for the life of this process, or a volume
+    # that stays full would leave the budget open to every review.
+    _unwritten: dict[tuple[Path, str], Decimal] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _unwritten_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
     today: Callable[[], date] = field(default_factory=lambda: _utc_today)
 
     def __post_init__(self) -> None:
@@ -703,10 +721,9 @@ class DailySpend:
         at: datetime | None = None,
         source: str = "",
     ) -> None:
-        """Append one settled review's bill to the day's file.
-        One `os.write` of one line under `O_APPEND` is the append; a
-        write that raises leaves the file as it was and the caller names
-        the gap.
+        """Append one settled review's bill to the day's file. A write
+        that raises leaves the file as it was, the caller names the gap,
+        and `refusal` still counts the bill while this process runs.
 
         ``source`` is the funding source the bill came from.
         Empty omits the field, so a line from before sources, and a
@@ -800,29 +817,41 @@ class DailySpend:
         return False
 
     def _append(self, repo: str, record: dict[str, str | int]) -> None:
-        """Write one ledger line: the whole line in one `os.write` under
-        `O_APPEND`, and a partial write -- a short count is possible on
-        a signal -- is written to completion before the file is closed,
-        so a truncated line (which `committed` would fail closed on)
-        cannot be left behind."""
+        """Write one ledger line, and keep its amount in `_unwritten` when
+        the write fails, so the bounds still count it."""
         if int(record["calls"]) < 0:
             raise ValueError("a call count cannot be negative")
         path = self.file(repo)
-        make_private_dirs(path.parent)
-        data = (json.dumps(record) + "\n").encode("utf-8")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        key = str(record.get("key", ""))
+        amount = Decimal(str(record["committed_usd"]))
         try:
-            written = 0
-            while written < len(data):
-                written += os.write(fd, data[written:])
-        finally:
-            os.close(fd)
+            make_private_dirs(path.parent)
+            _append_line(path, (json.dumps(record) + "\n").encode("utf-8"))
+        except OSError:
+            with self._unwritten_lock:
+                if not key:
+                    amount += self._unwritten.get((path, ""), Decimal(0))
+                self._unwritten[path, key] = amount
+            raise
+        if key:
+            with self._unwritten_lock:
+                self._unwritten.pop((path, key), None)
+
+    def _held(self, repo: str) -> Decimal:
+        """The day's bills for one repository that no append could write."""
+        path = self.file(repo)
+        with self._unwritten_lock:
+            return sum(
+                (usd for (where, _), usd in self._unwritten.items() if where == path),
+                Decimal(0),
+            )
 
     def refusal(self, repo: str, installation: str) -> tuple[str, str]:
         """The bounds' refusal for one admission, as `(message, gap)`.
 
         An empty message means the delivery may proceed. The message is
-        the plain refusal text -- `BUDGET_REACHED` or `CAP_REACHED` --
+        the plain refusal text -- `BUDGET_REACHED`, `CAP_REACHED`,
+        `LEDGER_UNREADABLE` or `STORE_UNAVAILABLE` --
         never payload or config text; the gap, non-empty when the day's
         total was unreadable, names the ledger failure behind a
         fail-closed refusal. The per-repo daily budget and the
@@ -832,7 +861,8 @@ class DailySpend:
         None) means none applies."""
         total, gap = self.committed(repo)
         if total is None:
-            return BUDGET_REACHED, gap
+            return LEDGER_UNREADABLE, gap
+        total += self._held(repo)
         if total >= self.daily_budget_usd:
             return BUDGET_REACHED, ""
         try:
@@ -901,6 +931,28 @@ def _source_fields(source: str) -> dict[str, str]:
     if accepted_source_name(source) != source:
         raise SourceNameError(f"funding source {source!r} is not a source name")
     return {"source": source}
+
+
+def _append_line(path: Path, line: bytes) -> None:
+    """Append one whole line, or raise and leave the file as it was. The
+    lock keeps the cut that undoes a part-written line off another thread's
+    append. A last line with no newline (a crash, or a cut that failed too)
+    is ended first, so it cannot take this line with it."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            line = b"\n" + line
+        try:
+            written = 0
+            while written < len(line):
+                written += os.write(fd, line[written:])
+        except OSError:
+            os.ftruncate(fd, size)
+            raise
+    finally:
+        os.close(fd)
 
 
 def _record_source(line: str) -> tuple[Decimal, str] | None:

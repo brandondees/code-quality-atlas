@@ -40,6 +40,7 @@ from atlas_reviewer.service_status import (
     INTERNAL_ERROR,
     KEY_REFUSED,
     KILLED,
+    LEDGER_UNREADABLE,
     NO_LENS,
     POST_FAILED,
     REFUSED,
@@ -1722,6 +1723,28 @@ def test_a_budget_refusal_is_refused_budget_on_the_pr(tmp_path):
     assert ran == []
     assert status.updates == [(SHA_A, REFUSED, BUDGET, False)]
     assert board.states() == ((SHA_A, JobState.FAILED),)
+
+
+def test_an_unreadable_ledger_is_not_reported_as_a_spent_budget(tmp_path):
+    """Issue #1381: the pull request said the day's budget was spent, and
+    sent the operator to the wrong setting."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    day = date(2026, 11, 30)
+    spend = DailySpend(tmp_path, Decimal("100.00"), today=lambda: day)
+    path = spend.file(REPO)
+    path.parent.mkdir(parents=True)
+    path.write_text('{"recorded_at": "202\n', encoding="utf-8")
+    ran: list[str] = []
+
+    def runner(event, cancel):
+        ran.append(event.head_sha)
+        return ReviewRun(True, REPORT)
+
+    _worker(board, runner, status=status, root=tmp_path, spend=spend).run_one()
+    assert ran == []
+    assert status.updates == [(SHA_A, REFUSED, LEDGER_UNREADABLE, False)]
 
 
 class RacingSpend:

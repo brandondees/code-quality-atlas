@@ -1010,7 +1010,12 @@ append-only pattern as the per-PR round logs, and the same trade: the
 operator can prune old days by hand when the volume matters. A file the
 service cannot parse holds the budget (the total reads unknown and the
 refusal stands) until it is repaired, with the gap named on the record —
-a ledger the service cannot read never opens the budget.
+a ledger the service cannot read never opens the budget. That refusal
+says "skipped: spend ledger unreadable", with the reason `spend-ledger`,
+and the pull request's status says the same, not that the budget is
+spent. A write that fails (a full disk) leaves the file as it was, and
+the bill it could not write still counts against the bounds until the
+service restarts; the log names it as spend not recorded.
 
 **The race is named and bounded, not locked.** Two concurrent deliveries
 for one repo can both pass admission (and preflight) before either

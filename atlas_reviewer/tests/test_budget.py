@@ -4,6 +4,9 @@ append-only per-repo-per-day ledger, its percent-encoded file names, the
 UTC reset, the stricter-of-the-two refusal, and the named, bounded
 check-then-act race. Offline: temp files only."""
 
+import errno
+import json
+import os
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +18,7 @@ from atlas_reviewer.budget import (
     CAP_REACHED,
     DEFAULT_REPO_DAILY_BUDGET_USD,
     ENV_REPO_DAILY_BUDGET_USD,
+    LEDGER_UNREADABLE,
     SKIP_BUDGET_REASON,
     STORE_UNAVAILABLE,
     DailySpend,
@@ -289,8 +293,86 @@ def test_an_unknown_total_refuses_and_carries_the_gap(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_text("garbage\n", encoding="utf-8")
     message, gap = _spend(tmp_path).refusal("o/r", "")
-    assert message == BUDGET_REACHED
+    assert message == LEDGER_UNREADABLE == "skipped: spend ledger unreadable"
+    assert skip_reason(message) == "spend-ledger"
     assert "unreadable record" in gap
+
+
+def _failing_write(monkeypatch, *, kept: int = 20):
+    """`os.write` as a full disk leaves it: the first bytes land, the rest
+    raises. Returns the undo."""
+    real = os.write
+    calls: list[int] = []
+
+    def write(fd, data):
+        calls.append(fd)
+        if len(calls) % 2:
+            return real(fd, bytes(data)[:kept])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("atlas_reviewer.budget.os.write", write)
+    return lambda: monkeypatch.setattr("atlas_reviewer.budget.os.write", real)
+
+
+def test_a_failed_append_leaves_the_file_as_it_was(tmp_path, monkeypatch):
+    """Issue #1381: the first bytes of a line the disk could not hold took
+    the next review's line with them, and the repo was refused all day."""
+    spend = _spend(tmp_path)
+    undo = _failing_write(monkeypatch)
+    with pytest.raises(OSError, match="No space left"):
+        spend.record("o/r", Decimal("1.0000"), 1)
+    undo()
+    assert spend.file("o/r").read_bytes() == b""
+    spend.record("o/r", Decimal("2.0000"), 1)
+    assert spend.committed("o/r") == (Decimal("2.0000"), "")
+    assert spend.refusal("o/r", "42") == ("", "")
+    assert len(spend.file("o/r").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_a_bill_the_disk_could_not_take_still_holds_the_bounds(tmp_path, monkeypatch):
+    """A volume that stays full must not leave the budget open: the file
+    reads whole and says less than was spent."""
+    spend = _spend(tmp_path, cap=_cap({"42": Decimal("90.00")}))
+    undo = _failing_write(monkeypatch)
+    for _ in range(3):
+        assert spend.refusal("o/r", "42") == ("", "")
+        with pytest.raises(OSError):
+            spend.record("o/r", Decimal("30.0000"), 1)
+    assert spend.refusal("o/r", "42") == (CAP_REACHED, "")
+    with pytest.raises(OSError):
+        spend.record("o/r", Decimal("30.0000"), 1)
+    undo()
+    assert spend.refusal("o/r", "42") == (BUDGET_REACHED, "")
+    # The bill is that repository's, and that day's.
+    assert spend.refusal("a/b", "") == ("", "")
+
+
+def test_a_once_only_bill_is_not_held_and_written_both(tmp_path, monkeypatch):
+    spend = _spend(tmp_path)
+    undo = _failing_write(monkeypatch)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            spend.record_once("o/r", Decimal("60.0000"), 1, "attempt")
+    assert spend.refusal("o/r", "") == ("", "")
+    undo()
+    assert spend.record_once("o/r", Decimal("60.0000"), 1, "attempt") == (True, "")
+    assert spend.refusal("o/r", "") == ("", "")
+    assert spend.committed("o/r") == (Decimal("60.0000"), "")
+
+
+def test_a_torn_last_line_does_not_take_the_next_one_with_it(tmp_path):
+    """A crash part-way through a line: the day stays refused, since what
+    that line said is unknown, and the lines after it stay readable."""
+    spend = _spend(tmp_path)
+    spend.record("o/r", Decimal("1.0000"), 1)
+    with spend.file("o/r").open("ab") as handle:
+        handle.write(b'{"recorded_at": "202')
+    spend.record("o/r", Decimal("2.0000"), 1)
+    lines = spend.file("o/r").read_text(encoding="utf-8").splitlines()
+    assert lines[1] == '{"recorded_at": "202'
+    assert json.loads(lines[2])["committed_usd"] == "2.0000"
+    message, gap = spend.refusal("o/r", "")
+    assert message == LEDGER_UNREADABLE and "line 2" in gap
 
 
 # ------------------------------------- the named, bounded check-then-act race
