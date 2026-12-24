@@ -157,9 +157,9 @@ class RetryingTransport:
                 return self._inner.request(
                     method, url, headers, body, timeout_s, max_bytes
                 )
-            except (ResponseTooLargeError, TransportError) as exc:
-                if isinstance(exc, ResponseTooLargeError):
-                    raise
+            except ResponseTooLargeError:
+                raise
+            except TransportError as exc:
                 return exc
             except BoundaryError as exc:
                 lost = TransportError(str(exc))
