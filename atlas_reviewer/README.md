@@ -3048,6 +3048,7 @@ this rule: it is about files only.
   | 4 | file coverage incomplete, whatever the model proposed (D36) |
   | 2 | usage error, or another review holds the lock |
   | 3 | boundary error (GitHub, Sprites or OpenRouter refused or failed) |
+  | 7 | the review finished, but its draft could not be written to `--out` |
 
   No other exit is a review result. An uncaught crash exits 1, a
   malformed command line exits 2 from `argparse` itself, the same code as
@@ -3058,8 +3059,12 @@ this rule: it is about files only.
   `review_event` and the printed summary, `review event: ...;
   coverage_complete=...; unreviewed_files=N`, do. With `--out` the summary goes to stdout; without it,
   stdout is the draft alone and the summary goes to stderr. A failed
-  `--out` write prints the draft to stdout and the error to stderr, and
-  keeps the exit code of the review, since the review itself finished.
+  `--out` write prints the draft to stdout and the error to stderr, empties
+  the file, and exits 7 in place of the review's own code, so nothing reads
+  a missing or cut-off draft as the review. The webhook service starts no
+  review over an earlier attempt's draft, posts nothing for exit 7, and
+  refuses a draft that lists fewer verified findings than its status line
+  counts.
 
 ## Lifecycle telemetry
 

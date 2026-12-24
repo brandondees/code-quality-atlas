@@ -889,6 +889,10 @@ def make_runner(
             tenant_secrets.register(tenant.key)
         directory = run_dir(config.state_root, event)
         make_private_dirs(directory)
+        draft_path = directory / "draft.md"
+        # A stopped attempt of this head keeps its directory. Its draft is
+        # not this run's result (issue #1379).
+        draft_path.unlink(missing_ok=True)
         _write_event(directory / "event.json", event)
         stderr_path = directory / "stderr.txt"
         events = directory / "events.jsonl"
@@ -929,11 +933,10 @@ def make_runner(
                 error=f"review exited {code}: {_tail(stderr_path)}",
                 sprites_failures=failures,
             )
-        draft_path = directory / "draft.md"
         if not draft_path.is_file():
             return ReviewRun(
                 False,
-                error=f"review exited {code} without a draft",
+                error=f"review exited {code} without a draft: {_tail(stderr_path)}",
                 sprites_failures=failures,
             )
         try:
@@ -949,7 +952,10 @@ def make_runner(
         except Exception as exc:  # noqa: BLE001 -- a draft this service cannot read must not post
             return ReviewRun(
                 False,
-                error=f"draft parse failed: {type(exc).__name__}: {exc}",
+                error=(
+                    f"draft parse failed: {type(exc).__name__}: {exc}; "
+                    f"stderr: {_tail(stderr_path)}"
+                ),
                 sprites_failures=failures,
             )
         return ReviewRun(
@@ -1222,7 +1228,16 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
     is carried among the limit stops instead. The coverage note is built
     from the status line's controller counts, and the limit stops are the
     status line's first stop, the context omissions, and the ceiling note
-    the coverage section carries."""
+    the coverage section carries. A draft with fewer findings than its
+    status line counts was cut short, and is refused: posting it would
+    report the lost findings as none (issue #1379)."""
+    declared = status.get("verified_findings")
+    findings = _findings(draft)
+    if isinstance(declared, int) and len(findings) < declared:
+        raise DraftParseError(
+            f"the draft lists {len(findings)} of the {declared} verified "
+            "findings its status line counts, so it was cut short"
+        )
     skipped: list[str] = []
     named: set[str] = set()
 
