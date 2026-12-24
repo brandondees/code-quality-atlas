@@ -179,6 +179,71 @@ class AuditSettings:
         )
 
 
+_EXCLUDE_LINE = re.compile(r"^audit_paths_exclude:[ \t]*(.*?)[ \t]*$", re.MULTILINE)
+_COMMENT = re.compile(r"(^|[ \t])#.*$")
+
+
+def _split_patterns(value: str) -> list[str]:
+    """Split on commas outside a `[...]` class or a `{...}` quantifier, and
+    never on an escaped character, so `gen{1,3}/` and `[a,b]` stay whole and
+    a `{` inside a class or after a backslash opens nothing."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_class = False
+    braces = 0
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value):
+            cur.append(value[i : i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "{":
+            braces += 1
+        elif ch == "}":
+            braces = max(0, braces - 1)
+        if ch == "," and not in_class and braces == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def repo_excludes(review_md: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The path regexes a repo's REVIEW.md `audit_paths_exclude:` line adds
+    (comma-separated outside `{}`/`[]`, so a pattern cannot contain a bare
+    comma; a `#` starts a comment only after whitespace, so `^src/C#/` is
+    kept whole; mirrors, generated copies), and the notes for any it
+    could not use. An unusable pattern is dropped with a note, never
+    silently: what it would have excluded is then audited, not hidden.
+    The caller passes a trusted copy of the file (the merge base's, not the
+    reviewed branch's)."""
+    patterns: list[str] = []
+    notes: list[str] = []
+    for match in _EXCLUDE_LINE.finditer(review_md):
+        value = _COMMENT.sub("", match.group(1))
+        for raw in _split_patterns(value):
+            pattern = raw.strip()
+            if not pattern:
+                continue
+            try:
+                re.compile(pattern)
+            except re.error:
+                notes.append(
+                    f"REVIEW.md audit_paths_exclude: ignored invalid regex {pattern!r}"
+                )
+                continue
+            patterns.append(pattern)
+    return tuple(patterns), tuple(notes)
+
+
 @dataclass(frozen=True)
 class FileEntry:
     path: str
@@ -375,6 +440,13 @@ def _select(shards: Sequence[Shard], tier: str, settings: AuditSettings) -> list
         picked.append(shard)
         running += shard.tokens
     return picked
+
+
+def shard_cost(
+    shard: Shard, lenses: int, settings: AuditSettings, strong: bool
+) -> Decimal:
+    """The assumed cost of reviewing one shard, unrounded."""
+    return _cost(shard.tokens, lenses, settings, strong)
 
 
 def _trim(

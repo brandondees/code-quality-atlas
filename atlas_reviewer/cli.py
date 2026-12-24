@@ -41,7 +41,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO, cast
 
-from atlas_reviewer import repo_audit, skip_causes
+from atlas_reviewer import audit_fixture, repo_audit, skip_causes
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
 from atlas_reviewer.approval import (
@@ -4243,6 +4243,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="list every skipped shard, not the first 20",
     )
     aplan.set_defaults(handler=_cmd_audit_plan)
+
+    afix = sub.add_parser(
+        "audit-fixture",
+        help="write one planned repo-audit shard as an eval fixture (no model calls)",
+    )
+    afix.add_argument("--root", default=".", help="repository checkout")
+    afix.add_argument("--out", required=True, help="empty directory for the fixture")
+    afix.add_argument(
+        "--shard", help="shard name from audit-plan (default: the top one)"
+    )
+    afix.add_argument("--tier", choices=repo_audit.TIERS, help="audit tier")
+    afix.add_argument("--repo", default=audit_fixture.DEFAULT_REPO, help="owner/name")
+    afix.set_defaults(handler=_cmd_audit_fixture)
     snap = sub.add_parser(
         "snapshot-build",
         help="build a recorded eval fixture at a PR's anchor head "
@@ -5599,6 +5612,52 @@ _GIT_LOCATION_VARS = (
 )
 
 
+def _audit_inventory(
+    root: Path,
+) -> tuple[list[repo_audit.FileEntry], list[str], list[str]]:
+    """The checkout's tracked files, sized; the ones that cannot be sized;
+    and the raw tracked list. Git runs without any repository-location
+    override from the caller's environment (the snapshot builder's rule)."""
+    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    try:
+        listed = [
+            os.fsdecode(raw)
+            for raw in subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            ).stdout.split(b"\0")
+        ]
+    except (OSError, subprocess.CalledProcessError):
+        raise UsageError(f"audit: {root} is not a readable git checkout") from None
+    tracked = [rel for rel in listed if rel]
+    entries: list[repo_audit.FileEntry] = []
+    unreadable: list[str] = []
+    for rel in tracked:
+        try:
+            entries.append(repo_audit.FileEntry(rel, (root / rel).stat().st_size))
+        except OSError:
+            unreadable.append(rel)
+    return entries, unreadable, tracked
+
+
+def _with_repo_excludes(
+    settings: repo_audit.AuditSettings, root: Path
+) -> tuple[repo_audit.AuditSettings, tuple[str, ...]]:
+    """Add the checkout's own REVIEW.md `audit_paths_exclude:` patterns. A
+    local audit trusts the checkout the operator points it at; a service
+    audit must pass the merge base's copy instead."""
+    try:
+        text = (root / "REVIEW.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return settings, ()
+    patterns, notes = repo_audit.repo_excludes(text)
+    if not patterns:
+        return settings, notes
+    return replace(settings, exclude=settings.exclude + patterns), notes
+
+
 def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
     """Print the repo-audit plan: tiers, shards, estimate, gate. Reads the
     checkout's tracked files and spends nothing."""
@@ -5623,28 +5682,8 @@ def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
     repo_cap = _amount("--repo-cap", args.repo_cap)
     hours = _amount("--hours-since-last", args.hours_since_last)
     root = Path(args.root)
-    # The checkout's own git state, not any repository the caller's
-    # environment points at (the snapshot builder's rule).
-    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
-    try:
-        listed = [
-            os.fsdecode(raw)
-            for raw in subprocess.run(
-                ["git", "-C", str(root), "ls-files", "-z"],
-                check=True,
-                capture_output=True,
-                env=git_env,
-            ).stdout.split(b"\0")
-        ]
-    except (OSError, subprocess.CalledProcessError):
-        raise UsageError(f"audit-plan: {root} is not a readable git checkout") from None
-    entries = []
-    unreadable = []
-    for rel in filter(None, listed):
-        try:
-            entries.append(repo_audit.FileEntry(rel, (root / rel).stat().st_size))
-        except OSError:
-            unreadable.append(rel)
+    entries, unreadable, _listed = _audit_inventory(root)
+    settings, exclude_notes = _with_repo_excludes(settings, root)
     plan = repo_audit.plan_audit(
         entries,
         settings,
@@ -5666,9 +5705,74 @@ def _cmd_audit_plan(args: argparse.Namespace, run: _Run) -> int:
     run.out.write(
         f"inputs: spent today ${spent_today}, this month ${spent_month}, {interval}{cap_note}\n"
     )
+    run.out.write("".join(f"note: {n}\n" for n in exclude_notes))
     run.out.write(repo_audit.render_plan(plan, full=args.all_skipped))
     # A refusal is not a usage error: it exits 4 (incomplete), nothing ran.
     return EXIT_OK if plan.start else EXIT_INCOMPLETE
+
+
+def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
+    """Write one shard of the audit plan as an eval fixture and print the
+    cost of running it. Makes no model call and spends nothing: the run
+    that does (`eval-run --allow-live-inference`) is the operator's."""
+    if _REPO.fullmatch(args.repo) is None:
+        raise UsageError("audit-fixture: --repo must be owner/name")
+    try:
+        settings = repo_audit.AuditSettings.from_env(run.env)
+    except ValueError as exc:
+        raise UsageError(f"audit-fixture: {exc}") from None
+    root = Path(args.root)
+    entries, unreadable, tracked = _audit_inventory(root)
+    settings, notes = _with_repo_excludes(settings, root)
+    plan = repo_audit.plan_audit(
+        entries, settings, tier=args.tier, unreadable=unreadable
+    )
+    if not plan.start:
+        run.err.write(
+            "audit-fixture: the plan refuses to start: " + "; ".join(plan.notes) + "\n"
+        )
+        return EXIT_INCOMPLETE
+    by_name = {s.name: s for s in plan.shards}
+    name = args.shard or plan.shards[0].name
+    shard = by_name.get(name)
+    if shard is None:
+        raise UsageError(
+            f"audit-fixture: {name!r} is not a planned shard; audit-plan lists them"
+        )
+    excluded = [re.compile(x) for x in settings.exclude]
+    kept = [t for t in tracked if not any(rx.search(t) for rx in excluded)]
+    try:
+        out, unread = audit_fixture.build_shard_fixture(
+            root, kept, shard.name, shard.paths, Path(args.out), repo=args.repo
+        )
+    except FileExistsError as exc:
+        raise UsageError(f"audit-fixture: {exc}") from None
+    cost = repo_audit.shard_cost(
+        shard, plan.lenses_per_shard, settings, plan.strong_model
+    )
+    run.out.write("".join(f"note: {n}\n" for n in notes))
+    run.out.write(
+        f"fixture: {out}\nshard: {shard.name} ({len(shard.paths)} files, ~{shard.tokens} tokens)\n"
+    )
+    run.out.write(
+        f"estimate for this shard: ${cost:.4f} at {plan.lenses_per_shard} lenses (assumed rate)\n"
+    )
+    if unread:
+        run.out.write(
+            "not reviewed (not UTF-8 text, a symlink, or outside the checkout): "
+            f"{', '.join(unread)}\n"
+        )
+    run.out.write(
+        "ceiling: eval-run applies the PR-review ceiling (the repo's REVIEW.md "
+        "review_ceiling_usd if the base tree has one, else its default), not the "
+        f"audit budget (${plan.budget_usd:.2f} for the run); the estimate above is not a cap\n"
+    )
+    run.out.write(f"run: python -m atlas_reviewer eval-run --fixture {out}\n")
+    run.out.write(
+        "live (spends): add --allow-live-inference and --provider openrouter "
+        "(or tenant); the default provider is offline\n"
+    )
+    return EXIT_OK
 
 
 def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
