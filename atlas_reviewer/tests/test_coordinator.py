@@ -9641,6 +9641,32 @@ def test_the_grounding_pass_needs_a_runner_only_for_commands_it_would_run():
     )
 
 
+def test_a_grounding_preflight_that_raises_does_not_end_the_review(
+    tmp_path, monkeypatch
+):
+    """Issue #1535: the background check read the workflows outside the
+    guard the lenses' own pass has, so its error ended the review."""
+    from atlas_reviewer import coordinator
+    from atlas_reviewer.telemetry import Telemetry
+
+    def broken(contents):
+        raise ValueError("day is out of range for month")
+
+    monkeypatch.setattr(coordinator, "grounding_plan", broken)
+    telemetry = Telemetry(FakeClock())
+    result = review_lenses(
+        EVENT, (LENS,), DIFF, _workflow_trees(),
+        library=StubLibrary({LENS: BODY}),
+        model=ScriptedLensModel([READ_DIFF, final()]),
+        limits=LIMITS, ledger=ledger(tmp_path), sprites=_staged_sprites(),
+        runner_ledger=MemoryLedger(), redactor=Redactor(), clock=FakeClock(),
+        bridge_root=str(tmp_path / "bridge"), telemetry=telemetry,
+    )  # fmt: skip
+    assert {run.lens for run in result.lenses} == {LENS}
+    skipped = [e for e in telemetry.events if e.step == "background skipped"]
+    assert [(e.status, e.fields["why"]) for e in skipped] == [("error", "ValueError")]
+
+
 def test_a_command_skipped_for_being_slow_needs_no_runner():
     """D1244: a command this pull request's earlier rounds saw time out
     twice is skipped, so when it is the only command left the review

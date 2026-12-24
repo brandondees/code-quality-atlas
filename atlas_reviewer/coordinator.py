@@ -1997,6 +1997,30 @@ def _grounding_preflight(
     )
 
 
+def _guarded_grounding_preflight(
+    diff: str,
+    trees: SourceTrees,
+    changed: frozenset[str],
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None,
+    slow: Mapping[str, str] | None,
+    telemetry: Telemetry | None,
+) -> GroundingOutcome | None:
+    """`_grounding_preflight`, with None and a telemetry event when it
+    raises: this check runs before the lenses and must not end their review.
+    Their own pass then meets the same fault and reports it as its outcome."""
+    try:
+        return _grounding_preflight(diff, trees, changed, ci_backing, slow)
+    except Exception as exc:  # noqa: BLE001 -- see the docstring
+        if telemetry is not None:
+            telemetry.record(
+                "grounding",
+                "background skipped",
+                {"why": type(exc).__name__},
+                status=ERROR,
+            )
+        return None
+
+
 def _start_background_grounding(
     event: PrEvent,
     diff: str,
@@ -2039,8 +2063,8 @@ def _start_background_grounding(
     with a named failure, so no lens waits on a pass nobody will run."""
     if spend.halted:
         return
-    fallback = _grounding_preflight(
-        diff, trees, changed, ci_backing, shared_grounding.slow
+    fallback = _guarded_grounding_preflight(
+        diff, trees, changed, ci_backing, shared_grounding.slow, telemetry
     )
     if fallback is None or not shared_grounding.claim_background():
         return

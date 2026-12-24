@@ -595,6 +595,21 @@ def grounding_plan(contents: Mapping[str, bytes]) -> GroundingPlan:
     )
 
 
+class _WorkflowLoader(yaml.SafeLoader):
+    """`yaml.SafeLoader` without dates. GitHub's workflows have no date
+    type, and PyYAML raises on a value that only looks like one, such as
+    `2024-02-30` (issue #1535)."""
+
+    yaml_implicit_resolvers = {  # noqa: RUF012 -- PyYAML's own class attribute
+        first: [
+            (tag, pattern)
+            for tag, pattern in resolvers
+            if tag != "tag:yaml.org,2002:timestamp"
+        ]
+        for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
 def _workflow_commands(
     data: bytes, path: str, unparseable: list[str]
 ) -> list[GroundingCommand]:
@@ -612,8 +627,8 @@ def _workflow_commands(
     exit, so the job's conclusion is no evidence for it and the command
     reruns in the runner."""
     try:
-        parsed = yaml.safe_load(data.decode("utf-8"))
-    except (yaml.YAMLError, UnicodeDecodeError):
+        parsed = yaml.load(data.decode("utf-8"), _WorkflowLoader)
+    except Exception:  # noqa: BLE001 -- PyYAML raises more than YAMLError
         unparseable.append(path)
         return []
     if not isinstance(parsed, dict):

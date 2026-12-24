@@ -60,6 +60,38 @@ def test_the_plan_names_a_workflow_it_cannot_parse():
         {**WORKFLOW, ".github/workflows/broken.yml": b"jobs: [not, a, mapping"}
     )
     assert plan.unparseable == (".github/workflows/broken.yml",)
+
+
+def test_a_value_that_only_looks_like_a_date_does_not_lose_the_file():
+    """Issue #1535: PyYAML raises a plain `ValueError` on `2024-02-30`, and
+    no pull request of that repo could be reviewed."""
+    data = (
+        b"on: push\n"
+        b"jobs:\n  test:\n    steps:\n"
+        b"      - run: pytest\n"
+        b"        env:\n          DAY: 2024-02-30\n          REAL: 2024-02-28\n"
+    )
+    plan = grounding_plan({".github/workflows/ci.yml": data})
+    assert plan.unparseable == ()
+    (command,) = plan.commands
+    assert command.command == "export DAY=2024-02-30 REAL=2024-02-28; pytest"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"a: " + b"[" * 5000 + b"]" * 5000,
+        b"a: !!timestamp 2024-02-30",
+        b"a: !!bool perhaps",
+        b"a: 0x_",
+    ],
+)
+def test_a_workflow_the_parser_raises_on_is_named_not_raised(data):
+    path = ".github/workflows/odd.yml"
+    good = b"jobs:\n  test:\n    steps:\n      - run: pytest\n"
+    plan = grounding_plan({path: data, ".github/workflows/ci.yml": good})
+    assert plan.unparseable == (path,)
+    assert [command.command for command in plan.commands] == ["pytest"]
     assert plan.configured
 
 
