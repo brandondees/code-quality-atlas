@@ -572,6 +572,14 @@ marker is a redundant fallback, not reliably present on read-back) plus an
 `APPROVE` token in the review body instead. (On PRs opened by a *different*
 identity, the reviewer posts a real `APPROVE` state and either signal works.)
 
+**Which commit the approval covers.** Start from the approving review's
+`commit_id`. When a later push brought nothing new, the reviewer posts no review
+and instead adds a line to its newest round review:
+``Checked through `<sha>`: nothing new at the floor; the approval covers this head.``
+Treat that SHA as the approved commit, whatever the review's own heading says.
+The variant that ends `earlier findings are still open` is not an approval. Count
+the line only in a review by the reviewer's own login.
+
 **The approval was computed against the base ref's policy, not the PR's.**
 `atlas-review-pr.md` (steps 3 and 4) reads `REVIEW.md`,
 `.code-quality-atlas/preferences.md`, and — when the diff touches them — the
@@ -788,7 +796,8 @@ The brakes live in `REVIEW.md` and are enforced by `/atlas-review-pr`:
 - **Approve-on-clean** — the first round with nothing new above its floor posts a
   single `APPROVE` (with the advisory list, if any). The build session then has no
   actionable inline comments and goes quiet. Subsequent quiet pushes stay silent —
-  no repeated APPROVE. A restack-only head change still posts its one-line
+  no repeated APPROVE — but record the head they checked on a `Checked through`
+  line in the last round review (`atlas-review-pr.md` step 5). A restack-only head change still posts its one-line
   summary (`atlas-review-pr.md` step 2). This is the real terminal state.
 - **Hard round cap** — a backstop (default 10) that hands a still-churning PR to a
   human rather than burning another machine round. The cap notice carries the

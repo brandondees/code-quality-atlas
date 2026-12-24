@@ -229,6 +229,9 @@ cannot be fingerprinted, so run a normal round.
   of that UTF-8 text. Record it in each round summary's marker, e.g.
   `<!-- atlas-review round:N layer-diff:<sha256> -->`. A marker stripped on
   read-back (#354/#355) is no fingerprint.
+- The previous round's fingerprint is the one in your newest round review's
+  marker. A quiet round updates that marker (step 5), so it covers the last
+  head you reviewed, not only the last one you posted about.
 - Equal fingerprints mean the head change was a restack only. Confirm that
   the required checks pass on the exact new head (`pull_request_read`,
   `get_check_runs`, for that SHA). Then post a one-line summary as this
@@ -519,11 +522,12 @@ entry either signal caught) to step 2 next.
 - **In review mode, new lines in round 2+ post at Minor.** Triage and
   comprehensive keep their pinned floors. Before splitting, list the lines
   added or changed since the head the previous round reviewed (`git diff
-  <previous-head> <head>`, head side). The previous head is the `commit_id` of
-  your own most recent submitted round review (`get_reviews`, filtered to your
-  login and the `atlas-review round:` marker); a round that posted nothing
-  leaves no review, so lines it saw count as new again, which costs only a
-  second Minor pass. A finding anchored on one of those lines uses the
+  <previous-head> <head>`, head side). The previous head is the last
+  one you reviewed: the SHA on the `Checked through` line of your own most
+  recent submitted round review (`get_reviews`, filtered to your login and the
+  `atlas-review round:` marker), or that review's `commit_id` when it has no
+  such line. A quiet round that could not record its head leaves the lines it
+  saw counting as new again, which costs only a second Minor pass. A finding anchored on one of those lines uses the
   **Minor** floor instead of Major, because that code has had no first pass.
   Nits on them stay advisory. Run every lens the round selects over those lines,
   not only the lenses that raised the findings the push answered. If the
@@ -612,6 +616,22 @@ entry either signal caught) to step 2 next.
   - *Already approved, still nothing new* — stay silent: resolve **your own**
     threads (per step 6's ownership scoping — never another reviewer's) that the
     new push addressed, but post **no** new summary and don't re-emit `APPROVE`.
+    **Record the head you checked** by editing the body of your own newest
+    submitted round review. Otherwise the approval names only an older commit:
+    a merge gate waits for a review that never comes, and a later sweep pays
+    for the same round again.
+    Use `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/reviews/{review_id}
+    -F body=@<file>`. Keep the review's text and put one line at the end,
+    replacing an earlier one, never adding a second:
+    - ``Checked through `<full head sha>`: nothing new at the floor; the approval covers this head.``
+    - ``Checked through `<full head sha>`: nothing new at the floor; earlier findings are still open.``
+      Use this one while a thread of yours at or above `unresolved_threshold`
+      is still open (the `unresolved_findings` rule below).
+    Set the marker's `layer-diff` to this round's fingerprint. If read-back
+    stripped the marker, write it again with the round number from the heading.
+    Write the SHA whose diff the lenses read, not whatever the head is now. An
+    edit adds no review and no round. If it can't be made, stay silent as
+    before.
     Only speak again when a later push introduces a new finding at or above the
     floor. A restack-only head change is the step 2 exception: it posts its
     one-line summary even after an approval.
