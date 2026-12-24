@@ -59,6 +59,7 @@ class World:
         self.fail_deploy_after_change: set[tuple[str, str]] = set()
         self.after_deploy_state: dict[str, str] = {}  # app -> machine state
         self.start_fixes = True
+        self.start_error = ""
         self.configs_at = {OLD, NEW, NEWER}
         self.config_save_fails = False
         self.deploy_configs: list[tuple[str, str, str]] = []  # app, ref, config text
@@ -134,6 +135,8 @@ class World:
             Path(args[args.index("-c") + 1]).write_text(f"# live {app} config\n")
             return ""
         if args[:2] == ["machine", "start"]:
+            if self.start_error:
+                raise rd.DeployError(self.start_error)
             if self.start_fixes:
                 for m in self.machines[app]:
                     if m["id"] == args[2]:
@@ -378,6 +381,30 @@ def test_a_skip_starts_a_stopped_service(live: str, outcome: str) -> None:
     assert (code, report.outcome) == (0, outcome)
     assert world.machines[SVC][0]["state"] == "started"
     assert world.deploys() == []
+
+
+@NOTHING_TO_DEPLOY
+def test_a_service_that_will_not_start_is_unhealthy_not_unreadable(
+    live: str, outcome: str
+) -> None:
+    world = docs_only(live)
+    world.machines[SVC][0]["state"] = "stopped"
+    world.start_error = "insufficient capacity"
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    assert any("insufficient capacity" in line for line in report.lines)
+
+
+@NOTHING_TO_DEPLOY
+def test_a_bad_worker_does_not_cost_a_stopped_service_its_start(
+    live: str, outcome: str
+) -> None:
+    world = docs_only(live)
+    world.machines[WRK][0]["state"] = "failed"
+    world.machines[SVC][0]["state"] = "stopped"
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    assert world.machines[SVC][0]["state"] == "started"
 
 
 def test_a_skip_that_cannot_read_the_state_does_not_call_it_unhealthy() -> None:

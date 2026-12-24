@@ -56,7 +56,7 @@ holds, and some of its lines run to several KB. Read the part the task needs:
 
 - A decision: search the titles, then open the one record (`docs/decisions/`)
   or line (`docs/open-questions.md`) that the hit names:
-  `grep -rnoiE '^- \*\*D[0-9]+ — [^*]*WORD[^*]*' docs/decisions docs/open-questions.md`
+  `grep -rnoiE '^- \*\*D[0-9]+[^—*]* — [^*]*WORD[^*]*' docs/decisions docs/open-questions.md`
 - What is still open: the lines under **Genuinely still open (undecided)** in
   `docs/open-questions.md`; each item names its `### Q<N>` section.
 - `docs/map-gaps.md` and `atlas_reviewer/README.md`: list the headings with

@@ -563,7 +563,11 @@ def verify_service(
         if stopped and not started_once:
             for machine_id in stopped:
                 report.log(f"service Machine {machine_id} is stopped; starting it")
-                fly.start(SERVICE_APP, machine_id)
+                try:
+                    fly.start(SERVICE_APP, machine_id)
+                except DeployError as exc:
+                    # The state was read; it is the service that is down.
+                    report.log(f"service Machine {machine_id} did not start: {exc}")
             started_once = True
             waits.sleep(waits.health_gap_s)
             continue
@@ -691,9 +695,11 @@ def deploy_target(
         # not make the next run green any more than the same commit (LIVE).
         # Each app is held to the image it runs now, whatever commit it is.
         live = {app: tag_of(st.image()) for app, st in before.items()}
-        if not verify_workers(fly, live[WORKERS_APP], report) or not verify_service(
-            fly, live[SERVICE_APP], waits, report, health
-        ):
+        # Both are always checked: a bad worker must not cost a stopped
+        # service its one start.
+        workers_ok = verify_workers(fly, live[WORKERS_APP], report)
+        service_ok = verify_service(fly, live[SERVICE_APP], waits, report, health)
+        if not (workers_ok and service_ok):
             report.outcome = "failed: the live release is unhealthy"
             return 1
         if choice == LIVE:

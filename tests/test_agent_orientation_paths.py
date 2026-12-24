@@ -101,9 +101,12 @@ def test_the_decision_search_finds_every_record() -> None:
     command = re.search(r"grep -rnoiE '([^']+)WORD([^']+)'", block)
     assert command, "the block lost its decision title search"
     pattern = re.compile("".join(command.groups()), re.IGNORECASE | re.MULTILINE)
-    unfound = [
-        path.name
-        for path in sorted((ROOT / "docs" / "decisions").glob("d*.md"))
-        if not pattern.search(path.read_text(encoding="utf-8"))
-    ]
+    entry = re.compile(r"^- \*\*D[0-9]+.*", re.MULTILINE)
+    unfound = []
+    for path in sorted((ROOT / "docs" / "decisions").glob("d*.md")):
+        text = path.read_text(encoding="utf-8")
+        # Every entry, since a record can hold a second one: "D1244 (2) —".
+        missed = [e for e in entry.findall(text) if not pattern.search(e)]
+        if missed or not pattern.search(text):
+            unfound.append((path.name, [e[:60] for e in missed]))
     assert not unfound
