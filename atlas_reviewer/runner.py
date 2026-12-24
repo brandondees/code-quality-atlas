@@ -1055,6 +1055,12 @@ class _Destroyer:
     def gone(self) -> bool:
         return self._status is CleanupStatus.DESTROYED_VERIFIED
 
+    @property
+    def left_behind(self) -> str:
+        """The runner's name while nothing shows it gone or never made."""
+        settled = (CleanupStatus.DESTROYED_VERIFIED, CleanupStatus.NOT_CREATED)
+        return "" if self._status in settled else self._name
+
     def rename(self, name: str) -> None:
         """The create retry's fresh name: after a rotation, every delete
         and verification names the Sprite the retry actually made."""
@@ -1446,6 +1452,54 @@ def review_stopped() -> bool:
     return runners is not None and runners.stopped
 
 
+class RunnerStop:
+    """Ends one runner from outside the thread it runs on, the way its own
+    deadline does: the deadline expires, so its next step is refused, and
+    the Sprite is destroyed, which ends an exec in flight. `covering` names
+    the runner: the next one started in its block. One started after the
+    stop is expired from the start and creates nothing."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._framed: tuple[Deadline, _Destroyer] | None = None
+        self.stopped = False
+
+    @contextmanager
+    def covering(self) -> Iterator[None]:
+        token = _runner_stop.set(self)
+        try:
+            yield
+        finally:
+            _runner_stop.reset(token)
+
+    def add(self, deadline: Deadline, destroyer: _Destroyer) -> None:
+        with self._lock:
+            self._framed = (deadline, destroyer)
+            if self.stopped:
+                deadline.expired.set()
+
+    def stop(self) -> None:
+        """Expire the runner, then delete it. With its create in flight
+        there is nothing to delete yet: its own thread deletes it once the
+        create settles."""
+        with self._lock:
+            self.stopped = True
+            framed = self._framed
+        if framed is not None:
+            _expire(*framed, "stop")
+
+    @property
+    def left_behind(self) -> str:
+        """The name of a runner that may still exist, or empty."""
+        framed = self._framed
+        return "" if framed is None else framed[1].left_behind
+
+
+_runner_stop: ContextVar[RunnerStop | None] = ContextVar(
+    "atlas_runner_stop", default=None
+)
+
+
 Body = Callable[[_Run], str]
 
 
@@ -1491,6 +1545,9 @@ def _frame(
     runners = _review_runners.get()
     if runners is not None:
         runners.add(deadline, destroyer)
+    stop = _runner_stop.get()
+    if stop is not None:
+        stop.add(deadline, destroyer)
     return run, destroyer
 
 
@@ -2504,6 +2561,8 @@ def _create_with_backoff(run: _Run) -> None:
                 {"waited_s": round(waited, 1)},
                 start_s=queued_s,
             )
+        # A runner ended while it queued creates nothing.
+        run.deadline.check("create")
         _create_attempts(run)
     finally:
         gate.release()

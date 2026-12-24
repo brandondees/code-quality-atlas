@@ -3518,7 +3518,10 @@ D41 records the 2026-11-12 probe that did.
   the gated create -- its 429s are waited out the same way -- but takes
   no slot from the lens cap, because it is not a lens Sprite; the
   headroom is what keeps a sweep alongside its review inside the org's
-  limits. A fork-flow review's base Sprite is a running Sprite for the
+  limits. A sweep or a background grounding pass that is still running when
+  the lenses are done is ended with them: its runner is deleted before the
+  draft is written, and one whose delete was not verified is named there
+  like a lens's. A fork-flow review's base Sprite is a running Sprite for the
   whole fan-out, so it takes one slot, held from before its create to its
   dispose and released once on every path, a prepare that raises
   included. The slot is taken in `start()` on the caller's thread, before

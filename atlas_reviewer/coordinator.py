@@ -81,7 +81,6 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from contextlib import AbstractContextManager, nullcontext
-from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
@@ -266,6 +265,7 @@ from atlas_reviewer.ports import (
     SpritesApi,
     StreamTimeoutError,
     TransportError,
+    context_target,
     controller_detail,
     readable_detail,
 )
@@ -310,6 +310,7 @@ from atlas_reviewer.runner import (
     TOOLCHAIN_ROOT,
     CreateRefusedError,
     DeadlineExceededError,
+    RunnerStop,
     Session,
     SetupSpec,
     event_runner_name,
@@ -351,7 +352,7 @@ from atlas_reviewer.synthesis import (
     proposals_on,
     reconcile,
 )
-from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
+from atlas_reviewer.telemetry import ERROR, OK, Telemetry, failure_evidence
 from atlas_reviewer.tool_model import OpenRouterLensModel
 from atlas_reviewer.toolchain import ToolchainArchive
 from atlas_reviewer.tracing import (
@@ -1632,6 +1633,8 @@ def review_lenses(
             # what is left of the wall's cap (D1163, review round 3).
             derived, derivation = derive()
 
+    background = _BackgroundPasses()
+
     def run(active: ReviewTrace) -> AgenticReview:
         with review_runners():
             return run_lenses(active)
@@ -1681,6 +1684,7 @@ def review_lenses(
             # (the validation run's blocker 3).
             tool_log=tool_log,
             ci_backing=ci_backing,
+            background=background,
             fleet=fleet,
             unpack=unpack,
             not_picked=not_picked,
@@ -1708,8 +1712,145 @@ def review_lenses(
     try:
         return _traced_review(event, trace, redactor, run)
     finally:
+        # Before the base goes: the grounding pass may run on a fork of it.
+        background.reports()
         if fleet is not None:
             fleet.dispose()
+
+
+class _BackgroundPass:
+    """One evidence pass on a runner of its own, on a daemon thread. Nothing
+    else would end it with the review: the service runs a review in a
+    process of its own, and at its exit the thread and the runner's watchdog
+    die with it while the Sprite stays up. So the review stops the pass and
+    waits for its runner's delete."""
+
+    def __init__(self, phase: str, telemetry: Telemetry | None) -> None:
+        self._phase, self._telemetry = phase, telemetry
+        self._stop = RunnerStop()
+        self._thread: threading.Thread | None = None
+        self._report: RunnerReport | None = None
+
+    def record(self, step: str, fields: Mapping[str, str], status: str = OK) -> None:
+        if self._telemetry is not None:
+            self._telemetry.record(self._phase, step, dict(fields), status=status)
+
+    def start(
+        self, launch: Callable[[], RunnerReport], release: Callable[[], None]
+    ) -> None:
+        def run() -> None:
+            try:
+                with self._stop.covering():
+                    self._report = launch()
+                if self._report.status is RunnerStatus.COMPLETED:
+                    return
+                ended = {"status": self._report.status.value}
+                if self._stop.stopped:
+                    self.record("background stopped", ended)
+                else:
+                    self.record("background failed", ended, ERROR)
+            except BaseException as exc:  # noqa: BLE001 - nothing re-raises it
+                self.record("background failed", {"error": str(exc)}, ERROR)
+            finally:
+                release()
+
+        thread = threading.Thread(
+            target=context_target(run),
+            daemon=True,
+            name=f"atlas-{self._phase.replace(' ', '-')}",
+        )
+        try:
+            thread.start()
+        except BaseException as exc:  # noqa: BLE001 - the thread never started
+            release()
+            self.record("background failed", {"error": str(exc)}, ERROR)
+            return
+        self._thread = thread
+
+    def stop(self) -> None:
+        """End the pass's runner, without waiting for it."""
+        if self._thread is None or not self._thread.is_alive():
+            return
+        stopper = threading.Thread(
+            target=context_target(self._stop.stop),
+            daemon=True,
+            name="atlas-stop-background",
+        )
+        try:
+            stopper.start()
+        except RuntimeError:  # thread exhaustion: here, then
+            self._stop.stop()
+
+    def report(self, until: float) -> RunnerReport | None:
+        """The runner's report once its thread has ended, waited for until
+        `until` on `time.monotonic`. One that has not ended by then, or that
+        raised, has a report only when its Sprite may still exist."""
+        if self._thread is not None:
+            self._thread.join(max(until - time.monotonic(), 0.0))
+        if self._report is not None:
+            return self._report
+        name = self._stop.left_behind
+        if not name:
+            return None
+        return RunnerReport(
+            RunnerStatus.FAILED,
+            CleanupStatus.DESTROY_UNVERIFIED,
+            name,
+            f"the {self._phase} runner did not end with the review",
+        )
+
+
+class _BackgroundPasses:
+    """The review's background passes. No lens reads their evidence once the
+    lens phase is over, so the review stops them there and collects their
+    reports at its end; both wait on one `CLEANUP_BUDGET_S`."""
+
+    def __init__(self) -> None:
+        self._passes: list[_BackgroundPass] = []
+        self._until: float | None = None
+
+    def add(self, started: _BackgroundPass | None) -> None:
+        if started is not None:
+            self._passes.append(started)
+
+    def stop(self) -> float:
+        if self._until is None:
+            self._until = time.monotonic() + CLEANUP_BUDGET_S
+            for each in self._passes:
+                each.stop()
+        return self._until
+
+    def reports(self) -> tuple[RunnerReport, ...]:
+        until = self.stop()
+        ended = [each.report(until) for each in self._passes]
+        return tuple(report for report in ended if report is not None)
+
+
+def _start_background_pass(
+    phase: str,
+    launch: Callable[[], RunnerReport],
+    release: Callable[[], None],
+    *,
+    telemetry: Telemetry | None,
+    spend: Spend,
+) -> _BackgroundPass | None:
+    """Run `launch`, which runs one evidence pass on its own runner, in the
+    background under the review's own span context. `release` ends the
+    lenses' wait for the evidence, and runs however the pass ends: a refused
+    create, a report returned before the body ran (the tool-limits refusal,
+    the upload cap, a deadline already spent), an exception, a thread that
+    did not start. Each of those is recorded as an error.
+
+    A halt that landed between the review's own check and this launch -- a
+    concurrent lens's refusal can land that fast -- starts nothing: a
+    stopped review provisions no Sprite for its optional passes."""
+    pass_ = _BackgroundPass(phase, telemetry)
+    if spend.halted:
+        release()
+        pass_.record("background skipped", {"why": "halted"})
+        return None
+    pass_.start(launch, release)
+    return pass_
 
 
 def _start_background_sweep(
@@ -1736,7 +1877,7 @@ def _start_background_sweep(
     changed: frozenset[str],
     unpack: UnpackLimits = DEFAULT_UNPACK,
     order: tuple[OrderConfig, Decide] | None = None,
-) -> None:
+) -> _BackgroundPass | None:
     """The review's mutant sweep, off the lenses' critical path (speed
     item 1, 2026-12-07): a dedicated runner created through the same
     create gate as the lenses', and the sweep started in a background
@@ -1751,9 +1892,8 @@ def _start_background_sweep(
     Nothing starts when no selected lens reads sweep evidence or the diff
     carries no changed condition to sweep: the memo stays unclaimed and
     the lenses keep the owner path -- which, with no specs, dispatches
-    nothing. The runner is destroyed by `run_bridge`'s own lifecycle; a
-    sweep the review outlives ends at the review's wall (the thread is a
-    daemon and the runner's watchdog destroys it at the deadline).
+    nothing. The runner is destroyed by `run_bridge`'s own lifecycle, or
+    when the lens phase ends before the sweep does (`_BackgroundPass`).
 
     The specs are computed here, from the controller's own copy of the
     head tree, and reserved on the memo before any lens starts -- the
@@ -1765,20 +1905,20 @@ def _start_background_sweep(
     # A review the decision calls off -- `spend.halted` -- starts no
     # sweep either: the halt happened before the sweep had a reader.
     if spend.halted:
-        return
+        return None
     selected = sweep_lenses(os.environ) & set(names)
     note = current_review()
     if not selected:
-        return
+        return None
     try:
         files = tree_files(trees.head)
     except (tarfile.TarError, OSError, EOFError):
-        return
+        return None
     specs = sweep_specs(diff, files, SWEEP_CAP)
     if not specs:
-        return
+        return None
     if not shared_sweep.claim_background():
-        return
+        return None
     if note is not None:
         note.set("atlas.sweep.background", "; ".join(spec.path for spec in specs))
     if telemetry is not None:
@@ -1810,61 +1950,36 @@ def _start_background_sweep(
             )
         return "the mutant sweep finished"
 
-    def run() -> None:
-        try:
-            report = run_bridge(
-                sprites,
-                runner_ledger,
-                trees,
-                body,
-                redactor=redactor,
-                changed=changed,
-                name=lens_runner_name(event, "mutant-sweep"),
-                unique_names=True,
-                deadline_s=deadline_s,
-                clock=clock,
-                telemetry=telemetry,
-                root=f"{bridge_root}-sweep",
-                create_gate=gate,
-                create_retries=create_retries,
-                setup=setup,
-                python_candidates=python_candidates,
-                toolchain=toolchain,
-                toolchain_root=toolchain_root,
-                unpack=unpack,
-            )
-            if telemetry is not None and report.status is not RunnerStatus.COMPLETED:
-                # A report without the body having run -- the tool-limits
-                # refusal, the upload cap, a deadline already spent --
-                # would otherwise end the thread silently with the waiters
-                # still parked on it; the degraded outcome is named in the
-                # telemetry, absent from the block.
-                telemetry.record(
-                    "mutant sweep",
-                    "background failed",
-                    {"status": report.status.value},
-                    status=ERROR,
-                )
-        except BaseException as exc:  # noqa: BLE001 - the thread is never joined
-            # A refused create, a lost api, anything else: the waiting
-            # lenses stop waiting and read no evidence, exactly the way a
-            # failed shared sweep degrades. The thread is never joined, so
-            # the failure is recorded here, never raised into nothing.
-            shared_sweep.finish_background()
-            if telemetry is not None:
-                telemetry.record(
-                    "mutant sweep", "background failed", {"error": str(exc)}
-                )
-            return
-        finally:
-            # The release cannot depend on the body having run:
-            # `run_bridge` can return a failed report before the body --
-            # the tool-limits refusal, the upload cap, a deadline already
-            # spent -- and the body is what completes the memo. Idempotent
-            # after `complete`: the event is already set.
-            shared_sweep.finish_background()
+    def launch() -> RunnerReport:
+        return run_bridge(
+            sprites,
+            runner_ledger,
+            trees,
+            body,
+            redactor=redactor,
+            changed=changed,
+            name=lens_runner_name(event, "mutant-sweep"),
+            unique_names=True,
+            deadline_s=deadline_s,
+            clock=clock,
+            telemetry=telemetry,
+            root=f"{bridge_root}-sweep",
+            create_gate=gate,
+            create_retries=create_retries,
+            setup=setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
+            unpack=unpack,
+        )
 
-    _start_sweep_thread(run, shared_sweep, telemetry, spend)
+    return _start_background_pass(
+        "mutant sweep",
+        launch,
+        shared_sweep.finish_background,
+        telemetry=telemetry,
+        spend=spend,
+    )
 
 
 def _shadow_failed(exc: BaseException, note: Any, telemetry: Telemetry | None) -> None:
@@ -2032,7 +2147,7 @@ def _start_background_grounding(
     ci_backing: Mapping[tuple[str, str], Conclusion] | None,
     fleet: ReviewFleet | None,
     unpack: UnpackLimits = DEFAULT_UNPACK,
-) -> None:
+) -> _BackgroundPass | None:
     """The review's grounding pass, off the lenses' critical path (D1242):
     a dedicated runner -- forked from the review's prepared base when the
     review runs one, so the repo's setup is not paid twice, else its own
@@ -2047,14 +2162,16 @@ def _start_background_grounding(
     the review was called off: the memo stays unclaimed and the lenses
     keep the owner path. A runner that never produced an outcome -- a
     refused create, a failed staging, a lost thread -- finishes the memo
-    with a named failure, so no lens waits on a pass nobody will run."""
+    with a named failure, so no lens waits on a pass nobody will run. One
+    still running when the lens phase ends is ended with it
+    (`_BackgroundPass`)."""
     if spend.halted:
-        return
+        return None
     fallback = _grounding_preflight(
         diff, trees, changed, ci_backing, shared_grounding.slow
     )
     if fallback is None or not shared_grounding.claim_background():
-        return
+        return None
     if telemetry is not None:
         telemetry.record("grounding", "background start", {})
 
@@ -2077,106 +2194,46 @@ def _start_background_grounding(
             )
         return "the grounding pass finished"
 
-    def run() -> None:
-        try:
-            prepared = fleet.base() if fleet is not None else None
-            common: dict[str, Any] = {
-                "redactor": redactor,
-                "changed": changed,
-                "name": lens_runner_name(event, "grounding"),
-                "unique_names": True,
-                "deadline_s": max(deadline - clock.monotonic(), 0.0),
-                "clock": clock,
-                "telemetry": telemetry,
-                "root": f"{bridge_root}-grounding",
-                "create_gate": gate,
-                "create_retries": create_retries,
-                "unpack": unpack,
-            }
-            if prepared is not None:
-                report = run_bridge(
-                    sprites, runner_ledger, trees, body,
-                    fork_from=(prepared.name, prepared.checkpoint_id),
-                    prepared_staged=prepared.staged,
-                    **common,
-                )  # fmt: skip
-            else:
-                report = run_bridge(
-                    sprites, runner_ledger, trees, body,
-                    setup=setup,
-                    python_candidates=python_candidates,
-                    toolchain=toolchain,
-                    toolchain_root=toolchain_root,
-                    **common,
-                )  # fmt: skip
-            if telemetry is not None and report.status is not RunnerStatus.COMPLETED:
-                telemetry.record(
-                    "grounding",
-                    "background failed",
-                    {"status": report.status.value},
-                    status=ERROR,
-                )
-        except BaseException as exc:  # noqa: BLE001 - the thread is never joined
-            if telemetry is not None:
-                telemetry.record(
-                    "grounding", "background failed", {"error": str(exc)}, status=ERROR
-                )
-        finally:
-            # Idempotent after `complete`: a runner that ended before the
-            # body ran is what this names.
-            shared_grounding.finish_background(fallback)
+    def launch() -> RunnerReport:
+        prepared = fleet.base() if fleet is not None else None
+        common: dict[str, Any] = {
+            "redactor": redactor,
+            "changed": changed,
+            "name": lens_runner_name(event, "grounding"),
+            "unique_names": True,
+            "deadline_s": max(deadline - clock.monotonic(), 0.0),
+            "clock": clock,
+            "telemetry": telemetry,
+            "root": f"{bridge_root}-grounding",
+            "create_gate": gate,
+            "create_retries": create_retries,
+            "unpack": unpack,
+        }
+        if prepared is not None:
+            return run_bridge(
+                sprites, runner_ledger, trees, body,
+                fork_from=(prepared.name, prepared.checkpoint_id),
+                prepared_staged=prepared.staged,
+                **common,
+            )  # fmt: skip
+        return run_bridge(
+            sprites, runner_ledger, trees, body,
+            setup=setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
+            **common,
+        )  # fmt: skip
 
-    if spend.halted:
-        shared_grounding.finish_background(fallback)
-        return
-    context = copy_context()
-    thread = threading.Thread(
-        target=context.run, args=(run,), daemon=True, name="atlas-grounding"
+    return _start_background_pass(
+        "grounding",
+        launch,
+        # Idempotent after `complete`: a runner that ended before the body
+        # ran is what the fallback names.
+        lambda: shared_grounding.finish_background(fallback),
+        telemetry=telemetry,
+        spend=spend,
     )
-    try:
-        thread.start()
-    except BaseException as exc:  # noqa: BLE001 - the thread never started
-        shared_grounding.finish_background(fallback)
-        if telemetry is not None:
-            telemetry.record(
-                "grounding", "background failed", {"error": str(exc)}, status=ERROR
-            )
-
-
-def _start_sweep_thread(
-    run: Callable[[], None],
-    shared_sweep: SharedSweep,
-    telemetry: Telemetry | None,
-    spend: Spend,
-) -> None:
-    """The background sweep's thread launch: a daemon thread running the
-    sweep under the review's own span context, a halt that landed between
-    the review's own off-decision and this launch -- a concurrent lens's
-    refusal can land that fast -- starting no sweep at all, because a
-    stopped review provisions no Sprite for its optional pre-pass, and a
-    start that raised -- thread exhaustion, an interpreter already
-    shutting down -- releasing the waiters itself, because a sweep nobody
-    will run must not park them; the outcome is named in the telemetry."""
-    if spend.halted:
-        shared_sweep.finish_background()
-        if telemetry is not None:
-            telemetry.record("mutant sweep", "background skipped", {"why": "halted"})
-        return
-    context = copy_context()
-    thread = threading.Thread(
-        target=context.run, args=(run,), daemon=True, name="atlas-mutant-sweep"
-    )
-    try:
-        thread.start()
-    except BaseException as exc:  # noqa: BLE001 - the thread never started
-        shared_sweep.finish_background()
-        if telemetry is not None:
-            telemetry.record(
-                "mutant sweep",
-                "background failed",
-                {"error": str(exc)},
-                status=ERROR,
-            )
 
 
 def _review_lenses(
@@ -2221,6 +2278,7 @@ def _review_lenses(
     tool_log: Callable[[str], None] | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    background: _BackgroundPasses,
     fleet: ReviewFleet | None = None,
     grounding_budget_s: float | None = None,
     not_picked: tuple[tuple[str, str], ...] = (),
@@ -2332,7 +2390,7 @@ def _review_lenses(
     # The prompt-cache write barrier (speed item 4): the review's one
     # barrier, so the lenses' identical first calls converge on one write.
     shared_cache_write = SharedCacheWrite()
-    _start_background_sweep(
+    sweep_pass = _start_background_sweep(
         event,
         diff,
         trees,
@@ -2356,10 +2414,11 @@ def _review_lenses(
         unpack=unpack,
         order=sweep_order_for(model, telemetry),
     )
+    background.add(sweep_pass)
     if names:
         # A delta review that reuses every lens has no reader for the
         # pass: no runner is provisioned for it.
-        _start_background_grounding(
+        grounding_pass_ = _start_background_grounding(
             event,
             diff,
             trees,
@@ -2383,6 +2442,7 @@ def _review_lenses(
             fleet=fleet,
             unpack=unpack,
         )
+        background.add(grounding_pass_)
     first_provisions = _FirstProvisions()
 
     def run(
@@ -2527,6 +2587,9 @@ def _review_lenses(
     )
     marked = _marked_run_reports(runs)
     grounding = shared_grounding.stored()
+    # No lens is left to read the passes' evidence. Their runners go while
+    # the merge call runs, so waiting for them below rarely costs anything.
+    background.stop()
     review = synthesize(
         [ran.result for ran in runs],
         secrets,
@@ -2631,7 +2694,7 @@ def _review_lenses(
         replace(
             review,
             changed=changed,
-            runners=reports,
+            runners=(*reports, *background.reports()),
             delta_from=delta.delta_from if delta is not None else "",
             delta_paths=frozenset(delta.resolution_paths)
             if delta is not None
