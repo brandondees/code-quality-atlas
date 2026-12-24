@@ -121,7 +121,7 @@ def _copy_tree(root: Path, paths: Sequence[str], dest: Path) -> None:
         src = root / rel
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, target)
+        shutil.copy(src, target)
 
 
 def build_shard_fixture(

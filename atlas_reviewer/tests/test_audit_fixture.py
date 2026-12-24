@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -379,3 +380,18 @@ def test_crlf_in_the_base_review_md_is_kept(tmp_path):
     assert (
         base / "REVIEW.md"
     ).read_bytes() == b"keep: me\r\nreview_ceiling_usd: 6.00\n"
+
+
+def test_executable_bits_survive_in_both_trees(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    tracked = _checkout(root)
+    script = root / "run.sh"
+    script.write_text("#!/bin/sh\n")
+    script.chmod(0o755)
+    out, _ = build_shard_fixture(
+        root, [*tracked, "run.sh"], "pkg", ["pkg/a.py"], tmp_path / "fx", repo="o/r"
+    )
+    trees = [d for d in out.iterdir() if d.name.startswith("source")]
+    assert len(trees) == 2
+    assert all(os.access(d / "run.sh", os.X_OK) for d in trees)
