@@ -16,7 +16,13 @@ from pathlib import Path
 import pytest
 
 from atlas_reviewer import aacr, bench_fetch, cli
+from atlas_reviewer.budget import CallRecord
 from atlas_reviewer.tests.test_snapshot import _FakeRouteReader, _seed_repo
+
+
+def _tokens_of(section):
+    return section["input_tokens"], section["output_tokens"]
+
 
 _ROWS = [
     {
@@ -395,6 +401,8 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     # The scripted verify model has no budget: its spend is reported as
     # unmeasured, not as a zero.
     assert verification["cost_usd"] is None
+    assert _tokens_of(verification) == (None, None)
+    assert _tokens_of(vendor) == (None, None)
     assert verification["outcomes"]["kept_correct"] == 2
     assert verification["outcomes"]["dropped_incorrect"] == 1
     assert verification["filter_precision"] == 1.0
@@ -502,6 +510,8 @@ def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
     # No judge ran, so its spend is unmeasured: None, not a zero. Fails
     # on revert, where the not_run section carries no cost_usd.
     assert vendor["cost_usd"] is None
+    assert _tokens_of(vendor) == (None, None)
+    assert _tokens_of(payload["verification"]) == (None, None)
 
 
 def test_probe_refuses_a_fixture_the_leak_guard_did_not_record(tmp_path):
@@ -1734,7 +1744,11 @@ def test_a_probe_judge_needing_more_calls_than_a_review_completes(
         # The chat list is shared and popped in order: the judge's
         # replies first, then the verify step's, then spares.
         *[reply(completion(model=judge_id)) for _ in range(5)],
-        reply(completion()),
+        reply(
+            completion(
+                usage={"prompt_tokens": 700, "completion_tokens": 90, "cost": 0.0123}
+            )
+        ),
         reply(completion()),
         reply(completion(model=judge_id)),
         key=reply(key_status(limit=20, remaining=20)),
@@ -1795,6 +1809,34 @@ def test_a_probe_judge_needing_more_calls_than_a_review_completes(
     assert report["benchmarks"][0]["vendor_metric"]["cost_usd"] == float(
         judge.budget.committed_usd()
     )
+    # Each section carries its own step's reported tokens: five judge
+    # replies of 10 in and 5 out, and the one merge call's 700 and 90.
+    assert _tokens_of(report["benchmarks"][0]["vendor_metric"]) == (50, 25)
+    assert _tokens_of(report["verification"]) == (700, 90)
+
+
+def test_a_step_spend_counts_only_its_own_calls_and_only_reported_tokens():
+    """Issue #1145. One judge provider serves every dataset version, so a
+    section reads the calls from its own first one on; a call whose
+    response reported no count leaves the total a sum of the others."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import OpenRouterFake
+
+    provider = OpenRouterProvider(OpenRouterFake(), "sk-test")
+    provider.budget.calls[:] = [
+        CallRecord(Decimal("1.00"), Decimal("0.50"), input_tokens=9, output_tokens=9),
+        CallRecord(Decimal("1.00"), Decimal("0.02"), input_tokens=100, output_tokens=7),
+        CallRecord(Decimal("0.25"), held=True),
+        CallRecord(Decimal("1.00"), Decimal("0.01"), input_tokens=0, output_tokens=0),
+    ]
+    assert cli._step_spend(provider, since=1) == {
+        "cost_usd": 0.28,
+        "input_tokens": 100,
+        "output_tokens": 7,
+    }
+    # A reported zero is a count; an unanswered call is not one.
+    assert _tokens_of(cli._step_spend(provider, since=3)) == (0, 0)
+    assert _tokens_of(cli._step_spend(provider, since=4)) == (None, None)
 
 
 def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
@@ -2365,6 +2407,8 @@ def test_a_verify_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     # not_run section carries no cost_usd.
     assert verify.budget.committed_usd() > 0
     assert verification["cost_usd"] == float(verify.budget.committed_usd())
+    # No reply arrived, so no count was reported: None, not a zero.
+    assert _tokens_of(verification) == (None, None)
     judge = next(provider for provider in built if provider.model_id == judge_id)
     assert (
         judge.budget.committed_usd() + verify.budget.committed_usd()

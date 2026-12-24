@@ -1980,13 +1980,15 @@ served call carried all four. Both model-backed sections name the model that
 ran -- the vendor section its judge model, the verification section its
 verify model -- and both are always present, carrying a `not_run`
 reason when nothing ran, so an uncomputed number is never read as a
-zero. The verification section also carries `cost_usd`, the dollars the
-live verify step's own budget committed (a call with no reported cost
-counts at its reservation); it is `null` when no live verify model
-exists, and it is dollars only, with no token count. The vendor section
-carries `cost_usd` too: the dollars the live judge's budget committed
-for that dataset version's metric, a failed run's included, `null` when
-no live judge ran. The verify step feeds the golden comments
+zero. Both also carry that step's own spend: `cost_usd`, the dollars its
+live calls committed (a call with no reported cost counts at its
+reservation), and `input_tokens` and `output_tokens`, the counts the
+replies reported (a call that reported none adds nothing). The vendor
+section's cover that dataset version's judge calls, a failed run's
+included. All three are `null` when no live provider
+exists. When the ceiling left the live verify step no room, `cost_usd` is
+`0.0`. The token counts are also `null` when no call reported any. The verify step
+feeds the golden comments
 through the quote check and the merge/verify call as if lenses had
 reported them, and scores what survives against the labels; a refused
 verify reply fails closed and is named in the report. A left-side golden

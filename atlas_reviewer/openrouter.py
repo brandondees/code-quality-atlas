@@ -1490,6 +1490,8 @@ def _completion(
         raise
     usage = data.get("usage")
     usage_obj = usage if isinstance(usage, dict) else {}
+    record.input_tokens = _tokens(usage_obj, "prompt_tokens")
+    record.output_tokens = _tokens(usage_obj, "completion_tokens")
     if not counts_byok:
         _refuse_unless_explicitly_non_byok(usage_obj, terms, record)
     actual, summary = _actual_cost(usage_obj, terms)

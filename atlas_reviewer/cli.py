@@ -33,7 +33,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -4906,24 +4906,38 @@ def _probe_verify_section(
         return {
             "not_run": not_run_reason,
             "model": None,
-            "cost_usd": _verify_cost_usd(verify_provider),
+            **_step_spend(verify_provider),
         }
     return _probe_verification(
         args, run, pr_rows, fixture, verify_drops, verify_provider, limits, nonce
     )
 
 
-def _verify_cost_usd(verify_provider: OpenRouterProvider | None) -> float | None:
-    """The verify section's `cost_usd`: the dollars the live verify
-    provider's own budget has committed -- each call at its settled
-    actual when one was reported, at its reservation otherwise, a held
-    reservation included -- or None when no live verify provider exists
-    (the scripted verify model, or no verify model at all), so an
-    unmeasured spend is never read as a zero. Dollars only: the budget
-    keeps no token totals."""
-    if verify_provider is None:
-        return None
-    return float(verify_provider.budget.committed_usd())
+def _step_spend(
+    provider: OpenRouterProvider | None, since: int = 0
+) -> dict[str, float | int | None]:
+    """A model-backed section's spend, read off the live provider's own
+    budget from call `since` on: `cost_usd`, the dollars committed --
+    each call at its settled actual when one was reported, at its
+    reservation otherwise, a held reservation included -- and
+    `input_tokens` and `output_tokens`, the counts the replies reported,
+    named and summed as the run file's are (`TokenTotals`): a call that
+    reported none adds nothing, and None means no call reported any.
+    Every figure is None when no live provider exists, so an unmeasured
+    spend is never read as a zero."""
+    if provider is None:
+        return {"cost_usd": None, "input_tokens": None, "output_tokens": None}
+    calls = provider.budget.calls[since:]
+    return {
+        "cost_usd": float(sum((c.committed_usd for c in calls), Decimal(0))),
+        "input_tokens": _reported_sum(c.input_tokens for c in calls),
+        "output_tokens": _reported_sum(c.output_tokens for c in calls),
+    }
+
+
+def _reported_sum(counts: Iterable[int | None]) -> int | None:
+    reported = [count for count in counts if count is not None]
+    return sum(reported) if reported else None
 
 
 def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
@@ -5020,22 +5034,22 @@ def _probe_vendor(
     judge's calls are already paid for, and the report keeps the
     span-graded score it priced alongside.
 
-    Every branch carries `cost_usd`: the dollars the live judge's own
-    budget committed during this dataset version's metric (a delta, as
-    one judge provider serves every version), a failed run's included,
-    and None when no live judge ran, so an unmeasured spend is never
-    read as a zero. Dollars only: the budget keeps no token totals."""
+    Every branch carries `_step_spend`'s cost and token counts: the live
+    judge's own calls during this dataset version's metric (counted from
+    where the previous version's ended, as one judge provider serves
+    every version), a failed run's included, and None when no live judge
+    ran."""
     if judge_script is not None:
         judge = ScriptedJudge(judge_script)
         return {
             **bench_vendor_metric(version_rows, recorded.findings, judge),
-            "cost_usd": None,
+            **_step_spend(None),
         }
     if args.judge_model:
         assert judge_provider is not None, (
             "the front pass preflighted the judge provider"
         )
-        before = judge_provider.budget.committed_usd()
+        before = len(judge_provider.budget.calls)
         try:
             metric = bench_vendor_metric(
                 version_rows,
@@ -5045,17 +5059,17 @@ def _probe_vendor(
         except BoundaryError as exc:
             return {
                 "not_run": (f"the judge's model calls failed: {exc}"),
-                "cost_usd": float(judge_provider.budget.committed_usd() - before),
+                **_step_spend(judge_provider, since=before),
             }
         return {
             **metric,
-            "cost_usd": float(judge_provider.budget.committed_usd() - before),
+            **_step_spend(judge_provider, since=before),
         }
     return {
         "not_run": "no judge configured: pass --judge-script for the offline "
         "rehearsal, or --allow-live-inference with --judge-model for the "
         "live judge",
-        "cost_usd": None,
+        **_step_spend(None),
     }
 
 
@@ -5155,8 +5169,8 @@ def _probe_verification(
     the live model's id. The grounding inputs and the live providers
     were checked and preflighted at the probe's front; here they are
     used and read, and `limits` is the source caps that front pass
-    parsed. The section's `cost_usd` is the live verify provider's
-    committed dollars, None when no live provider exists.
+    parsed. The section's cost and token counts are the live verify
+    provider's own (`_step_spend`), None when no live provider exists.
 
     A live model call that fails -- a timeout, or a reservation the
     step's own budget refuses -- is a boundary, and the report names it
@@ -5168,7 +5182,7 @@ def _probe_verification(
             "not_run": "no verify model: pass --verify-script for the offline "
             "rehearsal, or --allow-live-inference for the live merge call",
             "model": None,
-            "cost_usd": None,
+            **_step_spend(None),
         }
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
@@ -5197,12 +5211,12 @@ def _probe_verification(
         return {
             "not_run": f"the verify step's model call failed: {exc}",
             "model": model_name,
-            "cost_usd": _verify_cost_usd(verify_provider),
+            **_step_spend(verify_provider),
         }
     return {
         **report,
         "model": model_name,
-        "cost_usd": _verify_cost_usd(verify_provider),
+        **_step_spend(verify_provider),
     }
 
 
