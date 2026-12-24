@@ -9981,6 +9981,118 @@ def test_a_first_pass_whose_continuation_never_ran_is_not_reuse_eligible(
     assert log.read().records[-1].clean_lenses == ()
 
 
+def test_a_lens_that_dropped_a_finding_is_not_reused_on_an_empty_delta(tmp_path):
+    """Issue #680: round 1 drops a finding for an unknown severity and is
+    held at COMMENT. The record's finding lines do not carry the drop, so a
+    content-free push that reused the lens would approve with no gap named.
+    The lens runs again instead. Mutant: `clean_lenses` taken from entry
+    states alone."""
+    from atlas_reviewer.rounds import RoundLog
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    bad = finding(severity="urgent", finding="this one is dropped")
+    first, _ = _lenses(
+        tmp_path,
+        [LENS],
+        ScriptedLensModel([READ_ALL, final(bad)]),
+        round_log=log,
+        event=replace(EVENT, head_sha=OLD),
+    )
+    assert first.lenses[0].state is LensState.CLEAN
+    assert first.event is ReviewEvent.COMMENT
+    assert log.read().records[-1].clean_lenses == ()
+    assert log.read().records[-1].dropped_lenses == (LENS,)
+
+    second, _ = _lenses(
+        tmp_path,
+        [LENS],
+        ScriptedLensModel([READ_ALL, final(bad)]),
+        round_log=log,
+        delta=_delta_scope(range_diff="", resolution_paths=frozenset()),
+    )
+    assert [(d.lens, d.reuse) for d in second.lens_decisions] == [(LENS, False)]
+    assert second.event is ReviewEvent.COMMENT
+
+
+def test_a_later_drop_at_the_same_head_takes_back_an_earlier_clean_result(tmp_path):
+    """A rerun of one head writes a second record for it. The drop in the
+    later one ends the reuse the earlier clean one allowed; a clean rerun
+    after that allows it again, and a rerun that never ran the lens changes
+    nothing. Mutant: the union over every record's `clean_lenses`."""
+    from atlas_reviewer.coordinator import _reuse_eligible
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+
+    def eligible_after(clean: tuple[str, ...], dropped: tuple[str, ...] = ()):
+        log.append(
+            RoundRecord(
+                EVENT.repo, EVENT.pr_number, OLD, LENS, "COMMENT", (), False,
+                clean_lenses=clean, dropped_lenses=dropped,
+            )
+        )  # fmt: skip
+        return _reuse_eligible(log.read().records)
+
+    assert eligible_after((LENS,)) == {LENS}
+    assert eligible_after((), (LENS,)) == frozenset()
+    assert eligible_after(()) == frozenset()
+    assert eligible_after((LENS,)) == {LENS}
+    assert eligible_after(()) == {LENS}
+
+
+def test_a_carry_reply_that_drops_a_restated_finding_blocks_approval(tmp_path):
+    """The carry-forward is the third place a finding can be dropped for
+    its severity. The prior nit stands as recorded, but the reply may have
+    meant to raise it. Mutant: `carried_dropped` left out of the gate."""
+    log = _round_log_with_prior(tmp_path, line=PRIOR_LINE.replace(" major ", " nit "))
+    result, _ = _lenses(
+        tmp_path,
+        [LENS],
+        ScriptedLensModel([_carry_reply((_restated(severity="urgent"),))]),
+        round_log=log,
+        delta=_delta_scope(range_diff="", resolution_paths=frozenset()),
+    )
+    assert result.verdict is Verdict.APPROVE
+    assert "urgent" in result.carried_dropped[0]
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
+    assert "## Dropped findings (left out of this review)" in render_draft(
+        result, Redactor()
+    )
+
+
+def test_a_reassessment_that_drops_a_finding_blocks_approval_and_reuse(tmp_path):
+    """Issue #680 on the reused-lens path: the drop rides on the lens's
+    decision, not in `review.lenses`, and holds the review the same way.
+    Mutant: `LensDecision.dropped` left unset, which approves."""
+    log = _round_log_with_prior(tmp_path, line=PRIOR_LINE.replace(" major ", " nit "))
+    model = ScriptedLensModel(
+        [
+            _carry_reply((_restated(severity="nit"),)),
+            _reassess_reply(finding(severity="urgent", finding="this one is dropped")),
+        ]
+    )
+    result, _ = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        delta=_delta_scope(range_diff="", resolution_paths=frozenset()),
+        evidence_digest="b" * 64,
+    )
+    (decision,) = result.lens_decisions
+    assert decision.reuse
+    assert decision.reassessed
+    assert "urgent" in decision.dropped[0]
+    assert result.verdict is Verdict.APPROVE
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
+    assert log.read().records[-1].clean_lenses == ()
+    draft = render_draft(result, Redactor())
+    assert "## Dropped findings (left out of this review)" in draft
+    assert "a finding was dropped" in draft
+
+
 def test_a_fully_covered_pass_split_lens_stays_reuse_eligible(tmp_path, monkeypatch):
     from atlas_reviewer.coordinator import DOC_CLAIMS_PASS_ENV
     from atlas_reviewer.picker import DOC_CLAIMS_LENS

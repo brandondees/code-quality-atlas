@@ -2,6 +2,7 @@
 """The pull-request round log. No model, Sprite or GitHub call."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -699,6 +700,26 @@ def test_the_limit_stop_is_fenced_back_into_the_next_round():
         (record(),), "a" * 40, 16_384, unreadable=(), scrub=lambda text: text
     )
     assert "stopped on a limit" not in plain.content.text
+
+
+def test_the_dropped_lenses_round_trip_also_in_a_record_cut_to_fit():
+    """Issue #680: a record that lost them would bring back the reuse the
+    drop ended."""
+    stored = record(clean_lenses=(), dropped_lenses=("a", "b"))
+    assert _parse(json.dumps(_dump(stored))) == stored
+    assert "dropped_lenses" not in _dump(record())
+    assert _parse(json.dumps(_dump(record()))).dropped_lenses == ()
+    big = replace(
+        stored, findings=tuple("L1 major x.py:1 " + "y" * 400 for _ in range(40))
+    )
+    assert fit_record(big).findings == ()
+    assert fit_record(big).dropped_lenses == ("a", "b")
+
+
+def test_a_damaged_dropped_list_counts_every_lens_of_the_round_as_dropped():
+    data = _dump(replace(record(), lens="a, b"))
+    data["dropped_lenses"] = [1]
+    assert _parse(json.dumps(data)).dropped_lenses == ("a", "b")
 
 
 # --- D1244: grounding commands that keep timing out -------------------------

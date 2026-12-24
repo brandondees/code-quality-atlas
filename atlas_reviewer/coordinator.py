@@ -690,6 +690,11 @@ class AgenticReview:
     omission is written into this review's own round record, so the next
     hop re-states the gap instead of the chain losing it after one hop.
     Zero outside a delta review."""
+    carried_dropped: tuple[str, ...] = ()
+    """The carry-forward reply's own findings dropped for an unknown
+    severity (D54). The prior finding each restated still stands as
+    recorded, but the reply may have meant to raise it, so the review's
+    coverage stays incomplete."""
     resolved: tuple[tuple[str, str, Finding], ...] = ()
     """Prior findings the delta's new commits fixed (#702), each with its
     carry-forward label and the stated reason the carry-forward call
@@ -4279,10 +4284,14 @@ def _reuse_eligible(records: Sequence[RoundRecord]) -> frozenset[str]:
     if not carrying:
         return frozenset(names)
     # A lens settled clean in any review recorded at the delta base has
-    # a settled result that review stood behind; reuse builds on it.
+    # a settled result that review stood behind; reuse builds on it. A
+    # later round at the same head that merely failed to run the lens
+    # leaves that standing; one where the lens dropped a finding does not
+    # (issue #680). The records are in the order they were written.
     eligible: set[str] = set()
-    for record in carrying:
+    for record in records:
         eligible.update(record.clean_lenses or ())
+        eligible.difference_update(record.dropped_lenses)
     return frozenset(eligible)
 
 
@@ -4964,7 +4973,11 @@ def _carry_call(
         # drop's reason travels with the rest of the carry-forward's
         # notes instead of vanishing with the reply (D54's
         # dropped-finding rule).
-        result = replace(result, notes=(*result.notes, *parsed.dropped))
+        result = replace(
+            result,
+            notes=(*result.notes, *parsed.dropped),
+            dropped=parsed.dropped,
+        )
     return result
 
 
@@ -5050,6 +5063,7 @@ def _compose_carry(
         ),
         carried_raw=tuple(raw_lines),
         carried_omitted=omitted,
+        carried_dropped=result.dropped,
         resolved=result.resolved,
         delta_note=_merge_note(review.delta_note, note),
         model_calls=spend.calls,
@@ -5512,9 +5526,9 @@ def _reassess_reused_lens(
         )
         effective, withdrawn, note = effective_outcome(settled, ledger.attempts(key))
         reassessed = True
-    dropped = [
-        note_text for note_text in effective.dropped if note_text not in settled.dropped
-    ]
+    # `settled` is built from carried findings and drops nothing itself, so
+    # every entry here is the re-assessment's own.
+    dropped = effective.dropped
     if dropped:
         note = f"{note}; " + "; ".join(dropped) if note else "; ".join(dropped)
     settled_keys = {_finding_key(checked.finding) for checked in settled.findings}
@@ -5571,6 +5585,7 @@ def _reassess_reused_lens(
             reassess_note=note,
             withdrawn=withdrawn,
             gained_findings=bool(additions),
+            dropped=dropped,
         ),
         swaps,
         additions,
@@ -6047,7 +6062,7 @@ def _round_record(
     # of the lens ran clean) for the lenses that ran, and -- round-2
     # review of #760 -- the reuse chain's carried-result rule for the
     # lenses that were reused: a reused lens whose composed outcome is
-    # still clean (this round's re-assessment added nothing to it) has a
+    # still clean (this round's re-assessment added and dropped nothing) has a
     # settled result this round stood behind, and stays reuse-eligible; a
     # reused lens that GAINED findings is not recorded, because its
     # settled result changed this round and the next one re-runs it.
@@ -6059,11 +6074,21 @@ def _round_record(
     # otherwise reuse it and drop the unread obligation.
     if review.changed is not None:
         clean -= set(_pending_by_lens(review.lenses, review.changed))
+    # Nor is a lens with a finding dropped for an unknown severity, in any
+    # of its entries (D54, issue #680). The drop held this round at COMMENT,
+    # but the record's finding lines do not carry it: a later empty delta
+    # that reused the lens would approve over it.
+    dropped = {
+        result.lens
+        for result in review.lenses
+        if result.outcome is not None and result.outcome.dropped
+    } | {decision.lens for decision in review.lens_decisions if decision.dropped}
     clean |= {
         decision.lens
         for decision in review.lens_decisions
         if decision.reuse and not decision.gained_findings
     }
+    clean -= dropped
     stop = _first_limit_stop(review)
     slow, skipped, ran = _grounding_slow(review.grounding)
     record = fit_record(
@@ -6079,6 +6104,7 @@ def _round_record(
             decisions=_stored_decisions(review.lens_decisions, scrub),
             attributions=attributions,
             clean_lenses=tuple(name for name in lens.split(", ") if name in clean),
+            dropped_lenses=tuple(name for name in lens.split(", ") if name in dropped),
             evidence_digest=evidence_digest or "",
             grounding_slow=slow,
             grounding_skipped=skipped,
@@ -7478,11 +7504,19 @@ def _dropped_lines(review: AgenticReview, scrub: Callable[[str], str]) -> list[s
 
 
 def _dropped_notes(review: AgenticReview) -> tuple[str, ...]:
-    return tuple(
-        note
-        for result in review.lenses
-        if result.outcome is not None
-        for note in result.outcome.dropped
+    """The findings dropped for an unknown severity: the lens runs' own,
+    then those of the reused lenses' re-assessments, which are no entry in
+    `review.lenses` and ride on their decisions, then the carry-forward
+    reply's (issue #680)."""
+    return (
+        *(
+            note
+            for result in review.lenses
+            if result.outcome is not None
+            for note in result.outcome.dropped
+        ),
+        *(note for decision in review.lens_decisions for note in decision.dropped),
+        *review.carried_dropped,
     )
 
 
