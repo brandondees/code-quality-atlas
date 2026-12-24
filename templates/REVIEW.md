@@ -118,7 +118,8 @@ review summary on every push:
   never a human reviewer's, another bot's, or the PR author's (issue #362) —
   that the new push addressed, but post **no** new summary — there is no news.
   Don't re-emit `APPROVE`, and don't re-dump the advisory list verbatim each
-  push.
+  push. Record the head you checked by editing your last round review's body
+  (`commands/atlas-review-pr.md` step 5), so no other session reviews it again.
 - **A restack-only head change** (the layer diff is unchanged;
   `commands/atlas-review-pr.md` step 2) is not this silence. Post that step's
   one-line restack summary, carry the previous verdict and its non-blocking

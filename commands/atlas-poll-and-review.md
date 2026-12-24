@@ -104,7 +104,9 @@ stripping HTML comments from returned bodies, #354/#355, so check both) — and
 its `created_at` if so, whether any round review **authored by the given
 login** exists (identified by a `## Round N — ...` heading, falling back to the
 redundant `<!-- atlas-review round:N -->` marker only where the heading is
-absent) and if so the **highest** round number and that review's `commit_id`,
+absent) and if so the **highest** round number and that review's last reviewed
+head (the SHA on its `Checked through` line, which a later quiet round records
+there per `atlas-review-pr.md` step 5, else its `commit_id`),
 and whether an unresolved `<!-- atlas-rebase-poke -->` review thread exists.
 **Also report `round_state: unknown`** for any PR where a review authored by
 the given login exists but none of them parses a heading or marker (issue #360,
@@ -267,9 +269,9 @@ mean live contention, not staleness this pass already missed.
   attempt genuinely crashed or was lost — spawn a review subagent (below).
   Don't re-post the ack; one already exists and `atlas-review-pr.md` checks
   for it before posting its own.
-- **Has ack + at least one round review, HEAD has moved past the most recent
-  round's commit**: re-review — spawn a review subagent (below).
-- **HEAD matches the most recent round's commit**: nothing to do.
+- **Has ack + at least one round review, HEAD has moved past the last head you
+  reviewed**: re-review — spawn a review subagent (below).
+- **HEAD matches the last head you reviewed**: nothing to do.
 
 **Review subagent** (`Task` tool, the strongest model your platform offers,
 one per PR): tell it to read and follow
