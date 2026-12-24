@@ -1056,6 +1056,14 @@ class Board:
                 job.state in {JobState.RUNNING, JobState.POSTING} and not job.superseded
             )
 
+    def marks(self, job: Job) -> tuple[bool, bool]:
+        """Whether the job is superseded, and whether it is cancelled, read
+        together under the lock. A new head marks the running job before it
+        saves and takes both marks back when that save fails; read without
+        the lock, such a mark would end a review nothing replaces."""
+        with self._cv:
+            return job.superseded, job.cancel.is_set()
+
     def head_change_candidate(
         self, event: PrEvent, *, at: datetime | None = None, request_id: int = 0
     ) -> Job | None:

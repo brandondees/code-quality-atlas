@@ -600,9 +600,9 @@ def test_a_cancelled_runs_directory_goes_before_its_settle_is_stored(
     assert found == [False]
 
 
-@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("finished", [False, True])
 def test_a_newer_head_during_a_failed_save_still_clears_the_directory_first(
-    tmp_path, monkeypatch, published
+    tmp_path, monkeypatch, finished
 ):
     """The settle's first save fails and a newer head lands before the
     retry. The directory goes before the retry is stored."""
@@ -622,12 +622,105 @@ def test_a_newer_head_during_a_failed_save_still_clears_the_directory_first(
         run_dir(tmp_path, event).mkdir(parents=True)
         # A failed run settles through `_settle`; a good one with no
         # publisher settles in `_publish`.
-        return ReviewRun(True, REPORT) if published else ReviewRun(False, None, "x")
+        return ReviewRun(True, REPORT) if finished else ReviewRun(False, None, "x")
 
     monkeypatch.setattr(board, "settle", flaky)
     board.enqueue(A, at=_at(0))
     assert _worker(board, runner, root=tmp_path).run_one() is True
     assert found == [True, False]
+
+
+def _refused_newer_head(board: Board, monkeypatch) -> threading.Thread:
+    """A newer head is marking the running review when this returns, and
+    its save fails a moment later, so the review is not replaced."""
+    marked = threading.Event()
+    save = board._save
+
+    def failing():
+        monkeypatch.setattr(board, "_save", save)
+        marked.set()
+        time.sleep(0.2)
+        raise OSError("queue store is down")
+
+    def deliver():
+        with contextlib.suppress(OSError):
+            board.enqueue(B, at=_at(1))
+
+    monkeypatch.setattr(board, "_save", failing)
+    thread = threading.Thread(target=deliver)
+    thread.start()
+    assert marked.wait(5)
+    return thread
+
+
+def test_a_newer_head_whose_save_fails_does_not_end_the_finished_review(
+    tmp_path, monkeypatch
+):
+    board = Board(tmp_path / "queue.json")
+    threads: list[threading.Thread] = []
+
+    def runner(event, cancel):
+        run_dir(tmp_path, event).mkdir(parents=True)
+        threads.append(_refused_newer_head(board, monkeypatch))
+        return ReviewRun(True, REPORT)
+
+    board.enqueue(A, at=_at(0))
+    assert _worker(board, runner, root=tmp_path).run_one() is True
+    threads[0].join()
+    assert [job.state for job in board._jobs] == [JobState.DONE]
+    assert run_dir(tmp_path, A).is_dir()
+
+
+def test_a_newer_head_whose_save_fails_does_not_drop_a_post_to_retry(
+    tmp_path, monkeypatch
+):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job)
+    run_dir(tmp_path, A).mkdir(parents=True)
+    worker = _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    )
+    thread = _refused_newer_head(board, monkeypatch)
+    worker._defer_post(job, "the post failed")
+    thread.join()
+    assert job.state is JobState.POST_PENDING
+    assert job.attempts == 1
+    assert run_dir(tmp_path, A).is_dir()
+
+
+def test_a_log_that_cannot_be_written_is_not_a_failed_save(tmp_path, monkeypatch):
+    """The directory of a replaced review is removed inside the retried
+    step: an error there must not keep the settle from being stored."""
+    board = Board(tmp_path / "queue.json")
+
+    def runner(event, cancel):
+        run_dir(tmp_path, event).mkdir(parents=True)
+        board.enqueue(B, at=_at(1))
+        return ReviewRun(True, REPORT)
+
+    worker = _worker(board, runner, root=tmp_path)
+    record = worker._telemetry.record
+
+    def full(kind, step, *args, **kwargs):
+        if step == "run dir not removed":
+            raise OSError("no space left")
+        return record(kind, step, *args, **kwargs)
+
+    def stuck(path):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(worker._telemetry, "record", full)
+    monkeypatch.setattr("atlas_reviewer.service.shutil.rmtree", stuck)
+    # One round only: a failed save would wait here for ever.
+    monkeypatch.setattr(
+        worker._stop, "wait", lambda _s: pytest.fail("the settle was retried")
+    )
+    board.enqueue(A, at=_at(0))
+    assert worker.run_one() is True
+    assert board._jobs[0].state is JobState.SUPERSEDED
 
 
 def test_two_workers_run_a_head_gone_back_to_in_a_clean_directory(tmp_path):

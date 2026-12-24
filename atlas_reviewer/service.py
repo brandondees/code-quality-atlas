@@ -2571,11 +2571,12 @@ class Worker:
             pass
         self._relay_stderr(run, fields)
         source_name = choice.name if choice is not None else ""
-        if job.superseded:
+        superseded, cancelled = self._board.marks(job)
+        if superseded:
             self._cost_event(job, None, source=source_name)
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
-        if job.cancel.is_set():
+        if cancelled:
             # Stop is not a supersede. The same commit can be reviewed
             # again after the process starts. A newer head that landed
             # after the check above is SUPERSEDED, and that directory
@@ -3208,7 +3209,7 @@ class Worker:
         that the review stays unpublished and the job is failed, so a
         dead endpoint cannot spin the worker. A rate-limit wait replaces
         the schedule when it is longer."""
-        if self._superseded(job) or job.cancel.is_set():
+        if any(self._board.marks(job)):
             self._stopped_or_superseded(job, _fields(job.event))
             return
         job.attempts += 1
@@ -3251,7 +3252,7 @@ class Worker:
         commit is reviewed or posted after the process starts again. When
         the save behind that put-back fails, the job and its run
         directory are left as they were and the failure is logged."""
-        if job.superseded:
+        if self._board.marks(job)[0]:
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
         try:
@@ -3278,7 +3279,7 @@ class Worker:
         posting job as post-pending and a running one as queued. A job
         superseded since the caller's check is the exception: it settles
         SUPERSEDED."""
-        if job.superseded:
+        if self._board.marks(job)[0]:
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
         self._telemetry.record(
@@ -3344,7 +3345,7 @@ class Worker:
 
         def settle() -> tuple[JobState, PrEvent | None]:
             nonlocal dropped
-            if not dropped and self._superseded(job):
+            if not dropped and self._board.marks(job)[0]:
                 self._drop_run_dir(job)
                 dropped = True
             return self._board.settle(job, state, covered=covered)
@@ -3354,12 +3355,6 @@ class Worker:
             self._drop_run_dir(job)
             dropped = True
         return committed, follow_up, dropped
-
-    def _superseded(self, job: Job) -> bool:
-        """Whether a newer head replaced this job for good. The Board marks
-        the job before it saves and takes the mark back when the save fails,
-        so a mark seen here is checked again under the Board's lock."""
-        return job.superseded and not self._board.still_current(job)
 
     def _stored_supersede(self, job: Job, stored: JobState | None) -> None:
         """The Board settled a supersede the worker had not seen yet.
@@ -3386,29 +3381,29 @@ class Worker:
             # The run's ledger is the only record of a runner its review
             # could not verify gone; a directory whose ledger could not be
             # carried is kept, so the name still has a sweepable record.
-            self._telemetry.record(
-                "service",
+            _record(
+                self._telemetry,
                 "runner ledger not carried",
                 _fields(job.event),
-                status=ERROR,
                 error=f"{type(exc).__name__}: {exc}",
             )
             return
         if left:
-            self._telemetry.record(
-                "service",
-                "runners left",
-                {**_fields(job.event), "runners": " ".join(left)},
-                status=ERROR,
-            )
+            # A log that can't be written must not pass for a failed save.
+            with contextlib.suppress(Exception):
+                self._telemetry.record(
+                    "service",
+                    "runners left",
+                    {**_fields(job.event), "runners": " ".join(left)},
+                    status=ERROR,
+                )
         try:
             shutil.rmtree(path)
         except OSError as exc:
-            self._telemetry.record(
-                "service",
+            _record(
+                self._telemetry,
                 "run dir not removed",
                 _fields(job.event),
-                status=ERROR,
                 error=f"{type(exc).__name__}: {exc}",
             )
 
