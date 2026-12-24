@@ -383,6 +383,12 @@ catch-up, and by hand from the Actions tab. It runs
   and fails the run. The service
   goes back first; the workers wait up to 40 minutes for a review that
   started on a new worker, then are replaced anyway.
+- tries a failed fly read (the Machines, the releases, the saved config)
+  four times over 17 seconds before it counts as failed, so one lost
+  answer does not roll back a healthy release or stop a rollback half
+  way. A refused token fails at once. When the state stays unreadable
+  after a deploy, the run still rolls back, and the rollback deploys the
+  old images without reading what runs now.
 
 Only one deploy runs at a time (the workflow's `reviewer-deploy`
 concurrency group). **Start a deploy with the workflow, not `fly deploy`**,

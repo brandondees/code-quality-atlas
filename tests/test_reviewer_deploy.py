@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -191,7 +191,7 @@ class Clock:
 
 def make(world: World, **waits: float) -> tuple[rd.Fly, rd.Git, rd.Waits, rd.Report]:
     clock = Clock()
-    fly = rd.Fly(world, "flyctl", {SVC: "tok-svc", WRK: "tok-wrk"})
+    fly = rd.Fly(world, "flyctl", {SVC: "tok-svc", WRK: "tok-wrk"}, clock.sleep)
     w = rd.Waits(clock=clock, sleep=clock.sleep, **waits)
     return fly, rd.Git(world), w, rd.Report()
 
@@ -641,6 +641,185 @@ def test_rollback_that_cannot_read_state() -> None:
     assert rd.rollback(fly, before, configs, w, report, HEALTHY) is False
 
 
+# --- reads that fail --------------------------------------------------------------
+
+
+def fail_reads(
+    world: World,
+    when: Callable[[list[str]], bool],
+    times: int | None = 1,
+    message: str = "`flyctl machine list ...` exited 1:\nError: 502 bad gateway",
+) -> list[list[str]]:
+    """Make the next `times` fly calls that `when` picks fail (every one
+    for None); the calls that failed, as they happen."""
+    real = world._fly
+    failed: list[list[str]] = []
+
+    def flaky(args: list[str]) -> str:
+        if (times is None or len(failed) < times) and when(args):
+            failed.append(args)
+            raise rd.DeployError(message)
+        return real(args)
+
+    world._fly = flaky  # type: ignore[method-assign]
+    return failed
+
+
+def lists(app: str) -> Callable[[list[str]], bool]:
+    return lambda args: args[:2] == ["machine", "list"] and app in args
+
+
+@pytest.mark.parametrize("command", ["machine", "releases"])
+@pytest.mark.parametrize("app", [WRK, SVC])
+def test_one_failed_read_while_verifying_does_not_roll_back(
+    app: str, command: str
+) -> None:
+    world = World()
+    failed = fail_reads(
+        world,
+        lambda args: (
+            args[0] == command
+            and app in args
+            and (app, "main-bbbbbbbb") in world.deploys()
+        ),
+    )
+    code, report = go(world)
+    assert len(failed) == 1
+    assert (code, report.outcome) == (0, "deployed main-bbbbbbbb")
+    assert world.deploys() == [(WRK, "main-bbbbbbbb"), (SVC, "main-bbbbbbbb")]
+
+
+@pytest.mark.parametrize("app", [SVC, WRK])
+def test_one_failed_read_does_not_stop_a_rollback(app: str) -> None:
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    failed = fail_reads(
+        world,
+        lambda args: lists(app)(args) and (SVC, "main-bbbbbbbb") in world.deploys(),
+    )
+    code, report = go(world)
+    assert len(failed) == 1
+    assert (code, report.outcome) == (1, "failed: rolled back")
+    for each in (SVC, WRK):
+        assert {m["image"] for m in world.machines[each]} == {image(each, OLD)}
+
+
+@pytest.mark.parametrize("app", [SVC, WRK])
+def test_a_rollback_goes_ahead_when_the_state_stays_unreadable(app: str) -> None:
+    """Reads of one app fail from the failed deploy until the rollback has
+    deployed: leaving the bad release up beside the other app's old one is
+    the worse state."""
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    failed = fail_reads(
+        world,
+        lambda args: (
+            lists(app)(args)
+            and (SVC, "main-bbbbbbbb") in world.deploys()
+            and (app, image(app, OLD)) not in world.deploys()
+        ),
+        times=None,
+    )
+    code, report = go(world)
+    assert failed
+    assert (code, report.outcome) == (1, "failed: rolled back")
+    assert any(f"{app}: its state cannot be read" in line for line in report.lines)
+    for each in (SVC, WRK):
+        assert {m["image"] for m in world.machines[each]} == {image(each, OLD)}
+
+
+def test_one_failed_read_in_each_wait_keeps_waiting() -> None:
+    world = World()
+    world.in_progress[SVC] = True
+    real = world._fly
+    failed = 0
+
+    def every_other_read_fails(args: list[str]) -> str:
+        nonlocal failed
+        if args[0] == "releases" and len(world.calls) > 12:
+            world.in_progress[SVC] = False
+        if args[0] in ("machine", "releases") and len(world.calls) % 2:
+            failed += 1
+            raise rd.DeployError("Error: i/o timeout")
+        return real(args)
+
+    world._fly = every_other_read_fails  # type: ignore[method-assign]
+    answers = iter([{"idle": False, "running": 1}] * 3 + [{"idle": True}])
+    code, report = go(world, status=lambda url: next(answers))
+    assert failed > 5
+    assert (code, report.outcome) == (0, "deployed main-bbbbbbbb")
+    assert any("waiting for the release" in line for line in report.lines)
+    assert any("busy (running 1" in line for line in report.lines)
+
+
+def test_a_failed_config_read_is_tried_again() -> None:
+    world = World()
+    fail_reads(world, lambda args: args[:2] == ["config", "save"])
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    go(world)
+    # Fly's own copy, not the file at the live image's commit.
+    assert _rollback_configs(world)[WRK] == f"# live {WRK} config\n"
+
+
+def test_reads_that_keep_failing_after_a_deploy_fail_the_run() -> None:
+    world = World()
+    fail_reads(
+        world,
+        lambda args: lists(SVC)(args) and (SVC, "main-bbbbbbbb") in world.deploys(),
+        times=None,
+    )
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: rollback incomplete")
+    assert any("502 bad gateway" in line for line in report.lines)
+    # Both old images are back all the same.
+    for each in (SVC, WRK):
+        assert {m["image"] for m in world.machines[each]} == {image(each, OLD)}
+
+
+def test_a_read_gives_up_after_its_last_try() -> None:
+    world = World()
+    failed = fail_reads(world, lists(SVC), times=None)
+    fly, _git, w, _report = make(world)
+    with pytest.raises(rd.UnreadableError, match="502 bad gateway"):
+        fly.state(SVC)
+    assert len(failed) == len(rd.READ_RETRY_DELAYS_S) + 1
+    assert w.clock() == sum(rd.READ_RETRY_DELAYS_S)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Error: You must be authenticated to view this",
+        "Error: no access token available. Please login with 'flyctl auth login'",
+        "Error: failed to list machines: unauthorized",
+        "Error: Not authorized to access this app",
+        "Error: token validation error: expired",
+    ],
+)
+def test_a_refused_token_fails_at_once(message: str) -> None:
+    world = World()
+    failed = fail_reads(world, lists(SVC), times=None, message=message)
+    fly, _git, w, _report = make(world)
+    with pytest.raises(rd.DeployError, match="Error: ") as caught:
+        fly.state(SVC)
+    assert not isinstance(caught.value, rd.UnreadableError)
+    assert len(failed) == 1
+    assert w.clock() == 0
+
+
+def test_deploy_and_start_are_never_tried_twice() -> None:
+    world = World()
+    fly, _git, _w, _report = make(world)
+    failed = fail_reads(
+        world, lambda args: args[0] == "deploy" or args[1] == "start", times=None
+    )
+    with pytest.raises(rd.DeployError):
+        fly.deploy(SVC, rd.SERVICE_CONFIG, label="main-bbbbbbbb")
+    with pytest.raises(rd.DeployError):
+        fly.start(SVC, "s1")
+    assert [args[0] for args in failed] == ["deploy", "machine"]
+
+
 def test_service_machine_on_another_image_fails_fast() -> None:
     world = World()
     fly, _git, w, report = make(world)
@@ -708,6 +887,8 @@ def _deploy_target_with(real):
 def test_main_reports_an_unreadable_live_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FLY_DEPLOY_TOKEN_SERVICE", "a")
     monkeypatch.setenv("FLY_DEPLOY_TOKEN_WORKERS", "b")
+
+    monkeypatch.setattr(rd, "READ_RETRY_DELAYS_S", (0.0,))
 
     def runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
         if argv[0] == "git":

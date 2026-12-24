@@ -40,6 +40,11 @@ rest of what a safe deploy needs:
    verifies both, and
    fails the run.
 
+A failed fly read (the Machines, the releases, the saved config) is tried
+again a few times before it counts, so one lost answer is not taken for a
+bad release. A refused token is not retried. Commands that change
+something (`deploy`, `machine start`) are never repeated this way.
+
 Exit 0: deployed, skipped or deferred (the summary says which). Exit 1:
 the deploy failed (rolled back or not; the log says). Exit 2: bad
 arguments or an unreadable repository.
@@ -66,6 +71,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -94,10 +100,24 @@ HEALTH_ATTEMPTS = 12
 HEALTH_GAP_S = 10.0
 _STATUS_READ_ATTEMPTS = 3
 _HTTP_TIMEOUT_S = 10.0
+# The waits between tries of one fly read: four tries in all.
+READ_RETRY_DELAYS_S = (2.0, 5.0, 10.0)
+# What fly says when it refuses the token. Trying again cannot help, and
+# the message is what tells a person to renew it.
+_AUTH_ERROR_RE = re.compile(
+    r"unauthori[sz]ed|not authori[sz]ed|unauthenticated|not authenticated"
+    r"|must be authenticated|no access token|(?:invalid|expired)[^\n]{0,20} token"
+    r"|token[^\n]{0,40}(?:invalid|expired)",
+    re.IGNORECASE,
+)
 
 
 class DeployError(Exception):
     """A fly or git call failed, or the live state could not be read."""
+
+
+class UnreadableError(DeployError):
+    """A fly read kept failing. It says nothing about the release itself."""
 
 
 @dataclass(frozen=True)
@@ -206,24 +226,47 @@ def sha8_of(image: str | None) -> str | None:
 
 
 class Fly:
-    def __init__(self, runner: Runner, binary: str, tokens: dict[str, str]) -> None:
+    def __init__(
+        self,
+        runner: Runner,
+        binary: str,
+        tokens: dict[str, str],
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._run = runner
         self._bin = binary
         self._tokens = tokens
+        self._sleep = sleep
 
     def _call(self, app: str, *args: str) -> str:
         return self._run([self._bin, *args], {"FLY_API_TOKEN": self._tokens[app]})
 
+    def _read(self, app: str, *args: str, as_json: bool = True) -> Any:
+        """A call that changes nothing, tried again after a failure:
+        UnreadableError once every try failed, but a refused token is a
+        plain DeployError at once."""
+        delays = iter(READ_RETRY_DELAYS_S)
+        while True:
+            cause: Exception
+            try:
+                out = self._call(app, *args)
+                return json.loads(out) if as_json else out
+            except json.JSONDecodeError as exc:
+                cause = exc
+                problem = "fly answered something that is not JSON"
+            except DeployError as exc:
+                if _AUTH_ERROR_RE.search(str(exc)):
+                    raise
+                cause = exc
+                problem = str(exc)
+            delay = next(delays, None)
+            if delay is None:
+                raise UnreadableError(f"{app}: {problem}") from cause
+            self._sleep(delay)
+
     def state(self, app: str) -> AppState:
-        try:
-            machines = json.loads(
-                self._call(app, "machine", "list", "-a", app, "--json")
-            )
-            releases = json.loads(self._call(app, "releases", "-a", app, "--json"))
-        except json.JSONDecodeError as exc:
-            raise DeployError(
-                f"{app}: fly answered something that is not JSON"
-            ) from exc
+        machines = self._read(app, "machine", "list", "-a", app, "--json")
+        releases = self._read(app, "releases", "-a", app, "--json")
         rows = []
         for machine in machines or []:
             checks = machine.get("checks") or []
@@ -269,7 +312,9 @@ class Fly:
         could not. `config save` needs the file to exist already."""
         path.touch()
         try:
-            self._call(app, "config", "save", "-a", app, "-c", str(path), "-y")
+            self._read(
+                app, "config", "save", "-a", app, "-c", str(path), "-y", as_json=False
+            )
         except DeployError:
             return False
         return path.stat().st_size > 0
@@ -532,7 +577,9 @@ def rollback(
 ) -> bool:
     """Put each app back on its earlier image, with the fly config that
     image was released with (`configs`), and verify both; True if both
-    verify. A failure on one app never stops the other's attempt.
+    verify. A failure on one app never stops the other's attempt, and an
+    app whose state cannot be read gets its earlier image anyway: a
+    needless redeploy is better than leaving the failed release up.
 
     The service goes first, since it is what takes webhooks. Before the
     workers are replaced, a review that started on a new worker meanwhile
@@ -547,10 +594,15 @@ def rollback(
             ok = False
             continue
         try:
-            if app == WORKERS_APP and not wait_workers_idle(fly, waits, report):
-                report.log("a worker is still running a review; replacing it anyway")
-            if fly.state(app).image() == image:
-                continue
+            try:
+                if app == WORKERS_APP and not wait_workers_idle(fly, waits, report):
+                    report.log(
+                        "a worker is still running a review; replacing it anyway"
+                    )
+                if fly.state(app).image() == image:
+                    continue
+            except UnreadableError as exc:
+                report.log(f"{app}: its state cannot be read ({exc}); going ahead")
             report.log(f"{app}: rolling back to {image}")
             fly.deploy(app, configs[app], image=image)
         except DeployError as exc:
@@ -718,14 +770,15 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run) -> int:
             file=sys.stderr,
         )
         return 2
-    fly = Fly(runner, _fly_binary(), tokens)
+    waits = Waits(idle_s=args.idle_wait)
+    fly = Fly(runner, _fly_binary(), tokens, waits.sleep)
     try:
         code = deploy_target(
             args.sha,
             fly,
             git,
             patterns,
-            Waits(idle_s=args.idle_wait),
+            waits,
             report,
             force=args.force,
         )
