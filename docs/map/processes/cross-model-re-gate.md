@@ -43,7 +43,7 @@ genuinely discriminating 10/24.
    suite's real first request doesn't compete with it and trip a timeout
    (`docs/runbooks/cross-model-re-gate.md:28-66`).
 2. Run: `python -m tooling.run_evals --skill <name> --model
-   qwen3.5:4b (`docs/runbooks/cross-model-re-gate.md:74-76`); check
+   qwen3.5:4b` (`docs/runbooks/cross-model-re-gate.md:74-76`); check
    the exit code — a failed scenario's empty response is byte-identical to
    a genuine "no findings" miss, so an uncaught transport failure silently
    inflates the miss count (`docs/runbooks/cross-model-re-gate.md:91-93`).

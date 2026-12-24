@@ -629,6 +629,8 @@ def test_a_length_stop_is_the_output_cap_and_not_a_model_error():
     )
     assert Cause.OUTPUT_CAP in outcome.causes
     assert Cause.MODEL_ERROR not in outcome.causes
+    # The real adapter's stop is what the retry keys on.
+    assert outcome.length_stopped and outcome.retryable
     assert outcome.limit_hit is not None
     assert outcome.limit_hit.limit == "max_output_tokens"
     assert outcome.limit_hit.configured == "16000"

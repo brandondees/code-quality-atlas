@@ -7279,5 +7279,8 @@ def test_a_retry_after_a_length_stop_tells_the_model_to_keep_its_reasoning_short
     other = AttemptOutcome(Attestation.UNACKNOWLEDGED, frozenset({Cause.UNPARSED}))
     from atlas_reviewer.lens_loop import _retry_preamble
 
-    assert "keep your reasoning short" in _retry_preamble(stopped)
+    text = _retry_preamble(stopped)
+    assert "keep your reasoning short" in text
+    assert "does not fit the model" not in text
+    assert "a turn used its whole output allowance" in text
     assert "keep your reasoning short" not in _retry_preamble(other)

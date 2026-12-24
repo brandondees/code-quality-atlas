@@ -58,8 +58,9 @@ reply is clean only when every changed file's diff was read in full: a
 the shared-prefix path, the prefix itself, which carried the whole diff
 from turn 1 (D65). A changed
 file left unread makes the attempt partial (`FILES_UNREAD`), and that
-cause is not retried (an `UNPARSED` reply is still retried; D58 narrows
-D42). Before a final reply is accepted with files unread, the loop sends
+cause is not retried (an `UNPARSED` reply is still retried, and so is a
+turn that spent its whole output cap, since the cap is why the files went
+unread; D58 narrows D42, D1585 adds the length stop). Before a final reply is accepted with files unread, the loop sends
 the unread list back once, fenced (D58). A final reply from an attempt
 that has placed no tool call at all does not stand on its first delivery
 either: one turn asks the lens to trace with a tool or say why none
@@ -1515,8 +1516,7 @@ def _retry_preamble(retry_of: AttemptOutcome) -> str:
     )
     if retry_of.length_stopped:
         text += (
-            " That attempt used its whole output allowance before it replied, and"
-            " your reasoning counts against that allowance: keep your reasoning"
+            " Your reasoning counts against that allowance: keep your reasoning"
             " short, read the files with the tools, and reply."
         )
     return text
@@ -1736,7 +1736,12 @@ def retry_reasons(outcome: AttemptOutcome) -> tuple[str, ...]:
         Attestation.UNACKNOWLEDGED,
     )
     head = (outcome.attestation.value,) if stated else ()
-    tail = sorted(c.value for c in outcome.causes)
+    tail = sorted(
+        "a turn used its whole output allowance"
+        if c is Cause.OUTPUT_CAP and outcome.length_stopped
+        else c.value
+        for c in outcome.causes
+    )
     if Cause.UNPARSED in outcome.causes and outcome.detail:
         tail.append(outcome.detail)
     return (*head, *tail)

@@ -3857,7 +3857,8 @@ D41 records the 2026-11-12 probe that did.
 - **Ledger and retries** (`attestation.py`). Each attempt is fsynced to an
   append-only ledger when it starts and again when it ends, keyed by
   repository, PR, head SHA, lens and body digest. A failed attestation, an
-  unparsed reply, a failed quote or an abandoned attempt is retried once
+  unparsed reply, a failed quote, an abandoned attempt or a turn that spent its
+  whole output cap (`finish_reason=length`, D1585) is retried once
   with the body injected again; a second one escalates. A settled lens
   keeps what the earlier attempts verified (#691): the last attempt's
   outcome stands -- its attestation and causes, so a retry that still

@@ -50,7 +50,7 @@ from atlas_reviewer.lens_contract import (
     parse_location,
     suggestion_from,
 )
-from atlas_reviewer.limit_stop import LimitHit
+from atlas_reviewer.limit_stop import LENGTH_STOP, LimitHit
 from atlas_reviewer.ports import Clock
 from atlas_reviewer.quotes import QuoteSource
 
@@ -309,7 +309,7 @@ class AttemptOutcome:
             Cause.OUTPUT_CAP in self.causes
             and found is not None
             and found.limit == "max_output_tokens"
-            and found.observed == "finish_reason=length"
+            and found.observed == LENGTH_STOP
         )
 
     @property
