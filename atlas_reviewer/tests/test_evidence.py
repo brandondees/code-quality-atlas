@@ -178,6 +178,47 @@ def test_pull_parsing_keeps_only_a_usable_changed_file_count(value, parsed):
     assert parse_pull(pull, R).changed_files is None
 
 
+@pytest.mark.parametrize(
+    ("body", "refs"),
+    [
+        ("Closes #12", (12,)),
+        ("Closes: #12", (12,)),
+        ("CLOSES: #12", (12,)),
+        ("closes o/r#12", (12,)),
+        ("Closes: O/R#12", (12,)),
+        ("Closes https://github.com/o/r/issues/12", (12,)),
+        ("Resolves #10, resolves #123, resolves o/r#4", (10, 123, 4)),
+        # Another repository's issue is not read (D1298).
+        ("closes o/other#12", ()),
+        ("Closes https://github.com/o/other/issues/12", ()),
+        ("Closes https://github.com/o/r/pull/12", ()),
+        ("Closes https://example.com/o/r/issues/12", ()),
+        # What GitHub shows as no reference.
+        ("<!-- Closes #99 -->", ()),
+        ("<!--\nCloses #99\n-->\nCloses #1", (1,)),
+        ("Write `Closes #99` to link one. Closes #1", (1,)),
+        ("``Closes `#99` ``", ()),
+        ("```md\nCloses #99\n```\nCloses #1", (1,)),
+        ("~~~\nCloses #99\n```\n~~~\nCloses #1", (1,)),
+        ("```\nCloses #99", ()),
+        # A stray backtick hides nothing past its own paragraph.
+        ("It`s broken.\n\nCloses #1\n\nIt`s fixed.", (1,)),
+        ("Closes `x` #99", ()),
+    ],
+)
+def test_closing_references_are_read_as_github_reads_them(body, refs):
+    """Issue #1537: every form but `Closes #12` was passed over, and the
+    linked-issue check then did not run, with no word of it."""
+    assert issue_refs(body, "o/r") == refs
+
+
+def test_a_pull_says_how_many_closed_issues_it_left_out():
+    body = "Closes #1\nCloses #2\nCloses #3\nCloses #4\nCloses #4\nCloses o/r#5"
+    pull = {"title": "t", "body": body, "head": {"sha": HEAD, "ref": "b"}}
+    info = parse_pull(pull, R, repo="o/r")
+    assert (info.issue_refs, info.issue_refs_left_out) == ((1, 2, 3), 2)
+
+
 def test_an_oversized_issue_ref_is_skipped_and_parsing_stops_at_three():
     assert issue_refs("Fixes #" + "9" * 5000 + " fixes #4") == (4,)
     assert issue_refs("fixes #1 fixes #1 fixes #2 fixes #3 fixes #4") == (1, 2, 3)

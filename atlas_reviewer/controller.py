@@ -60,6 +60,7 @@ from atlas_reviewer.gather import Collected, IngestConfig, gather_ci
 from atlas_reviewer.groups import Link
 from atlas_reviewer.instrumented import InstrumentedGitHub
 from atlas_reviewer.lenses import LensLibrary, plan_lenses
+from atlas_reviewer.linked_issues import left_out_note
 from atlas_reviewer.notes import ControllerFacts, controller_notes, quote_untrusted
 from atlas_reviewer.picker import (
     Depth,
@@ -189,6 +190,7 @@ def run_review(event: PrEvent, deps: Deps, config: ReviewConfig) -> ReviewOutcom
         deps.github.get_pull(event.repo, event.pr_number),
         deps.redactor,
         config.conversation.body_chars,
+        event.repo,
     )
     collected = Collected(notes=_head_notes(event, pull))
     gather_ci(
@@ -964,6 +966,8 @@ def _issue_blocks(
     if not config.include_issues:
         collected.notes.append("Issue context: off (opt in with `--include-issues`).")
         return []
+    if note := left_out_note(pull):
+        collected.notes.append(note)
     blocks = [
         _issue_block(event, n, deps, collected, scrub=scrub) for n in pull.issue_refs
     ]

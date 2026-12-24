@@ -5,8 +5,8 @@ The PR body names the outcome the author claims; the linked issue names the
 outcome somebody asked for. A lens judging scope needs both, and the issue's
 comments, where the ask is usually refined, as much as its body. This module
 fetches each issue the body closes with a closing keyword (`evidence.issue_refs`,
-at most three), with its comments, and renders them as one fenced block
-beside the pull-request block.
+at most three, and `left_out_note` names how many more there were), with its
+comments, and renders them as one fenced block beside the pull-request block.
 
 All of it is issue-written text, so it is redacted and quoted like the
 conversation block: one-line fields are JSON strings, free text is quoted
@@ -28,7 +28,12 @@ from dataclasses import dataclass
 
 from atlas_reviewer.conversation import FENCE_OVERHEAD
 from atlas_reviewer.domain import Omission, PrEvent
-from atlas_reviewer.evidence import Remark, parse_issue_comment
+from atlas_reviewer.evidence import (
+    MAX_ISSUE_REFS,
+    PullInfo,
+    Remark,
+    parse_issue_comment,
+)
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
 from atlas_reviewer.prompt import UntrustedBlock
@@ -88,6 +93,18 @@ def _value(text: str) -> str:
 
 def _quote(text: str) -> str:
     return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+
+
+def left_out_note(pull: PullInfo | None) -> str:
+    """The draft's note on the closed issues past the bound, "" for none. A
+    note and not an omission: an omission would hold the review at COMMENT."""
+    if pull is None or not pull.issue_refs_left_out:
+        return ""
+    return (
+        f"Linked issues: the pull request body closes {pull.issue_refs_left_out} "
+        f"more issue(s) than the {MAX_ISSUE_REFS} a review reads; the change was "
+        "not checked against the rest."
+    )
 
 
 def linked_issues_block(

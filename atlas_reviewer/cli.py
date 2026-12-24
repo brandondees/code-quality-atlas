@@ -241,7 +241,7 @@ from atlas_reviewer.lenses import (
     LensStatus,
     plan_agentic_lenses,
 )
-from atlas_reviewer.linked_issues import linked_issues_block
+from atlas_reviewer.linked_issues import left_out_note, linked_issues_block
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.merge_verdict import (
     DEFAULT_MAX_LINES as DEFAULT_MERGE_MAX_LINES,
@@ -1654,7 +1654,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         conversation_budget = ConversationBudget()
         try:
             pull_info: PullInfo | None = parse_pull(
-                pull, redactor, conversation_budget.body_chars
+                pull, redactor, conversation_budget.body_chars, event.repo
             )
         except BoundaryError:
             # The picker falls back to its old title-only view and the
@@ -1971,7 +1971,14 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 review = replace(
                     review,
                     selection_note=" ".join(
-                        n for n in (selection.note, advisories.note, advisory_note) if n
+                        n
+                        for n in (
+                            selection.note,
+                            advisories.note,
+                            advisory_note,
+                            left_out_note(pull_info),
+                        )
+                        if n
                     ),
                     not_picked=not_picked,
                     planned_lenses=names,

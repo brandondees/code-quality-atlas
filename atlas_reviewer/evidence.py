@@ -40,10 +40,22 @@ NAME_CHARS = 300
 LOG_TAIL_CHARS = 6_000
 ARTIFACT_EXCERPT_CHARS = 4_000
 _TIMEOUT_EXITS = frozenset({124, 137})
+# GitHub's closing references: a keyword, an optional colon, then `#12`,
+# `owner/repo#12` or the issue's URL.
 _CLOSING_REF = re.compile(
-    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d{1,9})\b"
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+"
+    r"(?:https?://(?:www\.)?github\.com/(?P<url>[\w.-]+/[\w.-]+)/issues/"
+    r"|(?P<repo>[\w.-]+/[\w.-]+)?#)(?P<number>\d{1,9})\b"
 )
-_MAX_ISSUE_REFS = 3
+# What GitHub shows as no reference: an HTML comment (a template's example),
+# a fenced block, and a code span, which a blank line ends.
+_NOT_PROSE = re.compile(
+    r"<!--.*?(?:-->|\Z)"
+    r"|^[ \t]*(?P<fence>`{3,}(?=[^`\n]*$)|~{3,}).*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
+    r"|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=ticks)(?!`)",
+    re.DOTALL | re.MULTILINE,
+)
+MAX_ISSUE_REFS = 3
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -104,12 +116,15 @@ class PullInfo:
     reviewers: tuple[str, ...] = ()
     teams: tuple[str, ...] = ()
     draft: bool = False
+    issue_refs_left_out: int = 0
+    """How many more issues the body closes than `issue_refs` holds."""
 
 
 def parse_pull(
-    data: Json, redactor: Redactor, body_chars: int | None = None
+    data: Json, redactor: Redactor, body_chars: int | None = None, repo: str = ""
 ) -> PullInfo:
-    """`body_chars` caps the body's characters; None keeps it whole. The
+    """`repo` is the reviewed repository, for a closing reference that
+    names one. `body_chars` caps the body's characters; None keeps it whole. The
     cap is the owner's lifted-context decision (2026-11-26): the full body
     is what Claude Code sees, and the model's input room -- which the
     agentic path sizes the block against and names when it binds -- is
@@ -117,12 +132,14 @@ def parse_pull(
     head = _field(data, "head", dict)
     body = _optional_str(data, "body")
     changed = data.get("changed_files")
+    closes = _closing_refs(body, repo)
     return PullInfo(
         head_sha=_field(head, "sha", str),
         head_ref=_field(head, "ref", str),
         title=redactor(_field(data, "title", str), NAME_CHARS),
         body=redactor(body, body_chars),
-        issue_refs=issue_refs(body),
+        issue_refs=closes[:MAX_ISSUE_REFS],
+        issue_refs_left_out=len(closes[MAX_ISSUE_REFS:]),
         changed_files=(
             changed
             if isinstance(changed, int)
@@ -166,12 +183,20 @@ def _names(data: Json, key: str, field: str, redactor: Redactor) -> tuple[str, .
     return tuple(_text(redactor, v) for v in values if isinstance(v, str))
 
 
-def issue_refs(body: str) -> tuple[int, ...]:
+def issue_refs(body: str, repo: str = "") -> tuple[int, ...]:
+    """The issues of `repo` a pull request body closes, the first
+    `MAX_ISSUE_REFS` of them."""
+    return _closing_refs(body, repo)[:MAX_ISSUE_REFS]
+
+
+def _closing_refs(body: str, repo: str) -> tuple[int, ...]:
+    """Every issue the body closes, once, in order. A reference that names
+    another repository is left out (D1298)."""
     refs: dict[int, None] = {}
-    for m in _CLOSING_REF.finditer(body):
-        refs[int(m.group(1))] = None
-        if len(refs) == _MAX_ISSUE_REFS:
-            break
+    for m in _CLOSING_REF.finditer(_NOT_PROSE.sub("\0", body)):
+        named = m["url"] or m["repo"]
+        if named is None or named.casefold() == repo.casefold():
+            refs[int(m["number"])] = None
     return tuple(refs)
 
 

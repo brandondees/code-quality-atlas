@@ -246,6 +246,16 @@ def test_issues_are_not_fetched_unless_opted_in():
     assert 'label="issue-7"' in s.user_prompt()
 
 
+def test_the_closed_issues_past_the_bound_are_a_note():
+    class FourIssues(FixtureGitHub):
+        def get_pull(self, repo, number):
+            pull = super().get_pull(repo, number)
+            return {**pull, "body": f"Closes #7, closes #8, closes #9, closes {repo}#1"}
+
+    draft = Setup(github=FourIssues(FIXTURE)).run(include_issues=True)
+    assert "closes 1 more issue(s) than the 3 a review reads" in draft
+
+
 def test_unfetchable_issue_is_noted_not_fatal():
     class NoIssues(FixtureGitHub):
         def get_issue(self, repo, number):

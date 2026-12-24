@@ -6837,6 +6837,21 @@ def test_a_linked_issue_finding_sets_the_verdict_only_when_required(
     assert ("optional: not counted toward the verdict" in out) is optional
 
 
+def test_a_colon_after_the_keyword_runs_the_check_and_a_fourth_issue_is_named(
+    tmp_path,
+):
+    """Issue #1537, end to end: the lens runs for `Fixes: #7`, and the
+    issues past the bound are a note, which holds no approval back."""
+    one, two = tmp_path / "one", tmp_path / "two"
+    fixtures = _fixture_copy(one, body="Fixes: #7")
+    _code, out, err = _agentic_on(one, fixtures, "--depth", "review")
+    assert "checking-linked-issue-requirements" in out, err
+    assert "a review reads" not in out
+    fixtures = _fixture_copy(two, body="Fixes #7, fixes #8, fixes #9, fixes #10")
+    _code, out, _err = _agentic_on(two, fixtures, "--depth", "review")
+    assert "closes 1 more issue(s) than the 3 a review reads" in out
+
+
 def test_off_keeps_the_linked_issue_lens_from_running(tmp_path):
     """`off` removes the lens even though the body closes an issue, and the
     scripted finding it would have reported never reaches the draft."""
