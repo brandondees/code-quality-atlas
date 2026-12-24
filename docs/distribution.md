@@ -62,7 +62,7 @@ clone.
 | Channel | Body lives in | CLI / desktop / IDE | Web / cloud | Repo-independent | Update story |
 |---|---|---|---|---|---|
 | **Plugin (marketplace)** | plugin cache | ✅ | ❌ **not run in cloud** | ✅ | per-commit; auto/manual refresh |
-| **Settings-based marketplace** | plugin cache | ✅ | ❌ **not run in cloud** | ✅ | n/a for cloud; pinnable to a branch/tag (`ref`) |
+| **Settings-based marketplace** | plugin cache | ✅ after one `claude plugin install` per person | ❌ **not run in cloud** | ✅ | cached like the plugin, not refreshed per session; pinnable to a branch/tag (`ref`) |
 | **Skulto sync** | personal/project `SKILL.md` dir | ✅ | only if synced into the cloned repo | depends | `skulto pull` / `update`; roster-pinned (`skulto save`), not content-pinned |
 | **Repo `.claude/skills/`** (vendored) | the cloned repo | ✅ | ✅ **documented** | ❌ (per repo) | re-vendor on update; pinned by default (commit in `.atlas-vendored`, or the `<self>` sentinel for a self-vendored repo — see below) |
 | **Account skills on claude.ai** (GUI) | your Anthropic account | ⚠️ verify for CLI | ✅ **documented, automatic** | ✅ | re-upload on update — see Channel A's "Updating" below for the procedure |
@@ -83,7 +83,7 @@ re-affirmation, with the concrete conditions for switching to semver) have the
 full history.
 
 Only vendoring pins to a commit by default. The settings-based marketplace
-*can* be pinned instead of tracking latest, but only to a **branch or
+*can* be pinned instead of following `main`, but only to a **branch or
 tag** — issue #388: this wasn't documented at all until this was written.
 Exact-commit pinning is a *plugin*-source field inside a marketplace's own
 `marketplace.json`, a schema level a consumer's own `settings.json` doesn't

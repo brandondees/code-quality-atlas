@@ -6,9 +6,9 @@
 #
 # Plugin installs are git-SHA-pinned per scope in
 # ~/.claude/plugins/installed_plugins.json and do NOT auto-update unless you turn
-# on auto-update (interactive installs) or use the settings-based install (which
-# reinstalls fresh each session). This script is for the remaining case: an
-# interactive cached install you want to keep current without remembering to run
+# on auto-update. An install declared in settings.json is cached the same way: a
+# new session does not refresh it. This script is for a cached install you want to
+# keep current without auto-update and without remembering to run
 # `/plugin marketplace update` by hand. It refreshes the marketplace clone, then
 # re-pins the user scope and every project scope to the latest commit.
 #
