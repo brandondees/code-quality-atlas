@@ -47,11 +47,18 @@ consumers against:
 - **"What I pushed"** → the pushed commits, and nothing that is only local:
 
   ```sh
-  git diff -M <default-branch>...@{upstream}
+  branch=$(git branch --show-current)
+  pushed=$(git for-each-ref --format='%(refname)' "refs/remotes/*/$branch" | head -n 1)
+  [ -n "$pushed" ] || pushed='@{upstream}'
+  git diff -M <default-branch>..."$pushed"
   ```
 
-  With no upstream, nothing was pushed: say so, and review "my changes" instead.
-  On the default branch itself this is empty: ask for the range that was pushed.
+  That is the remote branch of the same name, else the upstream. An upstream
+  alone can mislead: after `git switch -c topic origin/main` and a plain push it
+  is still `origin/main`. When the last command fails for want of an upstream, or
+  falls back to one that is the default branch, there is no record of a push from
+  this branch: say so, and review "my changes" instead. On the default branch
+  itself this is empty: ask for the range that was pushed.
 
 `<default-branch>` is its remote-tracking ref (`origin/main`) where there is one:
 a local copy can be stale, and on the default branch itself it would hide the

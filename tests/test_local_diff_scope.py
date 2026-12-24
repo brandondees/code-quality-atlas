@@ -114,12 +114,43 @@ def test_a_tree_with_only_a_new_file_is_not_nothing_to_review(repo, doc):
 def test_what_i_pushed_is_the_pushed_commits_alone(repo, doc):
     _change_everything(repo)
     _, pushed = _blocks(doc)
-    added = [
-        ln
-        for ln in _run(repo, pushed).splitlines()
-        if ln.startswith("+") and not ln.startswith("+++")
-    ]
-    assert added == ["+pushed.txt"]
+    assert _added(repo, pushed) == ["+pushed.txt"]
+
+
+def _added(repo: Path, script: str) -> list[str]:
+    lines = _run(repo, script).splitlines()
+    return [ln for ln in lines if ln.startswith("+") and not ln.startswith("+++")]
+
+
+@_each_doc
+@pytest.mark.parametrize("track", ["--track", "--no-track"])
+def test_what_i_pushed_does_not_depend_on_the_upstream(repo, doc, track):
+    """A plain push leaves the upstream at `origin/main`, or at nothing."""
+    _git(repo, "switch", "-c", "fix/topic", track, "origin/main")
+    _commit(repo, "pushed.txt")
+    _git(repo, "push", "origin", "HEAD")
+    _commit(repo, "unpushed.txt")
+    assert _added(repo, _blocks(doc)[1]) == ["+pushed.txt"]
+
+
+@_each_doc
+def test_what_i_pushed_follows_an_upstream_with_another_name(repo, doc):
+    _git(repo, "switch", "-c", "local-name", "--no-track", "origin/main")
+    _commit(repo, "pushed.txt")
+    _git(repo, "push", "-u", "origin", "local-name:remote-name")
+    _commit(repo, "unpushed.txt")
+    assert _added(repo, _blocks(doc)[1]) == ["+pushed.txt"]
+
+
+@_each_doc
+@pytest.mark.parametrize("detach", [False, True])
+def test_what_i_pushed_fails_rather_than_show_unpushed_work(repo, doc, detach):
+    _git(repo, "switch", "-c", "topic", "--no-track", "origin/main")
+    _commit(repo, "unpushed.txt")
+    if detach:
+        _git(repo, "switch", "--detach")
+    with pytest.raises(subprocess.CalledProcessError):
+        _run(repo, _blocks(doc)[1])
 
 
 def test_both_forms_print_the_same_commands():

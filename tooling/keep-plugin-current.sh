@@ -10,7 +10,12 @@
 # new session does not refresh it. This script is for a cached install you want to
 # keep current without auto-update and without remembering to run
 # `/plugin marketplace update` by hand. It refreshes the marketplace clone, then
-# re-pins the user scope and every project scope to the latest commit.
+# runs the plugin update for the user scope and every project scope.
+#
+# Known limit (#1490): the update compares plugin.json's `version`, not the
+# commit. For a plugin whose version stays fixed, this one included, it prints
+# `Done.` and leaves the installed copy as it was. docs/install.md, "How updates
+# reach you", has the reinstall that does move it.
 #
 # A Claude restart is still required to APPLY an update — this only stages the
 # new version so the NEXT session is current.

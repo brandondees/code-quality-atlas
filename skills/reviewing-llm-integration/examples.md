@@ -74,5 +74,5 @@ integration is bounded like this.
 
 **Decision rule:** a missing `temperature` is a finding only when the pinned model and
 API version accept the parameter. Where they reject it, the same call *without* it is
-correct — the schema check and the evals carry repeatability — and adding it breaks
-the call.
+correct — the schema check bounds the answer and the evals measure it — and adding it
+breaks the call.

@@ -127,7 +127,11 @@ def charge(req):
     key = req.headers["Idempotency-Key"]      # retries dedupe on this key
     if not claim(key):                        # one atomic INSERT ... ON CONFLICT DO NOTHING
         return stored_response(key)           # the saved response, or 409 while the first still runs
-    resp = do_charge(req)
+    try:
+        resp = do_charge(req)
+    except ChargeDeclined:                    # nothing was charged, so a retry may try again
+        release(key)
+        raise                                 # any other error may have charged: stays claimed until reconciled
     return remember(key, resp)
 
 def serialize(event):
@@ -139,7 +143,9 @@ def serialize(event):
 
 Note: the `POST` is made retry-safe via an `Idempotency-Key` that is claimed in one
 atomic step *before* the charge, so two concurrent retries cannot both charge (a plain
-`if seen(key)` read would let both through), and an aware timestamp is emitted in RFC
+`if seen(key)` read would let both through). A charge known not to have happened frees
+the key, and one whose outcome is unknown keeps it, so a retry can neither charge twice
+nor be refused forever after a plain decline. And an aware timestamp is emitted in RFC
 3339 with an explicit offset. Do NOT invent a conformance defect on code that already
 speaks the external standards correctly.
 

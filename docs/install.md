@@ -146,7 +146,8 @@ Neither form keeps itself current: see "How updates reach you" below.
 For the **collapsed** form instead, keep the same `extraKnownMarketplaces` block
 (one marketplace serves both) and swap the `enabledPlugins` key to
 `"code-quality-atlas-collapsed@code-quality-atlas": true` — enable one form, not
-both.
+both. Name the same plugin in the `claude plugin install` command above, and in the
+uninstall and reinstall commands below; the marketplace's name stays the same.
 
 > **Note:** if installing from a private copy/fork of this repo, the installing
 > machine needs git credentials that can read it (`gh` auth or SSH keys; web
@@ -154,9 +155,9 @@ both.
 
 ## How updates reach you
 
-All 49 standalone skills load with provenance intact (4 in the collapsed form — see above), and updates ship with every merged
-commit (commit-SHA versioning — no version bumps). Which install path you used
-decides how those updates arrive:
+All 49 standalone skills load with provenance intact (4 in the collapsed form — see above), and every merged
+commit is available from the marketplace at once. Which install path you used decides
+how it reaches your copy, and the known limit below applies to both:
 
 - **Settings-based installs** (the `.claude/settings.json` snippet above) are cached
   like any other install. A new session reuses the copy it has and does not fetch the
@@ -204,8 +205,9 @@ the collapsed form by re-enabling its account skills or re-running
 
 If you stay on an interactive install and don't want to enable auto-update,
 [`../tooling/keep-plugin-current.sh`](../tooling/keep-plugin-current.sh) refreshes
-the marketplace clone and re-pins **every** scope (user + each project) to the
-latest commit. It reads the scopes from `~/.claude/plugins/installed_plugins.json`,
+the marketplace clone and runs the plugin update for **every** scope (user + each
+project). While the known limit above stands, that leaves an installed copy of this
+plugin as it was, and the reinstall there is what moves it. It reads the scopes from `~/.claude/plugins/installed_plugins.json`,
 so new projects are picked up automatically. A Claude restart still applies the
 staged update — the script only stages it for the next session.
 

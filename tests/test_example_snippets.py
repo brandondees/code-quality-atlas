@@ -127,19 +127,24 @@ def _role_check_runs(snippet: str) -> bool:
     return False
 
 
+# Selected by what the snippet is about, not by its role check: a Good example
+# that loses the check must fail here, not drop out of the list.
+_REFUND_ROUTE = "def approve_refund"
+
+
 def _role_gated_cases() -> list:
     skill = "sweeping-for-security"
     cases = [
         pytest.param(_snippet(body), body, id=f"example: {heading}-{i}")
         for i, (heading, body) in enumerate(_example_sections(skill))
-        if "@require_role" in _snippet_or_empty(body)
+        if _REFUND_ROUTE in _snippet_or_empty(body)
     ]
     cases += [
         pytest.param(
             _snippet(s["query"]), json.dumps(s["expected_behavior"]), id=f"scenario {i}"
         )
         for i, s in enumerate(_scenarios(skill))
-        if "@require_role" in s["query"]
+        if _REFUND_ROUTE in s["query"]
     ]
     return cases
 
@@ -153,7 +158,7 @@ def test_a_bypassed_role_check_is_the_finding_and_only_then(snippet, answer):
 
 def test_the_security_evals_cover_both_decorator_orders():
     snippets = [
-        s for s in _scenarios("sweeping-for-security") if "@require_role" in s["query"]
+        s for s in _scenarios("sweeping-for-security") if _REFUND_ROUTE in s["query"]
     ]
     clean = [s for s in snippets if _expects_no_findings(s)]
     assert clean and all(_role_check_runs(_snippet(s["query"])) for s in clean)
@@ -250,6 +255,10 @@ def test_the_good_tagged_union_carries_the_check_it_is_praised_for():
     assert "function assertNever(x: never): never" in snippet
 
 
+class _ChargeDeclined(Exception):
+    pass
+
+
 def _good_charge_snippets() -> list:
     skill = "reviewing-interoperability"
     return [
@@ -284,6 +293,8 @@ def test_a_good_charge_survives_a_retry_that_overlaps_the_first(snippet):
         "seen": stored.__contains__,
         "stored_response": lambda key: stored.get(key, "409"),
         "do_charge": do_charge,
+        "release": claimed.discard,
+        "ChargeDeclined": _ChargeDeclined,
         "remember": lambda key, resp: stored.setdefault(key, resp),
         "timezone": timezone,
     }
@@ -296,6 +307,36 @@ def test_a_good_charge_survives_a_retry_that_overlaps_the_first(snippet):
     central = timezone(timedelta(hours=-5))
     event = SimpleNamespace(created_at=datetime(2026, 6, 24, 7, tzinfo=central))
     assert env["serialize"](event) == {"ts": "2026-06-24T12:00:00+00:00"}
+
+
+@pytest.mark.parametrize("snippet", _good_charge_snippets())
+@pytest.mark.parametrize("error, retry_charges", [(_ChargeDeclined, 1), (OSError, 0)])
+def test_a_good_charge_frees_its_key_only_when_nothing_was_charged(
+    snippet, error, retry_charges
+):
+    claimed, stored, failing, charged = set(), {}, [error()], []
+
+    def do_charge(req):
+        if failing:
+            raise failing.pop()
+        charged.append(req)
+        return "ok"
+
+    env = {
+        "app": _Router(),
+        "claim": lambda key: key not in claimed and not claimed.add(key),
+        "release": claimed.discard,
+        "stored_response": lambda key: stored.get(key, "409"),
+        "do_charge": do_charge,
+        "remember": lambda key, resp: stored.setdefault(key, resp),
+        "ChargeDeclined": _ChargeDeclined,
+    }
+    _run(snippet, env)
+    request = SimpleNamespace(headers={"Idempotency-Key": "k1"})
+    with pytest.raises(error):
+        env["charge"](request)
+    assert env["charge"](request) == ("ok" if retry_charges else "409")
+    assert len(charged) == retry_charges
 
 
 def test_the_date_fix_does_not_shift_a_naive_utc_value():
