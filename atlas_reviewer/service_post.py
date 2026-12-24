@@ -242,6 +242,10 @@ def comment_payload(
     return payload
 
 
+MAX_POSTED_SECRETS = 20
+"""The most possible committed secrets one post lists. The section is never
+cut to fit the post limit, so its own length is what bounds it."""
+
 MAX_INLINE_COMMENTS = 100
 """The most inline comments one review carries. GitHub's create-a-review
 reference publishes no cap on the `comments` array; this bound is ours,
@@ -563,7 +567,10 @@ def render_comment(
     placements: Sequence[Placement] | None = None,
 ) -> str:
     """The posted body: the banner, the recommended line, the findings and
-    the record sections, cut to fit.
+    the record sections, cut to fit. Possible committed secrets in the
+    diff come before the findings, and neither a setting nor the cut
+    removes them (issue #1417). The error post below is the one body
+    without them.
 
     `placements` is one placement per finding in `report.findings`'s
     order -- the inline comment each anchors to, or why it cannot (issue
@@ -724,6 +731,9 @@ def render_comment(
         return "\n\n".join(
             (
                 *head,
+                # Ahead of the findings, so the hard cut below, which takes
+                # the body's end, cannot reach it.
+                *_secrets_section(report, scrub),
                 _findings_section(
                     items, scrub, dropped, held, incomplete, posted_inline
                 ),
@@ -854,6 +864,30 @@ def _carried_section(
     else:
         listed = "\n".join(f"- {render_quoted(scrub(item))}" for item in items)
     return f"## {title}\n\n{listed}"
+
+
+def _secrets_section(
+    report: ReviewReport, scrub: Callable[[str], str]
+) -> tuple[str, ...]:
+    """The possible committed secrets in the diff (D33, issue #1417), or
+    nothing when the scan found none. They are the controller's findings,
+    not a lens's, so the severity floor, the brief form and the length cut
+    leave them alone; the list is capped instead, and the count left out
+    is named. Each bullet is the draft's own line, posted as the Findings
+    section posts one."""
+    if not report.secrets:
+        return ()
+    shown = report.secrets[:MAX_POSTED_SECRETS]
+    lines = [f"- {render_quoted(scrub(item))}" for item in shown]
+    more = len(report.secrets) - len(shown)
+    if more:
+        lines.append(f"[{more} more in the draft]")
+    return (
+        "## Possible committed secrets\n\n"
+        "Found by a pattern scan of the diff, not by the model. Values are "
+        "never shown. A committed secret stays in the repository's history: "
+        "if one is real, rotate it, then remove it.\n\n" + "\n".join(lines),
+    )
 
 
 def held_note(held: int) -> str:

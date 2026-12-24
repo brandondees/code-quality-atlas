@@ -223,6 +223,11 @@ class SecretHit:
     line: int
 
 
+ASSIGNMENT = "assignment"
+"""The one label that names no vendor: a quoted or code-like value given to
+a secret-looking name."""
+
+
 @dataclass(frozen=True)
 class SecretScan:
     """`values` exist only to scrub published output (`Redactor.flagged`);
@@ -268,7 +273,7 @@ def detect_secrets(text: str) -> SecretScan:
     for m in _ASSIGNMENT.finditer(text):
         value = _committed_value(m)
         if value is not None:
-            hit("assignment", m.start(), (value,))
+            hit(ASSIGNMENT, m.start(), (value,))
     hits = sorted(found, key=lambda h: (h.line, h.label))
     return SecretScan(tuple(hits), tuple(dict.fromkeys(values)))
 

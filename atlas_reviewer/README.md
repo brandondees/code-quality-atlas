@@ -457,10 +457,10 @@ exception, from the #757 composition (r1 review of #770): on an
 **incomplete** review the brief post keeps `Lenses not run` too, because
 the REVIEW INCOMPLETE banner and the Findings section's incomplete note
 point the reader at that section by name — the pointer resolves, never
-dangles. The Findings section and the coverage note are never
-suppressible at any verbosity; there is no value above `full`, so no
-setting can make the post more verbose than the body the service already
-sends.
+dangles. The Findings section, the coverage note and the possible
+committed secrets are never suppressible at any verbosity; there is no
+value above `full`, so no setting can make the post more verbose than
+the body the service already sends.
 
 **An unusable line fails open to its key's default and is named.** A
 `review_severity_floor:` line that is not one of the four severity names
@@ -786,7 +786,9 @@ protocol review, then lists the draft's verified findings -- each finding
 line exactly as the controller rendered it in the draft (every
 model-authored field already an inert code span, the line uncapped so a
 long finding's `Fix:` and `Evidence:` survive), placed right after the
-recommendation; a comment cut to the post limit drops whole findings
+recommendation, after any possible committed secrets the scan found in
+the diff (path, line and pattern, never the value; at most 20, the rest
+counted; #1417); a comment cut to the post limit drops whole findings
 from the end (the draft lists them most severe first) and names the
 drops in the Findings section, rather than slicing a finding mid-span --
 then the lenses
@@ -3959,8 +3961,10 @@ D41 records the 2026-11-12 probe that did.
     per-review merge/verify call reconciles what that exact key cannot
     (the plan's step 7). The verdict comes from verified, introduced
     defects only. Unverified findings are listed apart and never counted.
-    Possible committed secrets that the tools read are controller
-    findings.
+    Possible committed secrets are controller findings: every hit of the
+    pattern scan of the whole diff, whatever the lenses read (#1417), one
+    line per path and line, then any other the tools met. A hit is a
+    warning and does not change the verdict.
   - **Synthesis merge.** A review with findings runs one bounded
     merge/verify call after the lenses (the plan's step 7), which reads
     the head tree through three read-only tools (`read_file`, a

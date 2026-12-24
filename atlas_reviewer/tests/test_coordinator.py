@@ -2020,6 +2020,118 @@ def test_committed_secrets_the_tools_read_are_controller_findings(tmp_path):
     assert TOKEN not in draft
 
 
+KEYS_SECRET = BridgeSecret("github-token", "config/keys.py", 1, False, in_diff=True)
+
+
+def test_a_secret_in_the_diff_is_listed_when_no_lens_reads_it_with_a_tool(tmp_path):
+    """Issue #1417: a lens given the whole diff in its prompt never calls
+    `diff_file`, so the tools reported nothing and the review approved a
+    committed credential with no warning. A second review of the same head
+    reuses the settled lens and lists it too. The one line carries the
+    vendor's pattern, not the generic `assignment` one beside it."""
+    from .test_lens_loop import RoomModel
+
+    for script in ([final(), final()], []):
+        result, _ = _lenses(tmp_path, [LENS], RoomModel(script))
+        assert result.secrets == (KEYS_SECRET,)
+        assert TOKEN in result.flagged
+        draft = render_draft(result, Redactor())
+        (line,) = [x for x in draft.splitlines() if "possible committed secret" in x]
+        assert "github-token" in line
+        assert "config/keys.py:1" in line
+        assert "introduced; rotate if real" in line
+        assert TOKEN not in draft
+        # A hit is a warning, as a tool's always was.
+        assert result.event is ReviewEvent.APPROVE
+
+
+def test_a_delta_review_that_runs_no_lens_still_lists_and_scrubs_the_secret(tmp_path):
+    """Issue #1417: every lens is reused, so no lens run scans the diff.
+    The value here matches no vendor pattern, so nothing but the scan of
+    the diff can keep the coordinator reply's copy out of the draft."""
+    value = "hunter2hunter2"
+    diff = DIFF.replace(f'TOKEN = "{TOKEN}"', f'DB_PASSWORD = "{value}"')
+    model = ScriptedLensModel(
+        [_carry_reply((_restated(),))],
+        decisions=(
+            _decided(lens=LENS, decision="reuse", reason=f"only {value} changed"),
+        ),
+    )
+    result, _ = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        diff=diff,
+        round_log=_round_log_with_prior(tmp_path),
+        delta=_delta_scope(resolution_paths=frozenset()),
+    )
+    assert result.lenses == ()
+    assert [(s.label, s.path, s.line) for s in result.secrets] == [
+        ("assignment", "config/keys.py", 1)
+    ]
+    assert result.flagged == (value,)
+    draft = render_draft(result, Redactor())
+    assert "possible committed secret (assignment)" in draft
+    assert "reused -- " in draft
+    assert value not in draft
+
+
+def test_the_review_lists_each_secret_line_once_with_the_diffs_first():
+    """Issue #1417: added lines come first, then what the diff only shows,
+    then what a tool met elsewhere. A tool's hit on a line the scan lists
+    adds nothing, whichever revision's bookkeeping it carries."""
+    from atlas_reviewer.committed_secrets import CommittedSecret, DiffSecrets
+    from atlas_reviewer.coordinator import merged_secrets
+
+    diff = DiffSecrets(
+        (
+            CommittedSecret("a.py", 4, "removed", "aws-key-id"),
+            CommittedSecret("a.py", 4, "added", "assignment"),
+            CommittedSecret("a.py", 4, "added", "github-token"),
+            CommittedSecret("a.py", 4, "added", "slack-token"),
+        ),
+        ("v1", "v2"),
+    )
+    elsewhere = BridgeSecret("github-token", "old.py", 9, True)
+    found = [
+        BridgeSecret("assignment", "a.py", 4, True),
+        BridgeSecret("github-token", "a.py", 4, False),
+        elsewhere,
+        elsewhere,
+    ]
+    assert merged_secrets(diff, found) == (
+        BridgeSecret("github-token, slack-token", "a.py", 4, False, in_diff=True),
+        BridgeSecret("aws-key-id", "a.py", 4, True, in_diff=True),
+        elsewhere,
+    )
+    assert merged_secrets(DiffSecrets(), found[1:]) == (found[1], elsewhere)
+
+
+def test_the_post_carries_the_diffs_secrets_and_not_the_tools(tmp_path):
+    """Issue #1417, through the real draft: the posted body names path,
+    line and pattern and never the value. A hit in code the diff does not
+    show stays in the draft."""
+    from atlas_reviewer.service_post import render_comment
+    from atlas_reviewer.service_run import summarize_draft
+
+    from .test_lens_loop import RoomModel
+
+    result, _ = _lenses(tmp_path, [LENS], RoomModel([final(), final()]))
+    old = BridgeSecret("aws-key-id", "legacy.py", 3, True)
+    shown = BridgeSecret("slack-token", "calc.py", 1, True, in_diff=True)
+    result = replace(result, secrets=(*result.secrets, shown, old))
+    draft = render_draft(result, Redactor())
+    assert "legacy.py:3" in draft
+    report = summarize_draft(draft)
+    assert len(report.secrets) == 2
+    body = render_comment(report, "k", lambda text: Redactor()(text).text)
+    part = body.split("## Possible committed secrets", 1)[1].split("\n## ", 1)[0]
+    assert "(github-token) in `config/keys.py:1`, introduced; rotate if real" in part
+    assert "(slack-token) in `calc.py:1`, pre-existing, in the diff" in part
+    assert "legacy.py" not in body
+    assert TOKEN not in body
+
+
 def test_a_quote_matched_within_the_window_is_tagged_in_the_draft():
     """The posted tag is the match's own distance, not the configured
     window's (round-1 review of #703, Minor 1)."""

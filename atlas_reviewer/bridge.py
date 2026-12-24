@@ -733,12 +733,14 @@ def _rename_pairs(reply: _Reply) -> Mapping[str, tuple[str, str]]:
 class BridgeSecret:
     """A possible committed secret in a result: its pattern label and,
     where the result locates it, the path and line (in the revision read,
-    or the head side of a diff). Never the value."""
+    or the head side of a diff). Never the value. `in_diff` marks one the
+    controller's own scan of the pull request's diff located (#1417)."""
 
     label: str
     path: str | None
     line: int | None
     preexisting: bool
+    in_diff: bool = False
 
 
 class MutantOutcome(StrEnum):

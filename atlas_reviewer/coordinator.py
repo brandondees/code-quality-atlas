@@ -126,7 +126,7 @@ from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
 from atlas_reviewer.call_facts import report_call
-from atlas_reviewer.committed_secrets import DiffSecrets, scan_diff
+from atlas_reviewer.committed_secrets import NO_SECRETS, DiffSecrets, scan_diff
 from atlas_reviewer.dedupe import dedupe
 from atlas_reviewer.delta import (
     DELTA_DIFF_CHARS,
@@ -279,7 +279,7 @@ from atlas_reviewer.reassess import (
     reassess_system,
     reassess_turn,
 )
-from atlas_reviewer.redact import Redactor
+from atlas_reviewer.redact import ASSIGNMENT, Redactor
 from atlas_reviewer.repo_config import read_repo_config
 from atlas_reviewer.review_wide import (
     InstallationLimits,
@@ -960,6 +960,31 @@ def with_advisory(review: AgenticReview, lenses: frozenset[str]) -> AgenticRevie
     )
 
 
+def merged_secrets(
+    diff: DiffSecrets, found: Sequence[BridgeSecret]
+) -> tuple[BridgeSecret, ...]:
+    """The review's possible committed secrets (D33, issue #1417): the
+    controller's scan of the whole diff first, the lines this pull request
+    adds ahead of the ones it only shows, then what the lenses' tools hit
+    elsewhere. A diff line is listed once, under its vendor pattern rather
+    than the generic `assignment` one, and a tool's hit on a line the scan
+    already lists adds nothing."""
+    labels: dict[tuple[str, int | None, bool], list[str]] = {}
+    for hit in diff.findings:
+        place = (hit.path, hit.line, hit.side in ("removed", "context"))
+        labels.setdefault(place, []).append(hit.label)
+    in_diff: list[BridgeSecret] = []
+    covered: set[tuple[str | None, int | None, str]] = set()
+    for (path, line, preexisting), names in labels.items():
+        vendor = [name for name in names if name != ASSIGNMENT]
+        label = ", ".join(dict.fromkeys(vendor or names))
+        in_diff.append(BridgeSecret(label, path, line, preexisting, in_diff=True))
+        covered |= {(path, line, name) for name in (*names, ASSIGNMENT)}
+    in_diff.sort(key=lambda secret: secret.preexisting)
+    elsewhere = (s for s in found if (s.path, s.line, s.label) not in covered)
+    return (*in_diff, *dict.fromkeys(elsewhere))
+
+
 def synthesize(
     lenses: Sequence[LensResult],
     secrets_found: Sequence[BridgeSecret] = (),
@@ -974,17 +999,22 @@ def synthesize(
     endpoint_class: str = "",
     funding_source: str = "",
     advisory: frozenset[str] = frozenset(),
+    diff_secrets: DiffSecrets = NO_SECRETS,
 ) -> AgenticReview:
+    """The review's mechanical synthesis. `diff_secrets` is the
+    controller's scan of the whole diff: its hits are listed and its
+    values scrubbed whatever the lenses read, so neither depends on a
+    tool call or on a lens having run (issue #1417)."""
     findings = rank(dedupe(mint(lenses, advisory)))
     return AgenticReview(
         tuple(lenses),
         findings,
         decide(findings),
-        tuple(dict.fromkeys(secrets_found)),
+        merged_secrets(diff_secrets, secrets_found),
         runner,
         "0" if spend is None else str(spend.committed_usd),
         0 if spend is None else spend.calls,
-        tuple(dict.fromkeys(flagged)),
+        tuple(dict.fromkeys((*diff_secrets.values, *flagged))),
         context_omissions=tuple(context_omissions),
         other_pull_requests=other_pull_requests,
         ceiling_note=ceiling_note,
@@ -1240,6 +1270,8 @@ def review_lens(
     if declared is not None and declared != resolved:
         raise ValueError("the model's per-call limits differ from this review's limits")
 
+    diff_secrets = scan_diff(diff)
+
     def one(active: ReviewTrace) -> AgenticReview:
         blocks, omissions, other_pull_requests, _slow = _review_context(
             event, context, context_omissions, round_log, prior_chars, redactor
@@ -1277,6 +1309,7 @@ def review_lens(
             tool_log=tool_log,
             ci_backing=ci_backing,
             unpack=unpack,
+            diff_secrets=diff_secrets,
         )
         single = synthesize(
             [ran.result],
@@ -1294,6 +1327,7 @@ def review_lens(
             other_pull_requests=other_pull_requests,
             endpoint_class=endpoint_class(model),
             funding_source=funding,
+            diff_secrets=diff_secrets,
         )
         # The evidence digest is stored with the record (D73) whether the
         # review ran one lens or the whole plan: a later delta review's
@@ -1549,6 +1583,9 @@ def review_lenses(
         )
 
     derived, derivation = derive()
+    # Scanned once per review, over the whole diff (D33): the lenses scrub
+    # with the values, and the synthesis reports the hits.
+    diff_secrets = scan_diff(diff)
     refusal = _credit_refusal(model, derivation.per_lens_usd)
     if refusal:
         # The key's remaining credit cannot fund the review's smallest
@@ -1570,6 +1607,7 @@ def review_lenses(
             ceiling_note=_limits_note(derivation),
             endpoint_class=endpoint_class(model),
             funding_source=funding,
+            diff_secrets=diff_secrets,
         )
 
         def refused(active: ReviewTrace) -> AgenticReview:
@@ -1632,6 +1670,7 @@ def review_lenses(
             lenses,
             diff,
             trees,
+            diff_secrets=diff_secrets,
             library=library,
             model=model,
             limits=limits,
@@ -2175,6 +2214,7 @@ def _review_lenses(
     diff: str,
     trees: SourceTrees,
     *,
+    diff_secrets: DiffSecrets,
     library: LensLibrary,
     model: LensModel,
     limits: AgenticLimits,
@@ -2455,6 +2495,7 @@ def _review_lenses(
             unpack=unpack,
             fleet=fleet,
             first_provisions=first_provisions,
+            diff_secrets=diff_secrets,
         )
 
     pass_bytes = doc_claims_pass_bytes(os.environ)
@@ -2537,6 +2578,7 @@ def _review_lenses(
         endpoint_class=endpoint_class(model),
         funding_source=funding,
         advisory=limits.advisory_lenses,
+        diff_secrets=diff_secrets,
     )
     review = _with_merge(
         review,
@@ -3316,6 +3358,7 @@ def _review_one(
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     resume: tuple[tuple[str, int], ...] = (),
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    diff_secrets: DiffSecrets,
     trace: ReviewTrace,
 ) -> _LensRun:
     # The per-call bounds only; the cross-limit relations were checked by
@@ -3369,7 +3412,6 @@ def _review_one(
         telemetry.record(
             "run approvals", "configured", {"proposals": len(run_proposals)}
         )
-    diff_secrets = scan_diff(diff)
     ledger_lens = lens
     if continuation:
         # A continuation is its own ledger entry. The lens's own attempt
@@ -3591,7 +3633,7 @@ def _review_one(
     _record_lens_failure(telemetry, scrub, lens, result)
     _record_not_run(telemetry, scrub, lens, result, report.note)
     secrets = list(session.secrets)
-    flagged = tuple(diff_secrets.values) + tuple(session.flagged())
+    flagged = tuple(session.flagged())
     return _LensRun(
         result, secrets, report, spend, flagged, earlier_reports=earlier_reports
     )
@@ -7315,7 +7357,8 @@ def _omission_and_secret_lines(
     review: AgenticReview, scrub: Callable[[str], str]
 ) -> list[str]:
     """The controller's own findings sections: the context the review
-    could not gather whole, and the committed secrets the tools read."""
+    could not gather whole, and the possible committed secrets in the diff
+    and in what the tools read (`merged_secrets`)."""
     lines: list[str] = []
     if review.context_omissions:
         lines += ["", "## Context omissions", ""]
@@ -7391,7 +7434,11 @@ def _secret_line(s: BridgeSecret, scrub: Callable[[str], str]) -> str:
         if s.path
         else "an unlocated result"
     )
-    kind = "pre-existing" if s.preexisting else "introduced"
+    # `service_run` reads the kind off this line: the post carries what the
+    # diff holds, and leaves out what a tool met in code the PR never shows.
+    kind = "introduced"
+    if s.preexisting:
+        kind = "pre-existing, in the diff" if s.in_diff else "pre-existing"
     return f"- possible committed secret ({s.label}) in {where}, {kind}; rotate if real"
 
 

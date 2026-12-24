@@ -657,6 +657,11 @@ class ReviewReport:
     masking record. The service logs each as a `lens summary` line, so a
     finished review keeps its per-lens record after its run directory is
     removed. Empty on a draft from before the field existed."""
+    secrets: tuple[str, ...] = ()
+    """The possible committed secrets the controller's scan found in the
+    pull request's diff (D33, issue #1417): the draft's bullets, which name
+    path, line and pattern, never the value. A hit the lenses' tools met
+    in code the diff does not show stays in the draft."""
 
 
 @dataclass(frozen=True)
@@ -1269,6 +1274,7 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         tuple(cost),
         recommended if isinstance(recommended, str) else "",
         findings=_findings(draft),
+        secrets=_diff_secrets(draft),
         resolved=tuple(_bullets(section(draft, "Resolved by the new commits"))),
         carried_unverified=tuple(_bullets(section(draft, "Carried, not re-verified"))),
         lens_decisions=tuple(_bullets(section(draft, "Lens decisions (delta review)"))),
@@ -1300,6 +1306,20 @@ def _findings(draft: str) -> tuple[str, ...]:
     and a marker miss degrades to an empty Findings section, never a
     crash."""
     return tuple(_bullets(section(draft, "Findings (verified quotes only)")))
+
+
+# The kinds `coordinator._secret_line` gives a hit the diff holds.
+_DIFF_SECRET = re.compile(
+    r" in `[^`]*`, (?:introduced|pre-existing, in the diff); rotate if real$"
+)
+
+
+def _diff_secrets(draft: str) -> tuple[str, ...]:
+    """The committed-secrets bullets the post carries (`secrets`)."""
+    bullets = _bullets(
+        section(draft, "Possible committed secrets (controller findings)")
+    )
+    return tuple(line for line in bullets if _DIFF_SECRET.search(line))
 
 
 # The controller-rendered finding line (`coordinator._finding_line`): the
