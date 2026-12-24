@@ -380,6 +380,10 @@ class CallRecord:
     """True when the reservation is kept because the request was written
     and never answered (D93). A served call with no actual is not held:
     its reservation is the bill."""
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    """The counts the response reported, None when it reported none. Only
+    the OpenRouter provider fills them (the bench probe reads them)."""
 
     @property
     def committed_usd(self) -> Decimal:

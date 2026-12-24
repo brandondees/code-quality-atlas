@@ -61,6 +61,15 @@ from atlas_reviewer.budget import (
     worst_case_usd,
 )
 from atlas_reviewer.cache_stats import CacheLedger
+from atlas_reviewer.completions import (
+    completion_message as _message,
+)
+from atlas_reviewer.completions import (
+    output_cost as _output_cost,
+)
+from atlas_reviewer.completions import (
+    retry_wait as _retry_wait,
+)
 from atlas_reviewer.egress import TenantEndpointTransport
 from atlas_reviewer.funding import FundingChoice
 from atlas_reviewer.http import HttpResponse, UrllibTransport, safe_url
@@ -131,7 +140,6 @@ AUTH_STATUSES = frozenset({401})
 QUOTA_STATUSES = frozenset({402})
 GO_LIMIT_ERROR = "GoUsageLimitError"
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_MAX_RETRY_WAIT = 8.0
 _PER_MILLION = Decimal(1_000_000)
 
 
@@ -850,15 +858,6 @@ def _is_dated_revision(served: str, model_id: str) -> bool:
     return re.fullmatch(re.escape(model_id) + r"-\d{8}", served) is not None
 
 
-def _message(data: Json) -> tuple[str, str]:
-    choices = data.get("choices")
-    first: Any = choices[0] if isinstance(choices, list) and choices else {}
-    message = first.get("message") if isinstance(first, dict) else None
-    content = message.get("content") if isinstance(message, dict) else None
-    finish = first.get("finish_reason") if isinstance(first, dict) else None
-    return (content if isinstance(content, str) else ""), str(finish)
-
-
 def _json_object(raw: bytes) -> Json:
     try:
         data = json.loads(raw)
@@ -909,10 +908,18 @@ def _prompt_cost(usage: Json, terms: ModelTerms, prompt_t: int) -> Decimal | Non
     every prompt token is charged at `input_rate`, which already takes
     the higher of the prompt rate and any cache-write rate. Reported
     cache counts are subsets of `prompt_tokens`; counts that sum past
-    it are not a usable split and keep the reservation."""
+    it are not a usable split and keep the reservation, and so does a
+    count that is present but unreadable. A read count with no write
+    count leaves a write possible in the rest, so the rest is charged
+    at `input_rate` (issue #1361: the operator path's rules)."""
     details = usage.get("prompt_tokens_details")
     if not isinstance(details, dict):
         return prompt_t * terms.input_rate
+    if any(
+        details.get(key) is not None and _tokens(details, key) is None
+        for key in ("cached_tokens", "cache_write_tokens")
+    ):
+        return None
     cached = _tokens(details, "cached_tokens")
     written = _tokens(details, "cache_write_tokens")
     if cached is None and written is None:
@@ -928,41 +935,9 @@ def _prompt_cost(usage: Json, terms: ModelTerms, prompt_t: int) -> Decimal | Non
         terms.input_rate if terms.cache_write_rate is None else terms.cache_write_rate
     )
     fresh = prompt_t - cached_n - written_n
+    if written is None:
+        return cached_n * read_rate + fresh * terms.input_rate
     return cached_n * read_rate + written_n * write_rate + fresh * terms.prompt_rate
-
-
-def _output_cost(
-    completion_t: int, reasoning_t: int | None, terms: ModelTerms
-) -> Decimal | None:
-    """The output side of the settle. A reported reasoning count is a
-    subset of the completion count; a count larger than the count it
-    sits in is not a usable split and keeps the reservation. With no
-    reported count the whole completion count is priced at the higher
-    of the completion and reasoning rates -- the same bound
-    `budget.worst_case_usd` reserves against."""
-    reasoning_rate = (
-        terms.reasoning_rate if terms.reasoning_rate > 0 else terms.completion_rate
-    )
-    if reasoning_t is None:
-        return completion_t * max(terms.completion_rate, reasoning_rate)
-    if reasoning_t > completion_t:
-        return None
-    return (completion_t - reasoning_t) * terms.completion_rate + (
-        reasoning_t * reasoning_rate
-    )
-
-
-def _retry_wait(header: str | None, attempt: int) -> float:
-    backoff = 2.0**attempt
-    if header is None:
-        return backoff
-    try:
-        seconds = float(header.strip())
-    except ValueError:
-        return backoff
-    if seconds < 0 or not math.isfinite(seconds):
-        return backoff
-    return min(seconds, _MAX_RETRY_WAIT)
 
 
 def _per_million(rate: Decimal) -> str:

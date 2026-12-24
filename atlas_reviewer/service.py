@@ -3159,23 +3159,7 @@ class Worker:
             else:
                 stored = self._board.release_claim(job)
         except Exception as exc:  # noqa: BLE001 -- a failed save must not settle the job FAILED
-            # The Board put the in-memory state back before re-raising.
-            # Letting this reach `_fail_closed` would store FAILED and
-            # drop the run directory, and the draft with it. The job
-            # stays as it was; a restart reloads a posting job as
-            # post-pending and a running one as queued. A job superseded
-            # after the check above is the exception: it settles
-            # SUPERSEDED, as it did before the guard existed.
-            if job.superseded:
-                self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
-                return
-            self._telemetry.record(
-                "service",
-                "worker error",
-                fields,
-                status=ERROR,
-                error=f"stop save failed: {type(exc).__name__}: {exc}",
-            )
+            self._stop_save_failed(job, exc, fields)
             return
         if stored is JobState.SUPERSEDED:
             self._stored_supersede(job, stored)
@@ -3183,14 +3167,41 @@ class Worker:
         if stored in {JobState.QUEUED, JobState.POST_PENDING}:
             self._telemetry.record("service", "review stopped", fields)
 
+    def _stop_save_failed(
+        self, job: Job, exc: Exception, fields: dict[str, str | int]
+    ) -> None:
+        """The save that puts a stopped job back failed. The Board put the
+        in-memory state back before re-raising. Letting the error reach
+        `_fail_closed` would store FAILED and drop the run directory, and
+        any draft with it. The job stays as it was; a restart reloads a
+        posting job as post-pending and a running one as queued. A job
+        superseded since the caller's check is the exception: it settles
+        SUPERSEDED."""
+        if job.superseded:
+            self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
+            return
+        self._telemetry.record(
+            "service",
+            "worker error",
+            fields,
+            status=ERROR,
+            error=f"stop save failed: {type(exc).__name__}: {exc}",
+        )
+
     def _release_stopped(self, job: Job, fields: dict[str, str | int]) -> None:
         """A stop found this claimed job before its review ran, or after
         its runner returned with the job's cancel set: the claim is
         released, and a job the Board put back to ``queued`` is logged as
         stopped (issue #675). A job the Board stored as superseded gets
         the supersede cleanup and that line instead, and a job that was
-        not running gets no line."""
-        stored = self._board.release_claim(job)
+        not running gets no line. When the save behind the release fails,
+        the job and its run directory are left as they were and the
+        failure is logged."""
+        try:
+            stored = self._board.release_claim(job)
+        except Exception as exc:  # noqa: BLE001 -- a failed save must not settle the job FAILED
+            self._stop_save_failed(job, exc, fields)
+            return
         self._stored_supersede(job, stored)
         if stored is JobState.QUEUED:
             # A sink that cannot take the line must not cost the requeued

@@ -60,11 +60,16 @@ def _catalog_doc(
     model_id="openai/gpt-4o",
     context=200_000,
     completion_cap=64_000,
+    cache_rates=None,
 ):
     return {
         "data": {
             "id": model_id,
-            "pricing": {"prompt": prompt, "completion": completion},
+            "pricing": {
+                "prompt": prompt,
+                "completion": completion,
+                **(cache_rates or {}),
+            },
             "context_length": context,
             "top_provider": {"max_completion_tokens": completion_cap},
         }
@@ -138,6 +143,7 @@ def _completion_body(
     model="openai/gpt-4o",
     content="Findings: none that survived verification.",
     finish="stop",
+    cache=None,
 ):
     usage = {
         "prompt_tokens": prompt_tokens,
@@ -145,6 +151,8 @@ def _completion_body(
     }
     if reasoning_tokens is not None:
         usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    if cache is not None:
+        usage["prompt_tokens_details"] = cache
     if cost is not None:
         usage["cost"] = cost
     if upstream is not _UNSET and upstream is not None:
@@ -317,6 +325,70 @@ def test_a_zero_priced_model_settles_at_zero():
     provider.complete(PROMPT)
     (record,) = provider.budget.calls
     assert record.actual_usd == 0
+
+
+def _settled_with_cache(cache):
+    """The one call's record after a reply of 1000 prompt and 200
+    completion tokens with this cache detail, on a model whose cache
+    write costs more than its prompt rate."""
+    rates = {"input_cache_read": "0.00000015", "input_cache_write": "0.000003"}
+    provider, _transport = _provider(
+        [
+            (
+                200,
+                _completion_body(
+                    prompt_tokens=1000, completion_tokens=200, cache=cache
+                ),
+            )
+        ],
+        catalog=lambda _path: _catalog_doc(cache_rates=rates),
+    )
+    provider.preflight()
+    provider.complete(PROMPT)
+    (record,) = provider.budget.calls
+    return record
+
+
+# Each row adds 200 output tokens at $7.50/M = $0.0015.
+@pytest.mark.parametrize(
+    ("cache", "expected"),
+    [
+        # 800 reads at $0.15/M; the other 200 may hold a write: $3.00/M.
+        ({"cached_tokens": 800}, Decimal("0.00222")),
+        ({"cached_tokens": 800, "cache_write_tokens": None}, Decimal("0.00222")),
+        ({"cached_tokens": 0}, Decimal("0.0045")),
+        # A reported zero is an answer: nothing hides in the rest.
+        ({"cached_tokens": 0, "cache_write_tokens": 0}, Decimal("0.0030")),
+        # Both reported: 800 reads, 100 writes, 100 at $1.50/M.
+        ({"cached_tokens": 800, "cache_write_tokens": 100}, Decimal("0.00207")),
+    ],
+    ids=["reads-only", "null-write", "no-reads", "no-write", "both-counts"],
+)
+def test_an_unreported_write_count_prices_the_rest_at_the_input_rate(cache, expected):
+    """Issue #1361: the operator path's rule, which this path's copy
+    lacked. Priced at the prompt rate, a cache write the endpoint did not
+    report settles below what the operator's table charges for it."""
+    assert _settled_with_cache(cache).actual_usd == expected
+
+
+@pytest.mark.parametrize(
+    "cache",
+    [
+        {"cached_tokens": 0, "cache_write_tokens": "1000"},
+        {"cached_tokens": -1, "cache_write_tokens": 0},
+        {"cached_tokens": True},
+        {"cached_tokens": 800, "cache_write_tokens": 10.5},
+    ],
+    ids=["text-write", "negative-read", "boolean-read", "fractional-write"],
+)
+def test_an_unreadable_cache_count_keeps_the_reservation(cache):
+    """Issue #1361: a count that is present but not a non-negative
+    integer is not "unreported", so the call stays unpriced and its
+    reservation is the bill."""
+    record = _settled_with_cache(cache)
+    assert record.actual_usd is None
+    assert record.held is False
+    assert record.committed_usd == record.reserved_usd
 
 
 def test_an_auth_error_names_itself_and_never_the_key():

@@ -8,6 +8,7 @@ both through the whole review."""
 import shlex
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -15,10 +16,18 @@ import pytest
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import RunnerStatus
 from atlas_reviewer.fakes import MemoryLedger
+from atlas_reviewer.interpreter import TrustedPython
 from atlas_reviewer.keepalive import SocketTaskClient
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
-from atlas_reviewer.runner import exec_argv, run_session
+from atlas_reviewer.runner import (
+    SETUP_BUDGET_S,
+    _detached_launch_script,
+    _Exec,
+    exec_argv,
+    run_session,
+    setup_command_script,
+)
 
 
 def client(tmp_path):
@@ -194,3 +203,60 @@ def test_a_local_write_failure_is_a_boundary_error(monkeypatch, tmp_path):
     api.create("cqa-rev-test-abc")
     with pytest.raises(BoundaryError, match="local fs/write"):
         api.write_file("cqa-rev-test-abc", str(tmp_path / "f"), b"data")
+
+
+def _setup_detached_launch(tmp_path: Path, suffix: str, sleep_s: float) -> None:
+    """One runner's declared-setup phase, the way a real eval-run stages
+    it: a `setup_command_script`-wrapped command, carried as a detached
+    launch (the shape every real setup command takes -- SETUP_BUDGET_S
+    always exceeds the gateway window, so `_is_detached` always routes
+    it here, not through `exec`'s in-band branch)."""
+    step = _Exec(
+        stage="setup",
+        purpose="setup command 1",
+        script=setup_command_script(
+            ["sleep", str(sleep_s)],
+            TrustedPython(path="/usr/bin/python3", version="3.12.3"),
+            f"/tmp/atlas-neutral-{suffix}",
+        ),
+        budget_s=SETUP_BUDGET_S,
+    )
+    directory = str(tmp_path / f"launch-{suffix}")
+    launch_script = _detached_launch_script(step, directory)
+    api = LocalSprites()
+    api.create(f"cqa-rev-test-{suffix}")
+    try:
+        api.exec(f"cqa-rev-test-{suffix}", exec_argv(launch_script, 0), b"", 10)
+    finally:
+        api.delete(f"cqa-rev-test-{suffix}")
+
+
+def test_two_setup_detached_launches_serialize_instead_of_racing(tmp_path):
+    """Regression for PR #1354 / issue #1357: two runners' declared-setup
+    commands (the grounding pre-pass's and the main lens pool's, each
+    with its own `LocalSprites`) must never run their real subprocess at
+    the same time, since both write into this one process's shared
+    interpreter. 97fc9c3's first attempt at this lock never actually
+    engaged -- it matched `exec`'s outer, `exec_argv`-framed text (which
+    never looks like a setup script) in `exec`'s in-band branch (which
+    setup commands, being always detached, never reach) -- and nothing
+    caught that until a later review round ran the fixture tests and
+    counted real failures. This test catches the same regression in
+    under a second: if the lock is removed, bypassed, or put back in
+    the wrong place, two 0.3s sleeps run concurrently (~0.3s total)
+    instead of serialized (~0.6s total)."""
+    sleep_s = 0.3
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(_setup_detached_launch, tmp_path, suffix, sleep_s)
+            for suffix in ("a", "b")
+        ]
+        for future in futures:
+            future.result()
+    elapsed = time.monotonic() - started
+    assert elapsed >= 2 * sleep_s * 0.8, (
+        f"two setup launches finished in {elapsed:.2f}s -- too fast to have "
+        f"been serialized (expected >= {2 * sleep_s * 0.8:.2f}s); the setup "
+        "lock in local_runner.py is not being reached"
+    )

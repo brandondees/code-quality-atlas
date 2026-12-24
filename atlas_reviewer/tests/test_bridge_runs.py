@@ -1660,6 +1660,34 @@ DESTRUCTIVE_TREES = {
 }
 
 
+@pytest.fixture
+def one_unprivileged_user(tmp_path):
+    """Stages and runs as one non-root user, as CI and Sprites 2 do, so
+    the code under test owns the repository it attacks. As root, the
+    bridge would stage as root and run the attack as `nobody`: file
+    permissions would stop it, and the re-stage defence would go untested
+    (#1285). A process that is not root is left as it is."""
+    if os.geteuid() != 0:
+        yield
+        return
+    os.chown(tmp_path, NOBODY_UID, NOBODY_UID)
+    # pytest's own directories above `tmp_path` are root's, mode 0700.
+    subprocess.run(["/bin/sh", "-c", ancestor_search_steps(str(tmp_path))], check=True)
+    groups, gids = os.getgroups(), os.getresgid()
+    os.setgroups([])
+    os.setresgid(NOBODY_UID, NOBODY_UID, 0)
+    # The saved uid stays 0 so the test can switch back. A child process
+    # cannot: exec replaces its saved uid with the effective one.
+    os.setresuid(NOBODY_UID, NOBODY_UID, 0)
+    try:
+        yield
+    finally:
+        os.setresuid(0, 0, 0)
+        os.setresgid(*gids)
+        os.setgroups(groups)
+
+
+@pytest.mark.usefixtures("one_unprivileged_user")
 def test_executed_code_cannot_tamper_with_what_later_calls_trust(tmp_path):
     """Round 1's F1, from the review's own probe: a test in the executed
     suite forges the `atlas-mutant` ref onto an attacker commit and
@@ -2251,6 +2279,7 @@ def test_the_controller_splice_matches_the_runner_script(tmp_path):
     assert checked == set(exact)
 
 
+@pytest.mark.usefixtures("one_unprivileged_user")
 def test_a_run_that_writes_into_the_repos_objects_does_not_reach_the_reads(tmp_path):
     """The surviving re-stage protection, pinned without the retired
     sweep (D80's retirement): a PR test writes a corrupt loose blob into
