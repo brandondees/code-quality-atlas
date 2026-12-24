@@ -7435,10 +7435,17 @@ def _secret_line(s: BridgeSecret, scrub: Callable[[str], str]) -> str:
         else "an unlocated result"
     )
     # `service_run` reads the kind off this line: the post carries what the
-    # diff holds, and leaves out what a tool met in code the PR never shows.
-    kind = "introduced"
-    if s.preexisting:
-        kind = "pre-existing, in the diff" if s.in_diff else "pre-existing"
+    # diff scan located, and leaves out what only a tool met, which may sit
+    # on a line the PR never shows. So the first two kinds are for an
+    # `in_diff` hit alone, and the last two for a tool's.
+    if s.in_diff:
+        kind = "pre-existing, in the diff" if s.preexisting else "introduced"
+    else:
+        kind = (
+            "pre-existing"
+            if s.preexisting
+            else "in a changed file, not found by the diff scan"
+        )
     return f"- possible committed secret ({s.label}) in {where}, {kind}; rotate if real"
 
 

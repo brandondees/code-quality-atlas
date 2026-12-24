@@ -2132,6 +2132,55 @@ def test_the_post_carries_the_diffs_secrets_and_not_the_tools(tmp_path):
     assert TOKEN not in body
 
 
+def test_a_secret_the_diff_never_shows_is_not_posted_from_a_changed_file(tmp_path):
+    """Issue #1417: a lens reads all of `calc.py`, which the diff changes
+    on line 2 only, and meets a credential that was already on line 200.
+    The draft lists it without calling it introduced, and the post, which
+    says it scanned the diff, does not tell the world where it is."""
+    from atlas_reviewer.service_post import render_comment
+    from atlas_reviewer.service_run import summarize_draft
+
+    from .agentic import BASE_FILES, HEAD_FILES
+
+    tail = b"#\n" * 197 + f'OLD_TOKEN = "{TOKEN}"\n'.encode()
+    base = {**BASE_FILES, "calc.py": BASE_FILES["calc.py"] + tail}
+    head = {**HEAD_FILES, "calc.py": HEAD_FILES["calc.py"] + tail}
+    read = tools(("read_file", {"path": "calc.py", "rev": "HEAD"}))
+    the_trees = SourceTrees(
+        source_tarball(base, TOP), source_tarball(head, TOP), OLD, HEAD
+    )
+    result, _, _ = review(tmp_path, [read, final(), final()], the_trees=the_trees)
+    draft = render_draft(result, Redactor())
+    (line,) = [
+        x for x in draft.splitlines() if "(github-token)" in x and "calc.py" in x
+    ]
+    assert "calc.py:200" in line
+    assert "introduced" not in line
+    body = render_comment(
+        summarize_draft(draft), "k", lambda text: Redactor()(text).text
+    )
+    assert "config/keys.py:1" in body
+    assert "calc.py:200" not in body
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_only_a_hit_the_diff_scan_made_reaches_the_post(preexisting):
+    """The post selects by `in_diff`. A tool's hit stays in the draft
+    whichever attribution the bridge gave it, located or not."""
+    from atlas_reviewer.service_run import summarize_draft
+
+    found = (
+        BridgeSecret("github-token", "a.py", 200, preexisting),
+        BridgeSecret("github-token", "a.py", None, preexisting),
+        BridgeSecret("github-token", None, None, preexisting),
+    )
+    shown = tuple(replace(secret, in_diff=True) for secret in found[:2])
+    result = synthesize([lens_result(clean())])
+    draft = render_draft(replace(result, secrets=(*shown, *found)), Redactor())
+    assert draft.count("possible committed secret (github-token)") == 5
+    assert len(summarize_draft(draft).secrets) == 2
+
+
 def test_a_quote_matched_within_the_window_is_tagged_in_the_draft():
     """The posted tag is the match's own distance, not the configured
     window's (round-1 review of #703, Minor 1)."""

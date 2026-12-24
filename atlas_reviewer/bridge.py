@@ -734,7 +734,9 @@ class BridgeSecret:
     """A possible committed secret in a result: its pattern label and,
     where the result locates it, the path and line (in the revision read,
     or the head side of a diff). Never the value. `in_diff` marks one the
-    controller's own scan of the pull request's diff located (#1417)."""
+    controller's own scan of the pull request's diff located (#1417). A
+    tool's hit is `preexisting` by its file, not by its line: False says
+    only that the pull request changes the file."""
 
     label: str
     path: str | None

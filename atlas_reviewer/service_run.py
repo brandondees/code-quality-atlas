@@ -1308,7 +1308,9 @@ def _findings(draft: str) -> tuple[str, ...]:
     return tuple(_bullets(section(draft, "Findings (verified quotes only)")))
 
 
-# The kinds `coordinator._secret_line` gives a hit the diff holds.
+# The kinds `coordinator._secret_line` gives a hit the diff scan located,
+# and no other: a tool's hit in a changed file can sit on a line the pull
+# request never shows, and the post must not point at it.
 _DIFF_SECRET = re.compile(
     r" in `[^`]*`, (?:introduced|pre-existing, in the diff); rotate if real$"
 )

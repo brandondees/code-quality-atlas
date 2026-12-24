@@ -3965,8 +3965,10 @@ D41 records the 2026-11-12 probe that did.
     defects only. Unverified findings are listed apart and never counted.
     Possible committed secrets are controller findings: every hit of the
     pattern scan of the whole diff, whatever the lenses read (#1417), one
-    line per path and line, then any other the tools met. A hit is a
-    warning and does not change the verdict.
+    line per path and line, then any other the tools met. Only the scan's
+    hits are posted: a tool's may sit on a line the pull request never
+    shows, so it stays in the draft. A hit is a warning and does not
+    change the verdict.
   - **Synthesis merge.** A review with findings runs one bounded
     merge/verify call after the lenses (the plan's step 7), which reads
     the head tree through three read-only tools (`read_file`, a
