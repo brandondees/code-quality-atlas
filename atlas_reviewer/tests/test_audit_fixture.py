@@ -150,3 +150,16 @@ def test_excluded_paths_are_not_copied(tmp_path):
     assert code == 0
     assert not (tmp_path / "fx" / "source" / "mirror").exists()
     assert "ceiling:" in out and "--provider" in out
+
+
+def test_root_guideline_files_that_link_outside_are_not_copied(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("SECRET-OUTSIDE-CHECKOUT\n")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    (repo / "AGENTS.md").symlink_to(outside)
+    (repo / "REVIEW.md").symlink_to(outside)
+    out, _ = build_shard_fixture(repo, ["a.py"], "s", ["a.py"], tmp_path / "fx")
+    assert not (out / "agents-md.txt").exists()
+    assert not (out / "REVIEW.md").exists()

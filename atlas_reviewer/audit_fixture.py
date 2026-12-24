@@ -171,7 +171,7 @@ def build_shard_fixture(
     )
     _write_json(out / "repository.json", {"default_branch": "main"})
     for name, target in (("REVIEW.md", "REVIEW.md"), ("AGENTS.md", "agents-md.txt")):
-        if (root / name).is_file():
+        if is_inside_checkout(root, name):
             shutil.copyfile(root / name, out / target)
 
     in_shard = set(shard_paths)
