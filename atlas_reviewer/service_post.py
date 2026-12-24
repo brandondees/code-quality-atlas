@@ -79,7 +79,11 @@ from atlas_reviewer.lens_contract import (
     parse_location,
 )
 from atlas_reviewer.merge_verdict import status_payload
-from atlas_reviewer.notes import quote_untrusted, setup_failed_banner_text
+from atlas_reviewer.notes import (
+    MAX_QUOTED_CHARS,
+    quote_untrusted,
+    setup_failed_banner_text,
+)
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import BoundaryError, Clock, Json, TokenSource
 from atlas_reviewer.post_markdown import render_quoted
@@ -101,6 +105,7 @@ from atlas_reviewer.service import (
 )
 from atlas_reviewer.service_admit import valid_app_slug
 from atlas_reviewer.service_run import (
+    SETTINGS_NOTE_CHARS,
     ParsedFinding,
     ReviewReport,
     RunSecrets,
@@ -588,9 +593,9 @@ def render_comment(
     finding (`apply_severity_floor`). The verbosity dial may only lower
     the post: the brief body drops the lens bookkeeping and the cost
     lines and keeps the Findings section, the coverage note, the limit
-    stops and the delta's carried record -- and on an incomplete review
-    it keeps "Lenses not run" too, because the banner and the Findings
-    note point the reader there by name.
+    stops, the delta's carried record and the review settings -- and on
+    an incomplete review it keeps "Lenses not run" too, because the
+    banner and the Findings note point the reader there by name.
 
     A report whose `review_error` is set (D92) renders the error post
     instead: the fixed cause, the banner that says this is not a review,
@@ -669,8 +674,8 @@ def render_comment(
         settings.append(
             "The repo's `review_post_verbosity: brief` line is in effect: "
             "this post is the brief form -- the findings, the coverage note, "
-            "the limit stops and the carry record -- without the lens "
-            "bookkeeping and the cost lines."
+            "the limit stops, the carry record and the review settings -- "
+            "without the lens bookkeeping and the cost lines."
         )
     files = (
         report.files_note,
@@ -718,6 +723,13 @@ def render_comment(
         _section("Limit stops", report.limit_stops, scrub),
         *(() if brief else (_section("Cost", report.cost_lines, scrub),)),
     )
+    # How the repo's settings were read (#1415). Last in the body and the
+    # first thing a post over the limit gives up, ahead of any finding.
+    notes = (
+        (_section("Review settings", report.notes, scrub, SETTINGS_NOTE_CHARS),)
+        if report.notes
+        else ()
+    )
     # The error and partial posts dedupe under the error marker (D92's fix
     # round), so a later real review of the same head is not blocked by
     # this post's marker.
@@ -732,6 +744,7 @@ def render_comment(
                     items, scrub, dropped, held, incomplete, posted_inline
                 ),
                 *tail,
+                *notes,
             )
         )
 
@@ -740,6 +753,9 @@ def render_comment(
 
     findings = list(kept)
     body = assemble(tuple(findings), 0)
+    if notes and not fits(body):
+        notes = ("## Review settings\n\nLeft out to fit the post limit.",)
+        body = assemble(tuple(findings), 0)
     if fits(body):
         return f"{body}\n\n{mark}"
     # The cut must not land inside a finding's inner code span, where an
@@ -831,12 +847,18 @@ def _trace_line(report: ReviewReport, scrub: Callable[[str], str]) -> tuple[str,
     return (f"Trace id: `{scrub(report.trace_id)}`.",)
 
 
-def _section(title: str, items: tuple[str, ...], scrub: Callable[[str], str]) -> str:
+def _section(
+    title: str,
+    items: tuple[str, ...],
+    scrub: Callable[[str], str],
+    limit: int = MAX_QUOTED_CHARS,
+) -> str:
     if not items:
         listed = "None."
     else:
         listed = "\n".join(
-            f"- {render_quoted(quote_untrusted(item, scrub=scrub))}" for item in items
+            f"- {render_quoted(quote_untrusted(item, limit, scrub=scrub))}"
+            for item in items
         )
     return f"## {title}\n\n{listed}"
 

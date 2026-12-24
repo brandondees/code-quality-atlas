@@ -454,7 +454,8 @@ preference-tier findings.
 **The verbosity dial may be lowered only.** `brief` drops the lens
 bookkeeping (Lenses run, Lenses not run, Lens decisions) and the Cost
 section, and keeps the Findings section, the coverage note, the Limit
-stops, and a delta review's resolved and carried sections. One
+stops, a delta review's resolved and carried sections, and the Review
+settings section. One
 exception, from the #757 composition (r1 review of #770): on an
 **incomplete** review the brief post keeps `Lenses not run` too, because
 the REVIEW INCOMPLETE banner and the Findings section's incomplete note
@@ -463,6 +464,15 @@ dangles. The Findings section and the coverage note are never
 suppressible at any verbosity; there is no value above `full`, so no
 setting can make the post more verbose than the body the service already
 sends.
+
+**The post says how the repo's settings were read (#1415).** A **Review
+settings** section lists each merge-base or default-branch setting line
+the review could not use, the model tier and review mode it ran on and
+any cap on them, the risk level, the merge verdict's reasons when the
+repo opted in, and each declared command the grounding pass had no time
+for. It is controller text, at most 20 notes, absent when there is
+nothing to say, and the first thing left out of a post over the length
+limit.
 
 **An unusable line fails open to its key's default and is named.** A
 `review_severity_floor:` line that is not one of the four severity names

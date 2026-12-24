@@ -6,6 +6,7 @@ import contextvars
 import dataclasses
 import inspect
 import json
+import shutil
 import threading
 import time
 from dataclasses import replace
@@ -13,12 +14,20 @@ from pathlib import Path
 
 import pytest
 
+from atlas_reviewer import coordinator
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
     POST_PERMISSIONS,
     POST_WRITABLE,
     AppInstallationTokens,
+)
+from atlas_reviewer.grounding import (
+    OUT_OF_TIME_NOTE,
+    GroundingCommand,
+    GroundingOutcome,
+    GroundingPlan,
+    GroundingResult,
 )
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.lens_contract import Severity
@@ -57,6 +66,7 @@ from atlas_reviewer.service_post import (
 )
 from atlas_reviewer.service_queue import Board, JobState
 from atlas_reviewer.service_run import (
+    MAX_SETTINGS_NOTES,
     ParsedFinding,
     ReviewReport,
     ReviewRun,
@@ -65,6 +75,7 @@ from atlas_reviewer.service_run import (
 )
 from atlas_reviewer.telemetry import Telemetry
 from atlas_reviewer.threads import finding_marker
+from atlas_reviewer.verdict import STATUS_PREFIX
 
 SECRET = "webhook-secret-value"
 SHA = "d" * 40
@@ -2394,6 +2405,118 @@ def test_a_fail_open_post_line_is_named_and_never_echoes_the_value():
     assert "review_severity_floor:" in body
     assert "ignored and the default" in body
     assert _MINOR in body
+
+
+def _settings_draft(tmp_path, monkeypatch) -> str:
+    """A real offline review's draft, of a repo whose merge-base REVIEW.md
+    names a tier, a mode above the operator's cap and an unknown key, and
+    whose default-branch copy holds a test-commands line it cannot use. One
+    of its declared commands did not fit the grounding pass's budget."""
+    from .helpers import FIXTURE
+    from .test_cli import run_cli
+
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_model_tier: fast\nreview_mode: deep\nreview_wibble: on\n",
+        encoding="utf-8",
+    )
+    (fixtures / "REVIEW.md").write_text(
+        "review_test_commands: rm -rf / && true\n", encoding="utf-8"
+    )
+    command = GroundingCommand("lint", "npm run lint", "npm", "ci.yml")
+    late = GroundingResult(command, note=f"{OUT_OF_TIME_NOTE} (3s left)")
+    lost = GroundingResult(command, note="the exec failed: https://internal.example")
+    monkeypatch.setattr(
+        coordinator,
+        "synthesize",
+        lambda *args, _real=coordinator.synthesize, **kwargs: _real(
+            *args,
+            **{
+                **kwargs,
+                "grounding": GroundingOutcome(GroundingPlan((command,)), (late, lost)),
+            },
+        ),
+    )
+    code, draft, err = run_cli(
+        "--state-dir", str(tmp_path / "state"), "agentic-review", "--dry-run",
+        "--event", str(FIXTURE / "event.json"), "--fixtures", str(fixtures),
+        "--pool-size", "1", "--depth", "review",
+        "--lens-script", str(FIXTURE / "scenarios" / "approve.json"),
+    )  # fmt: skip
+    assert code == 0, err
+    return draft
+
+
+def test_the_post_says_how_the_repos_settings_were_read(tmp_path, monkeypatch):
+    """#1415: the notes were in the draft alone, which the service deletes.
+    The severity floor and the brief dial hide none of them. Mutants: the
+    status line without its notes, the report without them, and a brief
+    post that drops the section."""
+    report = summarize_draft(_settings_draft(tmp_path, monkeypatch))
+    for config in (None, _floor(floor=Severity.BLOCKER), _floor(verbosity="brief")):
+        body = render_comment(report, "k", identity, post=config)
+        notes = body.split("## Review settings\n\n", 1)[1].replace("\\", "")
+        for said in (
+            "review_test_commands:",
+            "review_wibble:",
+            "is ignored",
+            "review_model_tier:",
+            "the deep review mode was asked for",
+            "caps reviews at quick",
+            "the review's risk level was",
+            "the declared command npm run lint was not run",
+        ):
+            assert said in notes, said
+        # The picker's reply is model text, and a lost command's note quotes
+        # an error: both stay in the draft. So does the rejected value.
+        assert "Lens selection" not in body
+        assert "internal.example" not in body
+        assert "rm -rf" not in body
+
+
+def test_a_draft_without_settings_notes_posts_no_section():
+    """An older draft, and a field no coordinator writes."""
+    status = {"mode": "agentic", "review_event": "COMMENT", "coverage_complete": True}
+    for extra in (
+        {},
+        {"settings_notes": []},
+        {"settings_notes": "x"},
+        {"settings_notes": [1, None, ""]},
+    ):
+        line = f"{STATUS_PREFIX}{json.dumps({**status, **extra})} -->"
+        report = summarize_draft(f"{line}\n\nhead\n")
+        assert report.notes == ()
+        assert "Review settings" not in render_comment(report, "k", identity)
+
+
+def test_the_settings_notes_are_bounded_and_inert():
+    status = {
+        "mode": "agentic",
+        "review_event": "COMMENT",
+        "settings_notes": ["<b>@owner</b> " + "x" * 5000, *["note"] * 30],
+    }
+    report = summarize_draft(f"{STATUS_PREFIX}{json.dumps(status)} -->\n\nhead\n")
+    assert len(report.notes) == MAX_SETTINGS_NOTES + 1
+    assert report.notes[-1] == "11 more note(s) are not shown"
+    body = render_comment(report, "k", identity)
+    assert "\\<b\\>`@owner`" in body
+    assert len(max(body.splitlines(), key=len)) < 1_100
+
+
+def test_a_post_over_the_limit_gives_up_the_settings_before_a_finding():
+    finding = inline_finding("L1-F1", "calc.py:2", "y" * 500, fix="z" * 90)
+    body = ""
+    count = 0
+    while "Left out to fit" not in body:
+        count += 1
+        report = dataclasses.replace(
+            _inline_report(*[finding] * count), notes=("a note " * 100,) * 20
+        )
+        body = render_comment(report, "k", identity)
+        assert body.count("y" * 500) == count
+    assert "a note" not in body.split("## Review settings", 1)[1]
+    assert len(body) <= 65_000
 
 
 def test_the_brief_post_drops_the_bookkeeping_and_keeps_the_protected():
