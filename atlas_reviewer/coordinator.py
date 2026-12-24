@@ -5152,14 +5152,17 @@ def _with_merge(
         )
     )
     reply: FinalReply | None = None
-    tools_lost = ""
+    tools_fault = ""
     tree = HeadTree(head_tree, unpack) if head_tree and tool_turns > 0 else None
     fallback = TurnRequest(merge_system(fence_nonce), (first_turn,), (), None)
 
-    def failed(exc: Exception) -> AgenticReview:
-        return _merge_not_applied(
-            review, spend, f"{type(exc).__name__}: {scrubber(str(exc)).text}"
-        )
+    def described(exc: Exception) -> str:
+        return f"{type(exc).__name__}: {scrubber(str(exc)).text}"
+
+    def not_applied(detail: str) -> AgenticReview:
+        if tools_fault:
+            detail += f" (its tools had failed first: {tools_fault})"
+        return _merge_not_applied(review, spend, detail)
 
     try:
         if tree is not None and tree.available:
@@ -5178,12 +5181,9 @@ def _with_merge(
         # The lenses ran before the refusal, so their findings stand and
         # the review is partial, not absent (D92, issue #1453). The spend
         # has halted: the tool-less call would only be refused again.
-        return failed(exc)
+        return not_applied(described(exc))
     except Exception as exc:  # noqa: BLE001 -- the tool-less call is the fallback
-        tools_lost = (
-            f" -- without its tools, which failed: {type(exc).__name__}: "
-            f"{scrubber(str(exc)).text}"
-        )
+        tools_fault = described(exc)
     if reply is None:
         # The tool-less call: the merge as it was before the tools, and
         # the fallback when the tool loop could not produce a reply.
@@ -5199,19 +5199,24 @@ def _with_merge(
                 usage_lens="merge",
             )
         except BoundedCallRefused as exc:
-            return _merge_not_applied(review, spend, str(exc))
+            return not_applied(str(exc))
         except Exception as exc:  # noqa: BLE001 -- a failed merge leaves the findings standing
-            return failed(exc)
+            return not_applied(described(exc))
     try:
         kept, result = reconcile(parse_merge_reply(reply.text), findings)
     except ContractError as exc:
-        return _merge_not_applied(
-            review,
-            spend,
+        return not_applied(
             f"the merge reply did not reconcile ({scrubber(str(exc)).text}); "
-            "the findings stand unmerged",
+            "the findings stand unmerged"
         )
-    note = _merge_section_note(result) + tools_lost
+    note = _merge_section_note(result)
+    if tools_fault:
+        # The draft renders an applied note as prose, and the fault can hold
+        # the provider's words (its `finish_reason`, say). Unquoted, a line
+        # of it could pass for a heading the post reads findings under.
+        note += " -- without its tools, which failed: " + quote_untrusted(
+            tools_fault, QUOTED_CHARS, scrub=str
+        )
     return replace(
         review,
         findings=rank(kept),
@@ -7385,7 +7390,8 @@ def _merge_lines(review: AgenticReview, scrub: Callable[[str], str]) -> list[str
         ]
     # The applied note is controller text -- the counts the reply's
     # reconciled proposals produced -- so it reads as prose, like the
-    # ceiling note does.
+    # ceiling note does. `_with_merge` quotes the one part that is not, the
+    # fault that cost the call its tools.
     return ["", "## Synthesis merge", "", merge.note]
 
 

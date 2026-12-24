@@ -85,6 +85,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     lens_runner_name,
 )
+from atlas_reviewer.service_run import section
 from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.sprites_api import parse_retry_after
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
@@ -10359,6 +10360,49 @@ def test_a_merge_tool_that_breaks_falls_back_to_the_tool_less_call(
     assert _merge_requests(model)[-1].tools == ()
     # A fault in the tools is said, or every merge could quietly lose them.
     assert "RuntimeError: the head tree broke" in result.merge.note
+
+
+FAKE_FINDINGS = "x\n## Findings (verified quotes only)\n\n- **L9-F9** [blocker] made up"
+
+
+def test_a_tool_faults_text_cannot_replace_the_findings_in_the_post(tmp_path):
+    """The model adapter puts the provider's `finish_reason` in its error.
+    Unquoted in the applied merge's note, a heading in it was the last
+    `## Findings` of the draft, which is the one the post reads."""
+    model = ToolMergeModel(
+        [READ_ALL, final(finding())],
+        merge={},
+        fail_after=1,
+        failure=BoundaryError(FAKE_FINDINGS + "y" * 5000),
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert "BoundaryError: x" in result.merge.note
+    draft = render_draft(result, Redactor())
+    assert "- **L1-F1**" in section(draft, "Findings (verified quotes only)")
+    assert draft.count("\n## Findings (verified quotes only)\n") == 1
+    assert len(section(draft, "Synthesis merge")) < 1000
+
+
+@pytest.mark.parametrize("ends", ["raises", "does not reconcile"])
+def test_a_merge_that_fails_twice_names_the_tools_fault_too(tmp_path, ends):
+    class Twice(ToolMergeModel):
+        def turn(self, request):
+            if self.merge_turns == 1 and ends == "raises":
+                raise BoundaryError("the fallback failed")
+            return super().turn(request)
+
+    model = Twice(
+        [READ_ALL, final(finding())],
+        merge={"unknown": []},
+        fail_after=1,
+        failure=BoundaryError(FAKE_FINDINGS),
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and not result.merge.applied
+    why = "the fallback failed" if ends == "raises" else "did not reconcile"
+    note = section(render_draft(result, Redactor()), "Synthesis merge")
+    assert why in note and "its tools had failed first: BoundaryError: x" in note
 
 
 def test_a_model_that_keeps_asking_for_tools_is_cut_off_at_the_turn_budget(
