@@ -795,7 +795,7 @@ def test_a_trimmed_history_keeps_real_authors_dates_messages_and_merges(
     assert sorted(names) == ["bob", "lat", "mer", "sid"]
     merge_row = next(r for r in rows if r.startswith("mer|"))
     assert len(merge_row.split("|")[4].split()) == 2  # still a two-parent merge
-    assert "2020-01-05T10:00:00+00:00" in merge_row
+    assert "2020-01-05T10:00:00" in merge_row  # git prints UTC as +00:00 or Z
     # The side commit blames to its own author, not the merger.
     assert (
         _rev(side, "blame", "-e", "--porcelain", "h~1", "--", "side.txt").count(
