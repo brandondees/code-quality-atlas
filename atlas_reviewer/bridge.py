@@ -734,15 +734,17 @@ class BridgeSecret:
     """A possible committed secret in a result: its pattern label and,
     where the result locates it, the path and line (in the revision read,
     or the head side of a diff). Never the value. `in_diff` marks one the
-    controller's own scan of the pull request's diff located (#1417). A
-    tool's hit is `preexisting` by its file, not by its line: False says
-    only that the pull request changes the file."""
+    controller's own scan of the pull request's diff located (#1417), and
+    `removed` one of those on a line the diff takes out, which `line`
+    numbers on the old side. A tool's hit is `preexisting` by its file, not
+    by its line: False says only that the pull request changes the file."""
 
     label: str
     path: str | None
     line: int | None
     preexisting: bool
     in_diff: bool = False
+    removed: bool = False
 
 
 class MutantOutcome(StrEnum):

@@ -968,20 +968,31 @@ def merged_secrets(
     adds ahead of the ones it only shows, then what the lenses' tools hit
     elsewhere. A diff line is listed once, under its vendor pattern rather
     than the generic `assignment` one, and a tool's hit on a line the scan
-    already lists adds nothing."""
-    labels: dict[tuple[str, int | None, bool], list[str]] = {}
+    already lists adds nothing. A removed line is numbered on the old side
+    and any other on the new one, so two with one number are two places,
+    and a removed one does not cover a tool's read of HEAD."""
+    labels: dict[tuple[str, int | None, str], list[str]] = {}
     for hit in diff.findings:
-        place = (hit.path, hit.line, hit.side in ("removed", "context"))
-        labels.setdefault(place, []).append(hit.label)
+        labels.setdefault((hit.path, hit.line, hit.side), []).append(hit.label)
     in_diff: list[BridgeSecret] = []
-    covered: set[tuple[str | None, int | None, str]] = set()
-    for (path, line, preexisting), names in labels.items():
+    covered: set[tuple[str | None, int | None, str, bool]] = set()
+    for (path, line, side), names in labels.items():
         vendor = [name for name in names if name != ASSIGNMENT]
         label = ", ".join(dict.fromkeys(vendor or names))
-        in_diff.append(BridgeSecret(label, path, line, preexisting, in_diff=True))
-        covered |= {(path, line, name) for name in (*names, ASSIGNMENT)}
+        removed = side == "removed"
+        old = removed or side == "context"
+        in_diff.append(
+            BridgeSecret(label, path, line, old, in_diff=True, removed=removed)
+        )
+        covered |= {
+            (path, line, name, preexisting)
+            for name in (*names, ASSIGNMENT)
+            for preexisting in ((True,) if removed else (True, False))
+        }
     in_diff.sort(key=lambda secret: secret.preexisting)
-    elsewhere = (s for s in found if (s.path, s.line, s.label) not in covered)
+    elsewhere = (
+        s for s in found if (s.path, s.line, s.label, s.preexisting) not in covered
+    )
     return (*in_diff, *dict.fromkeys(elsewhere))
 
 
@@ -7436,10 +7447,12 @@ def _secret_line(s: BridgeSecret, scrub: Callable[[str], str]) -> str:
     )
     # `service_run` reads the kind off this line: the post carries what the
     # diff scan located, and leaves out what only a tool met, which may sit
-    # on a line the PR never shows. So the first two kinds are for an
+    # on a line the PR never shows. So the first three kinds are for an
     # `in_diff` hit alone, and the last two for a tool's.
     if s.in_diff:
         kind = "pre-existing, in the diff" if s.preexisting else "introduced"
+        if s.removed:
+            kind = "removed, in the diff"
     else:
         kind = (
             "pre-existing"

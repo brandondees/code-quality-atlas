@@ -2101,7 +2101,7 @@ def test_the_review_lists_each_secret_line_once_with_the_diffs_first():
     ]
     assert merged_secrets(diff, found) == (
         BridgeSecret("github-token, slack-token", "a.py", 4, False, in_diff=True),
-        BridgeSecret("aws-key-id", "a.py", 4, True, in_diff=True),
+        BridgeSecret("aws-key-id", "a.py", 4, True, in_diff=True, removed=True),
         elsewhere,
     )
     assert merged_secrets(DiffSecrets(), found[1:]) == (found[1], elsewhere)
@@ -2179,6 +2179,37 @@ def test_only_a_hit_the_diff_scan_made_reaches_the_post(preexisting):
     draft = render_draft(replace(result, secrets=(*shown, *found)), Redactor())
     assert draft.count("possible committed secret (github-token)") == 5
     assert len(summarize_draft(draft).secrets) == 2
+
+
+def test_a_removed_line_and_a_kept_line_with_one_number_are_two_secrets():
+    """A removed line is numbered on the old side and a kept one on the
+    new side, so the two can share a number. Each is listed, the removed
+    one as removed, and neither hides a read of HEAD at that number."""
+    from atlas_reviewer.committed_secrets import scan_diff
+    from atlas_reviewer.coordinator import merged_secrets
+    from atlas_reviewer.service_run import summarize_draft
+
+    line = f'TOKEN = "{TOKEN}"'
+    both = scan_diff(
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        f"@@ -4,2 +3,2 @@\n-{line}\n+x = 1\n {line}\n"
+    )
+    assert {(hit.side, hit.line) for hit in both.findings} == {
+        ("removed", 4), ("context", 4)
+    }  # fmt: skip
+    listed = merged_secrets(both, ())
+    assert len(listed) == 2
+    result = replace(synthesize([lens_result(clean())]), secrets=listed)
+    posted = summarize_draft(render_draft(result, Redactor())).secrets
+    assert sum("removed, in the diff" in bullet for bullet in posted) == 1
+    assert sum("pre-existing, in the diff" in bullet for bullet in posted) == 1
+
+    removed = replace(
+        both, findings=tuple(hit for hit in both.findings if hit.side == "removed")
+    )
+    at_head = BridgeSecret("github-token", "a.py", 4, False)
+    at_base = BridgeSecret("github-token", "a.py", 4, True)
+    assert merged_secrets(removed, (at_base, at_head))[1:] == (at_head,)
 
 
 def test_a_quote_matched_within_the_window_is_tagged_in_the_draft():

@@ -1312,7 +1312,8 @@ def _findings(draft: str) -> tuple[str, ...]:
 # and no other: a tool's hit in a changed file can sit on a line the pull
 # request never shows, and the post must not point at it.
 _DIFF_SECRET = re.compile(
-    r" in `[^`]*`, (?:introduced|pre-existing, in the diff); rotate if real$"
+    r" in `[^`]*`, (?:introduced|(?:pre-existing|removed), in the diff)"
+    r"; rotate if real$"
 )
 
 
