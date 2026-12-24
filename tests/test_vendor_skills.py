@@ -1096,6 +1096,159 @@ def test_with_lens_coverage_hook_leaves_no_settings_json_when_script_install_fai
     assert not (target / ".claude" / "settings.json").exists()
 
 
+# --- #1341: a run that stops partway still records what it copied ---
+
+COLLAPSED_NAMES = {
+    p.parent.name for p in (ROOT / "collapsed/skills").glob("*/SKILL.md")
+}
+
+
+def test_failed_hook_step_leaves_skills_a_rerun_refreshes_and_uninstall_removes(
+    tmp_path,
+):
+    """Regression for #1341: the marker was written only at the very end, so
+    a first run whose hook step failed on an invalid settings.json left its
+    copied skills unrecorded. After the JSON was fixed, the rerun skipped
+    every one as "not vendored by a prior run of this tool", and --uninstall
+    removed the license files but none of the skills."""
+    target = tmp_path / "target-repo"
+    settings = target / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text("{not json\n")
+    skills_dir = target / ".claude" / "skills"
+    args = ("--collapsed", "--with-lens-coverage-hook")
+
+    failed = run_vendor_raw(target, *args)
+    assert failed.returncode != 0
+    assert "is not valid JSON" in failed.stderr
+    assert settings.read_text() == "{not json\n"
+    assert marker_names(target) == COLLAPSED_NAMES
+
+    settings.write_text("{}\n")
+    # Prove the rerun really refreshes a directory the failed run left.
+    stale = skills_dir / min(COLLAPSED_NAMES) / "stale-file.txt"
+    stale.write_text("from the failed run\n")
+    rerun = run_vendor(target, *args)
+    assert f"Vendored {len(COLLAPSED_NAMES)} skill(s)" in rerun.stdout
+    assert "skipping" not in rerun.stderr
+    assert not stale.exists()
+    marker_lines = (skills_dir / ".atlas-vendored").read_text().splitlines()
+    assert any(line.startswith("# source=") for line in marker_lines)
+    # One line a name: the rerun rewrites the early record, not adds to it.
+    assert sorted(x for x in marker_lines if not x.startswith("#")) == sorted(
+        COLLAPSED_NAMES
+    )
+
+    uninstalled = run_vendor(target, "--uninstall")
+    assert f"Uninstalled {len(COLLAPSED_NAMES)} skill(s)" in uninstalled.stdout
+    assert not skills_dir.exists()
+
+
+def test_uninstall_after_a_run_that_stopped_before_the_attribution_files(tmp_path):
+    """#1341's other interruption points: a run that stops right after the
+    copies, before NOTICE.md or anything later is written, must also leave
+    the copied skills recorded, and never claim a directory it skipped."""
+    target = tmp_path / "target-repo"
+    skills_dir = target / ".claude" / "skills"
+    # A directory where the notice file goes makes its write fail.
+    (skills_dir / "NOTICE.md").mkdir(parents=True)
+    mine = min(COLLAPSED_NAMES)
+    (skills_dir / mine).mkdir()
+    (skills_dir / mine / "SKILL.md").write_text("# hand-authored\n")
+
+    failed = run_vendor_raw(target, "--collapsed")
+    assert failed.returncode != 0
+    assert "NOTICE.md" in failed.stderr
+    assert marker_names(target) == COLLAPSED_NAMES - {mine}
+
+    # A second run that stops at the same point adds no duplicate lines.
+    assert run_vendor_raw(target, "--collapsed").returncode != 0
+    marker_lines = (skills_dir / ".atlas-vendored").read_text().splitlines()
+    assert sorted(marker_lines) == sorted(COLLAPSED_NAMES - {mine})
+
+    (skills_dir / "NOTICE.md").rmdir()
+    run_vendor(target, "--uninstall")
+    assert [p.name for p in skills_dir.iterdir()] == [mine]
+    assert (skills_dir / mine / "SKILL.md").read_text() == "# hand-authored\n"
+
+
+def test_uninstalling_a_partial_run_keeps_a_license_that_was_already_there(tmp_path):
+    """A run that stopped before the attribution files never wrote the
+    license, so --uninstall must not delete one the target repo had."""
+    target = tmp_path / "target-repo"
+    skills_dir = target / ".claude" / "skills"
+    (skills_dir / "NOTICE.md").mkdir(parents=True)
+    license_file = skills_dir / "LICENSE-CC-BY-4.0"
+    license_file.write_text("the target repo's own copy\n")
+
+    assert run_vendor_raw(target, "--collapsed").returncode != 0
+    assert license_file.read_text() == "the target repo's own copy\n"
+    (skills_dir / "NOTICE.md").rmdir()
+    result = run_vendor(target, "--uninstall")
+    assert "leaving" in result.stderr
+    assert [p.name for p in skills_dir.iterdir()] == ["LICENSE-CC-BY-4.0"]
+
+
+def test_a_run_that_stopped_between_the_notice_and_the_license_keeps_the_license(
+    tmp_path,
+):
+    """The notice is this tool's, but the run never got to the license: the
+    one that is there is the target repo's. A signed notice alone must not
+    let --uninstall delete it."""
+    target = tmp_path / "target-repo"
+    skills_dir = target / ".claude" / "skills"
+    # A directory where the license file goes, holding one of the same name
+    # as a directory, makes the copy fail after the notice is written.
+    (skills_dir / "LICENSE-CC-BY-4.0" / "LICENSE-CC-BY-4.0").mkdir(parents=True)
+    assert run_vendor_raw(target, "--collapsed").returncode != 0
+    assert "tooling/vendor-skills.sh" in (skills_dir / "NOTICE.md").read_text()
+
+    (skills_dir / "LICENSE-CC-BY-4.0" / "LICENSE-CC-BY-4.0").rmdir()
+    (skills_dir / "LICENSE-CC-BY-4.0").rmdir()
+    license_file = skills_dir / "LICENSE-CC-BY-4.0"
+    license_file.write_text("the target repo's own copy\n")
+    result = run_vendor(target, "--uninstall")
+    assert "leaving" in result.stderr
+    assert [p.name for p in skills_dir.iterdir()] == ["LICENSE-CC-BY-4.0"]
+    assert license_file.read_text() == "the target repo's own copy\n"
+
+
+def test_uninstalling_a_run_that_stopped_after_the_license_removes_it(tmp_path):
+    """The other side: this run wrote the license and then stopped, so the
+    marker says so and --uninstall leaves nothing behind, also when the
+    notice is gone by then."""
+    target = tmp_path / "target-repo"
+    skills_dir = target / ".claude" / "skills"
+    skills_dir.mkdir(parents=True)
+    (target / ".claude" / "settings.json").write_text("{not json\n")
+    failed = run_vendor_raw(target, "--collapsed", "--with-lens-coverage-hook")
+    assert failed.returncode != 0
+    assert (skills_dir / "LICENSE-CC-BY-4.0").is_file()
+    assert "# source=" not in (skills_dir / ".atlas-vendored").read_text()
+
+    (skills_dir / "NOTICE.md").unlink()
+    result = run_vendor(target, "--uninstall")
+    assert "leaving" not in result.stderr
+    assert not skills_dir.exists()
+
+
+def test_uninstalling_again_after_a_kept_notice_still_removes_the_license(tmp_path):
+    """An --uninstall that leaves an edited NOTICE.md rewrites the marker.
+    That marker still says the run finished, so once the notice is gone the
+    next --uninstall removes the license this tool wrote."""
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target)
+    skills_dir = target / ".claude" / "skills"
+    (skills_dir / "NOTICE.md").write_text("edited\n")
+    assert run_vendor_raw(target, "--uninstall").returncode == 1
+
+    (skills_dir / "NOTICE.md").unlink()
+    result = run_vendor(target, "--uninstall")
+    assert "leaving" not in result.stderr
+    assert not skills_dir.exists()
+
+
 def test_collect_skill_names_sorts_under_the_c_locale(tmp_path):
     """`collect_skill_names` is sourced and called directly, against a
     temp skills/ tree and a `sort` shim first on PATH that records the
