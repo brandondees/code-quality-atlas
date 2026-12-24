@@ -45,6 +45,8 @@ from atlas_reviewer.pricing import (
 )
 from atlas_reviewer.prompt import Prompt
 
+from .helpers import UNREADABLE_JSON
+
 KEY = "sk-or-v1-" + "f" * 64
 API = "https://openrouter.ai/api/v1"
 SMALL = Prompt("system", "review this")
@@ -1708,6 +1710,7 @@ def test_limits_reject_nonsense():
         (reply({}, status=404), "HTTP 404"),
         (reply(b"<html>"), "non-JSON"),
         (reply(b'{"a": "\xff"}'), "non-JSON"),
+        *((reply(raw.encode()), "non-JSON") for raw in UNREADABLE_JSON.values()),
         (reply([]), "non-object"),
         (reply({"data": "x"}), "no data object"),
         (reply(catalog(prompt="-1")), "unknown"),
@@ -2279,12 +2282,19 @@ def test_dated_variant_of_the_pinned_model_is_accepted():
     assert provider(fake).complete(SMALL) == "review text"
 
 
-@pytest.mark.parametrize("body", [b"<html>", b'{"a": "\xff"}'])
+@pytest.mark.parametrize(
+    "body",
+    [b"<html>", b'{"a": "\xff"}', *(raw.encode() for raw in UNREADABLE_JSON.values())],
+    ids=["html", "not utf-8", *UNREADABLE_JSON],
+)
 def test_unparseable_completion_is_settled_and_raised(body):
     p = provider(OpenRouterFake(reply(body)))
     with pytest.raises(BoundaryError, match="non-JSON"):
         p.complete(SMALL)
     assert "unparseable response" in p.usage_lines()[1]
+    # Served and unpriced: the reservation stays as the bill (D43).
+    (record,) = p.budget.calls
+    assert (record.actual_usd, record.held) == (None, False)
 
 
 def test_max_price_is_the_pinned_endpoints_highest_price_not_the_catalog_headline():
@@ -3184,5 +3194,7 @@ def test_a_flagged_403_and_an_in_flight_402_stay_per_call_errors():
     assert isinstance(dry, KeyRefusedError)
     assert limit_source(b"not json") == ""
     assert limit_source(b"[1]") == ""
+    # Issue #1377: under the size cap, and still too deep to load.
+    assert limit_source(b"[" * 60_000) == ""
     assert limit_source(b'{"error": {"metadata": {"limit_source": 3}}}') == ""
     assert limit_source(b" " * (64 * 1024 + 1)) == ""

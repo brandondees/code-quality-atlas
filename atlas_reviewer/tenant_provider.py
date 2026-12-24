@@ -861,7 +861,7 @@ def _is_dated_revision(served: str, model_id: str) -> bool:
 def _json_object(raw: bytes) -> Json:
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise BoundaryError(
             "the tenant endpoint returned a non-JSON response"
         ) from None
@@ -963,7 +963,7 @@ def _catalog_document(path: str) -> Json:
         )
     try:
         data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise PricingUnknownError(
             "the operator's price table returned a non-JSON response"
         ) from None

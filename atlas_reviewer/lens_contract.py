@@ -226,13 +226,7 @@ def parse_reply(text: str) -> LensReply:
     """The reply as one JSON object `{"lens", "body_sha256", "findings"}`,
     bare, or as the last fenced JSON object when prose surrounds it (the
     whole reply inside one fence is that last block)."""
-    stripped = text.strip()
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError:
-        data = last_fenced_object(stripped)
-        if data is NO_OBJECT:
-            raise ContractError("the reply is not one JSON object") from None
+    data = reply_json(text)
     if not isinstance(data, dict) or set(data) != _REPLY_KEYS:
         raise ContractError(
             "the reply must be an object with exactly the keys "
@@ -259,20 +253,20 @@ def parse_reply(text: str) -> LensReply:
     return LensReply(lens, digest, tuple(kept), tuple(dropped))
 
 
-def last_fenced_object(text: str) -> Any:
-    """The last ```-fenced block's JSON, or `NO_OBJECT` when there is no
-    closed fence or its content does not parse. A model often writes prose
-    before the JSON it meant as the reply; the last block is that JSON."""
-    blocks = _ANY_FENCE.findall(text)
-    if not blocks:
-        return NO_OBJECT
-    try:
-        return json.loads(blocks[-1])
-    except (json.JSONDecodeError, RecursionError):
-        return NO_OBJECT
-
-
-NO_OBJECT: Any = object()
+def reply_json(text: str) -> Any:
+    """The JSON a model's reply holds: the whole reply, bare, or its last
+    ```-fenced block. A model often writes prose before the JSON it meant as
+    the reply; the last block is that JSON. A reply that holds neither is a
+    `ContractError`. `json.loads` raises more than `JSONDecodeError` on a
+    model's text: a plain `ValueError` for an integer of over 4,300 digits
+    and a `RecursionError` for deep nesting (issue #1377)."""
+    stripped = text.strip()
+    for candidate in (stripped, *_ANY_FENCE.findall(stripped)[-1:]):
+        try:
+            return json.loads(candidate)
+        except (ValueError, RecursionError):
+            continue
+    raise ContractError("the reply is not one JSON object")
 
 
 def _finding(index: int, raw: Any) -> Finding:

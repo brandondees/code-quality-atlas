@@ -103,7 +103,6 @@ from atlas_reviewer.lens_contract import (
     MAX_FINDINGS,
     MAX_LENS_CHARS,
     MAX_TEXT_CHARS,
-    NO_OBJECT,
     ContractError,
     Finding,
     LineRange,
@@ -112,7 +111,7 @@ from atlas_reviewer.lens_contract import (
     WholeFile,
     _parse_finding,
     dropped_note,
-    last_fenced_object,
+    reply_json,
 )
 from atlas_reviewer.lens_loop import retry_reasons
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
@@ -225,13 +224,7 @@ def parse_reassess_reply(text: str) -> ReassessReply:
     a withdrawn entry is `{"id", "reason"}`, and a withdrawal without a
     reason is refused, because the reason is the output a reader relies
     on."""
-    stripped = text.strip()
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError:
-        data = last_fenced_object(stripped)
-        if data is NO_OBJECT:
-            raise ContractError("the reply is not one JSON object") from None
+    data = reply_json(text)
     if not isinstance(data, dict) or not set(data) <= _REPLY_KEYS:
         raise ContractError(
             "the reply must be an object with the keys "
@@ -251,7 +244,7 @@ def parse_reassess_reply(text: str) -> ReassessReply:
         raise ContractError("findings must be a list")
     if len(findings) > MAX_FINDINGS:
         raise ContractError(f"more than {MAX_FINDINGS} findings")
-    withdrawn = data.get("withdrawn", ())
+    withdrawn = data.get("withdrawn", [])
     if not isinstance(withdrawn, list):
         raise ContractError("withdrawn must be a list")
     if len(withdrawn) > MAX_FINDINGS:

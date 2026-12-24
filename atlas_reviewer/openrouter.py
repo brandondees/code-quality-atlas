@@ -281,7 +281,7 @@ def limit_source(body: bytes | None) -> str:
         return ""
     try:
         data = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return ""
     error = data.get("error") if isinstance(data, dict) else None
     metadata = error.get("metadata") if isinstance(error, dict) else None
@@ -1451,7 +1451,9 @@ class OpenRouterProvider:
 def _json_object(raw: bytes, where: str, error: type[BoundaryError]) -> Json:
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
+        # Not only `JSONDecodeError`: an integer of over 4,300 digits is a
+        # plain `ValueError`, and deep nesting a `RecursionError` (#1377).
         raise error(f"non-JSON response from {where}") from None
     if not isinstance(data, dict):
         raise error(f"non-object response from {where}")

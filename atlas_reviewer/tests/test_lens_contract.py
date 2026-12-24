@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from atlas_reviewer.delta import parse_carry_reply, parse_decision_reply
 from atlas_reviewer.lens_contract import (
     MAX_FINDINGS,
     MAX_LENS_CHARS,
@@ -19,7 +20,18 @@ from atlas_reviewer.lens_contract import (
     parse_location,
     parse_reply,
 )
+from atlas_reviewer.reassess import parse_reassess_reply
+from atlas_reviewer.synthesis import MergeReply, parse_merge_reply
 
+from .helpers import UNREADABLE_JSON
+
+PARSERS = {
+    "lens": parse_reply,
+    "merge": parse_merge_reply,
+    "reassess": parse_reassess_reply,
+    "carry": parse_carry_reply,
+    "decision": lambda text: parse_decision_reply(text, ("a-lens",)),
+}
 DIGEST = "a" * 64
 
 
@@ -63,6 +75,26 @@ def test_a_contract_reply_parses_into_typed_findings():
     assert f.evidence == "return sum(round(x, 2) for x in xs)"
     assert f.siblings == "none found in src/"
     assert f.sets_verdict
+
+
+@pytest.mark.parametrize("parse", PARSERS.values(), ids=PARSERS)
+@pytest.mark.parametrize("raw", UNREADABLE_JSON.values(), ids=UNREADABLE_JSON)
+@pytest.mark.parametrize("wrap", ["{}", "Here it is:\n```json\n{}\n```"])
+def test_json_python_cannot_load_breaks_the_contract_in_every_parser(parse, raw, wrap):
+    """Issue #1377: `ContractError` is what earns a reply its repair turn
+    or its named note. Anything else ended the whole review."""
+    with pytest.raises(ContractError, match="not one JSON object"):
+        parse(wrap.replace("{}", raw))
+
+
+@pytest.mark.parametrize("key", ["clusters", "dispositions"])
+def test_a_merge_replys_lists_may_be_null_but_nothing_else(key):
+    assert parse_merge_reply(json.dumps({key: None})) == MergeReply((), ())
+    for bad in (3, "x", {}, False):
+        with pytest.raises(ContractError, match=f"{key} must be a list"):
+            parse_merge_reply(json.dumps({key: bad}))
+    with pytest.raises(ContractError, match=f"more than {MAX_FINDINGS} {key}"):
+        parse_merge_reply(json.dumps({key: [{}] * (MAX_FINDINGS + 1)}))
 
 
 def test_a_reply_may_sit_in_one_json_fence_and_say_no_findings():

@@ -110,6 +110,7 @@ from .helpers import (
     CUT_REPLIES,
     HEAD,
     OLD,
+    UNREADABLE_JSON,
     FakeClock,
     LocalSprites,
     StubLibrary,
@@ -2762,6 +2763,26 @@ def test_the_merge_call_merges_two_lenses_paraphrased_findings(tmp_path):
     assert """Merge: `"merged: L2-F1"`""" in draft
     assert "## Synthesis merge" in draft
     assert "the merge call: 1 cluster merged" in draft
+
+
+@pytest.mark.parametrize("key", ["clusters", "dispositions"])
+def test_a_null_list_in_the_merge_reply_keeps_the_review(tmp_path, key):
+    """Issue #1377: `null` is a natural "none" for an optional key. It
+    raised a `TypeError` after every lens had finished, and no draft was
+    written."""
+    model = merge_model([READ_ALL, final(finding())], merge={key: None})
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert [f.id for f in result.verified] == ["L1-F1"]
+    assert result.coverage_complete
+
+
+@pytest.mark.parametrize("raw", UNREADABLE_JSON.values(), ids=UNREADABLE_JSON)
+def test_a_lens_reply_python_cannot_load_earns_its_repair_turn(tmp_path, raw):
+    replies = [READ_ALL, FinalReply(raw, Decimal("0.02")), final(finding())]
+    result, _sprites = _lenses(tmp_path, [LENS], ScriptedLensModel(replies))
+    assert result.lenses[0].state is LensState.CLEAN
+    assert [f.id for f in result.verified] == ["L1-F1"]
 
 
 def test_the_merge_call_downgrades_by_annotation_and_never_lowers_the_verdict(

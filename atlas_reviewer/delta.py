@@ -71,7 +71,6 @@ the safe direction, never a silent reuse.
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -82,7 +81,6 @@ from atlas_reviewer.domain import Omission, PrEvent
 from atlas_reviewer.lens_contract import (
     MAX_FINDINGS,
     MAX_TEXT_CHARS,
-    NO_OBJECT,
     Attribution,
     ContractError,
     DesignRef,
@@ -95,7 +93,7 @@ from atlas_reviewer.lens_contract import (
     Valence,
     WholeFile,
     dropped_note,
-    last_fenced_object,
+    reply_json,
 )
 from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
 from atlas_reviewer.prompt import UntrustedBlock, fence, fence_rule
@@ -881,13 +879,7 @@ def parse_decision_reply(text: str, offered: Sequence[str]) -> tuple[LensDecisio
     be invented: only a lens the earlier review actually ran is offered,
     and the offer itself is the controller's, read from the round
     record."""
-    stripped = text.strip()
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError:
-        data = last_fenced_object(stripped)
-        if data is NO_OBJECT:
-            raise ContractError("the reply is not one JSON object") from None
+    data = reply_json(text)
     if not isinstance(data, dict) or set(data) != {"decisions"}:
         raise ContractError("the reply must be an object with the key decisions")
     entries = data["decisions"]
@@ -1029,13 +1021,7 @@ def parse_carry_reply(text: str) -> CarryReply:
     the reason and the evidence are what a reader and the controller's
     own check rely on. There is no lens or body acknowledgement: the
     assessor is the controller's own, not a lens."""
-    stripped = text.strip()
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError:
-        data = last_fenced_object(stripped)
-        if data is NO_OBJECT:
-            raise ContractError("the reply is not one JSON object") from None
+    data = reply_json(text)
     if not isinstance(data, dict) or not {"findings", "withdrawn"} >= set(data):
         raise ContractError(
             "the reply must be an object with the keys findings and withdrawn"

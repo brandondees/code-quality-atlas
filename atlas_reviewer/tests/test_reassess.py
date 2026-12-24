@@ -230,6 +230,21 @@ def test_a_reused_lens_reassesses_when_a_newer_comment_arrives(tmp_path):
     assert "three-item case" in draft
 
 
+def test_a_reassessment_reply_without_withdrawn_keeps_its_added_finding(tmp_path):
+    """Issue #1377: the key is optional, and leaving it out always failed the
+    parse, which threw the billed answer away."""
+    review(tmp_path, [READ_ALL, final(finding())], evidence_digest=UNCHANGED)
+    added = finding(severity="blocker", finding="the head's CI run now fails")
+    text = json.dumps({"lens": LENS, "body_sha256": DIGEST, "findings": [added]})
+    again, _model, _ = review(
+        tmp_path,
+        [reassess_reply(text=text)],
+        evidence_digest=NEWER,
+        context=ci_context("check_run:7003 lint FAIL"),
+    )
+    assert {f.id for f in again.verified} == {"L1-F1", "L1-F2"}
+
+
 # --------------------------------------------------- withdrawal and revision
 
 

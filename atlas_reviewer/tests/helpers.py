@@ -51,6 +51,14 @@ def ast_with_parse(parse: Callable[..., ast.AST]) -> SimpleNamespace:
     return SimpleNamespace(**{**vars(ast), "parse": parse})
 
 
+UNREADABLE_JSON = {
+    "nested too deep": "[" * 200_000,
+    "a 5,000-digit integer": '{"findings": ' + "1" * 5_000 + "}",
+}
+"""JSON text `json.loads` refuses with something other than
+`JSONDecodeError`: a `RecursionError` and a plain `ValueError` (issue
+#1377)."""
+
 CUT_REPLIES = {
     "200, chunked, cut": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nhello",
     "garbled status line": b"not http at all\r\n\r\n",

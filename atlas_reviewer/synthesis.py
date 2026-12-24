@@ -60,7 +60,6 @@ or reconcile.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -70,13 +69,12 @@ from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.findings import CoCitation, MintedFinding
 from atlas_reviewer.lens_contract import (
     MAX_FINDINGS,
-    NO_OBJECT,
     ContractError,
     LineRange,
     Location,
     Severity,
     WholeFile,
-    last_fenced_object,
+    reply_json,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
 
@@ -415,25 +413,32 @@ def parse_merge_reply(text: str) -> MergeReply:
     against the shape here; whether the ids name findings the review
     holds is the caller's check (`reconcile`), which knows the minted
     set."""
-    stripped = text.strip()
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError:
-        data = last_fenced_object(stripped)
-        if data is NO_OBJECT:
-            raise ContractError("the reply is not one JSON object") from None
+    data = reply_json(text)
     if not isinstance(data, dict) or not {"clusters", "dispositions"} >= set(data):
         raise ContractError(
             "the reply must be an object with the keys clusters and dispositions"
         )
     clusters = tuple(
-        _cluster(index, raw) for index, raw in enumerate(data.get("clusters", []), 1)
+        _cluster(index, raw) for index, raw in enumerate(_entries(data, "clusters"), 1)
     )
     dispositions = tuple(
         _disposition(index, raw)
-        for index, raw in enumerate(data.get("dispositions", []), 1)
+        for index, raw in enumerate(_entries(data, "dispositions"), 1)
     )
     return MergeReply(clusters, dispositions)
+
+
+def _entries(data: Mapping[str, Any], key: str) -> list[Any]:
+    """An optional list of the merge reply. A `null` is a model's way to
+    write "none", so it reads as an absent key does (issue #1377)."""
+    entries = data.get(key)
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise ContractError(f"{key} must be a list")
+    if len(entries) > MAX_FINDINGS:
+        raise ContractError(f"more than {MAX_FINDINGS} {key}")
+    return entries
 
 
 def _cluster(index: int, raw: Any) -> MergeCluster:

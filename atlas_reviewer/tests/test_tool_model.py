@@ -51,7 +51,7 @@ from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
 from atlas_reviewer.tool_model import OpenRouterLensModel, _payload
 
 from .agentic import BODY, DIFF, LIMITS, final, finding
-from .helpers import FakeClock
+from .helpers import UNREADABLE_JSON, FakeClock
 from .test_lens_loop import CONTRACT, LENS, NONCE, attempt, job
 from .test_openrouter import (
     KEY,
@@ -1268,6 +1268,18 @@ def test_an_unparseable_reply_on_a_no_byok_key_is_refused():
     with pytest.raises(ByokRefusedError, match="could not be parsed"):
         lens.turn(request())
     assert len(fake.chat) == 0
+
+
+@pytest.mark.parametrize("raw", UNREADABLE_JSON.values(), ids=UNREADABLE_JSON)
+def test_a_200_python_cannot_load_is_served_and_unpriced(raw):
+    """Issue #1377: it raised a `RecursionError` or a `ValueError`, which no
+    caller settles, so the call's reservation was left in flight."""
+    from atlas_reviewer.tool_model import UNPRICED
+
+    lens, _fake = model(reply(raw.encode()))
+    with pytest.raises(BoundaryError, match="non-JSON") as caught:
+        lens.turn(request())
+    assert caught.value.reported_cost is UNPRICED
 
 
 def test_non_finite_and_deeply_nested_arguments_are_refused():
