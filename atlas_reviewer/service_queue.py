@@ -1081,6 +1081,7 @@ class Board:
         return max(0.0, min(waiting))
 
     def _save(self) -> None:
+        untrimmed = list(self._jobs), list(self._seen_order), set(self._seen)
         self._trim()
         try:
             self._store.write(
@@ -1102,6 +1103,9 @@ class Board:
                 }
             )
         except Exception:
+            # The callers roll their own change back. The trim is this
+            # method's: a job it dropped may be the one whose settle failed.
+            self._jobs, self._seen_order, self._seen = untrimmed
             self._saves_ok = False
             self._save_retry_at = time.monotonic() + SAVE_BACKOFF_S
             raise

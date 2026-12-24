@@ -1957,6 +1957,37 @@ def test_the_other_settles_wait_out_a_failed_save_too(tmp_path, monkeypatch, pat
     assert board.states() == ((SHA_A, wanted),)
 
 
+@pytest.mark.parametrize("state", [JobState.FAILED, JobState.DONE])
+def test_a_failed_settle_keeps_the_job_of_a_full_queue(tmp_path, monkeypatch, state):
+    """A save first trims the settled jobs of a queue over its cap. A failed
+    write rolled the job's state back and not the trim, so a job whose settle
+    is being retried had left the queue. Its head could then be queued again,
+    and the retry deletes the run directory the two reviews share."""
+    board = Board(tmp_path / "queue.json", max_remembered=2)
+    first, late = (datetime(2026, 11, 12, hour, tzinfo=UTC) for hour in (20, 21))
+    event = PrEvent(REPO, 7, SHA_A)
+    board.enqueue(event, at=first)
+    board.enqueue(PrEvent(REPO, 8, SHA_A), at=first)
+    job, other = board.claim(), board.claim()
+    assert job is not None and other is not None
+    # A newer head of the other pull request puts the queue over its cap.
+    assert board.enqueue(PrEvent(REPO, 8, SHA_B), at=late) is Enqueue.QUEUED
+    before = board.states()
+
+    def refuse(_doc):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as down:
+        down.setattr(board._store, "write", refuse)
+        with pytest.raises(OSError, match="No space"):
+            board.settle(job, state)
+    assert board.states() == before
+    board.settle(other, JobState.DONE)
+    assert board.enqueue(event, at=first) is Enqueue.DUPLICATE
+    assert board.settle(job, state) == (state, None)
+    assert (SHA_A, state) in board.states()
+
+
 def _health(server):
     connection = HTTPConnection(*server.server_address, timeout=2)
     try:
