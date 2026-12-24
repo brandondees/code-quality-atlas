@@ -6783,6 +6783,50 @@ def test_a_delta_review_never_posts_the_same_finding_twice(tmp_path):
     ]
 
 
+def test_a_carried_copy_keeps_what_the_merge_call_put_on_the_finding(tmp_path):
+    """Issue #1424: the merge call folds a second lens's finding under
+    L1-F1, then the carry-forward's copy of the same defect stands for it.
+    The other lens, its citation and the merge note follow to P1's line."""
+    wide = finding(
+        location="calc.py:1-2",
+        evidence="def total(xs):\n    return sum(round(x, 2) for x in xs)",
+        finding="the whole total function loses cents",
+    )
+    model = merge_model(
+        script=[_carry_reply((_restated(),))],
+        merge={"clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}]},
+    )
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS, OTHER],
+        model,
+        models=[
+            ScriptedLensModel([READ_ALL, final(finding())]),
+            ScriptedLensModel(
+                [READ_ALL, final(wide, lens=OTHER, digest=body_digest(OTHER_BODY))]
+            ),
+        ],
+        pool=2,
+        limits=replace(LIMITS, pool_size=2),
+        round_log=_round_log_with_prior(tmp_path),
+        delta=_delta_scope(),
+    )
+    (kept,) = result.findings
+    assert (kept.id, kept.carried) == ("P1", True)
+    assert kept.lenses == (LENS, OTHER)
+    assert [(c.id, str(c.location)) for c in kept.also_cited] == [
+        ("L2-F1", "calc.py:1-2")
+    ]
+    (line,) = [
+        x
+        for x in render_draft(result, Redactor()).splitlines()
+        if x.startswith("- **P1**")
+    ]
+    assert '. Also cited at: `"calc.py:1-2"`' in line
+    assert '"L2-F1: the whole total function loses cents"' in line
+    assert 'Merge: `"merged: L1-F1, L2-F1"`' in line
+
+
 def test_the_evidence_pool_is_the_range_not_the_restricted_diff(tmp_path):
     """The two diffs are distinguished (round-2 a3, Major A): the review
     runs on the restricted pull-request diff, whose removed lines carry

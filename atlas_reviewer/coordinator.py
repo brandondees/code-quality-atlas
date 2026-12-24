@@ -335,6 +335,7 @@ from atlas_reviewer.sweep_order import (
 from atlas_reviewer.synthesis import (
     MERGE_PRIORS_CHARS,
     MergeResult,
+    dedupe_merged,
     findings_block,
     head_excerpts,
     merge_system,
@@ -5029,7 +5030,10 @@ def _compose_carry(
         for identifier, checked in result.carried
     ]
     candidates.extend(review.findings)
-    combined = rank(dedupe(candidates))
+    # What the merge call recorded against a finding that a carried copy
+    # now stands for follows it (issue #1424).
+    deduped, merge = dedupe_merged(candidates, review.merge)
+    combined = rank(deduped)
     notes = list(result.notes)
     if raw_lines:
         notes.append(
@@ -5049,6 +5053,7 @@ def _compose_carry(
     return replace(
         review,
         findings=combined,
+        merge=merge,
         verdict=decide(
             combined,
             carried_setting=tuple(

@@ -53,9 +53,10 @@ class MintedFinding:
     finding stands alone under its own `lens`."""
     also_cited: tuple[CoCitation, ...] = ()
     """The merged-away members whose citations this finding's location
-    does not carry (D1210), each with its own statement, in reply order.
-    Empty unless a merge cluster folded a same-file member cited at
-    other lines."""
+    does not carry (D1210), each with its own statement, in cluster
+    order. Empty unless the dedupe or the merge call folded a same-file
+    member cited at other lines, or the merge call one whose statement
+    says something new (D1293)."""
     advisory: bool = False
     """True when every lens the finding is attributed to is optional for
     this review (`AgenticLimits.advisory_lenses`): the finding is reported
