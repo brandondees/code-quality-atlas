@@ -96,19 +96,12 @@ def write_history(root: Path, out: Path, shard_name: str) -> tuple[str, str] | s
         return "no HEAD commit"
     if _git(root, "rev-list", "--count", "HEAD") == "1":
         return "the checkout has a single commit"
-    bundle = (out / "history.bundle").resolve()
-    try:
-        return _bundle_history(root, out, shard_name, real, bundle)
-    except BaseException:
-        bundle.unlink(missing_ok=True)
-        raise
-
-
-def _bundle_history(
-    root: Path, out: Path, shard_name: str, real: str, bundle: Path
-) -> tuple[str, str] | str:
     with tempfile.TemporaryDirectory(prefix="atlas-audit-history-") as tmp:
         side = Path(tmp)
+        # Built inside the temporary directory and moved into `out` only
+        # after it exists and fits, so a failure or timeout leaves nothing
+        # (not even a git lock file) in the fixture.
+        bundle = side / "history.bundle"
         if _git(side, "init", "--bare", "-q") is None:
             return "git failed"
         if (
@@ -132,11 +125,13 @@ def _bundle_history(
         if not head or _git(side, "update-ref", HISTORY_REF, head) is None:
             return "git failed"
         if _git(side, "bundle", "create", str(bundle), HISTORY_REF) is None:
-            bundle.unlink(missing_ok=True)
             return "git failed"
-    if bundle.stat().st_size > HISTORY_BUNDLE_MAX_BYTES:
-        bundle.unlink()
-        return f"the history bundle is over the runner's {HISTORY_BUNDLE_MAX_BYTES // 1_000_000} MB cap"
+        if bundle.stat().st_size > HISTORY_BUNDLE_MAX_BYTES:
+            return (
+                "the history bundle is over the runner's "
+                f"{HISTORY_BUNDLE_MAX_BYTES // 1_000_000} MB cap"
+            )
+        shutil.move(str(bundle), str(out / "history.bundle"))
     (out / "history-base.txt").write_text(real + "\n", encoding="utf-8")
     return head, real
 

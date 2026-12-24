@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -557,10 +558,19 @@ def test_a_failed_bundle_leaves_no_file(tmp_path, monkeypatch):
 
     def boom(root, *args):
         if args[:2] == ("bundle", "create"):
-            (out / "history.bundle").write_bytes(b"partial")
+            Path(args[2]).write_bytes(b"partial")
             return None
         return real_git(root, *args)
 
     monkeypatch.setattr(af, "_git", boom)
     assert write_history(repo, out, "s") == "git failed"
     assert list(out.iterdir()) == []
+
+
+def test_a_relative_output_path_still_gets_history(tmp_path, monkeypatch):
+    repo = _repo_with_commits(tmp_path / "r", 2)
+    work = tmp_path / "work"
+    (work / "fx").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    assert not isinstance(write_history(repo, Path("fx"), "s"), str)
+    assert (work / "fx" / "history.bundle").is_file()
