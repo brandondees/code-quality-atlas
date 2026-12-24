@@ -651,9 +651,14 @@ earlier review's verdict covered the whole changeset, and so does this
 one's — but the payload carries only the **incremental diff**: the
 range `delta_from..head`'s own per-file patches, the new material since
 the earlier review. Context the earlier review already established is
-not re-sent, which keeps D68's cost goals. A merge-only push yields an
-empty delta, and the review then exists to carry the earlier findings
-forward.
+not re-sent, which keeps D68's cost goals. A push that merged the base
+branch has the merged files in that range too. They are not the pull
+request's work, so the payload leaves them out and says how many
+(`DeltaScope.base_diffs`). To tell them apart, the review reads GitHub's
+comparison of the base branch with each of the two heads. When those two
+do not prove which files are the pull request's own, nothing is left out.
+A merge-only push therefore yields an empty delta, and the review then
+exists to carry the earlier findings forward.
 
 The coordinator judges **each planned lens** before any of them runs
 (D83): one bounded, tool-less call — over the incremental diff, the
@@ -721,7 +726,8 @@ for, empty whenever the delta could not actually be established — an
 unfetchable range, a diverged history after a rebase or force-push (the
 comparison's file list is then measured from the wrong base), or a file
 list that is malformed, holds unreadable entries, or is cut at GitHub's
-comparison cap. With the gate empty, no resolution is accepted however
+comparison cap (unless the same two comparisons prove that it still names
+every file of the pull request that the push changed). With the gate empty, no resolution is accepted however
 the assessor proposes it, and every prior finding is carried.
 
 After the delta's lenses settle, one bounded, tool-less **carry-forward

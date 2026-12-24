@@ -4621,9 +4621,7 @@ def _decision_call(
     any turn; a BYOK refusal halts the review's spend the way one in the
     lens loop does."""
     block = (
-        UntrustedBlock(
-            "delta-diff", RepoText(capped(delta.range_diff, DELTA_DIFF_CHARS))
-        )
+        UntrustedBlock("delta-diff", RepoText(capped(delta.shown(), DELTA_DIFF_CHARS)))
         if delta.range_diff
         else None
     )
@@ -4795,8 +4793,14 @@ def _with_carryforward(
             [(identifier, finding) for identifier, finding, _lens in prior],
             # The assessor's readable content: the incremental diff when
             # the delta is established, the whole pull request's diff
-            # only on the fallback (D83).
-            delta.range_diff if not delta.note else diff,
+            # only on the fallback (D83). A file only the merged base
+            # changed is in it when a prior finding cites that file, so a
+            # fix that came in with the merge can still be named.
+            delta.shown(
+                {_cited_path(finding.location) for _id, finding, _lens in prior}
+            )
+            if not delta.note
+            else diff,
             trees,
             changed,
             delta.resolution_paths,

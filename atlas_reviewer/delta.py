@@ -16,9 +16,11 @@ Five pieces live here; the coordinator wires them.
   resolution may be accepted for -- not a lens scope. The review's
   lenses run on the whole pull request's diff at the new head; the
   range's own per-file patches (`range_diff`) are the incremental diff
-  the payload highlights. A merge-only push yields an empty delta: the
-  review then exists to carry the earlier findings forward and re-anchor
-  them to the moved tree.
+  the payload highlights. The range of a push that merged the base branch
+  also holds everything the merge brought in, so files that only the base
+  changed are left out of `range_diff` (issue #1479). A merge-only push
+  therefore yields an empty delta: the review then exists to carry the
+  earlier findings forward and re-anchor them to the moved tree.
 - **The coordinator's per-lens decision (D83).** For each planned lens
   the coordinator judges, from the incoming changes, whether to re-run
   the lens or reuse the earlier review's settled result. The decision is
@@ -72,7 +74,7 @@ the safe direction, never a silent reuse.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -96,7 +98,7 @@ from atlas_reviewer.lens_contract import (
     reply_json,
 )
 from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
-from atlas_reviewer.prompt import UntrustedBlock, fence, fence_rule
+from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
 from atlas_reviewer.quotes import QuoteSource, SourceText
 from atlas_reviewer.reassess import (
     PRIOR_LABEL_CHARS,
@@ -112,8 +114,6 @@ from atlas_reviewer.redact import (
     MIN_FIT_CHARS,
     TRUNCATION_MARKER,
     TRUNCATION_MARKER_CHARS,
-    RedactedText,
-    Redactor,
 )
 from atlas_reviewer.rounds import RoundRecord, records_for
 
@@ -327,16 +327,46 @@ class DeltaScope:
     payload highlights and the carry-forward turn carries, which the
     pull request's net diff cannot show (a delta commit deleting
     PR-added code is invisible in a net diff where the line exists at
-    neither end). Empty when the delta is not established, and when it
-    is established but its comparison carried no readable patch."""
+    neither end). Files that only a merged base branch changed are not in
+    it: they are in `base_diffs`. Empty when the delta is not established,
+    and when it is established but no file of the pull request in it carried
+    a readable patch."""
+    base_diffs: Mapping[str, str] = field(default_factory=dict)
+    """The range's files that only a merged base branch changed, by their
+    path at `delta_from`: each one's patch, rendered, "" when it has none.
+    They are not the pull request's work, so they are named by count and not
+    shown (`shown`), but `removed` and `resolution_paths` keep them: the
+    evidence for a fixed finding may be there (issue #1479)."""
     identical_note: str = ""
     """Set only by `unchanged_diff_scope` (D1327): the sentence the draft
     carries when this empty delta was proved by comparing the pull
     request's own diff at the two heads, not read from a range. Unlike
     `note` it is not a fallback -- the empty delta stands."""
 
+    def shown(self, cited: Collection[str | None] = ()) -> str:
+        """The incremental diff as a model reads it: `range_diff`, the
+        base-only files at the `cited` paths, and one line that counts the
+        base-only files left out. "" when there is nothing to show."""
+        kept = [
+            text for path, text in self.base_diffs.items() if text and path in cited
+        ]
+        parts = [text for text in (self.range_diff, *kept) if text]
+        left_out = len(self.base_diffs) - len(kept)
+        if parts and left_out:
+            parts.insert(
+                0,
+                f"({left_out} file(s) that only the merged base branch changed "
+                "are left out.)\n",
+            )
+        return "\n".join(parts)
 
-def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
+
+def delta_scope(
+    github: GitHubReader,
+    event: PrEvent,
+    base_ref: str = "",
+    pull_paths: Collection[str] = (),
+) -> DeltaScope:
     """The delta review's scope, from one range comparison.
 
     The scope is what is new (`delta_from..head`'s touched paths, the
@@ -348,6 +378,13 @@ def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
     so the whole-changeset subject and the incremental payload need no
     per-commit reads to reconcile.
 
+    The range is a comparison of two heads, so it does hold what a merge of
+    the base brought in. When it names a file outside `pull_paths` (the pull
+    request's own diff at the new head) or is cut at the cap, `_own_paths`
+    reads the pull request's diff at both heads, against `base_ref`, to tell
+    the merged files from its own (issue #1479). When that cannot be told,
+    nothing is left out, and a cut range is refused as below.
+
     Three conditions refuse the delta as the resolution gate's evidence,
     each named on the scope's note and each leaving `resolution_paths`
     empty: a range that cannot be fetched at all; a comparison whose
@@ -355,10 +392,11 @@ def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
     which the comparison's file list is measured from the wrong base and
     is not the range's; and a file list that is missing, malformed, or
     cut at GitHub's comparison cap, which cannot prove what the range
-    touched. On any of the three the review is an ordinary full review
-    of the pull request -- there is no incremental diff to carry, so no
-    lens payload narrows and no lens is reused (D83) -- and no resolution
-    is accepted."""
+    touched -- unless, for a cut one, `_own_paths` proves that it names
+    every file of the pull request the push changed. On any of the three
+    the review is an ordinary full review of the pull request -- there is
+    no incremental diff to carry, so no lens payload narrows and no lens is
+    reused (D83) -- and no resolution is accepted."""
     try:
         compare = github.get_compare(event.repo, event.delta_from, event.head_sha)
         names, complete = _range_paths(compare)
@@ -384,6 +422,13 @@ def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
             "and no resolution is accepted",
             "the delta could not be established: the histories diverged",
         )
+    own = (
+        _own_paths(github, event, base_ref, names)
+        if base_ref and not (complete and set(names) <= set(pull_paths))
+        else None
+    )
+    if not complete and own is not None:
+        _names, complete = _range_paths(compare, cut_is_complete=True)
     if not complete:
         # Same rule as the diverged case: a cut or malformed list cannot
         # prove what the range touched, so nothing narrows to it -- the
@@ -397,7 +442,7 @@ def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
             "the full pull request diff, and no resolution is accepted",
             "the delta's touched paths are not fully known",
         )
-    removed, range_diff = _range_removals(compare)
+    removed, range_diff, base_diffs = _range_removals(compare, own)
     return DeltaScope(
         event.delta_from,
         # The gate is the range's own touched paths: a follow-up that
@@ -409,15 +454,43 @@ def delta_scope(github: GitHubReader, event: PrEvent) -> DeltaScope:
         frozenset(names),
         removed=removed,
         range_diff=range_diff,
+        base_diffs=base_diffs,
     )
 
 
+def _own_paths(
+    github: GitHubReader, event: PrEvent, base_ref: str, range_paths: Collection[str]
+) -> frozenset[str] | None:
+    """Every path in the pull request's own diff at `delta_from` or at the
+    new head, or None when the two diffs do not prove that the range names
+    each file of the pull request that changed between them.
+
+    A file whose entry differs between the two diffs but that the range does
+    not name is either past the comparison's cap, or one where the merge kept
+    the branch's version over a change on the base. Neither shows in the
+    range, so neither may be passed over as merged base code."""
+    try:
+        before, after = (
+            _diff_fingerprint(github.get_compare(event.repo, base_ref, head))
+            for head in (event.delta_from, event.head_sha)
+        )
+    except BoundaryError:
+        return None
+    if before is None or after is None:
+        return None
+    if not {entry[0] for entry in set(before) ^ set(after)} <= set(range_paths):
+        return None
+    return frozenset(path for entry in (*before, *after) for path in entry[:2] if path)
+
+
 def _range_removals(
-    compare: Json,
-) -> tuple[Mapping[str, tuple[tuple[int, str], ...]], str]:
+    compare: Json, own: Collection[str] | None = None
+) -> tuple[Mapping[str, tuple[tuple[int, str], ...]], str, Mapping[str, str]]:
     """The range's own removed lines, from the comparison's per-file
-    patches, and the patches rendered as one diff for the carry-forward
-    turn.
+    patches, the patches rendered as one diff for the turns that show it,
+    and the rendered patches of the files outside `own`, which only a merged
+    base branch changed (`DeltaScope.base_diffs`). With `own` None no file
+    is known to be the base's.
 
     The comparison of `delta_from..head` measures its patches from the
     old head, so a removed line's old-side number is a line of the head
@@ -429,7 +502,8 @@ def _range_removals(
     (the paths are still known from the file list)."""
     files = compare.get("files")
     if not isinstance(files, list):
-        return {}, ""
+        return {}, "", {}
+    base_diffs: dict[str, str] = {}
     removed: dict[str, tuple[tuple[int, str], ...]] = {}
     rendered: list[str] = []
     seen: set[str] = set()
@@ -438,13 +512,23 @@ def _range_removals(
             continue
         name = item.get("filename")
         patch = item.get("patch")
-        if not isinstance(name, str) or not name or not isinstance(patch, str):
+        if not isinstance(name, str) or not name:
+            continue
+        previous = item.get("previous_filename")
+        old_name = previous if isinstance(previous, str) and previous else name
+        from_base = own is not None and name not in own and old_name not in own
+        if from_base:
+            base_diffs[old_name] = ""
+        if not isinstance(patch, str):
             continue
         entries = _patch_removed(patch)
         if name not in seen:
             seen.add(name)
             header = f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
-            rendered.append(header + patch)
+            if from_base:
+                base_diffs[old_name] = header + patch
+            else:
+                rendered.append(header + patch)
         if entries:
             # A rename's patch measures its old-side lines from the file
             # the patch removes from -- `previous_filename` -- which is
@@ -453,14 +537,8 @@ def _range_removals(
             # deleted could never find its evidence (round-5 review of
             # #748). The rendered turn keeps the new name, the lens
             # scope's.
-            evidence_path = item.get("previous_filename")
-            key = (
-                evidence_path
-                if isinstance(evidence_path, str) and evidence_path
-                else name
-            )
-            removed[key] = entries
-    return removed, "\n".join(rendered)
+            removed[old_name] = entries
+    return removed, "\n".join(rendered), base_diffs
 
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+")
@@ -648,19 +726,22 @@ _COMPARE_FILES_CAP = 300
 may be cut, and a cut list cannot prove what the range touched."""
 
 
-def _range_paths(compare: Json) -> tuple[tuple[str, ...], bool]:
+def _range_paths(
+    compare: Json, *, cut_is_complete: bool = False
+) -> tuple[tuple[str, ...], bool]:
     """The comparison's changed paths, and whether the list is complete.
 
     A missing or non-array `files` raises: a comparison reply without one
     is not a comparison reply this reader can trust. Entries that are not
     objects, or that name no path, make the list incomplete -- what they
     would have named is unknown -- and a list at the comparison cap may
-    be cut, which is incomplete the same way."""
+    be cut, which is incomplete the same way unless the caller has proved
+    that a cut loses nothing it needs (`cut_is_complete`)."""
     files = compare.get("files")
     if not isinstance(files, list):
         raise BoundaryError("the comparison has no files array")
     paths: list[str] = []
-    complete = len(files) < _COMPARE_FILES_CAP
+    complete = cut_is_complete or len(files) < _COMPARE_FILES_CAP
     for item in files:
         name = item.get("filename") if isinstance(item, dict) else None
         if isinstance(name, str) and name:
@@ -935,7 +1016,7 @@ DELTA_BLOCK_LABEL = "delta-diff"
 
 
 def delta_block(
-    delta: DeltaScope, room: int | None, redactor: Redactor
+    delta: DeltaScope, room: int | None
 ) -> tuple[UntrustedBlock | None, tuple[Omission, ...]]:
     """The incremental diff as one bounded block for an agentic first
     turn (D83): what the commits between the reviewed head and this head
@@ -948,9 +1029,11 @@ def delta_block(
     its cap is truncated with the marker and the cut named; one whose
     bytes still overflow the room is omitted whole and named -- never
     silently truncated, never sent to overflow the per-call token check.
-    An empty delta -- a merge-only push, or an established comparison
-    whose files carry no readable patch -- builds no block: there is no
-    new material to highlight, and the changed-files listing already
+    It is repository text, so it goes in unredacted (D33), as the decision
+    and carry-forward turns send it. An empty delta -- a merge-only push, or
+    an established comparison whose files carry no readable patch -- builds
+    no block: there is no new material to highlight, and the changed-files
+    listing already
     shows the whole pull request. So does a delta that could not be
     established: the review is then an ordinary full review, with no
     incremental payload to send."""
@@ -969,13 +1052,13 @@ def delta_block(
     text = (
         f"The incremental diff: what the commits between the earlier "
         f"review's head {delta.delta_from} and the reviewed head changed:\n\n"
-        f"{delta.range_diff}"
+        f"{delta.shown()}"
     )
-    content = redactor(text, budget)
-    if room is not None and len(content.text.encode("utf-8")) > room:
+    content = text if len(text) <= budget else text[:budget] + TRUNCATION_MARKER
+    if room is not None and len(content.encode("utf-8")) > room:
         return None, (_left_out(room),)
-    return UntrustedBlock(DELTA_BLOCK_LABEL, content), _truncation_omissions(
-        content, budget
+    return UntrustedBlock(DELTA_BLOCK_LABEL, RepoText(content)), _truncation_omissions(
+        text, budget
     )
 
 
@@ -988,14 +1071,14 @@ def _left_out(room: int) -> Omission:
     )
 
 
-def _truncation_omissions(content: RedactedText, cap: int) -> tuple[Omission, ...]:
-    if content.truncated_from is None:
+def _truncation_omissions(text: str, cap: int) -> tuple[Omission, ...]:
+    if len(text) <= cap:
         return ()
     return (
         Omission(
             DELTA_BLOCK_SOURCE,
             f"{cap}-character cap",
-            f"kept {cap} of {content.truncated_from} characters",
+            f"kept {cap} of {len(text)} characters",
         ),
     )
 

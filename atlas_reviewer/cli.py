@@ -1841,7 +1841,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 # full review builds none.
                 highlight, delta_omissions = (
                     delta_block(delta, None if fit is None else
-                                fit - conversation_bytes - ci_bytes, redactor)
+                                fit - conversation_bytes - ci_bytes)
                     if delta is not None
                     else (None, ())
                 )  # fmt: skip
@@ -2145,7 +2145,8 @@ def _delta_input(
     delta_from = event.delta_from
     if delta_from == event.head_sha:
         raise UsageError("the event's delta_from equals its head_sha")
-    scope = delta_scope(github, event) if delta_from else None
+    pull_paths = {path for paths in diff_file_paths(diff) for path in paths}
+    scope = delta_scope(github, event, base_ref, pull_paths) if delta_from else None
     if scope is not None and not scope.note:
         return diff, scope
     # D1327: a head with no established delta (a full review, or a queued

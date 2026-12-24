@@ -43,7 +43,7 @@ from atlas_reviewer.lens_contract import (
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 from atlas_reviewer.quotes import QuoteSource
-from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
+from atlas_reviewer.redact import TRUNCATION_MARKER
 
 OLD = "a" * 40
 NEW = "b" * 40
@@ -579,6 +579,126 @@ def test_a_comparison_without_a_files_array_is_untrusted():
     # shrink the review (round-1 m3).
     assert scope.resolution_paths == frozenset()
     assert "could not be fetched" in scope.note
+
+
+# ------------------------------------------- a push that merged the base
+
+
+def _changed_file(name: str, sha: str, patch: str | None, **more: object) -> dict:
+    entry = {"filename": name, "status": "modified", "sha": sha, **more}
+    return entry if patch is None else {**entry, "patch": patch}
+
+
+def _merged_base(
+    range_files: list[dict],
+    before: list[dict],
+    after: list[dict],
+    pull_paths: tuple[str, ...] = ("calc.py",),
+) -> DeltaScope:
+    """The scope of a push that merged `main`: GitHub's answers for the
+    range, and for the pull request's own diff at each of the two heads."""
+    answers = {
+        f"{OLD}...{NEW}": range_files,
+        f"main...{OLD}": before,
+        f"main...{NEW}": after,
+    }
+
+    class Compares(_FakeGitHub):
+        def get_compare(self, repo: str, base: str, head: str) -> dict[str, object]:
+            files = answers[f"{base}...{head}"]
+            if files is UNREADABLE:
+                raise BoundaryError("the comparison could not be read")
+            return {"merge_base_commit": {"sha": OLD}, "files": files}
+
+    return delta_scope(Compares({}), EVENT, "main", pull_paths)
+
+
+UNREADABLE: list[dict] = []
+OWN = _changed_file("calc.py", "b1", "@@ -1 +1 @@\n-old\n+new")
+OWN_AGAIN = _changed_file("calc.py", "b2", "@@ -1 +1 @@\n-old\n+newer")
+OWN_PUSHED = _changed_file("calc.py", "b2", "@@ -1 +1 @@\n-new\n+newer")
+FROM_BASE = _changed_file("base.py", "c2", "@@ -4 +4 @@\n-x = 1\n+x = 2")
+
+
+def test_a_merge_of_the_base_with_its_files_in_the_range_is_an_empty_delta():
+    """Issue #1479: the comparison of the two heads holds the merged code."""
+    scope = _merged_base([FROM_BASE], [OWN], [OWN])
+    assert scope.note == ""
+    assert scope.range_diff == "" and scope.shown() == ""
+    assert delta_block(scope, None) == (None, ())
+    # The evidence for a fixed finding is still the whole range.
+    assert scope.resolution_paths == frozenset({"base.py"})
+    assert scope.removed == {"base.py": ((4, "x = 1"),)}
+
+
+def test_a_merge_with_one_own_commit_shows_only_the_own_file():
+    scope = _merged_base([FROM_BASE, OWN_PUSHED], [OWN], [OWN_AGAIN])
+    assert "+newer" in scope.range_diff and "base.py" not in scope.range_diff
+    left_out = "(1 file(s) that only the merged base branch changed are left out.)"
+    assert scope.shown().startswith(left_out)
+    block, _omissions = delta_block(scope, None)
+    assert block is not None and left_out in block.content.text
+    # A finding on the merged file may have been fixed by the merge: the
+    # carry-forward, which cites that file, is shown its patch.
+    assert "-x = 1" in scope.shown({"base.py"})
+    assert "left out" not in scope.shown({"base.py"})
+
+
+def test_a_file_the_push_took_out_of_the_pull_request_still_shows():
+    gone = _changed_file("new.py", "d1", "@@ -1 +0,0 @@\n-v = 1", status="removed")
+    added = _changed_file("new.py", "d1", "@@ -0,0 +1 @@\n+v = 1", status="added")
+    scope = _merged_base([FROM_BASE, gone], [OWN, added], [OWN])
+    assert "-v = 1" in scope.range_diff and "base.py" not in scope.range_diff
+    assert scope.removed["new.py"] == ((1, "v = 1"),)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (UNREADABLE, [OWN]),
+        ([OWN], UNREADABLE),
+        # Past the cap, the pull request's own files are not all known.
+        ([OWN], [OWN] * 300),
+        # The merge kept the branch's `config.py` over a change on the base:
+        # the pull request changed, and the range does not name the file.
+        ([OWN], [OWN, _changed_file("config.py", "e1", "@@ -1 +1 @@\n-b\n+a")]),
+        # The same for a file that was already in the pull request.
+        ([OWN], [_changed_file("calc.py", "b1", "@@ -1 +1 @@\n-main\n+new")]),
+    ],
+)
+def test_nothing_is_left_out_when_the_own_files_are_not_proved(before, after):
+    scope = _merged_base([FROM_BASE], before, after)
+    assert "+x = 2" in scope.range_diff and not scope.base_diffs
+
+
+def test_a_big_merge_does_not_turn_the_follow_up_into_a_full_review():
+    """A range at GitHub's cap may be cut, but the pull request's own diff at
+    the two heads shows which of its files the push changed."""
+    merged = [
+        _changed_file(f"base{i}.py", "c", "@@ -1 +1 @@\n-a\n+b") for i in range(299)
+    ]
+    scope = _merged_base([*merged, OWN_PUSHED], [OWN], [OWN_AGAIN])
+    assert scope.note == "" and "+newer" in scope.range_diff
+    assert "base7.py" not in scope.range_diff
+    # The own change is past the cut, or the list is also malformed: refused.
+    for files in ([*merged, FROM_BASE], [*merged, OWN_PUSHED, {"status": "added"}]):
+        refused = _merged_base(files, [OWN], [OWN_AGAIN])
+        assert "not fully known" in refused.note
+        assert refused.resolution_paths == frozenset()
+
+
+def test_a_push_inside_the_pull_request_reads_no_other_comparison():
+    github = _FakeGitHub({"merge_base_commit": {"sha": OLD}, "files": [OWN_PUSHED]})
+    delta_scope(github, EVENT, "main", ("calc.py",))
+    assert len(github.calls) == 1
+
+
+def test_the_highlight_block_carries_repository_text_unredacted():
+    """D33: regex redaction of code mangles review input, and the other two
+    turns that carry this diff send it as it is."""
+    code = 'token = "ghp_' + "a" * 36 + '"'
+    block, _omissions = delta_block(_delta(range_diff=RANGE_DIFF + "+" + code), None)
+    assert block is not None and code in block.content.text
 
 
 # ------------------------------------------------------------- the turn
@@ -1190,7 +1310,7 @@ def _delta(**overrides: object) -> DeltaScope:
 
 
 def test_the_delta_highlight_block_is_the_incremental_diff():
-    block, omissions = delta_block(_delta(), None, Redactor())
+    block, omissions = delta_block(_delta(), None)
     assert block is not None and block.label == "delta-diff"
     assert "+new" in block.content.text
     assert "-old" in block.content.text
@@ -1200,7 +1320,7 @@ def test_the_delta_highlight_block_is_the_incremental_diff():
 
 def test_a_delta_highlight_block_over_its_cap_is_cut_with_the_marker():
     delta = _delta(range_diff="x" * (DELTA_DIFF_CHARS + 100))
-    block, omissions = delta_block(delta, None, Redactor())
+    block, omissions = delta_block(delta, None)
     assert block is not None
     assert len(block.content.text) == DELTA_DIFF_CHARS + len(TRUNCATION_MARKER)
     assert block.content.text.endswith(TRUNCATION_MARKER)
@@ -1209,22 +1329,22 @@ def test_a_delta_highlight_block_over_its_cap_is_cut_with_the_marker():
 
 def test_a_delta_highlight_block_the_room_cannot_hold_is_omitted_whole():
     delta = _delta()
-    block, omissions = delta_block(delta, 10, Redactor())
+    block, omissions = delta_block(delta, 10)
     assert block is None
     assert any("left out" in omission.detail for omission in omissions)
     # A room that holds the block yields it whole.
-    block, omissions = delta_block(delta, 4_096, Redactor())
+    block, omissions = delta_block(delta, 4_096)
     assert block is not None
     assert omissions == ()
 
 
 def test_an_empty_or_unestablished_delta_builds_no_highlight_block():
     # A merge-only push: established, but no material to highlight.
-    block, omissions = delta_block(_delta(range_diff=""), None, Redactor())
+    block, omissions = delta_block(_delta(range_diff=""), None)
     assert block is None and omissions == ()
     # The delta that could not be established: the review is an ordinary
     # full review, with no incremental payload to send.
     block, omissions = delta_block(
-        _delta(note="the delta range could not be established"), None, Redactor()
+        _delta(note="the delta range could not be established"), None
     )
     assert block is None and omissions == ()
