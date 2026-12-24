@@ -20,11 +20,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import subprocess
+import tempfile
 from collections.abc import Sequence
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 
+from atlas_reviewer.bridge_staging import HISTORY_BUNDLE_MAX_BYTES, HISTORY_REF
 from atlas_reviewer.repo_config import MAX_CHECKED_BYTES
 
 DEFAULT_REPO = "local/audit"
@@ -33,6 +37,103 @@ _EMPTY_BASE_PLACEHOLDER = ".atlas-audit-base"
 
 def _sha(label: str) -> str:
     return hashlib.sha1(label.encode(), usedforsecurity=False).hexdigest()
+
+
+# Repository-location overrides an operator's environment may carry: any of
+# them would point these git calls at another repository, index or object
+# store than the checkout (or the temporary repository) they name.
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_NAMESPACE",
+)
+
+
+def _git(root: Path, *args: str) -> str | None:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def write_history(root: Path, out: Path, shard_name: str) -> tuple[str, str] | str:
+    """Write the checkout's real git history as the fixture's history bundle,
+    so the lenses' `git_log`, `git_show` and `git_blame` answer instead of
+    reporting the no-history gap. Returns (head, base): the base is the
+    checkout's HEAD, with all its real ancestry for `git_blame` and
+    `git_show`, and the head is one synthetic commit "Audit <shard>" on top of
+    it with the same tree, so `git_log` over the tools' `base..head` range
+    shows exactly the one commit `pull-commits.json` describes and not the
+    repo's whole history as the change's own. Returns a short reason string,
+    with nothing written, when there is no usable history: a shallow clone
+    (its bundle could not be fetched), uncommitted changes to tracked files
+    (blame would attribute different lines from the ones the lenses read), a
+    single commit, a git failure, or a bundle over the runner's cap. The
+    caller keeps the synthetic commits and the review reports the gap."""
+    if _git(root, "rev-parse", "--is-shallow-repository") != "false":
+        return "not a complete git checkout (shallow clone or no git)"
+    status = _git(root, "status", "--porcelain", "--untracked-files=no")
+    if status is None:
+        return "git failed"
+    if status != "":
+        return "uncommitted changes to tracked files"
+    real = _git(root, "rev-parse", "HEAD")
+    if not real:
+        return "no HEAD commit"
+    if _git(root, "rev-list", "--count", "HEAD") == "1":
+        return "the checkout has a single commit"
+    with tempfile.TemporaryDirectory(prefix="atlas-audit-history-") as tmp:
+        side = Path(tmp)
+        # Built inside the temporary directory and moved into `out` only
+        # after it exists and fits, so a failure or timeout leaves nothing
+        # (not even a git lock file) in the fixture.
+        bundle = side / "history.bundle"
+        if _git(side, "init", "--bare", "-q") is None:
+            return "git failed"
+        if (
+            _git(side, "fetch", "-q", str(root.resolve()), "HEAD:refs/heads/real")
+            is None
+        ):
+            return "git failed"
+        head = _git(
+            side,
+            "-c",
+            "user.name=atlas-audit",
+            "-c",
+            "user.email=atlas-audit@invalid",
+            "commit-tree",
+            f"{real}^{{tree}}",
+            "-p",
+            real,
+            "-m",
+            f"Audit {shard_name}",
+        )
+        if not head or _git(side, "update-ref", HISTORY_REF, head) is None:
+            return "git failed"
+        if _git(side, "bundle", "create", str(bundle), HISTORY_REF) is None:
+            return "git failed"
+        if bundle.stat().st_size > HISTORY_BUNDLE_MAX_BYTES:
+            return (
+                "the history bundle is over the runner's "
+                f"{HISTORY_BUNDLE_MAX_BYTES // 1_000_000} MB cap"
+            )
+        shutil.move(str(bundle), str(out / "history.bundle"))
+    (out / "history-base.txt").write_text(real + "\n", encoding="utf-8")
+    return head, real
 
 
 def added_file_diff(path: str, text: str) -> str:
@@ -135,6 +236,7 @@ def build_shard_fixture(
     *,
     repo: str = DEFAULT_REPO,
     ceiling_usd: Decimal | None = None,
+    history_note: list[str] | None = None,
 ) -> tuple[Path, tuple[str, ...]]:
     """Write the fixture for one shard under `out` (created; refused when
     it already holds files, so a rerun never mixes two shards). Returns the
@@ -142,7 +244,8 @@ def build_shard_fixture(
     a path outside the checkout): the caller must report them as not
     reviewed, never as clean. `ceiling_usd` is written into the base tree's
     REVIEW.md, so the run's per-review ceiling is the audit's budget and
-    not the repo's PR-review ceiling."""
+    not the repo's PR-review ceiling. `history_note`, when given, receives one
+    line saying whether the git history was written or why not."""
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} is not empty")
     in_shard = set(shard_paths)
@@ -163,6 +266,14 @@ def build_shard_fixture(
     out.mkdir(parents=True, exist_ok=True)
     head_sha = _sha(f"audit-head:{repo}:{shard_name}")
     base_sha = _sha(f"audit-base:{repo}:{shard_name}")
+    real = write_history(root, out, shard_name)
+    if isinstance(real, str):
+        note = f"history: none ({real}); the history tools will report a gap"
+    else:
+        head_sha, base_sha = real
+        note = "history: included (real history, one synthetic audit commit on top)"
+    if history_note is not None:
+        history_note.append(note)
 
     sections: list[str] = []
     unreadable: list[str] = []
@@ -189,7 +300,9 @@ def build_shard_fixture(
             "body": (
                 f"A synthetic pull request: a repo audit of the shard {shard_name!r}, "
                 "presented as the addition of its files. There is no author to "
-                "persuade and no earlier version; review the code as it stands."
+                "persuade and no earlier version; review the code as it stands. "
+                "Blame will show older commits for these lines: that does not make "
+                "a defect pre-existing, so report every defect in the shard."
             ),
             "user": {"login": "atlas-audit"},
             "head": {"sha": head_sha, "ref": "atlas-audit/shard"},

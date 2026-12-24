@@ -44,7 +44,10 @@ _DEFAULT_COVERAGE = {
     STANDARD: Decimal("0.40"),
     DEEP: Decimal(1),
 }
-_DEFAULT_LENSES = {SMOKE: 2, STANDARD: 6, DEEP: 10}
+# Measured on one real shard (2026-12-24): the picker plus the auto-included
+# lenses ran 15 on every shard-sized diff, whatever the tier. The tiers differ
+# in how much of the repo they cover; the run does not yet cap lenses per tier.
+_DEFAULT_LENSES = {SMOKE: 15, STANDARD: 15, DEEP: 15}
 
 
 def _decimal(
@@ -81,7 +84,8 @@ class AuditSettings:
     monthly_backstop_usd: Decimal = Decimal(40)
     # Effective cost of one million input tokens on the standard model,
     # cache effects included; the strong model multiplies it.
-    usd_per_mtok: Decimal = Decimal(1)
+    # Measured: $0.217 for 39,365 tokens at 15 lenses on Haiku 5.5 (BYOK).
+    usd_per_mtok: Decimal = Decimal("0.37")
     strong_multiplier: Decimal = Decimal(20)
     # Whether a deep audit may use the strong model. Held off until the
     # Anthropic allowance resets (Jan 1); a deep audit then runs on the
@@ -165,7 +169,7 @@ class AuditSettings:
                 env, "MONTHLY_USD", Decimal(40), lo=Decimal(0)
             ),
             usd_per_mtok=_decimal(
-                env, "USD_PER_MTOK", Decimal(1), lo=Decimal("0.0001")
+                env, "USD_PER_MTOK", Decimal("0.37"), lo=Decimal("0.0001")
             ),
             strong_multiplier=_decimal(
                 env, "STRONG_MULTIPLIER", Decimal(20), lo=Decimal(1)

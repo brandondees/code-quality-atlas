@@ -6,11 +6,17 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
+from atlas_reviewer import audit_fixture as af
 from atlas_reviewer import cli
-from atlas_reviewer.audit_fixture import added_file_diff, build_shard_fixture
+from atlas_reviewer.audit_fixture import (
+    added_file_diff,
+    build_shard_fixture,
+    write_history,
+)
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.repo_audit import repo_excludes
 
@@ -397,3 +403,174 @@ def test_executable_bits_survive_in_both_trees(tmp_path):
     assert len(trees) == 2
     assert all(os.access(d / "run.sh", os.X_OK) for d in trees)
     assert all(os.access(d / "REVIEW.md", os.W_OK) for d in trees if d.name != "source")
+
+
+@pytest.fixture(autouse=True)
+def _no_git_location_overrides(monkeypatch):
+    for var in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def _repo_with_commits(path, n):
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    for i in range(n):
+        (path / "a.py").write_text(f"x = {i}\n")
+        subprocess.run(["git", "-C", str(path), "add", "a.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(path), "commit", "-qm", f"c{i}"], check=True, env=env
+        )
+    return path
+
+
+def _rev(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def test_history_is_real_ancestry_plus_one_audit_commit(tmp_path):
+    repo = _repo_with_commits(tmp_path / "r", 3)
+    out = tmp_path / "fx"
+    out.mkdir()
+    result = write_history(repo, out, "pkg")
+    assert not isinstance(result, str)
+    head, base = result
+    real_head = _rev(repo, "rev-parse", "HEAD")
+    assert base == real_head and head != real_head
+    assert (out / "history-base.txt").read_text().strip() == base
+    # The bundle is self-contained and carries the ref the staging fetches.
+    side = tmp_path / "side"
+    subprocess.run(["git", "init", "--bare", "-q", str(side)], check=True)
+    assert f"{head} refs/heads/atlas-history" in _rev(
+        side, "bundle", "list-heads", str(out / "history.bundle")
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(side),
+            "fetch",
+            "-q",
+            str(out / "history.bundle"),
+            "refs/heads/atlas-history:refs/atlas-history/head",
+        ],
+        check=True,
+    )
+    # git_log over the tools' base..head range is the one audit commit.
+    log = _rev(side, "log", "--format=%s", f"{base}..{head}")
+    assert log == "Audit pkg"
+    assert _rev(side, "rev-list", "--count", base) == "3"
+    assert _rev(side, "rev-parse", f"{head}^{{tree}}") == _rev(
+        repo, "rev-parse", "HEAD^{tree}"
+    )
+
+
+def test_the_fixture_uses_the_real_history_commits(tmp_path):
+    repo = _repo_with_commits(tmp_path / "r", 2)
+    note: list[str] = []
+    out, _ = build_shard_fixture(
+        repo, ["a.py"], "s", ["a.py"], tmp_path / "fx", history_note=note
+    )
+    pull = json.loads((out / "pull.json").read_text())
+    real_head = _rev(repo, "rev-parse", "HEAD")
+    assert pull["base"]["sha"] == real_head
+    assert (
+        json.loads((out / "event.json").read_text())["head_sha"] == pull["head"]["sha"]
+    )
+    assert (out / f"source-{real_head[:7]}").is_dir()
+    assert note and note[0].startswith("history: included")
+
+
+def test_no_usable_history_leaves_the_synthetic_commits_and_says_why(
+    tmp_path, monkeypatch
+):
+    one = _repo_with_commits(tmp_path / "one", 1)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    shallow_src = _repo_with_commits(tmp_path / "src", 3)
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", f"file://{shallow_src}", str(shallow)],
+        check=True,
+    )
+    dirty = _repo_with_commits(tmp_path / "dirty", 2)
+    (dirty / "a.py").write_text("changed\n")
+    cases = {
+        one: "single commit",
+        plain: "not a complete",
+        shallow: "not a complete",
+        dirty: "uncommitted",
+    }
+    for root, reason in cases.items():
+        out = tmp_path / f"fx-{root.name}"
+        out.mkdir()
+        result = write_history(root, out, "s")
+        assert isinstance(result, str) and reason in result
+        assert list(out.iterdir()) == []
+    capped = _repo_with_commits(tmp_path / "capped", 2)
+    monkeypatch.setattr("atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", 1)
+    out = tmp_path / "fx-capped"
+    out.mkdir()
+    result = write_history(capped, out, "s")
+    assert isinstance(result, str) and "cap" in result
+    assert list(out.iterdir()) == []
+    note: list[str] = []
+    build_shard_fixture(
+        capped, ["a.py"], "s", ["a.py"], tmp_path / "fx2", history_note=note
+    )
+    assert note[0].startswith("history: none (") and "gap" in note[0]
+
+
+def test_a_git_location_override_cannot_redirect_the_history(tmp_path, monkeypatch):
+    repo = _repo_with_commits(tmp_path / "r", 2)
+    other = _repo_with_commits(tmp_path / "other", 3)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    out = tmp_path / "fx"
+    out.mkdir()
+    result = write_history(repo, out, "s")
+    assert not isinstance(result, str)
+    monkeypatch.delenv("GIT_DIR")
+    assert result[1] == _rev(repo, "rev-parse", "HEAD")
+
+
+def test_a_failed_bundle_leaves_no_file(tmp_path, monkeypatch):
+    repo = _repo_with_commits(tmp_path / "r", 2)
+    out = tmp_path / "fx"
+    out.mkdir()
+    real_git = af._git
+
+    def boom(root, *args):
+        if args[:2] == ("bundle", "create"):
+            Path(args[2]).write_bytes(b"partial")
+            return None
+        return real_git(root, *args)
+
+    monkeypatch.setattr(af, "_git", boom)
+    assert write_history(repo, out, "s") == "git failed"
+    assert list(out.iterdir()) == []
+
+
+def test_a_relative_output_path_still_gets_history(tmp_path, monkeypatch):
+    repo = _repo_with_commits(tmp_path / "r", 2)
+    work = tmp_path / "work"
+    (work / "fx").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    assert not isinstance(write_history(repo, Path("fx"), "s"), str)
+    assert (work / "fx" / "history.bundle").is_file()
