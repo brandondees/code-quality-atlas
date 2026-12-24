@@ -2368,6 +2368,13 @@ the result. Otherwise the stop ends the review right then, before any
 further GitHub or model work. The cleanup budget bounds the delete, and
 SIGKILL still ends the process.
 
+In an agentic review the stop also ends the lenses, which run on other
+threads: no further model call is made, no queued lens starts, and every
+runner is destroyed at once, a background sweep's and grounding pass's
+included. A model call already in flight cannot be recalled; it is waited
+for within the same budget. A lens attempt the stop cut short is left
+open, so the next review of that head may retry it.
+
 `--state-dir DIR` is a top-level option, so it goes before the subcommand.
 Every file the controller creates (the `--out` draft, telemetry and an
 `--events` file's lock, the runner ledger and the review lock) is created

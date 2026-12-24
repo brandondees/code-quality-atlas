@@ -77,13 +77,15 @@ import re
 import secrets
 import tarfile
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from contextlib import AbstractContextManager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
+from types import TracebackType
 from typing import Any, Self, cast
 
 from atlas_reviewer import skip_causes
@@ -302,14 +304,19 @@ from atlas_reviewer.rounds import (
     slow_commands,
 )
 from atlas_reviewer.runner import (
+    CLEANUP_BUDGET_S,
     DEFAULT_CREATE_RETRIES,
     LEASE_LOST,
     TOOLCHAIN_ROOT,
     CreateRefusedError,
+    DeadlineExceededError,
     Session,
     SetupSpec,
     event_runner_name,
     lens_runner_name,
+    review_runners,
+    review_stopped,
+    stop_review_runners,
     wakefulness_of,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
@@ -1626,6 +1633,10 @@ def review_lenses(
             derived, derivation = derive()
 
     def run(active: ReviewTrace) -> AgenticReview:
+        with review_runners():
+            return run_lenses(active)
+
+    def run_lenses(active: ReviewTrace) -> AgenticReview:
         review = _review_lenses(
             active,
             event,
@@ -2459,7 +2470,7 @@ def _review_lenses(
 
     pass_bytes = doc_claims_pass_bytes(os.environ)
     other_pass_bytes = lens_pass_bytes(os.environ)
-    with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
+    with _LensPool(resolved.pool_size, spend) as pool:
         futures = [
             submit_with_review_context(
                 pool,
@@ -2839,7 +2850,7 @@ def _run_round(
     if not batch:
         return runs
     first = len(runs) + 1
-    with ThreadPoolExecutor(max_workers=max(1, min(pool_size, len(batch)))) as pool:
+    with _LensPool(max(1, min(pool_size, len(batch))), spend) as pool:
         futures = [
             submit_with_review_context(pool, run, lens, paths, first + offset, at)
             for offset, (lens, paths, at) in enumerate(batch)
@@ -2856,6 +2867,47 @@ def _run_round(
                 funding_source=funding_source,
             )
     return [*runs, *(completed[index] for index in sorted(completed))]
+
+
+class _LensPool(ThreadPoolExecutor):
+    """The pool a review's lenses run on, which ends them when its block is
+    left before their results were collected: a stop signal interrupts only
+    the main thread, and a plain pool's exit then waits for every lens,
+    the queued ones included, to run to its end.
+
+    No lens reserves another model call and no queued one starts; every
+    runner of the review is destroyed, so a lens blocked in a sandbox
+    command ends; and what is left -- a model call in flight, which cannot
+    be recalled -- is waited for until `CLEANUP_BUDGET_S` is spent."""
+
+    def __init__(self, workers: int, spend: Spend) -> None:
+        super().__init__(max_workers=workers)
+        self._spend = spend
+        self._submitted: list[Future[Any]] = []
+
+    def submit(
+        self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> Future[Any]:
+        future = super().submit(fn, *args, **kwargs)
+        self._submitted.append(future)
+        return future
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        if exc_type is None:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        until = time.monotonic() + CLEANUP_BUDGET_S
+        self._spend.halt()
+        self.shutdown(wait=False, cancel_futures=True)
+        stop_review_runners(until)
+        # `wait` never sees a future cancelled in the queue as done.
+        running = [future for future in self._submitted if not future.cancelled()]
+        wait(running, timeout=max(until - time.monotonic(), 0.0))
+        return None
 
 
 def _continuation_blocked(
@@ -5819,6 +5871,12 @@ def _attempts(
             raise
         else:
             session.secrets.extend(secrets_seen)
+            if review_stopped() and outcome.attestation is not Attestation.ATTESTED:
+                # The stop cut this attempt short; it says nothing about
+                # the lens. Left unfinished it reads as abandoned, which
+                # the next review of this head may retry. Recorded, it and
+                # its instant retry would settle the lens as failed.
+                raise DeadlineExceededError("the review was stopped")
             ledger.finish(
                 key, step.number, outcome, scrub=scrub, evidence_digest=evidence_digest
             )
