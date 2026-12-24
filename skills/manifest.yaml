@@ -2817,13 +2817,14 @@ entrypoints:
       "What I pushed" means the pushed commits, and nothing that is only local:
 
       ```sh
+      pushed=$(git rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || :)
       branch=$(git branch --show-current)
-      pushed=$(git for-each-ref --format='%(refname)' "refs/remotes/*/$branch" | head -n 1)
-      [ -n "$pushed" ] || pushed='@{upstream}'
-      git diff -M <default-branch>..."$pushed"
+      [ "${pushed#refs/remotes/*/}" = "$branch" ] ||
+        pushed=$(git for-each-ref --format='%(refname)' "refs/remotes/*/$branch")
+      git diff -M <default-branch>..."${pushed:?no remote branch has this name}"
       ```
 
-      That is the remote branch of the same name, else the upstream. When there is neither, or the upstream is the default branch, there is no record of a push from this branch: say so, and review "my changes" instead. On the default branch itself it is empty: ask for the range that was pushed.
+      That is the upstream when it has this branch's name, else the remote branch that does. An upstream with another name is not used: it may be the branch this one was cut from. When the last command says that no remote branch has this name, ask whether the branch was pushed under another one, and otherwise say that nothing was pushed and review "my changes". When it fails on more than one ref, ask which remote. On the default branch itself it is empty: ask for the range that was pushed.
 
       `<default-branch>` is its remote-tracking ref (`origin/main`) where there is one. An untracked file is an added file: read it in full, and name any binary or very large file you skip. Stop with "nothing to review" only when the diff and the untracked list are both empty. Say in the coverage line which parts were included (committed, uncommitted, untracked) and which were left out.
     shapes: [diff]

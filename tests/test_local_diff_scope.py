@@ -134,12 +134,32 @@ def test_what_i_pushed_does_not_depend_on_the_upstream(repo, doc, track):
 
 
 @_each_doc
-def test_what_i_pushed_follows_an_upstream_with_another_name(repo, doc):
-    _git(repo, "switch", "-c", "local-name", "--no-track", "origin/main")
-    _commit(repo, "pushed.txt")
-    _git(repo, "push", "-u", "origin", "local-name:remote-name")
+def test_what_i_pushed_prefers_the_upstream_among_several_remotes(repo, doc):
+    backup = repo.parent / "backup.git"
+    _git(repo.parent, "init", "--bare", str(backup))
+    _git(repo, "remote", "add", "backup", str(backup))
+    _git(repo, "switch", "-c", "topic")
+    _commit(repo, "old.txt")
+    _git(repo, "push", "backup", "topic")
+    _commit(repo, "newer.txt")
+    _git(repo, "push", "-u", "origin", "topic")
+    assert _added(repo, _blocks(doc)[1]) == ["+newer.txt", "+old.txt"]
+    # With no upstream to decide it, the command stops instead of picking one.
+    _git(repo, "branch", "--unset-upstream")
+    with pytest.raises(subprocess.CalledProcessError):
+        _run(repo, _blocks(doc)[1])
+
+
+@_each_doc
+def test_what_i_pushed_is_not_the_branch_this_one_is_stacked_on(repo, doc):
+    _git(repo, "switch", "-c", "a/followup")
+    _commit(repo, "parent.txt")
+    _git(repo, "push", "-u", "origin", "a/followup")
+    _git(repo, "switch", "-c", "followup", "--track", "origin/a/followup")
     _commit(repo, "unpushed.txt")
-    assert _added(repo, _blocks(doc)[1]) == ["+pushed.txt"]
+    with pytest.raises(subprocess.CalledProcessError) as stopped:
+        _run(repo, _blocks(doc)[1])
+    assert "no remote branch has this name" in stopped.value.stderr
 
 
 @_each_doc
