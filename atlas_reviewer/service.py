@@ -23,16 +23,20 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import io
+import ipaddress
 import json
 import math
 import os
 import random
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -152,6 +156,7 @@ from atlas_reviewer.service_admit import (
     requester_allowed,
     requester_policy,
     signature_matches,
+    signature_well_formed,
     valid_app_slug,
     valid_login,
 )
@@ -287,10 +292,24 @@ SHUTDOWN_DRAIN_S = 180.0
 # is on the volume and is picked up again after a restart.
 _IN_FLIGHT = frozenset({JobState.RUNNING, JobState.POSTING})
 _REQUEST_TIMEOUT_S = 20.0
-# How long one request body may take, separate from the socket's idle
-# timeout so a test can shorten it without also shortening every read.
-_BODY_BUDGET_S = _REQUEST_TIMEOUT_S
-_MAX_HTTP_HANDLERS = 16
+# How long a request's line and headers may take to arrive, and then its
+# body. GitHub sends a delivery at once and gives up on it after 10
+# seconds, so the two together stay under that. Both are separate from
+# the socket's idle timeout, which starts again with every byte.
+_HEADER_BUDGET_S = 3.0
+_BODY_BUDGET_S = 5.0
+# Open connections, one thread each. More than the body reads below, so a
+# GET is still answered while every body read is taken.
+_MAX_HTTP_HANDLERS = 128
+# Bodies being read or checked at once, and how many of those one client
+# may have. Each is held in memory, so at `MAX_BODY_BYTES` the total is
+# 320 MB.
+_MAX_BODY_READS = 64
+_MAX_CLIENT_BODY_READS = 8
+# Fly's proxy sets this to the client's address, replacing any value the
+# client sent. The service listens on IPv4 only, which nothing but that
+# proxy reaches.
+CLIENT_IP_HEADER = "Fly-Client-IP"
 
 Publisher = Callable[[PrEvent, ReviewReport], bool]
 # Where a review goes when the App may not post it (`PostPermissionRefused`):
@@ -3315,6 +3334,27 @@ class _Handler(BaseHTTPRequestHandler):
     server: ReviewServer
     timeout = _REQUEST_TIMEOUT_S
 
+    def setup(self) -> None:
+        super().setup()
+        # The stock reader is closed, not dropped: it holds a reference
+        # that would keep the socket open after the request.
+        self.rfile.close()
+        self._reads = _DeadlineReads(self.connection, _monotonic() + _HEADER_BUDGET_S)
+        self.rfile = io.BufferedReader(self._reads)
+
+    def handle_one_request(self) -> None:
+        super().handle_one_request()
+        if self._reads.expired:
+            # The base class swallows the timeout, and no response goes out.
+            self.server.log("atlas-reviewer: http timeout slow headers")
+
+    def parse_request(self) -> bool:
+        parsed = super().parse_request()
+        # The headers are in. The body has its own deadline.
+        self._reads.deadline = None
+        self.connection.settimeout(self.timeout)
+        return parsed
+
     def do_GET(self) -> None:
         route = self.path.split("?", 1)[0]
         worker = getattr(self.server, "worker", None)
@@ -3328,37 +3368,71 @@ class _Handler(BaseHTTPRequestHandler):
         self._respond(b"")
 
     def do_POST(self) -> None:
-        if not self.server.slots.acquire(blocking=False):
-            self._send(429, b"busy\n")
-            self.server.log("atlas-reviewer: http 429 POST /webhook busy")
+        if self._route() != "/webhook":
+            self._refuse(404, b"not found\n")
             return
-        try:
-            self._read_post()
-        finally:
-            self.server.slots.release()
+        if not signature_well_formed(self.headers.get(SIGNATURE_HEADER)):
+            self._refuse(401, b"bad signature\n", "bad signature")
+            return
+        with self.server.body_reads.hold(self._client()) as held:
+            body = self._read_post() if held else None
+            # Checked while the place is held, so only a verified body
+            # stays in memory past it.
+            verified = body is not None and signature_matches(
+                body, self.headers.get(SIGNATURE_HEADER), self.server.config.secret
+            )
+        if not held:
+            self._refuse(429, b"busy\n", "busy")
+        elif body is not None and not verified:
+            self._refuse(401, b"bad signature\n", "bad signature")
+        elif body is not None:
+            self._respond(body)
 
-    def _read_post(self) -> None:
+    def _refuse(self, status: int, body: bytes, detail: str = "") -> None:
+        """Answer a POST that is not handed on, and log the answer."""
+        self._send(status, body)
+        self.server.log(
+            f"atlas-reviewer: http {status} POST {self._route()} {detail}".rstrip()
+        )
+
+    def _client(self) -> str:
+        """The client a request is counted under: the address Fly's proxy
+        names, else the peer's. An IPv6 client is counted by its /64, the
+        block one client is usually given."""
+        named = self.headers.get(CLIENT_IP_HEADER, "").strip()
+        try:
+            address = ipaddress.ip_address(named)
+        except ValueError:
+            return str(self.client_address[0])
+        if isinstance(address, ipaddress.IPv6Address):
+            if address.ipv4_mapped is not None:
+                return str(address.ipv4_mapped)
+            return str(ipaddress.ip_network((int(address), 64), strict=False))
+        return str(address)
+
+    def _read_post(self) -> bytes | None:
+        """The request body, or None when it was refused and answered."""
         raw = self.headers.get("Content-Length")
         if raw is None or not raw.isascii() or not raw.isdigit():
             self._send(411, b"length required\n")
             self.server.log(
                 f"atlas-reviewer: http 411 POST {self._route()} length required"
             )
-            return
+            return None
         # Longer than the decimal length of the body cap. Reject before int().
         if len(raw) > len(str(self.server.config.max_body_bytes)):
             self._send(413, b"body too large\n")
             self.server.log(
                 f"atlas-reviewer: http 413 POST {self._route()} body too large"
             )
-            return
+            return None
         length = int(raw)
         if length > self.server.config.max_body_bytes:
             self._send(413, b"body too large\n")
             self.server.log(
                 f"atlas-reviewer: http 413 POST {self._route()} body too large"
             )
-            return
+            return None
 
         # arm() narrows the socket timeout to the body budget. The
         # response write uses the handler timeout again.
@@ -3382,8 +3456,8 @@ class _Handler(BaseHTTPRequestHandler):
         if body is None:
             self._send(408, b"timeout\n")
             self.server.log("atlas-reviewer: http 408 POST /webhook slow body")
-            return
-        self._respond(body)
+            return None
+        return body
 
     def log_message(self, fmt: str, *args: object) -> None:
         """The access log would record the request line only, and a body
@@ -3451,6 +3525,68 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class _DeadlineReads(io.RawIOBase):
+    """Reads from a socket that raise ``TimeoutError`` once ``deadline``
+    has passed, however the bytes are spaced. With no deadline, the
+    socket's own timeout applies."""
+
+    def __init__(self, sock: socket.socket, deadline: float | None) -> None:
+        super().__init__()
+        self._sock = sock
+        self.deadline = deadline
+        self.expired = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        if self.deadline is None:
+            return self._sock.recv_into(buffer)
+        left = self.deadline - _monotonic()
+        try:
+            if left <= 0:
+                raise TimeoutError("request headers took too long")
+            self._sock.settimeout(left)
+            return self._sock.recv_into(buffer)
+        except TimeoutError:
+            self.expired = True
+            raise
+
+
+class _BodyReads:
+    """The body reads in progress: a total, and a count per client."""
+
+    def __init__(self, total: int, per_client: int) -> None:
+        self._total = total
+        self._per_client = per_client
+        self._lock = threading.Lock()
+        self._held: Counter[str] = Counter()
+
+    def total(self) -> int:
+        with self._lock:
+            return self._held.total()
+
+    @contextlib.contextmanager
+    def hold(self, client: str) -> Iterator[bool]:
+        """True while a place is held for ``client``; False, at once,
+        when the server or that client has none left."""
+        with self._lock:
+            held = (
+                self._held.total() < self._total
+                and self._held[client] < self._per_client
+            )
+            if held:
+                self._held[client] += 1
+        try:
+            yield held
+        finally:
+            if held:
+                with self._lock:
+                    self._held[client] -= 1
+                    if not self._held[client]:
+                        del self._held[client]
+
+
 def read_bounded(
     read: Callable[[int], bytes],
     length: int,
@@ -3492,6 +3628,9 @@ def _monotonic() -> float:
 
 
 class ReviewServer(ThreadingHTTPServer):
+    # Connections the kernel holds until the accept loop takes them. The
+    # standard library's 5 makes a burst wait out a TCP retry.
+    request_queue_size = _MAX_HTTP_HANDLERS
     worker: Worker | None = None
     classifier: PushClassifier | None = None
     telemetry: Telemetry | None = None
@@ -3513,9 +3652,9 @@ class ReviewServer(ThreadingHTTPServer):
         self.config = config
         self.board = board
         self.log = log
-        self.slots = threading.BoundedSemaphore(_MAX_HTTP_HANDLERS)
+        self.body_reads = _BodyReads(_MAX_BODY_READS, _MAX_CLIENT_BODY_READS)
         # Covers the thread, including a client that never finishes its
-        # headers. The body slots alone start after the headers arrive.
+        # headers. The body reads alone start after the headers arrive.
         self.connections = threading.BoundedSemaphore(_MAX_HTTP_HANDLERS)
 
     def process_request(self, request, client_address):

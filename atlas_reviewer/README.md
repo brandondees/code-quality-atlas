@@ -93,6 +93,21 @@ inbox that cannot be written answers 500, so GitHub records a failed
 delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off` admits
 inside the handler, as before.
 
+### Request limits
+
+A POST is answered from its headers alone when they already rule it out:
+404 for any route but `/webhook`, 401 for a signature header without
+GitHub's shape. Only then is the body read. A request's headers have 3
+seconds to arrive and its body 5, which together stay under the 10
+seconds GitHub waits; headers that run over are cut off without an
+answer, and a body that does gets 408. At most 64 bodies are read at
+once, 8 for any one client, and a POST past either limit gets 429. The
+server holds up to 128 connections, so `GET /health` is still answered
+while every body read is taken. A client is the address in
+`Fly-Client-IP`, which Fly's proxy sets itself, or the connection's own
+address when that header is absent; an IPv6 client is counted by its
+/64. The limits are constants in `service.py`.
+
 ### Redelivering what a restart missed (D1223)
 
 While the Machine is down GitHub's delivery fails, and GitHub does not
