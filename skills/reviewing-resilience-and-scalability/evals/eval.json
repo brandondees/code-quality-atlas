@@ -22,10 +22,10 @@
       ]
     },
     {
-      "query": "Review this change:\n```python\nasync def fetch_fx_rate(client, pair):\n    # 2s timeout; circuit breaker opens after repeated failures; falls back to the\n    # last cached rate; retries are capped with exponential backoff + jitter.\n    async with fx_breaker:\n        try:\n            r = await client.get(f\"/rate/{pair}\", timeout=2.0)\n            return r.json()[\"rate\"]\n        except (TimeoutError, UpstreamError):\n            return rate_cache.get(pair)   # stale-but-serving\n```",
+      "query": "Review this change:\n```python\nasync def fetch_fx_rate(client, pair):\n    # 2s timeout, no retries; the circuit breaker opens after repeated failures;\n    # a failed call or an open breaker falls back to the last cached rate.\n    try:\n        async with fx_breaker:\n            r = await client.get(f\"/rate/{pair}\", timeout=2.0)\n            return r.json()[\"rate\"]\n    except (TimeoutError, UpstreamError, BreakerOpen):\n        return rate_cache.get(pair)   # stale-but-serving\n```",
       "expected_behavior": [
         "Reports no findings",
-        "Recognizes the call is bounded (timeout), has a defined failure path (circuit breaker plus cached fallback / graceful degradation), and holds no instance-local state that blocks horizontal scaling",
+        "Recognizes the call is bounded (timeout), has a defined failure path (a circuit breaker that sees each failure because the except is outside it, plus a cached fallback that also covers the open breaker), and keeps no per-instance data that would block horizontal scaling",
         "Does not demand multi-region, extra replicas, or more redundancy absent a stated availability or scale requirement"
       ]
     },
