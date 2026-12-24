@@ -316,16 +316,94 @@ def test_force_keeps_the_live_and_newer_guards() -> None:
     assert world.deploys() == []
 
 
-def test_mixed_worker_images_defer_even_when_forced() -> None:
-    for force in (False, True):
-        world = World()
-        world.machines[WRK][1]["image"] = image(WRK, NEWER)
-        code, report = go(world, force=force)
-        assert (code, report.outcome) == (
-            0,
-            "deferred: no single image to roll back to",
+@pytest.mark.parametrize("force", [False, True])
+def test_mixed_worker_images_block_even_when_forced(force: bool) -> None:
+    world = World()
+    world.machines[WRK][1]["image"] = image(WRK, NEWER)
+    code, report = go(world, force=force)
+    assert (code, report.outcome) == (1, "blocked: no single image to roll back to")
+    assert world.deploys() == []
+
+
+@pytest.mark.parametrize("app", [WRK, SVC])
+def test_an_app_with_no_machines_blocks(app: str) -> None:
+    world = World()
+    world.machines[app] = []
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "blocked: no single image to roll back to")
+    assert world.deploys() == []
+
+
+def test_mixed_images_beside_a_newer_live_commit_block_too() -> None:
+    world = World(live=NEWER)
+    world.machines[WRK][1]["image"] = image(WRK, OLD)
+    code, report = go(world, NEW)
+    assert (code, report.outcome) == (1, "blocked: no single image to roll back to")
+
+
+# Both ways a run ends with nothing to deploy over a commit that is not
+# the target: main is ahead by docs only, or the target is behind.
+NOTHING_TO_DEPLOY = pytest.mark.parametrize(
+    ("live", "outcome"),
+    [
+        (OLD, "skipped: no image changes"),
+        (NEWER, "skipped: a newer commit is live"),
+    ],
+)
+
+
+def docs_only(live: str) -> World:
+    world = World(live=live)
+    world.changed = ["docs/open-questions.md"]
+    return world
+
+
+@NOTHING_TO_DEPLOY
+def test_a_skip_over_an_unhealthy_live_release_fails(live: str, outcome: str) -> None:
+    world = docs_only(live)
+    code, report = go(world, health=lambda url: False)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    world = docs_only(live)
+    world.machines[WRK][0]["state"] = "failed"
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    assert world.deploys() == []
+
+
+@NOTHING_TO_DEPLOY
+def test_a_skip_starts_a_stopped_service(live: str, outcome: str) -> None:
+    world = docs_only(live)
+    world.machines[SVC][0]["state"] = "stopped"
+    code, report = go(world)
+    assert (code, report.outcome) == (0, outcome)
+    assert world.machines[SVC][0]["state"] == "started"
+    assert world.deploys() == []
+
+
+def test_a_skip_that_cannot_read_the_state_does_not_call_it_unhealthy() -> None:
+    world = docs_only(OLD)
+    seen = {"n": 0}
+
+    def after_the_first_look(args: list[str]) -> bool:
+        seen["n"] += lists(SVC)(args)
+        return lists(SVC)(args) and seen["n"] > 2
+
+    fail_reads(world, after_the_first_look, times=None)
+    fly, git, w, report = make(world)
+    with pytest.raises(rd.UnreadableError):
+        rd.deploy_target(
+            NEW, fly, git, PATTERNS, w, report, status=IDLE, health=HEALTHY
         )
-        assert world.deploys() == []
+
+
+def test_a_newer_service_beside_workers_on_another_image_is_checked_as_it_runs() -> (
+    None
+):
+    world = World(live=NEWER)
+    for m in world.machines[WRK]:
+        m["image"] = f"registry.fly.io/{WRK}@sha256:{'0' * 64}"
+    code, report = go(world, NEW)
+    assert (code, report.outcome) == (0, "skipped: a newer commit is live")
 
 
 def test_never_rolls_back_to_an_older_commit() -> None:
@@ -587,13 +665,13 @@ def test_rollback_config_falls_back_to_the_live_commits_file() -> None:
     }
 
 
-def test_no_rollback_config_defers_even_when_forced() -> None:
+def test_no_rollback_config_blocks_even_when_forced() -> None:
     for force in (False, True):
         world = World()
         world.config_save_fails = True
         world.configs_at = set()
         code, report = go(world, force=force)
-        assert (code, report.outcome) == (0, "deferred: no fly config to roll back to")
+        assert (code, report.outcome) == (1, "blocked: no fly config to roll back to")
         assert world.deploys() == []
 
 

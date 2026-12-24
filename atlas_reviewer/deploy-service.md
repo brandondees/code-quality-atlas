@@ -356,13 +356,15 @@ catch-up, and by hand from the Actions tab. It runs
 [`tooling/reviewer_deploy.py`](../tooling/reviewer_deploy.py), which:
 
 - deploys only a commit on `main` with a successful push run of `ci`.
-- deploys nothing when both apps already run the commit (it still checks
-  them healthy, and fails the run if not), when a newer commit is already
-  live, or when nothing the image is built from changed (the Dockerfile's
-  `COPY` sources, the Dockerfile, `.dockerignore` and the two fly
-  configs). `force` on a manual run skips only the last check. An app on
-  mixed images defers the run, forced or not, since there would be no one
-  image to roll back to: put it on one image by hand first.
+- deploys nothing when both apps already run the commit, when a newer
+  commit is already live, or when nothing the image is built from changed
+  (the Dockerfile's `COPY` sources, the Dockerfile, `.dockerignore` and
+  the two fly configs). `force` on a manual run skips only the last
+  check. In all three cases it still checks that what is live is healthy
+  (starting a stopped service Machine once), and fails the run if not. To
+  keep the service stopped, turn the automatic runs off first (below). An
+  app on mixed images, or with no Machines, blocks the run, forced or
+  not, since there would be no one image to roll back to.
 - waits out a release still in progress on either app (a hand deploy),
   then waits until `/status` says `idle` and no worker Machine is
   `started`. After 40 minutes of reviews it stops as `deferred` and the
@@ -379,7 +381,7 @@ catch-up, and by hand from the Actions tab. It runs
   started once first.
 - on any failure, deploys both apps' previous images again, with the fly
   configs they were deployed with (read from Fly before the deploy, or
-  from the commit the image came from; with neither, the run defers),
+  from the commit the image came from; with neither, the run is blocked),
   and fails the run. The service
   goes back first; the workers wait up to 40 minutes for a review that
   started on a new worker, then are replaced anyway.
@@ -400,8 +402,21 @@ gh api -X POST repos/brandondees/code-quality-atlas/actions/workflows/deploy-rev
 # or: -f ref=main -f 'inputs[sha]=<full sha>' -f 'inputs[force]=true'
 ```
 
-Each run's summary names its outcome: `deployed main-<sha8>`, `skipped:
-...`, `deferred: ...` or `failed: rolled back`.
+Each run's summary names its outcome. A green run needs nobody. A red one
+usually stays red every hour until somebody acts:
+
+| Outcome | Run | What to do |
+|---|---|---|
+| `deployed main-<sha8>` | green | nothing |
+| `skipped: already live`, `skipped: a newer commit is live`, `skipped: no image changes` | green | nothing: the live release was checked and is healthy |
+| `skipped: no deploy token` | green | set the two secrets (below); nothing was checked |
+| `deferred: another release is in progress`, `deferred: reviews kept running` | green | nothing: the next hourly run tries again |
+| `blocked: no single image to roll back to` | red | an app runs mixed images or has no Machines: put it on one image by hand |
+| `blocked: no fly config to roll back to` | red | neither Fly nor the live image's commit gave a config: deploy that app once by hand |
+| `failed: the live release is unhealthy` | red | nothing was deployed; look at the app's Machines and logs |
+| `failed: rolled back` | red | the earlier images are back and healthy; find out why the commit failed |
+| `failed: rollback incomplete` | red | the service may be down: look at both apps now |
+| `failed: could not read the live state` | red | Fly's API did not answer or refused the token; if the next run fails too, check the tokens |
 
 One-time setup, by the repository owner, from a machine logged in to both
 Fly and GitHub. The tokens go straight from `fly` into the secret and are

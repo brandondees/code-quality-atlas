@@ -8,14 +8,14 @@ concurrency group means two runs never overlap; this script adds the
 rest of what a safe deploy needs:
 
 1. **Decide.** The target is a commit, released under the image label
-   `main-<sha8>`. Nothing is deployed when both apps already run it (it
-   is still checked healthy, and a failure there fails the run), when a
-   newer commit is already live (a late run must never roll main back),
+   `main-<sha8>`. Nothing is deployed when both apps already run it, when
+   a newer commit is already live (a late run must never roll main back),
    or when nothing the image is built from changed since the live commit
    (the `COPY` sources in the Dockerfile, the Dockerfile, `.dockerignore`
-   and the two fly configs; `--force` waives only this last skip). An app
-   running mixed images has nothing single to roll back to, so the run
-   defers, forced or not.
+   and the two fly configs; `--force` waives only this last skip). What
+   is live is still checked healthy each time, and a failure there fails
+   the run. An app running mixed images or none has nothing single to
+   roll back to, so the run ends as `blocked`, forced or not.
 2. **Lock.** A release still in progress on either app (a deploy started
    by hand, outside the workflow) is waited out.
 3. **Drain.** The deploy starts only once the service's `/status` says
@@ -36,7 +36,8 @@ rest of what a safe deploy needs:
 6. **Roll back.** A failed deploy or check puts both apps back on the
    images they ran before, with the fly configs they were deployed
    with (Fly's own copy, else the file at the live image's commit; with
-   neither the run defers before changing anything, forced or not),
+   neither the run ends as `blocked` before changing anything, forced or
+   not),
    verifies both, and
    fails the run.
 
@@ -45,8 +46,10 @@ again a few times before it counts, so one lost answer is not taken for a
 bad release. A refused token is not retried. Commands that change
 something (`deploy`, `machine start`) are never repeated this way.
 
-Exit 0: deployed, skipped or deferred (the summary says which). Exit 1:
-the deploy failed (rolled back or not; the log says). Exit 2: bad
+Exit 0: deployed, skipped, or deferred, which clears by itself (the
+summary says which). Exit 1: a person must look: the deploy failed (rolled
+back or not; the log says), the live release is unhealthy, or the run is
+blocked until somebody repairs the live state by hand. Exit 2: bad
 arguments or an unreadable repository.
 
 The fly tokens come from the environment: `FLY_DEPLOY_TOKEN_SERVICE` and
@@ -222,6 +225,11 @@ def sha8_of(image: str | None) -> str | None:
     return match.group(1) if match else None
 
 
+def tag_of(image: str | None) -> str:
+    """The tag (or digest) that ends an image reference; "" without one."""
+    return (image or "").rpartition(":")[2]
+
+
 # --- reading the live state -------------------------------------------------------
 
 
@@ -378,8 +386,9 @@ def decide(
     *,
     force: bool = False,
 ) -> str:
-    """DEPLOY, SKIP (logged why), or LIVE: both apps already carry the
-    target, which the caller still checks is healthy. `force` waives
+    """DEPLOY, or one of two reasons not to: SKIP (logged why) and LIVE
+    (both apps already carry the target). The caller still checks that
+    what runs is healthy before it accepts either. `force` waives
     only the no-image-change skip, never the already-live or newer-live
     guards."""
     label = label_for(target)
@@ -612,7 +621,7 @@ def rollback(
         (WORKERS_APP, lambda label: verify_workers(fly, label, report)),
         (SERVICE_APP, lambda label: verify_service(fly, label, waits, report, health)),
     ):
-        label = (before[app].image() or "").rpartition(":")[2]
+        label = tag_of(before[app].image())
         if not label:
             continue
         try:
@@ -667,25 +676,28 @@ def deploy_target(
         return 0
     before = {app: fly.state(app) for app in (SERVICE_APP, WORKERS_APP)}
     choice = decide(target, before, git, patterns, report, force=force)
-    if choice == SKIP:
-        return 0
-    if choice == LIVE:
-        # A run that failed and could not roll back leaves the target's
-        # tag live; the next run must not call that a success.
-        if verify_workers(fly, label, report) and verify_service(
-            fly, label, waits, report, health
-        ):
-            report.outcome = "skipped: already live"
-            return 0
-        report.outcome = "failed: the live release is unhealthy"
-        return 1
     unrestorable = [app for app, st in before.items() if st.image() is None]
     if unrestorable:
-        report.outcome = "deferred: no single image to roll back to"
+        report.outcome = "blocked: no single image to roll back to"
         report.log(
             f"{', '.join(unrestorable)} runs mixed or no images; a failed deploy"
             " could not be undone. Put it on one image by hand first."
         )
+        return 1
+    if choice in (SKIP, LIVE):
+        # Nothing to deploy, but this run is also the only look at the apps
+        # from outside. A run that failed and could not roll back leaves a
+        # bad release live, and a docs-only commit on top of it (SKIP) must
+        # not make the next run green any more than the same commit (LIVE).
+        # Each app is held to the image it runs now, whatever commit it is.
+        live = {app: tag_of(st.image()) for app, st in before.items()}
+        if not verify_workers(fly, live[WORKERS_APP], report) or not verify_service(
+            fly, live[SERVICE_APP], waits, report, health
+        ):
+            report.outcome = "failed: the live release is unhealthy"
+            return 1
+        if choice == LIVE:
+            report.outcome = "skipped: already live"
         return 0
     if not wait_idle(fly, waits, report, status):
         report.outcome = "deferred: reviews kept running"
@@ -694,8 +706,8 @@ def deploy_target(
     with tempfile.TemporaryDirectory(prefix="reviewer-deploy-") as workdir:
         configs = earlier_configs(fly, before, git, Path(workdir), report)
         if configs is None:
-            report.outcome = "deferred: no fly config to roll back to"
-            return 0
+            report.outcome = "blocked: no fly config to roll back to"
+            return 1
         # No claim fence exists, so look once more right before the
         # replacement: a worker the pool started since the idle check holds
         # a review. The window that remains is the deploy itself.
