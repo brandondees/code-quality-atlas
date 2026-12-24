@@ -240,6 +240,7 @@ from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.merge_verdict import MergeVerdict
 from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import (
+    EVIDENCE_CHARS,
     GAP_DELTA_FILE,
     GAP_FINDING_DROPPED,
     GAP_LENS_NOT_RUN,
@@ -371,7 +372,6 @@ from atlas_reviewer.verify_tools import HeadTree
 from atlas_reviewer.verify_tools import schemas as verify_schemas
 
 QUOTED_CHARS = 600
-EVIDENCE_CHARS = 1_200
 NONCE_BYTES = 8
 # The incremental diff's cap lives beside the delta pieces (`delta.py`'s
 # DELTA_DIFF_CHARS): the decision turn, the lenses' highlight block and

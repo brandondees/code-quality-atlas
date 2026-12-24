@@ -41,7 +41,10 @@ flattened. The joined-window match below is what still places it --
 consecutive diff lines whose joined text is the quote's -- while a quote
 that arrives with its own line breaks keeps the checker's
 line-for-line semantics, and a one-line quote prefers the single diff
-line that holds it.
+line that holds it. The flattening drops blank lines and cuts a long quote
+(`EVIDENCE_CHARS`), so the joined match skips blank diff lines, and a cut
+quote is placed only at the range the review verified it at, when the text
+there starts with the part that was kept (issue #1372).
 
 The result is typed both ways: an `InlinePosition` (path, side, start,
 end) when the quote found one place to sit, and a `NotPlaceable` with
@@ -53,12 +56,13 @@ moves silently.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
 from atlas_reviewer.diffs import split_files
 from atlas_reviewer.lens_contract import LineRange, Location
+from atlas_reviewer.notes import EVIDENCE_CHARS, kept_part
 from atlas_reviewer.quotes import (
     QUOTE_TOLERANCE,
     # The checker's own matchers, imported rather than re-derived: two
@@ -319,6 +323,13 @@ def place(
     if file is None:
         return NotPlaceable(NOT_IN_DIFF)
     window = _cited_window(file, location)
+    if (kept := kept_part(evidence, EVIDENCE_CHARS)) is not None:
+        if window is not None and _starts_with(window, kept):
+            return InlinePosition(file.path, Side.RIGHT, location.start, location.end)
+        removed = _cut_removed(file, kept, location.end - location.start + 1)
+        if removed:
+            return _from_removed(removed, file.path)
+        return NotPlaceable(NOT_IN_HUNKS)
     if window is not None and _carries(quote, _flat(quote), window):
         return InlinePosition(file.path, Side.RIGHT, location.start, location.end)
     removed = _windows(file, Side.LEFT, quote)
@@ -363,8 +374,28 @@ def window_lines(
     return None if window is None else tuple(text for _, text in window)
 
 
-def _flat(quote: tuple[str, ...]) -> str:
-    return " ".join(_squash(line) for line in quote)
+def _flat(lines: Iterable[str]) -> str:
+    """The lines as `quote_untrusted` writes them: whitespace collapsed, so
+    a blank line leaves nothing behind."""
+    return " ".join(filter(None, map(_squash, lines)))
+
+
+def _starts_with(window: Sequence[tuple[int, str]], kept: str) -> bool:
+    text = _flat(text for _, text in window)
+    return len(text) > len(kept) and text.startswith(kept)
+
+
+def _cut_removed(file: DiffFile, kept: str, length: int) -> list[_Candidate]:
+    """The windows of `length` removed lines, as many as the citation names,
+    whose text starts with the kept part of a cut quote. As in
+    `_joined_windows`, none starts on a blank line."""
+    found: list[_Candidate] = []
+    for hunk in file.hunks:
+        for i in range(len(hunk.left) - length + 1):
+            window = hunk.left[i : i + length]
+            if window[0][1].strip() and _starts_with(window, kept):
+                _keep(found, hunk.left, i, length, None, 0)
+    return found
 
 
 def _cited_window(
@@ -437,17 +468,22 @@ def _joined_windows(
     tolerance: int,
 ) -> None:
     """The consecutive-line windows whose joined text is a flattened
-    quote's. The shortest join of k lines is 2k-1 characters (one
-    non-blank character per line, one space between), so no window
-    longer than half the quote can match, and the scan stops at the
-    first window whose join is already too long."""
-    for i in range(len(texts)):
-        total = len(texts[i])
+    quote's. Blank lines join as nothing, as the flattening dropped them,
+    and no window starts or ends on one, or one match would be found twice.
+    The shortest join of k non-blank lines is 2k-1 characters (one character
+    per line, one space between), so no window with more non-blank lines
+    than half the quote's length can match, and the scan stops at the first
+    window whose join is already too long."""
+    for i, first in enumerate(texts):
+        if not first:
+            continue
+        total = len(first)
         j = i + 1
         while j < len(texts) and total < len(flat):
-            total += 1 + len(texts[j])
-            if total == len(flat) and " ".join(texts[i : j + 1]) == flat:
-                _keep(found, lines, i, j + 1 - i, near, tolerance)
+            if texts[j]:
+                total += 1 + len(texts[j])
+                if total == len(flat) and _flat(texts[i : j + 1]) == flat:
+                    _keep(found, lines, i, j + 1 - i, near, tolerance)
             j += 1
 
 
@@ -480,7 +516,7 @@ def _carries(
         ) == tuple(_squash(line) for line in quote)
     if len(window) == 1 and _fragment_of(_squash(quote[0]), _squash(window[0][1])):
         return True
-    return " ".join(_squash(text) for _, text in window) == flat
+    return _flat(text for _, text in window) == flat
 
 
 def _from_removed(candidates: list[_Candidate], path: str) -> Placement:

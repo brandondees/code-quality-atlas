@@ -195,6 +195,22 @@ def _omission_line(
 MARKUP_OPEN = re.compile(r"<(?=[!?/A-Za-z])")
 
 
+EVIDENCE_CHARS = 1_200
+"""How much of a finding's quoted code the draft carries. The inline
+placement reads the quote back and has to know when it was cut."""
+
+_CUT = "..."
+
+
+def kept_part(quoted: str, limit: int) -> str | None:
+    """What `quote_untrusted` kept of a text it cut to `limit`, given the text
+    it quoted, or None when it is not a cut one: a whole text is never longer
+    than the limit."""
+    if len(quoted) != limit + len(_CUT) or not quoted.endswith(_CUT):
+        return None
+    return quoted[:limit]
+
+
 def quote_untrusted(
     text: str, limit: int = MAX_QUOTED_CHARS, *, scrub: Callable[[str], str]
 ) -> str:
@@ -205,7 +221,7 @@ def quote_untrusted(
     `scrub` runs before that encoding, so a value it removes is not
     rewritten into a form a later scrub misses."""
     flat = " ".join(scrub(text).split())
-    cut = flat if len(flat) <= limit else f"{flat[:limit]}..."
+    cut = flat if len(flat) <= limit else f"{flat[:limit]}{_CUT}"
     literal = MARKUP_OPEN.sub(
         r"\\u003c",
         json.dumps(cut, ensure_ascii=True).replace("`", "\\u0060"),
