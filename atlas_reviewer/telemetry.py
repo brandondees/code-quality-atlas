@@ -93,14 +93,19 @@ class JsonlSink:
         self.path = path
         self._max_bytes = max_bytes
         self._out: TextIO | None = None
+        self._entered = False
         self._closed = False
         self._lock = threading.Lock()
 
     def __enter__(self) -> Self:
+        self._out = self._open()
+        self._entered = True
+        return self
+
+    def _open(self) -> TextIO:
         make_private_dirs(self.path.parent)
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        self._out = os.fdopen(fd, "a", encoding="utf-8")
-        return self
+        return os.fdopen(fd, "a", encoding="utf-8")
 
     def __exit__(self, *_exc: object) -> None:
         # The same lock as `emit`: the runner watchdog can still be
@@ -120,7 +125,11 @@ class JsonlSink:
                 # delete; that late record is dropped, not raised.
                 if self._closed:
                     return
-                raise RuntimeError(f"telemetry sink {self.path} is not open")
+                if not self._entered:
+                    raise RuntimeError(f"telemetry sink {self.path} is not open")
+                # A rotation failed part-way: the event it was for raised,
+                # and this one opens the file again (issue #1414).
+                self._out = self._open()
             if self._max_bytes is not None and self._out.tell() >= self._max_bytes:
                 self._rotate()
             assert self._out is not None
@@ -130,16 +139,16 @@ class JsonlSink:
     def _rotate(self) -> None:
         """Called with the sink lock held. Keeps one previous file."""
         if self._out is not None:
-            self._out.close()
-            self._out = None
+            # Forgotten before the close, which can raise and still leave
+            # the file closed.
+            out, self._out = self._out, None
+            out.close()
         backup = self.path.with_name(self.path.name + ".1")
         if backup.exists():
             backup.unlink()
         if self.path.exists():
             os.replace(self.path, backup)
-        make_private_dirs(self.path.parent)
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        self._out = os.fdopen(fd, "a", encoding="utf-8")
+        self._out = self._open()
 
 
 def _redact_shapes(text: str) -> str:

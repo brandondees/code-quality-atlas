@@ -509,6 +509,11 @@ flyp logs --app "$APP"
 flyp ssh console --app "$APP" -C "tail -n 200 /data/service.jsonl"
 ```
 
+The service writes each event to its own log (`flyp logs`) first and to
+`service.jsonl` second. A write to the file that fails, on a full volume
+for example, costs no review: the log then has a line that the event "is
+missing from the service log file", with the cause.
+
 If `flyp checks list` shows `/health` critical while the Machine is
 started, restart it and read the log. A 503 there means a worker died or
 the queue could not be saved, and GitHub will not redeliver the webhook:

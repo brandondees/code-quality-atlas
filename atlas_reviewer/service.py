@@ -4058,15 +4058,17 @@ def _state_is_writable(path: Path) -> bool:
 
 
 class _LoggingSink:
-    """Writes each service event to the JSONL sink and to the operator log.
-    The event is already scrubbed by the time it is emitted."""
+    """Writes each service event to the operator log and to the JSONL sink.
+    The event is already scrubbed by the time it is emitted. It never
+    raises: a log that cannot be written must not cost a review (issue
+    #1414). The operator log goes first and then names a file write that
+    failed, since the file cannot."""
 
     def __init__(self, inner: EventSink, log: Callable[[str], None]) -> None:
         self._inner = inner
         self._log = log
 
     def emit(self, event: Event) -> None:
-        self._inner.emit(event)
         pr = event.fields.get("pr", "")
         sha = event.fields.get("sha12", "")
         attempts = event.fields.get("attempts", "")
@@ -4107,7 +4109,16 @@ class _LoggingSink:
             line += _child_event_text(event.fields)
         if event.error:
             line += f" error={event.error}"
-        self._log(line)
+        with contextlib.suppress(OSError, ValueError):
+            self._log(line)
+        try:
+            self._inner.emit(event)
+        except Exception as exc:  # noqa: BLE001 -- see the class docstring
+            with contextlib.suppress(OSError, ValueError):
+                self._log(
+                    f"atlas-reviewer: the {event.step} event is missing from the "
+                    f"service log file: {type(exc).__name__}: {exc}"
+                )
 
 
 REVIEW_EVENT_STEP = "review event"

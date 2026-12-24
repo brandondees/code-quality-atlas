@@ -2,7 +2,9 @@
 """The event sink: one structured, secret-free event per step, and no
 error leaves a span without its phase, step and timing."""
 
+import errno
 import json
+import os
 import threading
 import time
 
@@ -257,6 +259,44 @@ def test_a_sink_writes_only_while_open_and_never_recreates_a_deleted_file(tmp_pa
         path.unlink()
         t.record("create", "second")
         assert not path.exists()
+
+
+@pytest.mark.parametrize("step", ["open", "replace", "close"])
+def test_one_failed_rotation_costs_one_event_not_every_later_one(
+    tmp_path, monkeypatch, step
+):
+    """Issue #1414: the sink stayed unopened for the life of the process,
+    so every later record raised."""
+    path = tmp_path / "service.jsonl"
+    t = Telemetry(FakeClock(), JsonlSink(path, max_bytes=10), scrub=str)
+    failed: list[str] = []
+
+    def once(real):
+        def call(*args, **kwargs):
+            if failed:
+                return real(*args, **kwargs)
+            failed.append(step)
+            if step == "close":
+                real(*args, **kwargs)
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        return call
+
+    sink = t.sink
+    assert isinstance(sink, JsonlSink)
+    with sink:
+        t.record("service", "first")
+        if step == "close":
+            monkeypatch.setattr(sink._out, "close", once(sink._out.close))
+        else:
+            monkeypatch.setattr(
+                f"atlas_reviewer.telemetry.os.{step}", once(getattr(os, step))
+            )
+        with pytest.raises(OSError, match="Too many open files"):
+            t.record("service", "second")
+        t.record("service", "third")
+    assert failed == [step]
+    assert json.loads(path.read_text().splitlines()[-1])["step"] == "third"
 
 
 def test_a_record_after_the_sink_closes_is_kept_in_memory_only(tmp_path):
