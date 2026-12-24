@@ -7266,3 +7266,21 @@ def test_the_addendum_names_suggestion_as_a_permitted_key_with_a_usable_example(
     assert [f.suggestion for f in parsed.findings] == [
         "    return list(range(first, last + 1))"
     ]
+
+
+def test_a_retry_after_a_length_stop_tells_the_model_to_keep_its_reasoning_short():
+    from atlas_reviewer.limit_stop import hit
+
+    stopped = AttemptOutcome(
+        Attestation.UNACKNOWLEDGED,
+        frozenset({Cause.OUTPUT_CAP}),
+        limit_hit=hit("max_output_tokens", 16000, "finish_reason=length"),
+    )
+    other = AttemptOutcome(Attestation.UNACKNOWLEDGED, frozenset({Cause.UNPARSED}))
+    from atlas_reviewer.lens_loop import _retry_preamble
+
+    text = _retry_preamble(stopped)
+    assert "keep your reasoning short" in text
+    assert "does not fit the model" not in text
+    assert "a turn used its whole output allowance" in text
+    assert "keep your reasoning short" not in _retry_preamble(other)

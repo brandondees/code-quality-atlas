@@ -83,7 +83,7 @@ from atlas_reviewer.lens_loop import (
     ToolCalls,
     TurnRequest,
 )
-from atlas_reviewer.limit_stop import LimitRefused, hit
+from atlas_reviewer.limit_stop import LENGTH_STOP, LimitRefused, hit
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
     KEY_OUT_OF_CREDIT,
@@ -729,7 +729,7 @@ def _tenant_turn(
         # path (#913): without the cost a lens turn's settle keeps the whole
         # reservation and a controller call's releases it at $0 (#1474).
         refusal = LimitRefused(
-            hit("max_output_tokens", bounds.max_output_tokens, "finish_reason=length")
+            hit("max_output_tokens", bounds.max_output_tokens, LENGTH_STOP)
         )
         raise _priced(refusal, cost)
     message = choice.get("message")
