@@ -132,6 +132,7 @@ class _NoSweepBridge:
     block, and whose grounding inventory is empty, so the pre-pass runs
     nothing."""
 
+    session_limits = SessionLimits()
     setup_failed = False
 
     def sweep_plan(self, diff):
@@ -2517,6 +2518,7 @@ def test_a_runner_deadline_inside_a_tool_call_ends_the_lens_partial(tmp_path):
     clock = FakeClock()
 
     class DeadBridge:
+        session_limits = SessionLimits()
         setup_failed = False
 
         def sweep_plan(self, diff):
@@ -3090,6 +3092,83 @@ def test_a_finalize_turn_that_still_calls_tools_earns_no_second_stop(tmp_path):
     # refusals are named by the duplicate detector, not by a second stop.
     assert outcome.nudges == ("session-limit", "duplicate-calls")
     assert len(model.requests) == 4
+
+
+def test_three_different_rejected_calls_earn_no_nudge(tmp_path):
+    """Issue #1456: the bridge records no arguments for a refused call, so
+    three of them to one tool read as one call made three times, whatever
+    they asked for and whatever ran beside them."""
+    outcome, model, _ = attempt(
+        tmp_path,
+        [
+            READ_ALL,
+            tools(("read_file", {"path": "../a"}), ("read_file", {"path": "calc.py"})),
+            tools(("read_file", {"path": "../b"}), ("grep", {"pattern": "total"})),
+            tools(("read_file", {"path": "../c"}), ("diff_stat", {})),
+            final(),
+        ],
+        limits=replace(LIMITS, max_turns=10),
+    )
+    assert [t.status for t in outcome.tools].count("REJECTED") == 3
+    assert outcome.nudges == ()
+    assert outcome.state is LensState.CLEAN
+    assert len(model.requests) == 5
+
+
+def test_one_rejected_call_made_three_times_is_still_a_repeat(tmp_path):
+    same = tools(("read_file", {"path": "../a"}))
+    outcome, model, _ = attempt(
+        tmp_path, [READ_ALL, same, same, same, final()], limits=LIMITS
+    )
+    assert outcome.nudges == ("duplicate-calls",)
+    assert "has now been made 3 times" in model.requests[-1].messages[-1].text
+
+
+def test_a_spent_test_run_cap_does_not_end_the_lens(tmp_path):
+    """Issue #1456: three test runs over their own cap (D80) told the lens
+    that its whole budget was spent and that any call would be refused,
+    with nearly all of it left. The refusal now says what is spent, no
+    nudge follows, a later read runs, and the operator's record names no
+    session limit. The refused run still leaves the lens partial."""
+    source, the_job = exec_source(CALC_ROUND)
+    run = ("run_tests", {})
+    outcome, model, _ = attempt(
+        tmp_path,
+        [
+            tools(("diff_file", {"path": "calc.py"}), KEYS_PAGE, run),
+            tools(run, run, ("run_probe", {"content": "def test_x():\n    pass\n"})),
+            tools(("read_file", {"path": "calc.py"})),
+            final(),
+        ],
+        the_job=the_job, source=source, pytest_candidates=(sys.executable,),
+        session_limits=SessionLimits(max_test_runs=1),
+    )  # fmt: skip
+    statuses = [(t.tool, t.status) for t in outcome.tools][2:]
+    assert statuses == [
+        ("run_tests", "OK"),
+        ("run_tests", "OVER_SESSION_LIMIT"),
+        ("run_tests", "OVER_SESSION_LIMIT"),
+        ("run_probe", "OVER_SESSION_LIMIT"),
+        ("read_file", "OK"),
+    ]
+    assert outcome.nudges == ()
+    assert outcome.limit_hit is None
+    assert outcome.causes == {Cause.TOOL_GAP}
+    refused = model.requests[2].messages[-1]
+    assert isinstance(refused, ToolResults)
+    assert "all 1 run_tests calls of this attempt made" in refused.results[0]
+    assert "the other tools still run" in refused.results[0]
+
+
+def test_the_execution_tools_descriptions_state_their_caps():
+    """Issue #1456: a lens is told each cap before it meets it, from the
+    limits the bridge enforces."""
+    limits = SessionLimits(max_test_runs=3, max_mutants=5)
+    text = {s.name: s.description for s in tool_schemas(limits)}
+    assert "an attempt has 3 of these" in text["run_tests"]
+    assert "an attempt has 3 of these" in text["run_probe"]
+    assert "an attempt has 5 of these" in text["mutate"]
+    assert "an attempt has" not in text["bash"]
 
 
 def test_a_later_stop_keeps_the_session_stop_in_its_detail(tmp_path):
@@ -4970,6 +5049,7 @@ def test_a_failed_sweep_degrades_to_no_evidence(monkeypatch):
     from atlas_reviewer.ports import BoundaryError
 
     class ExplodingBridge:
+        session_limits = SessionLimits()
         setup_failed = False
 
         def sweep_plan(self, diff):
@@ -4995,6 +5075,7 @@ def _sweep_bridge(runs: list[int], *, block: threading.Event | None = None):
         grounding inventory is empty, so these tests exercise the sweep's
         sharing alone."""
 
+        session_limits = SessionLimits()
         setup_failed = False
 
         def sweep_plan(self, diff):
@@ -5128,6 +5209,8 @@ def _grounding_bridge(runs: list[int], *, fail: bool = False):
         one declared lint command, and a pass that counts its runs. The
         head tree carries only `calc.py`, so a changed path the head does
         not hold is visible to the scoping rewrite."""
+
+        session_limits = SessionLimits()
 
         def grounding_plan(self):
             return GroundingPlan(
@@ -5470,6 +5553,8 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
     )
 
     class GroundingThenSweepBridge:
+        session_limits = SessionLimits()
+
         def grounding_plan(self):
             return GroundingPlan(
                 (
@@ -5663,6 +5748,8 @@ def test_the_grounding_pass_runs_only_what_ci_has_no_result_for():
     from atlas_reviewer.tracing import memory_trace
 
     class GroundingBridge:
+        session_limits = SessionLimits()
+
         def __init__(self, runs: list[list[str]]):
             self.runs = runs
 
@@ -5731,6 +5818,8 @@ def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
     )
 
     class Bridge:
+        session_limits = SessionLimits()
+
         def __init__(self, runs: list[list[str]]):
             self.runs = runs
 
@@ -5793,6 +5882,8 @@ def test_the_grounding_pass_skips_a_command_that_keeps_timing_out():
     lint = GroundingCommand("lint", "ruff check .", "ruff", ".github/workflows/ci.yml")
 
     class Bridge:
+        session_limits = SessionLimits()
+
         def __init__(self) -> None:
             self.runs: list[list[str]] = []
 
@@ -5845,6 +5936,8 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
     from atlas_reviewer.tracing import memory_trace
 
     class GroundingBridge:
+        session_limits = SessionLimits()
+
         def __init__(self, runs: list[list[str]]):
             self.runs = runs
 
@@ -5933,6 +6026,8 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
     from atlas_reviewer.tracing import memory_trace
 
     class GroundingBridge:
+        session_limits = SessionLimits()
+
         def __init__(self, runs: list[list[str]]):
             self.runs = runs
 
@@ -6174,6 +6269,7 @@ def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
     )
 
     class LongSweepBridge:
+        session_limits = SessionLimits()
         setup_failed = False
 
         def sweep_plan(self, diff):

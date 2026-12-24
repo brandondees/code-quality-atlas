@@ -852,6 +852,10 @@ class BridgeResult:
     # name may be shown because it is schema-validated config (the
     # parse's own grammar), not model text.
     approved: str = ""
+    # An `OVER_SESSION_LIMIT` refusal from one execution tool's own cap
+    # (D80): the attempt's calls and output are not spent, so other tools
+    # still run (issue #1456).
+    kind_spent: bool = False
 
 
 @dataclass(frozen=True)
@@ -3165,9 +3169,13 @@ class Bridge:
         return tuple(self._flagged)
 
     def call(self, tool: Any, args: Any) -> BridgeResult:
-        spent = self._spent() or self._execution_spent(tool)
+        spent = self._spent()
         if spent is not None:
             return self._logged(self._refused(tool, Status.OVER_SESSION_LIMIT, spent))
+        spent = self._execution_spent(tool)
+        if spent is not None:
+            refused = self._refused(tool, Status.OVER_SESSION_LIMIT, spent)
+            return self._logged(replace(refused, kind_spent=True))
         try:
             checked = validate(tool, args, frozenset(self.commits))
         except RejectedError as exc:
@@ -3241,9 +3249,9 @@ class Bridge:
         return None
 
     def _execution_spent(self, tool: Any) -> str | None:
-        """The per-attempt cap on the two execution tools (D80), refused
-        like any other spent budget: a hard cap below the call cap, so a
-        lens cannot spend its whole session on executions."""
+        """The per-attempt cap on the two kinds of execution (D80): a hard
+        cap below the call cap, so a lens cannot spend its whole session on
+        executions. Only that kind is refused, and the text says so."""
         limits = self.session_limits
         if not (isinstance(tool, str) and tool in RUN_TOOLS):
             return None
@@ -3254,7 +3262,11 @@ class Bridge:
         )
         if made >= cap:
             scope = f" ({self._attempt})" if self._attempt else ""
-            return f"session-limit: all {cap} {kind} calls of this attempt made{scope}"
+            also = " (run_probe counts as one)" if kind == "run_tests" else ""
+            return (
+                f"session-limit: all {cap} {kind} calls of this attempt made"
+                f"{scope}{also}; the other tools still run"
+            )
         return None
 
     def _output_left(self) -> int:

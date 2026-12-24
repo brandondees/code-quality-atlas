@@ -3295,17 +3295,19 @@ a `Bridge` to the caller.
   output of its session, plus one whole read of the diff it is scoped to
   (#693, D1084): the coordinator starts that budget over
   for each attempt, so a retry begins whole, and a refusal names the
-  attempt that spent it. When three refusals have accumulated, the
-  turn's results go back and one finalize turn asks the model to
+  attempt that spent it. When three calls have been refused because that
+  budget is spent, the turn's results go back and one finalize turn asks the model to
   finalize with what it has; the tools stay on the request, because
   tool history next to an empty tools array is a shape the pinned
   Bedrock route is documented to reject, and the spent bridge refuses
   whatever the model still calls; the stop rides on what the attempt
   then delivers, naming the lens, the attempt and the cap. The two
   execution tools (D80) have caps of their own, per attempt: 8
-  `run_tests` calls and 8 `mutate` calls (provisional, below the call
-  cap, so executions cannot be the whole of an attempt's budget), each
-  refused like any other spent budget.
+  `run_tests` calls (`run_probe` counts as one) and 8 `mutate` calls
+  (provisional, below the call cap, so executions cannot be the whole of
+  an attempt's budget). The tools' descriptions state them. A call past
+  one is refused and leaves the lens partial, but the other tools still
+  run, so it does not count towards the finalize turn above (#1456).
 - **Exec.** Each read is a fixed git argv with every value shell-quoted,
   under `env -i`, `timeout` and `ulimit -f`. The `-c` options, environment
   and repository attributes disable config, hooks, pagers, transports,

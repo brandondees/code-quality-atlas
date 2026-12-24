@@ -29,8 +29,8 @@ that still fails after its retries (`call_retries`, one by default,
 each after a short backoff), the runner's deadline, or the bridge's own
 per-attempt session budget: the coordinator starts that budget over for
 each attempt (#693), so a retry does not inherit what its predecessor
-spent, and once `SESSION_REFUSAL_LIMIT` `OVER_SESSION_LIMIT` results
-have accumulated, the turn's results go back and one finalize turn asks
+spent, and once `SESSION_REFUSAL_LIMIT` calls have been refused because
+it is spent, the turn's results go back and one finalize turn asks
 the model to finalize with what it has -- the reply it then gives is
 judged like any final reply, with the stop attached, and the spent
 bridge refuses whatever the model still calls. A retried call
@@ -162,6 +162,7 @@ from atlas_reviewer.attestation import (
 )
 from atlas_reviewer.bridge import (
     DEFAULT_LIMITS,
+    DEFAULT_SESSION,
     Bridge,
     BridgeResult,
     BridgeSecret,
@@ -303,19 +304,21 @@ PAGE_MASK_MIN_FREED_SHARE = 0.1
 DEFAULT_QUOTE_REPAIRS = 1
 DEFAULT_QUOTE_TOLERANCE = 3
 
-# The repeated-refusal stop (issue #693): once this many
-# `OVER_SESSION_LIMIT` results have accumulated in the attempt, the
-# bridge budget is spent -- every further call would refuse, so the
-# count is cumulative by construction -- and the work left is not more
-# tool calls. The turn's results go back and one finalize turn asks the
-# model to finalize with what it has, so what it was about to deliver is
-# not thrown away with the budget. The tool schemas stay on the request:
-# a request carrying tool history next to an empty tools array is a
-# shape the pinned Bedrock Converse route rejects, and the spent bridge
-# refuses whatever the model still calls, so a re-issue is a logged
-# refusal, not a runaway. The stop names the lens, the attempt and the
-# cap, and rides on whatever the attempt then delivers. A constant, not
-# a knob: the budget itself is the setting.
+# The repeated-refusal stop (issue #693): once this many calls have
+# been refused because the attempt's calls or output bytes are spent,
+# every further call would refuse too, so the count is cumulative by
+# construction, and the work left is not more tool calls. A refusal by
+# an execution tool's own cap (D80) is not one of them: the other
+# tools still run (`BridgeResult.kind_spent`, issue #1456). The turn's
+# results go back and one finalize turn asks the model to finalize
+# with what it has, so what it was about to deliver is not thrown away
+# with the budget. The tool schemas stay on the request: a request
+# carrying tool history next to an empty tools array is a shape the
+# pinned Bedrock Converse route rejects, and the spent bridge refuses
+# whatever the model still calls, so a re-issue is a logged refusal,
+# not a runaway. The stop names the lens, the attempt and the cap, and
+# rides on whatever the attempt then delivers. A constant, not a knob:
+# the budget itself is the setting.
 SESSION_REFUSAL_LIMIT = 3
 
 # D68: the per-lens values a multi-lens review's review-wide limits
@@ -1172,12 +1175,28 @@ _ARG_OVERRIDES: Mapping[tuple[str, str], Mapping[str, Any]] = MappingProxyType(
 )
 
 
-def tool_schemas() -> tuple[ToolSchema, ...]:
-    """The bridge's tools as the model sees them, built from its own table."""
+def _run_caps(limits: SessionLimits) -> dict[str, str]:
+    """What the execution tools' descriptions say of their own caps (D80,
+    issue #1456), read from the limits the bridge enforces."""
+    runs = (
+        f"; an attempt has {limits.max_test_runs} of these, run_tests and "
+        "run_probe counted together"
+    )
+    return {
+        "run_tests": runs,
+        "run_probe": runs,
+        "mutate": f"; an attempt has {limits.max_mutants} of these",
+    }
+
+
+def tool_schemas(limits: SessionLimits = DEFAULT_SESSION) -> tuple[ToolSchema, ...]:
+    """The bridge's tools as the model sees them, built from its own table.
+    `limits` is the session's, for the caps the descriptions state."""
+    caps = _run_caps(limits)
     return tuple(
         ToolSchema(
             tool,
-            _DESCRIPTIONS[tool],
+            _DESCRIPTIONS[tool] + caps.get(tool, ""),
             {
                 "type": "object",
                 "properties": {
@@ -2416,9 +2435,9 @@ class _Progress:
     held_outcome: AttemptOutcome | None = None
     held_placed: bool = False
     finding_hold: AttemptOutcome | None = None
-    # The repeated-refusal window (issue #693): the `OVER_SESSION_LIMIT`
-    # results this attempt has taken -- cumulative, since once the budget
-    # is spent every later call refuses -- and the last refusal's own
+    # The repeated-refusal window (issue #693): the calls refused because
+    # this attempt's budget is spent -- cumulative, since once it is
+    # every later call refuses -- and the last refusal's own
     # reason, so the stop can name the cap that was hit. When the
     # threshold is reached the stop is built once and `finalizing` turns
     # on: the model is asked to finalize with what it has (the tool
@@ -2427,6 +2446,10 @@ class _Progress:
     # for a reply, not more reads -- and the stop rides on the outcome
     # the attempt then delivers (`_with_session_stop`).
     session_refusals: int = 0
+    # How many times each refused call was made, by what the model sent:
+    # the bridge records no arguments for one, so `tools` alone cannot
+    # tell two different refused calls apart (issue #1456).
+    refused_calls: dict[str, int] = field(default_factory=dict)
     last_refusal: str = ""
     session_stop: LimitHit | None = None
     finalizing: bool = False
@@ -3881,7 +3904,7 @@ def run_attempt(
         + (_pending_evidence_note(deferred) if deferred else "")
     )
     messages: list[Message] = [UserText(first_turn_text)]
-    tools = tool_schemas()
+    tools = tool_schemas(bridge.session_limits)
     reset_events()
     p = _Progress(
         changed=job.changed,
@@ -4207,10 +4230,11 @@ def _session_limit_turn(
     job: LensJob, attempt: int, bridge: Bridge, p: _Progress, messages: list[Message]
 ) -> bool:
     """The repeated-refusal stop (issue #693): once `SESSION_REFUSAL_LIMIT`
-    results have been `OVER_SESSION_LIMIT`, the attempt's bridge budget is
-    spent -- every later call would refuse, so the count is cumulative by
-    construction -- and the work left is not more tool calls. The stop is
-    built once here, naming the lens, the attempt and the cap; the turn's
+    calls have been refused because the attempt's calls or output bytes
+    are spent, every later call would refuse, so the count is cumulative
+    by construction, and the work left is not more tool calls. An execution
+    tool's own spent cap (D80) never counts: every other tool still runs.
+    The stop is built once here, naming the lens, the attempt and the cap; the turn's
     results have just gone back, and one finalize turn asks the model to
     finalize with what it has, so what it was about to deliver is not
     thrown away with the budget. The tool schemas stay on the request: a
@@ -5058,12 +5082,19 @@ def _tool(job: LensJob, bridge: Bridge, call: ToolRequest, p: _Progress) -> str:
         p.runs_executed += 1
     if result.outcome is MutantOutcome.SURVIVED:
         p.mutants_survived += 1
-    if result.status is Status.OVER_SESSION_LIMIT:
+    if not result.args and not result.kind_spent:
+        # A refused call. One over an execution tool's own cap is left out:
+        # it was refused for its kind, so a repeat of it is no sign of a
+        # lens going round in circles.
+        sent = repr((call.tool, call.args))
+        p.refused_calls[sent] = p.refused_calls.get(sent, 0) + 1
+    if result.status is Status.OVER_SESSION_LIMIT and not result.kind_spent:
         # The attempt's bridge budget is spent (issue #693): count the
         # refusal and keep its reason, so the repeated-refusal stop can
         # name the cap that was hit. The count is cumulative, not a
-        # streak: once either cap is spent every later call refuses, so
-        # no result that ran can follow a refusal within an attempt.
+        # streak: once the calls or the output bytes are spent every later
+        # call refuses, so no result that ran can follow such a refusal
+        # within an attempt.
         p.session_refusals += 1
         if result.error is not None:
             p.last_refusal = result.error.text
@@ -5821,16 +5852,22 @@ def _stall(p: _Progress, limits: Limits) -> str | None:
 def _max_repeat(p: _Progress) -> int:
     """How many times the attempt's most-repeated (tool, validated args)
     pair has been called. The bridge canonicalizes arguments, so
-    identical calls have identical `args` text."""
+    identical calls have identical `args` text. A refused call has none
+    recorded, so those count by what the model sent (`refused_calls`)."""
     counts: dict[tuple[str, str], int] = {}
     for use in p.tools:
+        if not use.args:
+            continue
         key = (use.tool, use.args)
         counts[key] = counts.get(key, 0) + 1
     # A call whose page was masked has one repeat that is a second look
     # at text the lens no longer holds (D1085); past that one it counts,
     # and so does every repeat made before the mask.
     return max(
-        (n - (n > p.reread_credit.get(key, n)) for key, n in counts.items()),
+        (
+            *(n - (n > p.reread_credit.get(key, n)) for key, n in counts.items()),
+            *p.refused_calls.values(),
+        ),
         default=0,
     )
 
