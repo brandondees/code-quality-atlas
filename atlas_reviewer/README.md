@@ -2357,7 +2357,10 @@ here from deleting a name another machine's review now owns; that is why
 a sweep with anything to delete needs `--force-live`. `sweep` prints one
 line per runner, `already absent, nothing deleted (verified absent)` for
 one that was gone before the sweep, and exits 3 when any runner's cleanup
-could not be verified (its name stays in the ledger for another sweep).
+could not be verified (its name stays in the ledger for another sweep). A
+delete or an existence check that Sprites answers with a 429 or a 5xx, or
+not at all, is sent again within the runner's 60-second cleanup budget
+before that verdict.
 
 `python -m atlas_reviewer` turns the first SIGINT or SIGTERM into
 `KeyboardInterrupt`, even when it was started with SIGINT ignored, so the
