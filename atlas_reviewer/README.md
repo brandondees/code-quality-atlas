@@ -2235,16 +2235,18 @@ python -m atlas_reviewer probe-runner --sequence setup-timing
                                                      # the repo's declared setup, timed on one fresh runner, no model
 python -m atlas_reviewer sweep --force-live          # destroy runners a crashed review left behind
 python -m atlas_reviewer sweep --event event.json --force-live
-                                                     # also destroy that event's runner, by name
+                                                     # also destroy every runner made for that event
 python -m atlas_reviewer sweep --runner NAME --force-live
                                                      # also destroy this runner, by name
 ```
 
-A live review names its runner Sprite after the event:
-`cqa-rev-pr<PR>-<first 12 of the head SHA>-<8 hex of a SHA-256 over repo,
-PR, and SHA>`. It prints `atlas_reviewer: runner Sprite for this review:
-<name>` to stderr before creating it, and exits 3 without creating
-anything when a Sprite already has that name. That check is only a hint:
+A live review names its runner Sprites after the event. Each name starts
+with `cqa-rev-pr<PR>-<first 12 of the head SHA>-<8 hex of a SHA-256 over
+repo, PR, and SHA>` and ends in ten random hex digits; a lens's has 12 more
+hex digits between the two, and a prepared base's the word `base`. `review`
+prints `atlas_reviewer: runner Sprite for this review: <start>-<random>` to
+stderr before creating it, and exits 3 without creating anything when a
+Sprite is named exactly that start. That check is only a hint:
 the create is the claim. When two reviews of one commit race, Sprites
 refuses the second create and that review exits 3. A review deletes only
 a runner its own create made, so the loser never touches the winner's
@@ -2259,7 +2261,10 @@ create is retried. An unknown name may now be the runner of a review of the
 same commit on another machine. `sweep --event` and `sweep --runner`
 record those names in this state directory's ledger and then sweep it, so
 a runner recorded only on another machine's disk can still be destroyed
-by name. Any sweep that would delete something, by name or from a
+by name. `--runner` takes a full name. `--event` reads the organization's
+Sprite list, takes every name that starts as that event's do, and says how
+many it found; when the list cannot be read to its end it destroys nothing
+and exits 3. Any sweep that would delete something, by name or from a
 non-empty ledger, refuses to run (exit 2) without `--force-live`, which
 says you checked that no review that could be using the runner is still
 running. `--runner`
@@ -4153,8 +4158,8 @@ D41 records the 2026-11-12 probe that did.
   whose outcome is unknown leaves the name for `sweep --force-live`. The
   runner name is written to the ledger before create, so `sweep --force-live`
   can clean up after a crashed controller. A live runner's name
-  comes from the event, so `sweep --event` can find it from another
-  machine.
+  starts with what the event gives, so `sweep --event` can find it in the
+  organization's list from another machine.
 
 ## What a live run still needs
 

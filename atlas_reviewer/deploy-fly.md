@@ -378,10 +378,11 @@ root.
 The Machines API describes `name` as a "Unique name for the Machine"
 ([Machines](https://fly.io/docs/machines/api/machines-resource)), so
 `--name` names the review after its PR and commit. The runner Sprite is
-named after the event too: `cqa-rev-pr<PR>-<first 12 of SHA>-<8 hex>`.
-The controller prints `atlas_reviewer: runner Sprite for this review:
-<name>` before it creates that Sprite. If a Sprite already has the name,
-the review exits 3 before creating anything.
+named after the event too: `cqa-rev-pr<PR>-<first 12 of SHA>-<8 hex>` and
+a random ending. Before it creates that Sprite the controller prints
+`atlas_reviewer: runner Sprite for this review: <that start>-<random>`; the
+full name is in the draft and in `events.jsonl`. If a Sprite is named exactly
+that start, the review exits 3 before creating anything.
 
 Leave off `--provider openrouter --allow-live-inference` to use the
 offline provider. GitHub and Sprites still run. Do not pass `--dry-run`.
@@ -749,9 +750,12 @@ out, poll as that section says.
 )
 ```
 
-`sweep --event` derives the runner name from the event. `sweep --runner
-<name>` takes the name from the logs line instead. Either one records the
-name in that Machine's ledger and destroys it. The same command works
+`sweep --event` reads the organization's Sprites and takes every one whose
+name starts as that event's do. If it cannot read that list it says so,
+destroys nothing and exits 3. `sweep --runner <name>` takes one full name,
+from the draft, `events.jsonl` or the Sprites console: the logs line has
+only the name's start, and a sweep of that alone finds nothing. Either one
+records the names in that Machine's ledger and destroys them. The same command works
 from a checkout with `ATLAS_SPRITES_TOKEN` set:
 `python -m atlas_reviewer sweep --event event.json --force-live`.
 

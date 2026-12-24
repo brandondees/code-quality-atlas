@@ -895,8 +895,10 @@ def runner_name(
 
 
 def event_runner_name(event: PrEvent) -> str:
-    """One name per PR commit, so a runner that outlived its controller can
-    be found and deleted from the event alone. The digest keeps two repos
+    """What the name of every runner of one PR commit starts with, so one
+    that outlived its controller can be found in the organization's list
+    from the event alone (`sweep --event`). A live review adds more to it: a
+    lens's digest or `base`, and a random ending. The digest keeps two repos
     with the same PR number and commit apart."""
     key = f"{event.repo}\n{event.pr_number}\n{event.head_sha}".encode()
     digest = hashlib.sha256(key).hexdigest()[:8]

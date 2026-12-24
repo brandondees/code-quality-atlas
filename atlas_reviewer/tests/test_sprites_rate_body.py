@@ -171,6 +171,59 @@ def test_org_limits_read_carries_the_fleet_limits():
     assert (method, url) == ("GET", "https://api.sprites.dev/v1/sprites")
 
 
+def _page(*names, following=None):
+    body = {"sprites": [{"name": name} for name in names], "has_more": False}
+    if following is not None:
+        body |= {"has_more": True, "next_continuation_token": following}
+    return ok(body)
+
+
+def test_the_names_read_follows_the_list_to_its_end():
+    transport = Recorder(
+        _page("cqa-rev-a-1", "someone-elses", following="t/2"),
+        _page("cqa-rev-b-1", "cqa-rev-a-2"),
+    )
+    assert SpritesClient(transport, "t").names("cqa-rev-a") == (
+        "cqa-rev-a-1",
+        "cqa-rev-a-2",
+    )
+    assert [(sent[0], sent[1]) for sent in transport.requests] == [
+        ("GET", "https://api.sprites.dev/v1/sprites"),
+        ("GET", "https://api.sprites.dev/v1/sprites?continuation_token=t%2F2"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ok(body=b"not json"),
+        ok(["cqa-rev-a"]),
+        ok({"has_more": False}),
+        ok({"sprites": []}),
+        ok({"sprites": ["cqa-rev-a"], "has_more": False}),
+        ok({"sprites": [{"id": "x"}], "has_more": False}),
+        ok({"sprites": [], "has_more": True}),
+    ],
+    ids=[
+        "not-json", "not-an-object", "no-list", "no-end-mark", "bare-entries",
+        "nameless-entry", "no-next-page",
+    ],
+)  # fmt: skip
+def test_a_list_that_is_not_read_whole_is_never_an_empty_one(answer):
+    """The caller takes an empty answer as "no such Sprite is left"."""
+    with pytest.raises(BoundaryError):
+        SpritesClient(Recorder(answer), "t").names("cqa-rev-a")
+
+
+def test_a_list_that_never_ends_is_refused():
+    from atlas_reviewer.sprites_api import LIST_MAX_PAGES
+
+    transport = Recorder(*[_page(following="same")] * (LIST_MAX_PAGES + 1))
+    with pytest.raises(BoundaryError, match="did not end"):
+        SpritesClient(transport, "t").names("cqa-rev-a")
+    assert len(transport.requests) == LIST_MAX_PAGES
+
+
 def test_an_unreadable_org_limits_body_is_a_boundary_error():
     transport = Recorder(ok(body=b"not json"))
     with pytest.raises(BoundaryError):
