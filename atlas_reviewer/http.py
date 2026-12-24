@@ -150,6 +150,17 @@ def known_answer(exc: BoundaryError) -> HttpResponse:
     return exc.cut_answer
 
 
+def answered(send: Callable[[], HttpResponse]) -> HttpResponse:
+    """What `send` returns, or the known answer of an error body cut short.
+    A model call uses it so a refused key, a retryable 503 or a missing
+    model is read by its status whether or not its body arrived whole. A
+    request without an answer, a cut 2xx among them, still raises."""
+    try:
+        return send()
+    except BoundaryError as exc:
+        return known_answer(exc)
+
+
 def failure_text(exc: Exception) -> str:
     """The failure for an error message, which holds no server text: a
     `BadStatusLine` prints the line it could not read, so an `HTTPException`

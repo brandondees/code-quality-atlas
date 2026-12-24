@@ -189,7 +189,7 @@ from atlas_reviewer.completions import (
 from atlas_reviewer.completions import (
     retry_wait as _retry_wait,
 )
-from atlas_reviewer.http import HttpResponse, Transport, safe_url
+from atlas_reviewer.http import HttpResponse, Transport, answered, safe_url
 from atlas_reviewer.lens_loop import ReasoningSetting
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
@@ -1277,12 +1277,14 @@ class OpenRouterProvider:
     ) -> str | tuple[BoundaryError, str | None]:
         url = f"{self._api_url}/chat/completions"
         try:
-            resp = self._transport.request(
-                "POST",
-                url,
-                self._headers(authed=True, json_body=True),
-                body,
-                self._timeout_s,
+            resp = answered(
+                lambda: self._transport.request(
+                    "POST",
+                    url,
+                    self._headers(authed=True, json_body=True),
+                    body,
+                    self._timeout_s,
+                )
             )
         except ResponseTooLargeError as exc:
             # The body arrived and then exceeded the read cap. The
@@ -1380,8 +1382,10 @@ class OpenRouterProvider:
 
     def _get_json(self, path: str, *, authed: bool = False) -> Json:
         url = f"{self._api_url}{path}"
-        resp = self._transport.request(
-            "GET", url, self._headers(authed=authed), None, self._timeout_s
+        resp = answered(
+            lambda: self._transport.request(
+                "GET", url, self._headers(authed=authed), None, self._timeout_s
+            )
         )
         if resp.status >= 500:
             # A server error, not a refusal (#689): the completion POST

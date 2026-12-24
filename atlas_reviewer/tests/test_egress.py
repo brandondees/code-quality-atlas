@@ -356,6 +356,18 @@ def test_a_cut_or_garbled_reply_is_a_boundary_error(monkeypatch, reply):
             transport.request("POST", "https://api.example.invalid/v1", {}, b"{}", 5)
 
 
+@pytest.mark.parametrize("status", [200, 401])
+def test_a_cut_error_body_keeps_the_status_that_arrived(monkeypatch, status):
+    reply = b"HTTP/1.1 %d X\r\nContent-Length: 100\r\n\r\nhello" % status
+    with raw_server(reply) as port:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        transport, _seen, _c = _transport(monkeypatch, conn=conn)
+        with pytest.raises(BoundaryError) as cut:
+            transport.request("POST", "https://api.example.invalid/v1", {}, b"{}", 5)
+    known = None if cut.value.cut_answer is None else cut.value.cut_answer.status
+    assert known == cut.value.http_status == (None if status == 200 else status)
+
+
 def test_a_non_https_url_never_reaches_the_resolver(monkeypatch):
     transport, seen, _conn = _transport(monkeypatch)
     with pytest.raises(EgressRefused):

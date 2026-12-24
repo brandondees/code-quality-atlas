@@ -32,6 +32,8 @@ from atlas_reviewer.openrouter import (
     served_provider_slugs,
 )
 from atlas_reviewer.ports import (
+    KEY_AUTH_REFUSED,
+    KEY_OUT_OF_CREDIT,
     BoundaryError,
     ByokRefusedError,
     KeyRefusedError,
@@ -45,7 +47,7 @@ from atlas_reviewer.pricing import (
 )
 from atlas_reviewer.prompt import Prompt
 
-from .helpers import UNREADABLE_JSON
+from .helpers import UNREADABLE_JSON, cut_answer
 
 KEY = "sk-or-v1-" + "f" * 64
 API = "https://openrouter.ai/api/v1"
@@ -998,6 +1000,38 @@ def test_a_refused_key_is_a_review_error_and_never_retried(status, cause):
     assert "Insufficient" not in str(caught.value)
     assert "sk-or-v1" not in str(caught.value)
     assert len(fake.chat_requests()) == 1
+
+
+def test_an_error_answer_with_a_cut_body_is_read_by_its_status():
+    """PR #1578's review: a cut 401 or 402 was read as a lost connection,
+    so the key's refusal was missed and the reservation held."""
+    for status, cause in ((401, KEY_AUTH_REFUSED), (402, KEY_OUT_OF_CREDIT)):
+        p = provider(OpenRouterFake(cut_answer(status)))
+        with pytest.raises(KeyRefusedError) as caught:
+            p.complete(SMALL)
+        assert caught.value.review_error == cause
+        assert p.budget.held_usd() == p.budget.committed_usd() == Decimal(0)
+    # A retryable status is retried after the wait it names.
+    waits = []
+    busy = OpenRouterFake(cut_answer(503, {"Retry-After": "7"}), reply(completion()))
+    p = OpenRouterProvider(busy, KEY, sleep=waits.append)
+    p.preflight()
+    assert p.complete(SMALL) == "review text"
+    assert waits == [7]
+    # A cut 200 may have been billed: it stays a hold.
+    p = provider(OpenRouterFake(BoundaryError("cut")), max_calls=1)
+    with pytest.raises(BoundaryError):
+        p.complete(SMALL)
+    assert p.budget.held_usd() > 0
+
+
+def test_a_cut_key_or_catalog_refusal_is_still_a_refusal():
+    class Cut(OpenRouterFake):
+        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+            raise cut_answer(401)
+
+    with pytest.raises(PricingUnknownError, match="HTTP 401"):
+        OpenRouterProvider(Cut(), KEY).preflight()
 
 
 def test_a_non_200s_body_rides_as_a_short_excerpt_never_in_the_message():

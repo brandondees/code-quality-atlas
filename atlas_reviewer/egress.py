@@ -230,14 +230,23 @@ class TenantEndpointTransport:
         pinned = resolve_and_check(host, port)
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)
         conn = self._connect(host, port, timeout_s, pinned)
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request(method, _target(parts), body=body, headers=dict(headers))
             resp = conn.getresponse()
             data = read_body(resp, cap, url)
             return HttpResponse(resp.status, dict(resp.getheaders()), data)
         except (OSError, http.client.HTTPException, ValueError) as exc:
-            raise BoundaryError(
+            error = BoundaryError(
                 f"{method} {safe_url(url)} failed: {failure_text(exc)}"
-            ) from exc
+            )
+            if resp is not None and not 200 <= resp.status < 300:
+                # The endpoint's verdict arrived even though its words did
+                # not, so a refused key is still one (`http.answered`).
+                error.cut_answer = HttpResponse(
+                    resp.status, dict(resp.getheaders()), b""
+                )
+                error.http_status = resp.status
+            raise error from exc
         finally:
             conn.close()

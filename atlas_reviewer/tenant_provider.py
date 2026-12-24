@@ -72,7 +72,7 @@ from atlas_reviewer.completions import (
 )
 from atlas_reviewer.egress import TenantEndpointTransport
 from atlas_reviewer.funding import FundingChoice
-from atlas_reviewer.http import HttpResponse, UrllibTransport, safe_url
+from atlas_reviewer.http import HttpResponse, UrllibTransport, answered, safe_url
 from atlas_reviewer.installation_store import TenantCredentials
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
@@ -381,12 +381,14 @@ class TenantEndpointProvider:
             }
         ).encode()
         try:
-            resp = self._transport.request(
-                "POST",
-                url,
-                self.request_headers(),
-                body,
-                self._timeout_s,
+            resp = answered(
+                lambda: self._transport.request(
+                    "POST",
+                    url,
+                    self.request_headers(),
+                    body,
+                    self._timeout_s,
+                )
             )
         except ResponseTooLargeError as exc:
             # The body arrived and then exceeded the read cap. The
@@ -583,14 +585,17 @@ class TenantLensModel:
         """The request, once. A timeout raises `TransportTimeoutError`
         for the loop's retry; any other failure before a response
         arrived is a `TransportError`; an arrived-but-too-large response
-        is a model-level error, not a transport one."""
+        is a model-level error, not a transport one. An error answer whose
+        body was cut or stalled is read by its status."""
         try:
-            return self.provider._transport.request(
-                "POST",
-                url,
-                self.provider.request_headers(),
-                body,
-                self.provider._timeout_s,
+            return answered(
+                lambda: self.provider._transport.request(
+                    "POST",
+                    url,
+                    self.provider.request_headers(),
+                    body,
+                    self.provider._timeout_s,
+                )
             )
         except TransportTimeoutError:
             raise
@@ -949,12 +954,14 @@ def _catalog_document(path: str) -> Json:
     the OpenRouter public catalog. A transport failure or a non-200 is
     the unknown-price refusal it is."""
     transport = UrllibTransport()
-    resp = transport.request(
-        "GET",
-        f"{CATALOG_API_URL}{path}",
-        {"User-Agent": "code-quality-atlas-reviewer", "Accept": "application/json"},
-        None,
-        CATALOG_TIMEOUT_S,
+    resp = answered(
+        lambda: transport.request(
+            "GET",
+            f"{CATALOG_API_URL}{path}",
+            {"User-Agent": "code-quality-atlas-reviewer", "Accept": "application/json"},
+            None,
+            CATALOG_TIMEOUT_S,
+        )
     )
     if resp.status != 200:
         raise PricingUnknownError(

@@ -46,7 +46,7 @@ from atlas_reviewer.tenant_provider import (
 )
 from atlas_reviewer.tool_model import _bounds
 
-from .helpers import UNREADABLE_JSON
+from .helpers import UNREADABLE_JSON, cut_answer
 
 CREDENTIALS = TenantCredentials(
     "https://models.example.invalid/api/v1",
@@ -475,6 +475,34 @@ def test_the_adapters_refusal_path_classifies_the_key_refusals(status, cause):
     # The refusal's body rides as the bounded excerpt on the agentic
     # path's own refusal too (fix round on #1044).
     assert caught.value.body_excerpt == '{"error": "refused"}'
+
+
+@pytest.mark.parametrize(
+    ("status", "cause"), [(401, KEY_AUTH_REFUSED), (402, KEY_OUT_OF_CREDIT)]
+)
+def test_a_refusal_with_a_cut_body_is_a_key_refusal_on_both_paths(status, cause):
+    """PR #1578's review: it was read as a lost connection, so the review
+    held a reservation instead of stopping at the refusal."""
+    provider, _transport = _provider([cut_answer(status)] * 2)
+    provider.preflight()
+    with pytest.raises(KeyRefusedError) as once:
+        provider.complete(PROMPT)
+    assert provider.budget.held_usd() == Decimal(0)
+    with pytest.raises(KeyRefusedError) as turn:
+        TenantLensModel(provider, per_call=_resolved()).turn(_request(UserText("go")))
+    assert once.value.review_error == turn.value.review_error == cause
+
+
+def test_a_price_table_refusal_with_a_cut_body_is_an_unknown_price(monkeypatch):
+    from atlas_reviewer import tenant_provider
+
+    class Table:
+        def request(self, *_args, **_kw):
+            raise cut_answer(404)
+
+    monkeypatch.setattr(tenant_provider, "UrllibTransport", Table)
+    with pytest.raises(PricingUnknownError, match="HTTP 404"):
+        tenant_provider._catalog_document("/model/x")
 
 
 def test_the_adapters_status_refusal_keeps_the_body_excerpt():

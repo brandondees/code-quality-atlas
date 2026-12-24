@@ -51,7 +51,7 @@ from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
 from atlas_reviewer.tool_model import OpenRouterLensModel, _payload
 
 from .agentic import BODY, DIFF, LIMITS, final, finding
-from .helpers import UNREADABLE_JSON, FakeClock
+from .helpers import UNREADABLE_JSON, FakeClock, cut_answer
 from .test_lens_loop import CONTRACT, LENS, NONCE, attempt, job
 from .test_openrouter import (
     KEY,
@@ -537,11 +537,16 @@ def test_a_refused_key_from_the_agentic_adapter_is_a_key_refusal(status, cause):
     no response body. Kills the generic-boundary mutant, which would route
     the refusal into the lens loop's D49 retry and book it at its full
     worst case."""
-    lens, fake = model(reply(completion(), status=status))
-    with pytest.raises(KeyRefusedError) as caught:
-        lens.turn(request())
-    assert caught.value.review_error == cause
-    assert len(fake.chat_requests()) == 1
+    # A refusal whose body was cut is as much a refusal (PR #1578's review),
+    # and so is one whose body stalled.
+    stalled = TransportTimeoutError("POST failed: timed out")
+    stalled.cut_answer = cut_answer(status).cut_answer
+    for answer in (reply(completion(), status=status), cut_answer(status), stalled):
+        lens, fake = model(answer)
+        with pytest.raises(KeyRefusedError) as caught:
+            lens.turn(request())
+        assert caught.value.review_error == cause
+        assert len(fake.chat_requests()) == 1
 
 
 def test_a_priced_response_the_turn_rejects_carries_its_cost():

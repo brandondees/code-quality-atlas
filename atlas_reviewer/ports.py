@@ -66,7 +66,8 @@ class BoundaryError(RuntimeError):
 
     cut_answer: HttpResponse | None = None
     """The status and headers of a non-2xx answer whose body did not
-    arrive whole, with an empty body, attached by `UrllibTransport`. The
+    arrive whole, with an empty body, attached by `UrllibTransport` and the
+    tenant endpoint's transport. The
     server's verdict is known even though its words are not, so a caller
     that decides on the status reads it here (`http.known_answer`)."""
 
