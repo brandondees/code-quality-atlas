@@ -2492,8 +2492,11 @@ draft's **Omissions and limits hit** table. Whatever they left unread is
 UNKNOWN, except a passing (success or neutral) job's log left unread by the
 10-log cap: that is one note in the CI evidence block, not an omission
 (D1322), because failing jobs are read first and the job's conclusion is
-already in the evidence. Job logs are fetched for every ingested run's jobs, whatever
-commit they ran at, failing jobs first within the count cap -- one
+already in the evidence. A job cancelled at an earlier commit before it
+started wrote no log and is one note too; at the head commit it is
+UNKNOWN. Job logs are fetched for every ingested run's jobs, whatever
+commit they ran at, failing jobs first and passing jobs last within the
+count cap -- one
 shared budget spent once against the whole branch, so an earlier
 run's passing jobs cannot crowd a later run's failing job out of it
 (the lifted-context decision, 2026-11-26); artifact ZIPs are fetched only for
