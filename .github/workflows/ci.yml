@@ -283,6 +283,8 @@ jobs:
               # parses or reads.
               - "Dockerfile"
               - "fly.toml"
+              - "fly.service.toml"
+              - "fly.workers.toml"
               - ".dockerignore"
               - ".gitignore"
               # The export-ignore rules the repo-tarball size guard
@@ -295,7 +297,12 @@ jobs:
               - "pyproject.toml"
               - ".python-version"
               - ".pre-commit-config.yaml"
-              - ".github/workflows/ci.yml"
+              # Every workflow, not only this one: tests/test_reviewer_deploy.py
+              # pins the deploy workflow's safety rules (main only, tokens in
+              # one step only) and the runner and SHA-pin guards read every
+              # workflow file, so a change to any of them must run its own
+              # guards.
+              - ".github/workflows/**"
             requirements:
               - "requirements.in"
               - "requirements.txt"
@@ -427,6 +434,7 @@ jobs:
               - "Dockerfile"
               - "fly.toml"
               - "fly.service.toml"
+              - "fly.workers.toml"
               - ".dockerignore"
               - ".gitignore"
               - ".github/workflows/ci.yml"
@@ -1104,14 +1112,16 @@ jobs:
             --python "$RUNNER_TEMP/review-env/bin/python" --require
 
   decision-citations:
-    # tests/test_decision_citations_resolve.py scans every tracked text
-    # file, whatever its suffix, for a cited `D<n>` with no decision
-    # record. It runs on every PR and push on its own, outside the
-    # `python` path filter, so a docs-only PR (which skips the Python
-    # pipeline, its dependency audit included) still turns red on a cite
-    # it adds with no record, and the cost is one checkout, a pip install
-    # and one test file. It never skips, not even on the pass marker: the
-    # marker guard keeps skip-armed jobs to the expensive ones.
+    # The guards that read the whole tree, every workflow file, or docs no
+    # path filter lists. They run on every PR and push, outside the `python`
+    # path filter, so a docs-only PR (which skips the Python pipeline, its
+    # dependency audit included) still turns red on what it breaks: a cited
+    # `D<n>` with no decision record, a private name, a conflict marker, a
+    # doc that no longer matches the code. The cost is one checkout, a pip
+    # install and a few seconds of tests. It never skips, not even on the
+    # pass marker: the marker guard keeps skip-armed jobs to the expensive
+    # ones. tests/test_ci_whole_tree_guards_never_skip.py pins the list.
+    # The job keeps its first member's name (D1322).
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1125,8 +1135,17 @@ jobs:
           python-version: "3.12"
           cache: 'pip'
       - run: pip install --require-hashes --ignore-installed -r requirements.txt
-      - name: decision citations resolve
-        run: python -m pytest tests/test_decision_citations_resolve.py -q -p no:cacheprovider
+      - name: whole-tree and documentation guards
+        run: >-
+          python -m pytest -q -p no:cacheprovider
+          tests/test_decision_citations_resolve.py
+          tests/test_no_private_repo_names_in_runner_docs.py
+          tests/test_no_conflict_markers_are_committed.py
+          tests/test_source_limit_docs_match_code.py
+          tests/test_learnings_abstraction_sync.py
+          tests/test_map_citations.py
+          tests/test_ci_runners_are_github_hosted.py
+          tests/test_ci_actions_are_sha_pinned.py
 
   reviewer-tests:
     # The reviewer service's suite gets its own job instead of queueing the
