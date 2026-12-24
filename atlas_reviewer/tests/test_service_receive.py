@@ -25,8 +25,9 @@ from cryptography.fernet import Fernet
 from atlas_reviewer.budget import DailySpend, no_installation_cap, spend_file
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ledger import FileLedger, carry_runner_ledger
-from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
+from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT, BoundaryError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import event_runner_name
 from atlas_reviewer.service import (
@@ -53,7 +54,7 @@ from atlas_reviewer.service import (
 )
 from atlas_reviewer.service_admit import signature_matches
 from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
-from atlas_reviewer.service_run import ReviewReport, ReviewRun, run_dir
+from atlas_reviewer.service_run import APP_KEY_ENV, ReviewReport, ReviewRun, run_dir
 from atlas_reviewer.telemetry import JsonlSink, Telemetry
 
 SECRET = "webhook-secret-value"
@@ -6890,10 +6891,166 @@ def test_the_sweep_boot_log_names_the_skipped_strays(tmp_path):
     )
     config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
     lines: list[str] = []
-    _retention_sweep(store, config, lines.append)
+    _retention_sweep(
+        store, config, lines.append, _uninstall_check(_AppApi({"/app": 200}))
+    )
     assert any("deleted 1 record(s)" in line for line in lines)
     assert any("skipped 1 non-record file(s)" in line for line in lines)
     assert store.load(str(_INSTALLATION)) is None
+
+
+class _AppApi:
+    """GitHub's `/app` routes: a status per path, 404 for any other
+    installation, or an exception to raise."""
+
+    def __init__(self, answers, app_id=77):
+        self.answers = answers
+        self.app_id = app_id
+        self.asked: list[str] = []
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        assert method == "GET" and headers["Authorization"] == "Bearer app-jwt"
+        path = url.removeprefix("https://api.github.com")
+        self.asked.append(path)
+        answer = self.answers.get(path, 404)
+        if isinstance(answer, Exception):
+            raise answer
+        return HttpResponse(answer, {}, json.dumps({"id": self.app_id}).encode())
+
+
+def _uninstall_check(api):
+    from atlas_reviewer.uninstall_check import UninstallCheck
+
+    return UninstallCheck(api, lambda: "app-jwt", "77")
+
+
+def _month_old_store(tmp_path):
+    """A tenant's record last saved 31 days ago."""
+    store = _installation_store(tmp_path)
+    clock = store.clock
+    store.clock = lambda: clock() - timedelta(days=31)
+    store.record_consent(str(_INSTALLATION))
+    store.store_credentials(
+        str(_INSTALLATION),
+        "https://models.example.invalid/api/v1",
+        _TENANT_KEY,
+        "openai/gpt-4o",
+    )
+    store.clock = clock
+    return store
+
+
+_INSTALLATION_PATH = f"/app/installations/{_INSTALLATION}"
+
+
+def test_the_sweep_asks_github_before_it_deletes_a_record(tmp_path):
+    """Issue #1407: 404 for the installation, from the App GitHub
+    confirmed, is what deletes; a live installation keeps its record."""
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+    installed = _AppApi({"/app": 200, _INSTALLATION_PATH: 200})
+    _retention_sweep(store, config, lines.append, _uninstall_check(installed))
+    assert installed.asked == ["/app", _INSTALLATION_PATH]
+    assert store.load(str(_INSTALLATION)) is not None
+    assert lines == []
+
+    gone = _AppApi({"/app": 200, _INSTALLATION_PATH: 404})
+    _retention_sweep(store, config, lines.append, _uninstall_check(gone))
+    assert store.load(str(_INSTALLATION)) is None
+    assert len(lines) == 1 and "deleted 1 record(s)" in lines[0]
+
+
+@pytest.mark.parametrize(
+    ("api", "reason"),
+    [
+        (_AppApi({"/app": 200, _INSTALLATION_PATH: 500}), "HTTP 500"),
+        (
+            _AppApi({"/app": 200, _INSTALLATION_PATH: BoundaryError("timed out")}),
+            "could not be asked",
+        ),
+        (_AppApi({"/app": 401}), "HTTP 401 for the App itself"),
+        (_AppApi({"/app": BoundaryError("timed out")}), "could not be asked"),
+        # The credentials work, for some other App: its 404 says nothing.
+        (_AppApi({"/app": 200}, app_id=78), "did not confirm the configured App"),
+        (None, "no usable App credentials"),
+    ],
+    ids=["500", "timeout", "app 401", "app timeout", "another app", "no credentials"],
+)
+def test_the_sweep_keeps_a_record_when_github_cannot_tell(tmp_path, api, reason):
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+    check = None if api is None else _uninstall_check(api)
+    _retention_sweep(store, config, lines.append, check)
+    record = store.load(str(_INSTALLATION))
+    assert record is not None and record.key == _TENANT_KEY
+    assert len(lines) == 1
+    assert "kept 1 record(s)" in lines[0] and reason in lines[0]
+    for value in (_TENANT_KEY, "models.example.invalid", str(_INSTALLATION)):
+        assert value not in lines[0]
+
+
+def test_one_unanswered_question_ends_the_asking():
+    """The sweep runs before the listener is up: a GitHub that does not
+    answer costs the boot one timeout, not one per record."""
+    api = _AppApi({"/app": 200, "/app/installations/1": BoundaryError("timed out")})
+    check = _uninstall_check(api)
+    assert check("1") is None
+    assert check("2") is None
+    assert api.asked == ["/app", "/app/installations/1"]
+
+
+def test_the_uninstall_check_needs_the_app_credentials():
+    from atlas_reviewer.service import _uninstall_check as from_env
+
+    assert from_env({}) is None
+    assert from_env({"ATLAS_GITHUB_APP_ID": "77"}) is None
+    assert (
+        from_env({"ATLAS_GITHUB_APP_ID": "77", APP_KEY_ENV: "not-a-real-key"})
+        is not None
+    )
+
+
+def test_the_boot_sweep_is_given_the_uninstall_check(tmp_path, monkeypatch):
+    """The wiring from `main` to the sweep: with it dropped, the boot
+    would keep every record and never catch a missed uninstall."""
+    import atlas_reviewer.service as service_mod
+
+    env = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        "ATLAS_GITHUB_APP_ID": "77",
+        "ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION),
+        "ATLAS_GITHUB_APP_SLUG": "atlas-test",
+        APP_KEY_ENV: "not-a-real-key",
+        "ATLAS_INSTALLATION_STORE_KEY": Fernet.generate_key().decode("ascii"),
+    }
+    check = _uninstall_check(_AppApi({}))
+    served: dict[str, object] = {}
+    with monkeypatch.context() as patched:
+        patched.setattr(service_mod, "_uninstall_check", lambda given: check)
+        patched.setattr(
+            service_mod, "serve", lambda config, env, **kwargs: served.update(kwargs)
+        )
+        main(env=env)
+    assert served["uninstall_check"] is check
+
+    swept: list[object] = []
+    monkeypatch.setattr(
+        service_mod,
+        "_retention_sweep",
+        lambda store, config, log, given=None: swept.append(given),
+    )
+    monkeypatch.setattr(ReviewServer, "serve_forever", lambda self: None)
+    config = dataclass_replace(config_from_env(env), host="127.0.0.1", port=0)
+    assert serve(config, env, log=lambda line: None, uninstall_check=check) == 0
+    assert swept == [check]
 
 
 def test_the_worker_runs_on_the_source_chosen_at_claim_time(tmp_path):

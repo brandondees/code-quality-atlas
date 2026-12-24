@@ -211,6 +211,7 @@ from atlas_reviewer.stops import install_interrupts
 from atlas_reviewer.telemetry import ERROR, OK, Event, EventSink, JsonlSink, Telemetry
 from atlas_reviewer.tier_check import check_tier_routes
 from atlas_reviewer.tracing import header_values
+from atlas_reviewer.uninstall_check import UninstallCheck
 from atlas_reviewer.verdict import STATUS_PREFIX
 
 if TYPE_CHECKING:
@@ -394,8 +395,8 @@ class ServiceConfig:
     repo_daily_budget_usd: Decimal = DEFAULT_REPO_DAILY_BUDGET_USD
     # The retention sweep's window (config slice S10): how long an
     # installation's stored state may sit unrefreshed before the boot
-    # sweep deletes it, catching a missed `installation.deleted`
-    # webhook.
+    # sweep asks GitHub whether the App is still installed, and deletes
+    # it when it is not: this catches a missed uninstall webhook.
     installation_retention_days: int = DEFAULT_RETENTION_DAYS
     # The comment trigger's identity (D105): the one login whose
     # `/atlas review` comment queues a review, compared without case.
@@ -3957,29 +3958,54 @@ def _service_secrets(config: ServiceConfig, env: Mapping[str, str]) -> tuple[str
 
 
 def _retention_sweep(
-    store: InstallationStore, config: ServiceConfig, log: Callable[[str], None]
+    store: InstallationStore,
+    config: ServiceConfig,
+    log: Callable[[str], None],
+    check: UninstallCheck | None = None,
 ) -> None:
     """The boot-time retention sweep (config slice S10, D81 §7 decision
     8): stored state unrefreshed past `ATLAS_INSTALLATION_RETENTION_DAYS`
-    is deleted, catching an `installation.deleted` webhook the service
-    never saw. The sweep runs at boot -- the deployed service restarts
+    is deleted when `check` confirms the App is no longer installed,
+    catching an `installation.deleted` webhook the service never saw.
+    When it cannot be told -- GitHub does not answer, or there are no App
+    credentials to ask with -- the record is kept and the count logged,
+    without the installation's values. The sweep runs at boot -- the deployed service restarts
     on every deploy -- and a record it cannot read is left where it is:
     its age cannot be established, and it is already unusable. A sweep
     that fails names the failure and leaves the service running; skipped
     directory entries -- a crash's leftover `<id>.json.writing` temp, a
     stray file -- are named with their count, not allowed to halt the
     sweep (r1 review of #776, Minor 2)."""
+    unknown = 0
+
+    def uninstalled(ident: str) -> bool | None:
+        nonlocal unknown
+        answer = None if check is None else check(ident)
+        if answer is None:
+            unknown += 1
+        return answer
+
     try:
         removed, skipped = store.sweep(
-            SystemClock().now(), config.installation_retention_days
+            SystemClock().now(),
+            config.installation_retention_days,
+            uninstalled=uninstalled,
         )
     except InstallationStoreError as exc:
         log(f"atlas-reviewer: the installation retention sweep failed: {exc}")
         return
+    if unknown:
+        reason = "no usable App credentials" if check is None else check.reason
+        log(
+            "atlas-reviewer: the installation retention sweep kept "
+            f"{unknown} record(s) past the {config.installation_retention_days}-day "
+            "window: whether the App is still installed could not be checked "
+            f"({reason})"
+        )
     if removed or skipped:
         log(
             "atlas-reviewer: the installation retention sweep deleted "
-            f"{removed} record(s) unrefreshed past the "
+            f"{removed} record(s) of uninstalled installations past the "
             f"{config.installation_retention_days}-day window "
             f"({ENV_RETENTION_DAYS})"
             + (f" and skipped {skipped} non-record file(s)" if skipped else "")
@@ -4223,6 +4249,7 @@ def serve(
     secret_sources: tuple[Callable[[], Sequence[str]], ...] = (),
     run_secrets: RunSecrets | None = None,
     redeliverer: Redeliverer | None = None,
+    uninstall_check: UninstallCheck | None = None,
 ) -> int:
     install_interrupts()
     if not _state_is_writable(config.state_dir):
@@ -4236,7 +4263,7 @@ def serve(
     if store.broken_reason:
         log(f"atlas-reviewer: the installation store is broken: {store.broken_reason}")
     if store.configured:
-        _retention_sweep(store, config, log)
+        _retention_sweep(store, config, log, uninstall_check)
     if spend is None:
         # The per-tenant daily bounds (config slice S9/S10): production
         # wires the decided default budget and the store-backed cap
@@ -5033,21 +5060,39 @@ def _redeliverer(config: ServiceConfig, env: Mapping[str, str]) -> Redeliverer |
     """The boot pass that asks GitHub to redeliver what a restart missed
     (service_redeliver), signed with the App's own JWT. None without the
     App credentials, or with ``ATLAS_SERVICE_REDELIVER=off``."""
-    from atlas_reviewer.github_auth import normalize_pem_key
     from atlas_reviewer.http import UrllibTransport
 
     if env.get(REDELIVER_ENV, "").strip().lower() == "off":
         return None
+    signer = _app_signer(env)
+    if signer is None:
+        return None
+    return Redeliverer(UrllibTransport(), signer[1], config.state_dir)
+
+
+def _app_signer(env: Mapping[str, str]) -> tuple[str, Callable[[], str]] | None:
+    """The App's id and a source of its JWTs, or None without the App
+    credentials."""
+    from atlas_reviewer.github_auth import normalize_pem_key
+
     app_id = env.get("ATLAS_GITHUB_APP_ID", "")
     private_key = env.get(APP_KEY_ENV, "")
     if not (app_id.isascii() and app_id.isdigit()) or not private_key:
         return None
     key = normalize_pem_key(private_key)
-    return Redeliverer(
-        UrllibTransport(),
-        lambda: app_jwt(app_id, key, time.time()),
-        config.state_dir,
-    )
+    return app_id, lambda: app_jwt(app_id, key, time.time())
+
+
+def _uninstall_check(env: Mapping[str, str]) -> UninstallCheck | None:
+    """What the retention sweep asks before it deletes a tenant's record.
+    None without the App credentials: the sweep then deletes nothing."""
+    from atlas_reviewer.http import UrllibTransport
+
+    signer = _app_signer(env)
+    if signer is None:
+        return None
+    app_id, jwt = signer
+    return UninstallCheck(UrllibTransport(), jwt, app_id)
 
 
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
@@ -5121,6 +5166,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             request_cleaner=publisher.remove_requested_reviewer,
             post_fallback=publisher.publish_fallback,
             redeliverer=redeliverer,
+            uninstall_check=_uninstall_check(env),
         )
     except KeyboardInterrupt:
         return 0

@@ -35,9 +35,9 @@ clears the cap, records the consent acknowledgement, and deletes
 everything through the methods below; the review path reads records and
 the daily cap through `load` and `installation_cap`; the
 `installation.deleted` webhook deletes the record and the retention
-sweep (`sweep`, window `ATLAS_INSTALLATION_RETENTION_DAYS`) deletes a
-record whose state went unrefreshed past the window, catching a missed
-event.
+sweep (`sweep`, window `ATLAS_INSTALLATION_RETENTION_DAYS`) catches a
+missed event: it deletes a record unrefreshed past the window once GitHub
+has confirmed the App is no longer installed there.
 """
 
 from __future__ import annotations
@@ -603,13 +603,24 @@ class InstallationStore:
             if removed:
                 _sync_dir(path.parent)
 
-    def sweep(self, now: datetime, retention_days: int) -> tuple[int, int]:
-        """Delete every record whose state went unrefreshed more than
-        the retention window ago: the sweep that catches a missed
-        `installation.deleted` webhook (D81 §7 decision 8). Reviews
-        refresh nothing -- the window measures the record's own
-        `updated_at`, so an installation that keeps being configured
-        stays and a silent uninstall ages out. Returns `(removed,
+    def sweep(
+        self,
+        now: datetime,
+        retention_days: int,
+        *,
+        uninstalled: Callable[[str], bool | None],
+    ) -> tuple[int, int]:
+        """Delete the records of installations that are gone: the sweep
+        that catches a missed `installation.deleted` webhook (D81 §7
+        decision 8). Two things must hold. The record's own `updated_at`
+        is older than the retention window; reviews refresh nothing, so
+        this alone is also true of an installation set up once and
+        reviewed every day. And `uninstalled(installation id)` answers
+        True, which only a confirmed uninstall may: False (still
+        installed) and None (cannot tell) both keep the record, because
+        deleting a tenant's key cannot be undone. It is asked outside the
+        record's lock, since it may be a network call, and the record is
+        read again under the lock before it is deleted. Returns `(removed,
         skipped)`: the records deleted, and the directory entries that
         are not one of this store's records -- a leftover
         `<id>.json.writing` temp from a crash mid-write, or any stray
@@ -641,23 +652,31 @@ class InstallationStore:
                 skipped += 1
                 continue
             with self._process_lock(ident):
+                expired = self._expired(ident, horizon)
+            if not expired or uninstalled(ident) is not True:
+                continue
+            with self._process_lock(ident):
+                if not self._expired(ident, horizon):
+                    continue
                 try:
-                    record = self._read(ident)
-                except InstallationStoreError:
-                    continue
-                if record is None:
-                    continue
-                if record.updated_at < horizon:
-                    try:
-                        path.unlink()
-                        _sync_dir(path.parent)
-                    except OSError as exc:
-                        raise InstallationStoreError(
-                            f"the installation record could not be deleted "
-                            f"during the retention sweep: {exc}"
-                        ) from exc
-                    removed += 1
+                    path.unlink()
+                    _sync_dir(path.parent)
+                except OSError as exc:
+                    raise InstallationStoreError(
+                        f"the installation record could not be deleted "
+                        f"during the retention sweep: {exc}"
+                    ) from exc
+                removed += 1
         return removed, skipped
+
+    def _expired(self, ident: str, horizon: datetime) -> bool:
+        """Whether the record is there, readable, and unrefreshed since
+        `horizon`. Call it with the installation's lock held."""
+        try:
+            record = self._read(ident)
+        except InstallationStoreError:
+            return False
+        return record is not None and record.updated_at < horizon
 
     def _record_paths(self) -> tuple[Path, ...]:
         try:

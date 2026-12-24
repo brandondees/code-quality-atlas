@@ -596,6 +596,67 @@ def _require_consent(record: InstallationRecord) -> None:
 # ------------------------------------------------------- retention sweep
 
 
+def _gone(installation: str) -> bool:
+    """GitHub's answer for an installation that was uninstalled."""
+    return True
+
+
+def _saved_long_ago(tmp_path, days=DEFAULT_RETENTION_DAYS + 1):
+    """A store whose one record was last saved `days` ago."""
+    then = NOW - timedelta(days=days)
+    store = _store(tmp_path)
+    store.clock = lambda: then
+    _credentials_record(store)
+    store.set_cap("12345", Decimal(3))
+    store.clock = lambda: NOW
+    return store
+
+
+@pytest.mark.parametrize("answer", [False, None], ids=["installed", "cannot tell"])
+def test_the_sweep_keeps_an_old_record_unless_the_uninstall_is_confirmed(
+    tmp_path, answer
+):
+    """Issue #1407: the window measures the admin's last save, so an
+    installation set up once and reviewed every day passed it and lost its
+    key, cap and limits at the next boot."""
+    store = _saved_long_ago(tmp_path)
+    asked = []
+
+    def check(installation):
+        asked.append(installation)
+        return answer
+
+    assert store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=check) == (0, 0)
+    assert asked == ["12345"]
+    record = store.load("12345")
+    assert record is not None and record.key == TENANT_KEY
+    assert record.daily_cap_usd == Decimal(3)
+
+
+def test_the_sweep_does_not_ask_about_a_record_inside_the_window(tmp_path):
+    store = _saved_long_ago(tmp_path, days=DEFAULT_RETENTION_DAYS)
+    asked = []
+    store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=asked.append)
+    assert asked == []
+
+
+def test_a_record_saved_while_the_sweep_asks_is_kept(tmp_path):
+    """The check runs outside the lock, so the settings page may save in
+    the meantime; the record read again under the lock is what counts."""
+    store = _saved_long_ago(tmp_path)
+
+    def saved_meanwhile(installation):
+        store.set_cap(installation, Decimal(4))
+        return True
+
+    assert store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=saved_meanwhile) == (
+        0,
+        0,
+    )
+    record = store.load("12345")
+    assert record is not None and record.daily_cap_usd == Decimal(4)
+
+
 def test_the_sweep_deletes_records_past_the_window_and_keeps_fresh_ones(
     tmp_path,
 ):
@@ -623,7 +684,7 @@ def test_the_sweep_deletes_records_past_the_window_and_keeps_fresh_ones(
         ),
     )
     assert fresh.updated_at == NOW
-    removed, skipped = store.sweep(NOW, DEFAULT_RETENTION_DAYS)
+    removed, skipped = store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=_gone)
     assert (removed, skipped) == (1, 0)
     assert store.load("11111") is None
     assert store.load("22222") is not None
@@ -655,7 +716,7 @@ def test_the_sweep_skips_a_stray_or_temporary_file_and_still_sweeps(tmp_path):
     root = store_root(tmp_path)
     (root / "11111.json.writing").write_text("{torn", encoding="utf-8")
     (root / "stray").write_text("anything", encoding="utf-8")
-    removed, skipped = store.sweep(NOW, DEFAULT_RETENTION_DAYS)
+    removed, skipped = store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=_gone)
     assert (removed, skipped) == (1, 2)
     assert store.load("11111") is None
     assert (root / "11111.json.writing").exists()
@@ -690,7 +751,7 @@ def test_the_sweep_skips_a_record_shaped_name_that_fails_the_ids_checks(
     root = store_root(tmp_path)
     (root / "0.json").write_text("{}", encoding="utf-8")
     (root / f"{'9' * 65}.json").write_text("{}", encoding="utf-8")
-    removed, skipped = store.sweep(NOW, DEFAULT_RETENTION_DAYS)
+    removed, skipped = store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=_gone)
     assert (removed, skipped) == (1, 2)
     assert store.load("11111") is None
     assert (root / "0.json").exists()
@@ -701,13 +762,13 @@ def test_the_sweep_leaves_a_record_it_cannot_read(tmp_path):
     store = _store(tmp_path)
     _credentials_record(store)
     (store_root(tmp_path) / "12345.json").write_text("junk", encoding="utf-8")
-    assert store.sweep(NOW, DEFAULT_RETENTION_DAYS) == (0, 0)
+    assert store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=_gone) == (0, 0)
 
 
 def test_the_sweep_needs_a_window_of_at_least_one_day(tmp_path):
     store = _store(tmp_path)
     with pytest.raises(ValueError):
-        store.sweep(NOW, 0)
+        store.sweep(NOW, 0, uninstalled=_gone)
 
 
 def test_the_retention_window_defaults_to_the_decided_setting():
