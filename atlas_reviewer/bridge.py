@@ -3899,7 +3899,7 @@ class Bridge:
             outcome,
             outcome_reason,
             self.staged.head_sha,
-            call.get("command") if call.tool == "run_tests" else "",
+            approved=call.get("command") if call.tool == "run_tests" else "",
         )
 
     def _exec(
