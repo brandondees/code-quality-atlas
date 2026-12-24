@@ -2878,7 +2878,9 @@ class _LensPool(ThreadPoolExecutor):
     No lens reserves another model call and no queued one starts; every
     runner of the review is destroyed, so a lens blocked in a sandbox
     command ends; and what is left -- a model call in flight, which cannot
-    be recalled -- is waited for until `CLEANUP_BUDGET_S` is spent."""
+    be recalled -- is waited for until `CLEANUP_BUDGET_S` is spent. That
+    bounds the review, not the process: Python joins the worker thread at
+    exit, so the process stays until the call returns or it is killed."""
 
     def __init__(self, workers: int, spend: Spend) -> None:
         super().__init__(max_workers=workers)
