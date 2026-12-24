@@ -607,3 +607,33 @@ def test_both_trees_carry_the_same_review_md_when_a_ceiling_is_written(tmp_path)
         ceiling_usd=Decimal("0.60"),
     )
     assert (out2 / "source" / "REVIEW.md").read_text() == "review_ceiling_usd: 25\n"
+
+
+def test_setup_files_named_by_review_md_reach_the_fixture_root(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    tracked = _checkout(root)
+    (root / "requirements.txt").write_text("pytest==8\n" + "# pin\n" * 20_000)
+    (root / "REVIEW.md").write_text(
+        "review_setup_commands: {python} -m pip install -r requirements.txt\n"
+        "review_setup_files: requirements.txt\n"
+    )
+    note: list[str] = []
+    out, _ = build_shard_fixture(
+        root,
+        [*tracked, "requirements.txt"],
+        "pkg",
+        ["pkg/a.py"],
+        tmp_path / "fx",
+        history_note=note,
+    )
+    assert (
+        out / "requirements.txt"
+    ).stat().st_size > 70_000  # over the 64 KiB read cap
+    assert note[1].startswith("setup: included (requirements.txt)")
+    # A declared file the checkout does not track is reported, not hidden.
+    out2, _ = build_shard_fixture(
+        root, tracked, "pkg", ["pkg/a.py"], tmp_path / "fx2", history_note=note
+    )
+    assert not (out2 / "requirements.txt").exists()
+    assert "not copied" in note[-1] and "requirements.txt" in note[-1]

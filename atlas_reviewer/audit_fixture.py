@@ -29,7 +29,8 @@ from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 
 from atlas_reviewer.bridge_staging import HISTORY_BUNDLE_MAX_BYTES, HISTORY_REF
-from atlas_reviewer.repo_config import MAX_CHECKED_BYTES
+from atlas_reviewer.repo_config import MAX_CHECKED_BYTES, parse_setup_commands
+from atlas_reviewer.runner import SETUP_FILE_MAX_BYTES
 
 DEFAULT_REPO = "local/audit"
 _EMPTY_BASE_PLACEHOLDER = ".atlas-audit-base"
@@ -227,6 +228,47 @@ def _copy_tree(root: Path, paths: Sequence[str], dest: Path) -> None:
         target.chmod(target.stat().st_mode | 0o200)
 
 
+def write_setup_files(root: Path, out: Path, tracked: Sequence[str]) -> str:
+    """Copy the files REVIEW.md's `review_setup_files:` names to the fixture
+    root, where the reader serves them as the default branch's files. The
+    service reads the setup spec from the default branch; a declared file
+    the default branch does not have turns the whole setup phase off ("no
+    setup phase runs and the runner stays deny-all from the start"), so the
+    grounding tools exit 127 and every `run_tests` call is refused. That is
+    what happened in every shard of the first 15-shard pass. Returns one
+    line for the command's output."""
+    review = root / "REVIEW.md"
+    text = None
+    if "REVIEW.md" in tracked and is_inside_checkout(root, "REVIEW.md"):
+        try:
+            with review.open(encoding="utf-8", errors="replace") as fh:
+                text = fh.read(MAX_CHECKED_BYTES)
+        except OSError:
+            text = None
+    setup = parse_setup_commands(text)
+    if not setup.commands:
+        return "setup: none declared in REVIEW.md"
+    missing: list[str] = []
+    for name in setup.files:
+        src = root / name
+        if (
+            name not in tracked
+            or not is_inside_checkout(root, name)
+            or src.stat().st_size > SETUP_FILE_MAX_BYTES
+        ):
+            missing.append(name)
+            continue
+        dest = out / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(src, dest)
+    if missing:
+        return (
+            "setup: declared file(s) not copied, so the setup phase will not run "
+            f"and tests and tools stay unavailable: {', '.join(missing)}"
+        )
+    return f"setup: included ({', '.join(setup.files) or 'no files declared'})"
+
+
 def _write_review_md(out: Path, base_dir: Path, text: str, in_shard: bool) -> None:
     """The base tree's REVIEW.md carries the audit's ceiling. The head tree
     gets the same file unless the shard itself holds REVIEW.md: otherwise the
@@ -260,7 +302,8 @@ def build_shard_fixture(
     reviewed, never as clean. `ceiling_usd` is written into the base tree's
     REVIEW.md, so the run's per-review ceiling is the audit's budget and
     not the repo's PR-review ceiling. `history_note`, when given, receives one
-    line saying whether the git history was written or why not."""
+    line saying whether the git history was written or why not, then one
+    saying whether the setup files were."""
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} is not empty")
     in_shard = set(shard_paths)
@@ -287,8 +330,9 @@ def build_shard_fixture(
     else:
         head_sha, base_sha = real
         note = "history: included (real history, one synthetic audit commit on top)"
+    setup_line = write_setup_files(root, out, tracked)
     if history_note is not None:
-        history_note.append(note)
+        history_note.extend([note, setup_line])
 
     sections: list[str] = []
     unreadable: list[str] = []
