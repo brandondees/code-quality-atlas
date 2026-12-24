@@ -48,11 +48,12 @@ _CLOSING_REF = re.compile(
     r"|(?P<repo>[\w.-]+/[\w.-]+)?#)(?P<number>\d{1,9})\b"
 )
 # What GitHub shows as no reference: an HTML comment (a template's example),
-# a fenced block, and a code span, which a blank line ends.
+# a fenced block, and a code span, which a blank line ends and an escaped
+# backtick doesn't open.
 _NOT_PROSE = re.compile(
     r"<!--.*?(?:-->|\Z)"
     r"|^[ \t]*(?P<fence>`{3,}(?=[^`\n]*$)|~{3,}).*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
-    r"|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=ticks)(?!`)",
+    r"|(?<!`)(?<!(?<!\\)\\)(?P<ticks>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=ticks)(?!`)",
     re.DOTALL | re.MULTILINE,
 )
 MAX_ISSUE_REFS = 3
@@ -193,7 +194,7 @@ def _closing_refs(body: str, repo: str) -> tuple[int, ...]:
     """Every issue the body closes, once, in order. A reference that names
     another repository is left out (D1298)."""
     refs: dict[int, None] = {}
-    for m in _CLOSING_REF.finditer(_NOT_PROSE.sub("\0", body)):
+    for m in _CLOSING_REF.finditer(_NOT_PROSE.sub("\0", body.replace("\r\n", "\n"))):
         named = m["url"] or m["repo"]
         if named is None or named.casefold() == repo.casefold():
             refs[int(m["number"])] = None

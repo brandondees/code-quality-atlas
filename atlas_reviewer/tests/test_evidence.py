@@ -204,6 +204,14 @@ def test_pull_parsing_keeps_only_a_usable_changed_file_count(value, parsed):
         # A stray backtick hides nothing past its own paragraph.
         ("It`s broken.\n\nCloses #1\n\nIt`s fixed.", (1,)),
         ("Closes `x` #99", ()),
+        # GitHub's web form saves CRLF.
+        ("```\r\ncode\r\n```\r\n\r\nCloses #1", (1,)),
+        ("It`s broken.\r\n\r\nCloses #1\r\n\r\nIt`s fixed.", (1,)),
+        ("<!--\r\nCloses #99\r\n-->\r\nCloses #1", (1,)),
+        # An escaped backtick opens no code span; an escaped backslash does
+        # not escape the backtick after it.
+        ("\\`Closes #5\\`", (5,)),
+        ("\\\\`Closes #99`", ()),
     ],
 )
 def test_closing_references_are_read_as_github_reads_them(body, refs):

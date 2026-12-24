@@ -863,6 +863,24 @@ class DailySpend:
                 Decimal(0),
             )
 
+    def _held_today(self, installation: str) -> Decimal:
+        """The day's bills for every repository that no append could write.
+        They are bills of the installation this ledger writes for, so
+        another one's cap leaves them out, as `installation_committed`
+        leaves out its lines."""
+        if self.installation and installation not in ("", self.installation):
+            return Decimal(0)
+        suffix = f"-{self.today().isoformat()}.jsonl"
+        with self._unwritten_lock:
+            return sum(
+                (
+                    usd
+                    for (where, _), usd in self._unwritten.items()
+                    if where.name.endswith(suffix)
+                ),
+                Decimal(0),
+            )
+
     def refusal(self, repo: str, installation: str) -> tuple[str, str]:
         """The bounds' refusal for one admission, as `(message, gap)`.
 
@@ -894,6 +912,7 @@ class DailySpend:
         spent, gap = self.installation_committed(installation)
         if spent is None:
             return CAP_REACHED, gap
+        spent += self._held_today(installation)
         return (CAP_REACHED, "") if spent >= cap else ("", "")
 
     def by_source(

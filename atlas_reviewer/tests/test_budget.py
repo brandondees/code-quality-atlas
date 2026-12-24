@@ -351,7 +351,7 @@ def test_another_repos_unreadable_file_holds_the_cap_and_not_the_budget(tmp_path
     # No cap: only the repo's own file matters.
     uncapped = _spend(tmp_path)
     assert uncapped.refusal("org/a", "42") == ("", "")
-    assert uncapped.refusal("org/b", "42")[0] == BUDGET_REACHED
+    assert uncapped.refusal("org/b", "42")[0] == LEDGER_UNREADABLE
 
 
 def test_an_unknown_total_refuses_and_carries_the_gap(tmp_path):
@@ -411,6 +411,19 @@ def test_a_bill_the_disk_could_not_take_still_holds_the_bounds(tmp_path, monkeyp
     assert spend.refusal("o/r", "42") == (BUDGET_REACHED, "")
     # The bill is that repository's, and that day's.
     assert spend.refusal("a/b", "") == ("", "")
+
+
+def test_bills_the_disk_could_not_take_hold_the_cap_over_every_repo(
+    tmp_path, monkeypatch
+):
+    spend = _for_installation(tmp_path, "42", cap="5.00")
+    _failing_write(monkeypatch)
+    for repo in ("org/a", "org/b"):
+        with pytest.raises(OSError):
+            spend.record(repo, Decimal("3.00"), 1)
+    assert spend.refusal("org/c", "42") == (CAP_REACHED, "")
+    # Another installation's cap is not held by them.
+    assert spend.refusal("org/c", "43") == ("", "")
 
 
 def test_a_once_only_bill_is_not_held_and_written_both(tmp_path, monkeypatch):

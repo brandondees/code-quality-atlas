@@ -3152,7 +3152,7 @@ this rule: it is about files only.
   coverage_complete=...; unreviewed_files=N`, do. With `--out` the summary goes to stdout; without it,
   stdout is the draft alone and the summary goes to stderr. A failed
   `--out` write prints the draft to stdout and the error to stderr, empties
-  the file, and exits 7 in place of the review's own code, so nothing reads
+  the file if it could open it, and exits 7 in place of the review's own code, so nothing reads
   a missing or cut-off draft as the review. The webhook service starts no
   review over an earlier attempt's draft, posts nothing for exit 7, and
   refuses a draft that lists fewer verified findings than its status line
