@@ -68,7 +68,10 @@ def write_history(root: Path, out: Path, shard_name: str) -> tuple[str, str] | s
     caller keeps the synthetic commits and the review reports the gap."""
     if _git(root, "rev-parse", "--is-shallow-repository") != "false":
         return "not a complete git checkout (shallow clone or no git)"
-    if _git(root, "status", "--porcelain", "--untracked-files=no") != "":
+    status = _git(root, "status", "--porcelain", "--untracked-files=no")
+    if status is None:
+        return "git failed"
+    if status != "":
         return "uncommitted changes to tracked files"
     real = _git(root, "rev-parse", "HEAD")
     if not real:
@@ -273,7 +276,9 @@ def build_shard_fixture(
             "body": (
                 f"A synthetic pull request: a repo audit of the shard {shard_name!r}, "
                 "presented as the addition of its files. There is no author to "
-                "persuade and no earlier version; review the code as it stands."
+                "persuade and no earlier version; review the code as it stands. "
+                "Blame will show older commits for these lines: that does not make "
+                "a defect pre-existing, so report every defect in the shard."
             ),
             "user": {"login": "atlas-audit"},
             "head": {"sha": head_sha, "ref": "atlas-audit/shard"},
