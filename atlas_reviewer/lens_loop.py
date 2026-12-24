@@ -2394,7 +2394,7 @@ class _Progress:
     # whose failed quotes the queued repair turn is about (D64). The
     # repair's reply is judged like any final reply, and the held
     # outcome's verified findings merge into it through D61's merge
-    # (`_merged_findings`), so the attempt's other verified findings
+    # (`_after_follow_up`), so the attempt's other verified findings
     # survive a repair that restates or drops the failed quote. The turn
     # is counted only when its call is actually sent: `quote_repair_pending`
     # is set when the turn is queued and flushed into `nudges` when the
@@ -2402,6 +2402,10 @@ class _Progress:
     quote_repairs_used: int = 0
     quote_hold: AttemptOutcome | None = None
     quote_repair_pending: bool = False
+    # The judgment whose reply earned the pending unread list or zero-call
+    # nudge, folded into the nudge's answer the same way (issue #1454), so
+    # an answer for the new reading alone loses nothing already reported.
+    nudge_hold: AttemptOutcome | None = None
     # The last judged outcome whose follow-up turn was queued but not yet
     # answered: any stop before that turn is placed returns it, whatever it
     # carries (D58, review M1). Once the follow-up was placed and answered
@@ -5148,12 +5152,10 @@ def _accept_or_repair(
     judgment is also kept on its own, as the evidence a later stop returns
     across the tool work any follow-up asked for, until this function
     judges a newer reply (review round 3, M-b; round 4, probes E and H).
-    A quote repair's reply merges the held outcome's verified findings in
-    through D61's merge when it attests; when it does not -- a second
-    contract refusal, or a reply naming another lens -- the held reply's
-    attested judgment is the attempt's evidence, with the failed repair
-    reply's causes folded onto it, so the verified findings survive
-    however the repair ends (D64)."""
+    The reply to a quote repair, the unread list or the zero-call nudge
+    folds into what the reply that earned the turn carried
+    (`_after_follow_up`), so its verified findings survive however the
+    follow-up ends (D64, issue #1454)."""
     repaired = _repair(text, p)
     if repaired is not None:
         p.held_outcome = _refused_reply_hold(job, text, p, limits)
@@ -5176,28 +5178,7 @@ def _accept_or_repair(
         # this turn.
         p.stall_turns = 0
         p.last_progress_turn = p.turns
-    if p.quote_hold is not None:
-        # The queued quote-repair turn was answered. An attested reply is
-        # the one that counts, with the pre-repair reply's verified
-        # findings merged in (D61's merge, D64). A reply that never
-        # attested contributed nothing: the held reply's attested judgment
-        # stands, with the failed reply's causes folded on, so the
-        # verified findings keep blocking approval (D64).
-        held, p.quote_hold = p.quote_hold, None
-        if outcome.attestation is Attestation.ATTESTED:
-            outcome = replace(
-                outcome,
-                findings=_merged_findings((Attempt(1, held), Attempt(2, outcome))),
-            )
-        else:
-            # A misacknowledged reply has no causes and no detail of its
-            # own; its attestation value is controller text, so it is what
-            # the fold records -- otherwise the recorded attempt reads
-            # exactly like a repair that attested and still failed its
-            # quote (round-2 review of #703, Minor 1).
-            outcome = _held_with(
-                held, p, outcome.causes, outcome.detail or outcome.attestation.value
-            )
+    outcome = _after_follow_up(outcome, p)
     outcome = _after_second_look(outcome, p)
     if outcome.findings:
         # The newest finding-bearing judgment is the evidence a later stop
@@ -5224,7 +5205,14 @@ def _accept_or_repair(
         note_nudge("unread-files")
         p.held_outcome = outcome
         p.held_placed = False
-        messages += [UserText(_unread_nudge(outcome.unread, outcome.resume, job.nonce))]
+        p.nudge_hold = _worth_holding(outcome)
+        messages += [
+            AssistantText(text),
+            UserText(
+                _unread_nudge(outcome.unread, outcome.resume, job.nonce)
+                + _kept_note(outcome, job.nonce)
+            ),
+        ]
         if not progressed:
             # A finding-less reply that only earns the unread list back is
             # a stalled turn like any other (D66); its nudge, if the window
@@ -5276,7 +5264,8 @@ def _accept_or_repair(
         # turn they asked for a reply on can never see `p.tools` empty.
         # A finding-bearing reply keeps its verified findings on
         # `finding_hold` (set above) and on `held_outcome`, so a stop
-        # before the nudged turn returns them.
+        # before the nudged turn returns them, and on `nudge_hold`, so
+        # the nudged reply need not repeat them.
         p.causes.clear()
         p.causes |= before
         p.zero_call_nudged = True
@@ -5284,7 +5273,11 @@ def _accept_or_repair(
         note_nudge("zero-call")
         p.held_outcome = outcome
         p.held_placed = False
-        messages += [UserText(_zero_call_nudge())]
+        p.nudge_hold = _worth_holding(outcome)
+        messages += [
+            AssistantText(text),
+            UserText(_zero_call_nudge() + _kept_note(outcome, job.nonce)),
+        ]
         if not progressed:
             # A zero-call reply that only earns this nudge is a stalled
             # turn like any other (D66); its nudge, if the window fires,
@@ -5307,6 +5300,47 @@ def _accept_or_repair(
     return outcome
 
 
+def _worth_holding(outcome: AttemptOutcome) -> AttemptOutcome | None:
+    """The judged reply a nudge's answer folds into, or None when it has
+    nothing to keep: an unattested reply, or one with neither a finding
+    nor a dropped one. Then the next reply stands alone, as D58 and D1028
+    judge it."""
+    attested = outcome.attestation is Attestation.ATTESTED
+    return outcome if attested and (outcome.findings or outcome.dropped) else None
+
+
+def _after_follow_up(outcome: AttemptOutcome, p: _Progress) -> AttemptOutcome:
+    """The reply to a pending quote repair (D64), unread list or zero-call
+    nudge (issue #1454), folded with the reply that earned the turn. An
+    attested reply is the one that counts, with the earlier reply's
+    verified findings merged in through D61's merge, and the findings its
+    parse dropped still named: a dropped one could have been a Blocker, so
+    a reply that leaves it out does not clear it. A reply that never
+    attested contributed nothing: the earlier judgment stands with that
+    reply's causes folded on, so its verified findings keep blocking
+    approval. Any other reply passes through unchanged."""
+    held = p.quote_hold or p.nudge_hold
+    p.quote_hold = p.nudge_hold = None
+    if held is None:
+        return outcome
+    if outcome.attestation is Attestation.ATTESTED:
+        return replace(
+            outcome,
+            findings=_merged_findings((Attempt(1, held), Attempt(2, outcome))),
+            dropped=tuple(dict.fromkeys(held.dropped + outcome.dropped)),
+        )
+    # A reply that named another lens has no causes and no detail of its
+    # own. Its attestation value is controller text, so that is the detail
+    # recorded (round-2 review of #703, Minor 1), and after a nudge
+    # UNPARSED is the cause: without one, an attempt whose last reply was
+    # refused could read as clean (issue #1454). A quote repair's held
+    # reply already has its own.
+    causes = outcome.causes
+    if Cause.QUOTES_FAILED not in held.causes:
+        causes |= {Cause.UNPARSED}
+    return _held_with(held, p, causes, outcome.detail or outcome.attestation.value)
+
+
 def _held_with(
     held: AttemptOutcome,
     p: _Progress,
@@ -5316,12 +5350,15 @@ def _held_with(
     """The held judgment as the attempt's standing outcome, with later
     causes and detail folded on. The reply it came from is attested, so
     its verified findings are the attempt's evidence whatever the turns
-    after it did; the tools, turns, unread list and nudges are the
-    attempt's current ones. The resume offsets stay the held reply's own
+    after it did; the tools, turns, run counts, unread list and nudges are
+    the attempt's current ones, so `FILES_UNREAD` goes once the files the
+    held reply had left are read. The resume offsets stay the held reply's own
     (D1130): a page read after it was reported on by no accepted reply,
     so the lens's next entry reads it again."""
-    causes = frozenset(held.causes) | frozenset(extra_causes)
     unread = p.unread()
+    causes = (held.causes - {Cause.FILES_UNREAD}) | frozenset(extra_causes)
+    if unread:
+        causes |= {Cause.FILES_UNREAD}
     both = (
         f"{held.detail}; {detail}" if held.detail and detail else (detail or held.detail)
     )  # fmt: skip
@@ -5334,6 +5371,10 @@ def _held_with(
         resume=tuple(pair for pair in held.resume if pair[0] in unread),
         detail=both,
         nudges=tuple(p.nudges),
+        test_runs=p.runs_executed,
+        mutants_survived=p.mutants_survived,
+        noted_tools=tuple(p.noted_tools),
+        timed_out_tools=tuple(p.timed_out_tools),
     )
 
 
@@ -5515,12 +5556,8 @@ def _after_second_look(outcome: AttemptOutcome, p: _Progress) -> AttemptOutcome:
             causes=frozenset(held.causes) | frozenset(outcome.causes),
             detail=both,
         )
-    return replace(
-        _held_with(
-            held, p, outcome.causes, outcome.detail or outcome.attestation.value
-        ),
-        test_runs=p.runs_executed,
-        mutants_survived=p.mutants_survived,
+    return _held_with(
+        held, p, outcome.causes, outcome.detail or outcome.attestation.value
     )
 
 
@@ -5699,23 +5736,52 @@ def _quote_repair_nudge(outcome: AttemptOutcome, nonce: str) -> str:
     they travel fenced as data; the instruction around them is controller
     text. The model may read the head file again to find the real range,
     or drop the finding."""
-    failed = [c for c in outcome.findings if not c.verified]
+    return (
+        "Your reply is not accepted as a final review: "
+        f"{len(_failed_quotes(outcome))} of your findings' quotes did not "
+        "verify against the head files. For each finding below, either give the line "
+        "range where that quoted text really sits in the head file, or "
+        "drop the finding. Read the file again if you need to. Reply once "
+        "with the full finding-contract JSON object, corrected findings "
+        "and all.\n" + _failed_quotes_block(outcome, nonce)
+    )
+
+
+def _failed_quotes(outcome: AttemptOutcome) -> list[CheckedFinding]:
+    return [c for c in outcome.findings if not c.verified]
+
+
+def _failed_quotes_block(outcome: AttemptOutcome, nonce: str) -> str:
+    """Each failed quote's location, reason and text, fenced."""
     lines = []
-    for c in failed:
+    for c in _failed_quotes(outcome):
         quote = " ".join(c.finding.evidence.split())
         if len(quote) > 120:
             quote = quote[:120] + " … [cut]"
         lines.append(f"{c.finding.location} -- {c.problem}; quote: {quote}")
-    return (
-        "Your reply is not accepted as a final review: "
-        f"{len(failed)} of your findings' quotes did not verify against "
-        "the head files. For each finding below, either give the line "
-        "range where that quoted text really sits in the head file, or "
-        "drop the finding. Read the file again if you need to. Reply once "
-        "with the full finding-contract JSON object, corrected findings "
-        "and all.\n"
-        + fence(UntrustedBlock("failed-quotes", RepoText("\n".join(lines))), nonce)
-    )
+    return fence(UntrustedBlock("failed-quotes", RepoText("\n".join(lines))), nonce)
+
+
+def _kept_note(outcome: AttemptOutcome, nonce: str) -> str:
+    """What a nudge says about the findings the reply already carried
+    (issue #1454): the verified ones are kept (`_after_follow_up`), so the
+    next reply need only add to them. One whose quote failed is not kept,
+    so it is named the way the quote repair names it. Empty for a reply
+    with no finding."""
+    note = ""
+    if any(c.verified for c in outcome.findings):
+        note = (
+            "\nThe findings you already reported whose quotes verified are "
+            "kept: your next reply need only add new ones."
+        )
+    if _failed_quotes(outcome):
+        note += (
+            "\nThe findings below are not kept, because their quotes did not "
+            "verify against the head files. In your next reply, give each "
+            "again with the line range where the quoted text really sits, or "
+            "leave it out to drop it.\n" + _failed_quotes_block(outcome, nonce)
+        )
+    return note
 
 
 def _finalize_nudge(trigger: str, p: _Progress) -> str:

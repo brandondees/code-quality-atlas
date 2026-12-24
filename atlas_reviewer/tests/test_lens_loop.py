@@ -141,6 +141,9 @@ class _NoSweepBridge:
         return GroundingPlan((), ())
 
 
+KEYS_PAGE = ("diff_file", {"path": "config/keys.py"})
+
+
 def job(body=BODY, digest=DIGEST):
     return LensJob(
         LENS,
@@ -1037,6 +1040,147 @@ def test_a_finding_bearing_zero_call_reply_survives_a_stop_before_the_nudged_tur
     assert outcome.nudges == ("unread-files", "zero-call")
     assert outcome.causes == {Cause.FILES_UNREAD, Cause.TURN_CAP}
     assert outcome.limit_hit is not None
+
+
+def _claims(outcome):
+    return [(c.finding.finding, c.verified) for c in outcome.findings]
+
+
+ROUNDING = ("rounds each item before summing, so totals drift", True)
+
+
+def test_a_finding_survives_an_unread_nudge_answered_without_it(tmp_path):
+    """Issue #1454: the lens reports a finding, is sent back to read
+    another file, and answers for that file alone. The verified finding
+    is still the lens's result, and the request after the nudge shows the
+    lens the reply the nudge is about."""
+    first = final(finding())
+    outcome, model, _ = attempt(tmp_path, [READ_DIFF, first, tools(KEYS_PAGE), final()])
+    assert outcome.nudges == ("unread-files",)
+    assert outcome.state is LensState.CLEAN
+    assert _claims(outcome) == [ROUNDING]
+    assert model.requests[2].messages[-2] == AssistantText(first.text)
+    nudge = model.requests[2].messages[-1]
+    assert isinstance(nudge, UserText)
+    assert "whose quotes verified are kept" in nudge.text
+
+
+def test_a_finding_survives_a_zero_call_nudge_answered_without_it(tmp_path):
+    """Issue #1454, on the shared-prefix path: a lens that answers before
+    any tool call is asked to trace, does, and finds nothing more."""
+    first = final(finding())
+    outcome, model, _ = attempt(
+        tmp_path,
+        [],
+        the_job=prefixed_job(),
+        model=RoomModel([first, READ_DIFF, final()]),
+    )
+    assert outcome.nudges == ("zero-call",)
+    assert outcome.state is LensState.CLEAN
+    assert _claims(outcome) == [ROUNDING]
+    assert model.requests[1].messages[-2] == AssistantText(first.text)
+    nudge = model.requests[1].messages[-1]
+    assert isinstance(nudge, UserText)
+    assert "whose quotes verified are kept" in nudge.text
+
+
+def test_a_nudge_after_an_empty_reply_says_nothing_of_kept_findings(tmp_path):
+    _, model, _ = attempt(tmp_path, [READ_DIFF, final(), READ_ALL, final()])
+    assert "kept" not in model.requests[2].messages[-1].text
+
+
+def test_a_finding_survives_repeated_unread_nudges(tmp_path):
+    """Issue #1454: the finding of the first reply is still there after a
+    second and a third nudge, each answered with an empty reply."""
+    changed = CHANGED | {"m1.py", "m2.py"}
+    script = [READ_DIFF, final(finding())]
+    for path in sorted(changed - {"calc.py"}):
+        script += [_read(path), final()]
+    outcome, _, _ = attempt(
+        tmp_path, script, limits=replace(LIMITS, max_turns=30, max_calls=40),
+        the_job=replace(job(), changed=changed), changed=changed,
+    )  # fmt: skip
+    assert outcome.nudges == ("unread-files",) * 3
+    assert outcome.unread == ()
+    assert _claims(outcome) == [ROUNDING]
+
+
+def test_a_finding_survives_a_nudge_answered_outside_the_contract_twice(tmp_path):
+    """Issue #1454: the nudged lens breaks the finding contract, and does
+    it again on its one repair turn. The attempt failed and is retried,
+    but the finding it had already verified is still its evidence. The
+    files the nudge named were read, so no file is reported unread."""
+    outcome, _, _ = attempt(
+        tmp_path,
+        [
+            READ_DIFF,
+            final(finding()),
+            tools(KEYS_PAGE),
+            final(text="no schema here"),
+            final(text="still no schema"),
+        ],
+    )
+    assert _claims(outcome) == [ROUNDING]
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.causes == {Cause.UNPARSED}
+    assert outcome.state is LensState.FAILED
+    assert outcome.retryable
+    assert outcome.unread == ()
+
+
+def test_a_nudge_answered_for_another_lens_keeps_the_finding_and_is_not_clean(
+    tmp_path,
+):
+    """Issue #1454: a reply that names another lens body has no cause of
+    its own, so the fold gives it one -- the finding stands, and the
+    attempt does not read as clean."""
+    outcome, _, _ = attempt(
+        tmp_path,
+        [],
+        the_job=prefixed_job(),
+        model=RoomModel([final(finding()), READ_DIFF, final(digest="0" * 64)]),
+    )
+    assert _claims(outcome) == [ROUNDING]
+    assert outcome.state is LensState.FAILED
+    assert outcome.retryable
+    assert "the reply named another lens or body" in outcome.detail
+
+
+def test_a_nudge_names_the_findings_it_does_not_keep(tmp_path):
+    """Issue #1454: only a verified finding is kept, so a nudge that goes
+    before the quote repair could says which one is not, fenced as the
+    quote repair fences it."""
+    bad = finding(finding="unverifiable", evidence="never said in the file")
+    outcome, model, _ = attempt(
+        tmp_path, [READ_DIFF, final(finding(), bad), tools(KEYS_PAGE), final()]
+    )
+    nudge = model.requests[2].messages[-1].text
+    assert "The findings below are not kept" in nudge
+    assert f'<untrusted-data id="{NONCE}" label="failed-quotes">' in nudge
+    assert "never said in the file" in nudge
+    assert _claims(outcome) == [ROUNDING]
+
+
+def test_a_dropped_finding_survives_a_quote_repair_that_omits_it(tmp_path):
+    """Issue #1454: a finding dropped for a severity nobody can read could
+    have been a Blocker, so the corrected reply that leaves it out does
+    not clear it; one that repeats it names it once."""
+    unreadable = finding(finding="unreadable", severity="catastrophic")
+    bad = finding(finding="unverifiable", evidence="never said in the file")
+    for name, reply in (("omits", final()), ("repeats", final(unreadable))):
+        outcome, _, _ = attempt(
+            tmp_path / name, [READ_ALL, final(unreadable, bad), reply]
+        )
+        assert outcome.nudges == ("quote-repair",)
+        assert len(outcome.dropped) == 1, name
+
+
+def test_a_dropped_finding_survives_a_nudge_that_omits_it(tmp_path):
+    outcome, _, _ = attempt(
+        tmp_path,
+        [READ_DIFF, final(finding(severity="catastrophic")), READ_ALL, final()],
+    )
+    assert len(outcome.dropped) == 1
 
 
 def test_a_valid_reply_survives_a_follow_up_that_never_runs(tmp_path):

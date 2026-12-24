@@ -3643,6 +3643,43 @@ def test_unread_files_go_to_a_continuation_of_the_same_lens_and_can_approve(tmp_
     assert len(created) == 2 and len(set(created)) == 2
 
 
+@pytest.mark.parametrize("path", ["unread-files", "zero-call"])
+def test_a_blocker_reported_before_a_nudge_still_requests_changes(tmp_path, path):
+    """Issue #1454: the lens verified a Blocker, was sent back to read or
+    trace more, and answered only for that. The review approved."""
+    from .test_lens_loop import RoomModel
+
+    blocker = final(finding(severity="blocker"))
+    keys = tools(("diff_file", {"path": "config/keys.py"}))
+    model = (
+        ScriptedLensModel([READ_DIFF, blocker, keys, final()])
+        if path == "unread-files"
+        else RoomModel([blocker, READ_DIFF, final()])
+    )
+    result, _ = _lenses(tmp_path, [LENS], model)
+    assert result.lenses[0].outcome.nudges == (path,)
+    assert [c.finding.severity for c in result.findings] == [Severity.BLOCKER]
+    assert result.event is ReviewEvent.REQUEST_CHANGES
+
+
+def test_an_unreadable_severity_blocks_approval_after_a_quote_repair(tmp_path):
+    """Issue #1454: the corrected reply leaves the dropped finding out, so
+    nothing says it was not a Blocker."""
+    model = ScriptedLensModel(
+        [
+            READ_ALL,
+            final(
+                finding(severity="catastrophic"),
+                finding(evidence="never said in the file"),
+            ),
+            final(),
+        ]
+    )
+    result, _ = _lenses(tmp_path, [LENS], model)
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
+
+
 def test_a_continuation_that_makes_no_progress_stops(tmp_path):
     result, sprites = _lenses(tmp_path, [LENS], ScriptedLensModel([final(), final()]))
     assert not result.coverage_complete
