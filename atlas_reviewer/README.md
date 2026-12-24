@@ -3317,6 +3317,11 @@ a `Bridge` to the caller.
   `list_files` read git's NUL-separated output, so a newline in a file
   name cannot move a match to another file, and every name `list_files`
   shows plainly reads back through `read_file` (the rest are marked).
+  A symlink is listed as `link -> target` and reads as its target path,
+  never followed. A `read_file` result that is not the whole file says
+  which lines it holds, of how many, and the next start; a `start` past
+  the end says so. Only a newline ends a line, in all three tools. A null
+  for an optional argument reads as if it were left out (#1370).
   `diff_file` shows a renamed file as a rename from either path.
 - **Execution (D80, corrected 2026-11-18 rounds 1-2; amended for the
   between-call daemon; the regex `grep` mode kept runner-side in round
