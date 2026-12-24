@@ -167,6 +167,7 @@ from atlas_reviewer.sprite_hold import (
     ExecTaskClient,
     create_hold,
     exec_task_name,
+    unanswered,
 )
 from atlas_reviewer.stops import held
 from atlas_reviewer.telemetry import (
@@ -3923,12 +3924,16 @@ def _detached_poll_script(directory: str, wait_s: float | None = None) -> str:
     shape, so the fake and the tests can tell it from the plain poll.
     The wait is the caller's clamp (`_long_poll_wait_s`), never this
     module's fixed cap: a tail poll's window is smaller than the cap,
-    and its request must end inside it."""
+    and its request must end inside it. The clock ends the wait, because
+    each turn costs more than its sleep in a guest the polled command
+    keeps busy; the count of turns ends it when that clock is set back."""
     wait = (
         (
             "n=0\n"
+            f"end=$(($(date +%s) + {max(int(wait_s), 1)}))\n"
             f'while [ "$n" -lt {round(wait_s * 10)} ]'
-            f" && [ ! -f {directory}/rc ]; do\n"
+            f" && [ ! -f {directory}/rc ]"
+            ' && [ "$(date +%s)" -lt "$end" ]; do\n'
             "  sleep 0.1\n"
             "  n=$((n+1))\n"
             "done\n"
@@ -4182,12 +4187,30 @@ def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
         hold.release()
 
 
+def _poll_unanswered(exc: BoundaryError) -> bool:
+    """Whether a poll timed out with nothing of its answer in: no byte, or
+    only the start marker, which comes before the poll looks at anything.
+    Any byte after that is the finished command's result, and one that does
+    not fit the window would stall there every time."""
+    if not unanswered(exc):
+        return False
+    if not isinstance(exc, StreamTimeoutError) or exc.first_byte:
+        return True
+    return decode_exec_output(exc.received).strip() == START_MARKER
+
+
 def _detached_wait(
     run: _Run, step: _Exec, directory: str, hold: _ExecHold
 ) -> tuple[int | None, str]:
     """The launch and the poll loop of one detached exec, under the hold
     its caller started. The hold is deleted by the caller's `finally`,
-    whatever happens here."""
+    whatever happens here.
+
+    A poll nothing answered in time says nothing about the command, which
+    may have starved the poll itself, and reading two files again is safe,
+    so it counts as still running: the command's budget and the run's
+    deadline end the wait. A refusal (a 4xx) is an answer, and final, and
+    so is a poll that stalled inside its answer (`_poll_unanswered`)."""
     launch = _Exec(
         step.stage,
         f"{step.purpose} (launch)",
@@ -4227,7 +4250,18 @@ def _detached_wait(
             idempotent=True,
             quiet=True,
         )
-        _code, text = _exec(run, poll)
+        try:
+            _code, text = _exec(run, poll)
+        except (StreamTimeoutError, TransportTimeoutError) as exc:
+            if not _poll_unanswered(exc):
+                raise
+            polls += 1
+            run.telemetry.record(
+                "exec", f"{step.purpose} (poll unanswered)", {"polls": polls},
+                status=ERROR, error=str(exc),
+            )  # fmt: skip
+            _sleep(DETACHED_LONG_POLL_GAP_S)
+            continue
         # The state decision is ordered against a forged marker: the rc
         # result (the poll's own first tag, before any of the command's
         # output) decides first, and only a poll that reported no rc at

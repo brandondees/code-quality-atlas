@@ -3172,7 +3172,11 @@ background with its output and exit status in files — and short polls read
 the exit marker and then the output. The launcher is guarded by a
 started-marker, so a re-sent launch cannot start a second copy, and the
 exec lock is free between polls, so the keepalive keeps refreshing while
-the command runs.
+the command runs. A poll nothing answered in time counts as "still
+running", since a command that keeps its Sprite busy can starve the poll:
+the next one asks again, until the command's budget or the review's
+deadline ends the wait. A poll Sprites refuses with a 4xx fails the command
+at once.
 
 A detached exec also holds its Sprite awake for its own sake: the polls
 are quiet execs, and a Sprite pauses after about 30 seconds without

@@ -28,6 +28,7 @@ from atlas_reviewer.ports import (
     RefusedError,
     ResponseTooLargeError,
     StreamTimeoutError,
+    TransportTimeoutError,
 )
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import (
@@ -3485,6 +3486,110 @@ def test_a_long_tool_run_is_launched_and_polled_not_held_in_band(monkeypatch):
         if c[0] == "exec"
         and ("atlas-detach-launch" in c[2] or "atlas-detach-poll" in c[2])
     )
+
+
+def _lost_polls(clock, failure, times):
+    """A fake whose first `times` polls of the `tests` command take their
+    whole window and then raise `failure`; the clock moves by the waits the
+    runner takes, too."""
+
+    class LostPolls(FakeSprites):
+        polls = 0
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if DETACHED_POLL_TAG in argv[-1]:
+                self.polls += 1
+                if self.polls <= times:
+                    clock.advance(timeout_s)
+                    raise failure
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    return LostPolls(rules=(ExecRule("run-the-tests", "3 passed", 0),))
+
+
+def _run_long_command(monkeypatch, clock, api):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
+    telemetry, seen = Telemetry(clock), []
+    report = run_session(
+        api, MemoryLedger(),
+        lambda s: seen.append(s.exec("tests", "run-the-tests", budget_s=600.0)) or "ran",
+        name=NAME, deadline_s=3600.0, clock=clock, telemetry=telemetry,
+    )  # fmt: skip
+    missed = [e for e in telemetry.events if e.step == "tests (poll unanswered)"]
+    return report, seen, missed
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        StreamTimeoutError("no output frame", first_byte=True),
+        StreamTimeoutError("cut", b"\x01" + START_MARKER.encode() + b"\n"),
+        TransportTimeoutError("The read operation timed out"),
+    ],
+    ids=["silent", "start-marker-only", "socket"],
+)
+def test_an_unanswered_poll_is_not_the_commands_failure(monkeypatch, failure):
+    """The command goes on while a poll goes unanswered, and may be what
+    starved it: the next poll reads the result (#1459)."""
+    clock = FakeClock()
+    api = _lost_polls(clock, failure, 2)
+    report, seen, missed = _run_long_command(monkeypatch, clock, api)
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert seen == [(0, "3 passed")]
+    assert api.polls == 3
+    assert [(e.status, e.fields["polls"]) for e in missed] == [(ERROR, 1), (ERROR, 2)]
+
+
+def test_polls_that_are_never_answered_end_with_the_commands_budget(monkeypatch):
+    clock = FakeClock()
+    silent = StreamTimeoutError("no output frame", first_byte=True)
+    api = _lost_polls(clock, silent, 10**9)
+    report, seen, _ = _run_long_command(monkeypatch, clock, api)
+    assert report.status is RunnerStatus.FAILED
+    assert seen == []
+    assert "never wrote its exit marker within its 600s budget" in report.note
+    assert 600.0 <= clock.monotonic() < 700.0
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RefusedError("Sprites HTTP 403 for POST"),
+        StreamTimeoutError("the body stalled", response_status=403),
+        StreamTimeoutError(
+            "cut", b"\x01" + f"{START_MARKER}\n{DETACHED_RC_TAG}0\nhalf an".encode()
+        ),
+    ],
+    ids=["4xx", "stalled-4xx", "stalled-in-the-result"],
+)
+def test_a_poll_that_was_answered_fails_the_command_at_once(monkeypatch, failure):
+    clock = FakeClock()
+    api = _lost_polls(clock, failure, 10**9)
+    report, seen, _ = _run_long_command(monkeypatch, clock, api)
+    assert report.status is RunnerStatus.FAILED
+    assert seen == []
+    assert api.polls == 1
+
+
+def test_a_long_poll_ends_by_the_clock_in_a_busy_guest(tmp_path):
+    """The generated script, in a guest where each turn of its loop costs
+    four times its sleep: a wait counted in turns would last 12 s, past the
+    poll's own window (#1459)."""
+    from atlas_reviewer.runner import _detached_poll_script
+
+    (tmp_path / "started").write_text("started\n")
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "sleep").write_text("#!/bin/sh\nexec /bin/sleep 0.4\n")
+    (stubs / "sleep").chmod(0o755)
+    began = time.monotonic()
+    done = subprocess.run(
+        ["/bin/sh", "-c", _detached_poll_script(str(tmp_path), wait_s=3.0)],
+        env={"PATH": f"{stubs}:/usr/bin:/bin"}, capture_output=True, text=True,
+        check=True, timeout=60,
+    )  # fmt: skip
+    assert done.stdout.strip() == DETACHED_WAIT_TAG
+    assert 1.5 < time.monotonic() - began < 6.0
 
 
 def test_a_detached_launch_that_ran_before_its_500_is_not_duplicated(monkeypatch):
