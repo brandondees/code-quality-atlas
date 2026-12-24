@@ -422,34 +422,103 @@ def _repo_with_commits(path, n):
     return path
 
 
-def test_real_history_becomes_the_fixture_history_bundle(tmp_path):
-    repo = _repo_with_commits(tmp_path / "r", 3)
-    out = tmp_path / "fx"
-    out.mkdir()
-    head, base = write_history(repo, out) or ("", "")
-    real_head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+def _rev(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
-    assert head == real_head and base != head
+
+
+def test_history_is_real_ancestry_plus_one_audit_commit(tmp_path):
+    repo = _repo_with_commits(tmp_path / "r", 3)
+    out = tmp_path / "fx"
+    out.mkdir()
+    result = write_history(repo, out, "pkg")
+    assert not isinstance(result, str)
+    head, base = result
+    real_head = _rev(repo, "rev-parse", "HEAD")
+    assert base == real_head and head != real_head
     assert (out / "history-base.txt").read_text().strip() == base
-    verify = subprocess.run(
-        ["git", "-C", str(repo), "bundle", "verify", str(out / "history.bundle")],
-        capture_output=True,
-        check=False,
-        text=True,
+    # The bundle is self-contained and carries the ref the staging fetches.
+    side = tmp_path / "side"
+    subprocess.run(["git", "init", "--bare", "-q", str(side)], check=True)
+    assert f"{head} refs/heads/atlas-history" in _rev(
+        side, "bundle", "list-heads", str(out / "history.bundle")
     )
-    assert verify.returncode == 0
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(side),
+            "fetch",
+            "-q",
+            str(out / "history.bundle"),
+            "refs/heads/atlas-history:refs/atlas-history/head",
+        ],
+        check=True,
+    )
+    # git_log over the tools' base..head range is the one audit commit.
+    log = _rev(side, "log", "--format=%s", f"{base}..{head}")
+    assert log == "Audit pkg"
+    assert _rev(side, "rev-list", "--count", base) == "3"
+    assert _rev(side, "rev-parse", f"{head}^{{tree}}") == _rev(
+        repo, "rev-parse", "HEAD^{tree}"
+    )
 
 
-def test_no_usable_history_leaves_the_synthetic_commits(tmp_path):
+def test_the_fixture_uses_the_real_history_commits(tmp_path):
+    repo = _repo_with_commits(tmp_path / "r", 2)
+    note: list[str] = []
+    out, _ = build_shard_fixture(
+        repo, ["a.py"], "s", ["a.py"], tmp_path / "fx", history_note=note
+    )
+    pull = json.loads((out / "pull.json").read_text())
+    real_head = _rev(repo, "rev-parse", "HEAD")
+    assert pull["base"]["sha"] == real_head
+    assert (
+        json.loads((out / "event.json").read_text())["head_sha"] == pull["head"]["sha"]
+    )
+    assert (out / f"source-{real_head[:7]}").is_dir()
+    assert note and note[0].startswith("history: included")
+
+
+def test_no_usable_history_leaves_the_synthetic_commits_and_says_why(
+    tmp_path, monkeypatch
+):
     one = _repo_with_commits(tmp_path / "one", 1)
     plain = tmp_path / "plain"
     plain.mkdir()
-    for root in (one, plain):
+    shallow_src = _repo_with_commits(tmp_path / "src", 3)
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", f"file://{shallow_src}", str(shallow)],
+        check=True,
+    )
+    dirty = _repo_with_commits(tmp_path / "dirty", 2)
+    (dirty / "a.py").write_text("changed\n")
+    cases = {
+        one: "single commit",
+        plain: "not a complete",
+        shallow: "not a complete",
+        dirty: "uncommitted",
+    }
+    for root, reason in cases.items():
         out = tmp_path / f"fx-{root.name}"
         out.mkdir()
-        assert write_history(root, out) is None
+        result = write_history(root, out, "s")
+        assert isinstance(result, str) and reason in result
         assert list(out.iterdir()) == []
+    capped = _repo_with_commits(tmp_path / "capped", 2)
+    monkeypatch.setattr("atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", 1)
+    out = tmp_path / "fx-capped"
+    out.mkdir()
+    result = write_history(capped, out, "s")
+    assert isinstance(result, str) and "cap" in result
+    assert list(out.iterdir()) == []
+    note: list[str] = []
+    build_shard_fixture(
+        capped, ["a.py"], "s", ["a.py"], tmp_path / "fx2", history_note=note
+    )
+    assert note[0].startswith("history: none (") and "gap" in note[0]

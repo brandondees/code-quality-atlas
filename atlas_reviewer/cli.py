@@ -5769,6 +5769,7 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
         ceiling = audit_fixture.round_ceiling(ceiling)  # refuse before writing
     except ValueError as exc:
         raise UsageError(f"audit-fixture: {exc}") from None
+    history_note: list[str] = []
     try:
         out, unread = audit_fixture.build_shard_fixture(
             root,
@@ -5778,6 +5779,7 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
             Path(args.out),
             repo=args.repo,
             ceiling_usd=ceiling,
+            history_note=history_note,
         )
     except (FileExistsError, ValueError) as exc:
         raise UsageError(f"audit-fixture: {exc}") from None
@@ -5789,13 +5791,14 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
         f"fixture: {out}\nshard: {shard.name} ({len(shard.paths)} files, ~{shard.tokens} tokens)\n"
     )
     run.out.write(
-        f"estimate for this shard: ${cost:.4f} at {plan.lenses_per_shard} lenses (assumed rate)\n"
+        f"estimate for this shard: ${cost:.4f} at {plan.lenses_per_shard} lenses (rate measured on one shard)\n"
     )
     if unread:
         run.out.write(
             "not reviewed (not UTF-8 text, a symlink, or outside the checkout): "
             f"{', '.join(unread)}\n"
         )
+    run.out.write("".join(f"{line}\n" for line in history_note))
     run.out.write(
         f"ceiling: ${ceiling:.2f} for this shard's run (the lower of the audit run budget "
         f"${plan.budget_usd:.2f} and the operator's per-review ceiling), written into the "
