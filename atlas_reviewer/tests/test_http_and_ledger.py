@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: MIT
+import http.client
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -11,6 +14,7 @@ from atlas_reviewer.http import (
     StreamWindow,
     UrllibStreamingTransport,
     UrllibTransport,
+    answered,
     safe_url,
 )
 from atlas_reviewer.ledger import FileLedger, ReviewInProgressError, single_review_lock
@@ -382,12 +386,13 @@ class _StreamHandler(BaseHTTPRequestHandler):
             "/echo": [f"{self.headers['Content-Length']}:".encode() + body],
             "/big": [b"x" * 100],
             "/error": [b"nope"],
+            "/error-stall": [b"no"],
         }[self.path.split("?")[0]]
         for chunk in steps:
             self.wfile.write(chunk)
             self.wfile.flush()
             time.sleep(0.05)
-        if self.path.split("?")[0] in {"/headers-only", "/stall"}:
+        if self.path.split("?")[0] in {"/headers-only", "/stall", "/error-stall"}:
             time.sleep(_SLOW_S)
             self._finish_slow()
 
@@ -556,6 +561,91 @@ def test_trickled_headers_cannot_outlast_the_deadline(
     assert not stream_server.slow_finished.is_set()
     assert info.value.first_byte is first_byte
     assert info.value.received == b""
+
+
+def _operator_call(url, timeout_s):
+    transport = UrllibTransport(allowed_schemes=frozenset({"http"}), wall_clock=True)
+    return transport.request("POST", url, {}, b"{}", timeout_s)
+
+
+def _tenant_call(url, timeout_s):
+    """The tenant transport over plain HTTP: its guard is tested on its own."""
+    from atlas_reviewer import egress
+
+    parts = urlsplit(url)
+
+    def connect(host, port, timeout, pinned):
+        socket.getaddrinfo(host, port)  # what the guard resolves
+        return http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+
+    transport = egress.TenantEndpointTransport(1024, connect=connect)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(egress, "resolve_and_check", lambda _host, _port: None)
+        https = f"https://{parts.netloc}{parts.path}"
+        return transport.request("POST", https, {}, b"{}", timeout_s)
+
+
+@pytest.mark.parametrize("call", [_operator_call, _tenant_call])
+@pytest.mark.parametrize("path", ["/trickle-headers", "/trickle-chunks"])
+def test_a_trickled_model_answer_ends_at_the_timeout(stream_server, call, path):
+    """Issue #1396: each byte restarted the socket timeout, so a model call
+    outlasted the lens and review limits that count on it."""
+    with pytest.raises(TransportTimeoutError, match="within 0.4s"):
+        call(f"{stream_server}{path}", 0.4)
+    assert not stream_server.slow_finished.is_set()
+
+
+@pytest.mark.parametrize("call", [_operator_call, _tenant_call])
+def test_a_body_with_no_length_is_not_whole_when_the_timeout_cut_it(
+    stream_server, call
+):
+    """The shut-down socket reads as the end of a close-delimited body."""
+    with pytest.raises(TransportTimeoutError):
+        call(f"{stream_server}/stall", 0.4)
+    assert call(f"{stream_server}/stream", 5.0).body == b"\x01one\n\x01two\n"
+
+
+@pytest.mark.parametrize("call", [_operator_call, _tenant_call])
+def test_a_stalled_error_answer_keeps_its_status(stream_server, call):
+    answer = answered(lambda: call(f"{stream_server}/error-stall", 0.4))
+    assert answer.status == 500 and answer.body == b""
+
+
+def test_only_model_calls_have_the_wall_clock(stream_server):
+    """A long download from GitHub that keeps moving is not cut."""
+    transport = UrllibTransport(allowed_schemes=frozenset({"http"}))
+    late = transport.request(
+        "POST", f"{stream_server}/trickle-headers", {}, b"", timeout_s=0.4
+    )
+    assert late.body == b"late body"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        _operator_call,
+        _tenant_call,
+        lambda url, timeout_s: _stream(url, StreamWindow(timeout_s), body=b"{}"),
+    ],
+)
+def test_a_slow_name_lookup_ends_the_call_before_anything_is_sent(monkeypatch, call):
+    """Issue #1396: the cutoff fired once, while there was no socket to shut
+    down, and the request then went out with no limit left on its answer."""
+    real = socket.getaddrinfo
+
+    def slow(*args, **kwargs):
+        time.sleep(0.5)
+        return real(*args, **kwargs)
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(5)
+        monkeypatch.setattr(socket, "getaddrinfo", slow)
+        with pytest.raises((TransportTimeoutError, StreamTimeoutError)):
+            call(f"http://127.0.0.1:{server.getsockname()[1]}/", 0.2)
+        sent, _address = server.accept()
+        with sent:
+            sent.settimeout(5)
+            assert sent.recv(1024) == b""
 
 
 @pytest.mark.parametrize("path", ["/trickle-chunks", "/trickle-chunks?close"])

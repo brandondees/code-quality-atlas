@@ -1790,9 +1790,7 @@ def test_a_claimed_run_can_read_its_inputs_until_the_wait_ends(tmp_path):
     # The read token is minted again at the worker's ask, for this event.
     assert seen == {
         "funding": "the claim-time choice",
-        "answer": JobInputs(
-            f"ghs_fresh_{EVENT.pr_number}", token_is_new=True
-        ),
+        "answer": JobInputs(f"ghs_fresh_{EVENT.pr_number}", token_is_new=True),
     }
     assert registry._runs == {}
 

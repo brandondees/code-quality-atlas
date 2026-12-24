@@ -634,7 +634,9 @@ def _select_provider(
 
 
 def _live_openrouter(key: str, limits: CallLimits) -> OpenRouterProvider:
-    return OpenRouterProvider(UrllibTransport(), key, limits=limits, sleep=time.sleep)
+    return OpenRouterProvider(
+        UrllibTransport(wall_clock=True), key, limits=limits, sleep=time.sleep
+    )
 
 
 def _live_tenant(
@@ -3657,7 +3659,7 @@ _self_test_clock = time.monotonic
 
 def _self_test_openrouter(key: str, limits: CallLimits) -> OpenRouterProvider:
     return OpenRouterProvider(
-        UrllibTransport(),
+        UrllibTransport(wall_clock=True),
         key,
         limits=limits,
         sleep=time.sleep,
@@ -5384,7 +5386,10 @@ def _bench_provider(
         provider.configure(route)
     else:
         provider = OpenRouterProvider(
-            UrllibTransport(), key, limits=CallLimits(), model_id=model_id
+            UrllibTransport(wall_clock=True),
+            key,
+            limits=CallLimits(),
+            model_id=model_id,
         )
     provider.key_ceiling = _key_ceiling(args, run.env)
     provider.attribution = Attribution.from_env(run.env, getattr(args, "command", ""))
