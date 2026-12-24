@@ -577,8 +577,10 @@ class InstallationStore:
     def delete(self, installation: str) -> None:
         """Delete the installation's stored state -- the credentials,
         the cap and the consent together (D81 §7 decision 8): the
-        `installation.deleted` webhook's call. An installation with no
-        record is already deleted; so is every installation of an
+        `installation.deleted` webhook's call. A `<id>.json.writing` file
+        a crash left mid-write can hold the whole record, so it goes too;
+        the lock held here proves no writer is using it. An installation
+        with neither is already deleted; so is every installation of an
         unconfigured store, which by definition holds nothing."""
         ident = installation_id(installation)
         if self.broken_reason:
@@ -587,15 +589,19 @@ class InstallationStore:
             return
         path = self._path(ident)
         with self._process_lock(ident):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                raise InstallationStoreError(
-                    f"the installation record could not be deleted: {exc}"
-                ) from exc
-            _sync_dir(path.parent)
+            removed = False
+            for stored in (path, _temp_path(path)):
+                try:
+                    stored.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise InstallationStoreError(
+                        f"the installation record could not be deleted: {exc}"
+                    ) from exc
+                removed = True
+            if removed:
+                _sync_dir(path.parent)
 
     def sweep(self, now: datetime, retention_days: int) -> tuple[int, int]:
         """Delete every record whose state went unrefreshed more than
@@ -764,7 +770,7 @@ class InstallationStore:
                     ).decode("ascii"),
                 }
             )
-            tmp = path.with_name(f"{path.name}.writing")
+            tmp = _temp_path(path)
             try:
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -789,6 +795,11 @@ def store_root(state_dir: Path) -> Path:
     """The store's directory on the state volume:
     `<state root>/installations/`."""
     return state_dir / "installations"
+
+
+def _temp_path(path: Path) -> Path:
+    """The file a record is written to before it is renamed into place."""
+    return path.with_name(f"{path.name}.writing")
 
 
 def _has_records(root: Path) -> bool:

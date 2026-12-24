@@ -8,6 +8,7 @@ Fernet with obviously fake keys."""
 
 import json
 import os
+import shutil
 import stat
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -234,6 +235,26 @@ def test_delete_removes_the_whole_record(tmp_path):
     assert store.load("12345") is None
     # Deleting an installation with no record is already true.
     store.delete("12345")
+
+
+@pytest.mark.parametrize("record_present", [True, False])
+def test_delete_removes_a_crashed_writes_temp_file_too(tmp_path, record_present):
+    """Issue #1408: the temp file of a write that died before its rename
+    holds the whole encrypted record, key included, and an uninstall must
+    not leave it. Another installation's files are untouched."""
+    store = _store(tmp_path)
+    _credentials_record(store)
+    store.set_cap("67890", Decimal(5))
+    root = store_root(tmp_path)
+    shutil.copy(root / "12345.json", root / "12345.json.writing")
+    shutil.copy(root / "67890.json", root / "67890.json.writing")
+    if not record_present:
+        (root / "12345.json").unlink()
+    store.delete("12345")
+    assert sorted(p.name for p in root.iterdir() if p.is_file()) == [
+        "67890.json",
+        "67890.json.writing",
+    ]
 
 
 def test_delete_on_an_unconfigured_store_is_a_no_op(tmp_path):

@@ -6513,7 +6513,7 @@ def _installation_store(tmp_path: Path):
     return InstallationStore.open(tmp_path, env)
 
 
-def _installation_body(action="installation.deleted", installation=_INSTALLATION):
+def _installation_body(action="deleted", installation=_INSTALLATION):
     return json.dumps({"action": action, "installation": {"id": installation}}).encode()
 
 
@@ -6535,11 +6535,38 @@ def test_an_installation_deleted_delivery_deletes_the_stored_state(tmp_path):
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         installations=store,
     )
     assert result.status == 200
     assert store.load(str(_INSTALLATION)) is None
+
+
+@pytest.mark.parametrize(
+    ("event", "action"),
+    [
+        ("installation", "created"),
+        ("installation", "suspend"),
+        ("installation", "unsuspend"),
+        ("installation", "new_permissions_accepted"),
+        ("installation", None),
+        ("installation_repositories", "deleted"),
+    ],
+)
+def test_only_an_uninstall_deletes_the_stored_state(tmp_path, event, action):
+    """Issue #1408: matching the `installation` event alone would delete a
+    live installation's key on every other action GitHub sends with it."""
+    store = _installation_store(tmp_path)
+    store.set_cap(str(_INSTALLATION), Decimal("8.00"))
+    result = _deliver(
+        _config(tmp_path),
+        Board(tmp_path / "queue.json"),
+        _installation_body(action=action),
+        event=event,
+        installations=store,
+    )
+    assert result.status == 202
+    assert store.load(str(_INSTALLATION)) is not None
 
 
 def test_an_installation_deleted_delivery_without_an_id_is_ignored_and_named(
@@ -6553,7 +6580,7 @@ def test_an_installation_deleted_delivery_without_an_id_is_ignored_and_named(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(installation=None),
-        event="installation.deleted",
+        event="installation",
         telemetry=telemetry,
         installations=store,
     )
@@ -6567,8 +6594,8 @@ def test_an_installation_deleted_delivery_on_a_broken_store_answers_500(
     tmp_path,
 ):
     """A store the service cannot read right now must not swallow the
-    deletion: the 500 makes GitHub re-deliver, so the deletion is
-    retried instead of lost, and the gap is on the telemetry."""
+    deletion: the 500 is what the intake inbox retries, and the gap is on
+    the telemetry."""
     # A record on disk with no key configured: the broken store.
     from atlas_reviewer.installation_store import InstallationStore, store_root
     from atlas_reviewer.ledger import make_private_dirs
@@ -6583,7 +6610,7 @@ def test_an_installation_deleted_delivery_on_a_broken_store_answers_500(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         telemetry=telemetry,
         installations=store,
     )
@@ -6604,7 +6631,7 @@ def test_an_installation_deleted_delivery_on_an_unconfigured_store_answers_ok(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         installations=store,
     )
     assert result.status == 200

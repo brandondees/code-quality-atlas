@@ -958,11 +958,15 @@ refusal, unknown price, or store failure fails the review with the
 failure named plainly in fixed phrases — never a clean-looking
 "Findings: None" — and the key is never echoed in any of them.
 
-**Retention.** The `installation.deleted` webhook deletes the
-installation's stored state — credentials, cap and consent. A delivery
-the service cannot honor right now (a store it cannot read) is answered
-500, which GitHub re-delivers, so the deletion is retried rather than
-lost, with the gap named on the telemetry. A retention-window sweep at
+**Retention.** The uninstall webhook (`X-GitHub-Event: installation`
+with `"action": "deleted"`) deletes the installation's stored state —
+credentials, cap and consent — and any temp file a crashed write of it
+left behind. No other `installation` action deletes anything. A delivery
+the service cannot honor right now (a store it cannot read) is a 500,
+with the gap named on the telemetry. GitHub does not send it again by
+itself: with the intake inbox on (the default), the intake thread retries
+it for about 34 minutes; with the inbox off, the next boot's redelivery
+pass asks GitHub for it again. A retention-window sweep at
 boot deletes records unrefreshed past `ATLAS_INSTALLATION_RETENTION_DAYS`
 (default 30), catching a missed webhook.
 

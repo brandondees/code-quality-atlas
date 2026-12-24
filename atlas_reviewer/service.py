@@ -778,12 +778,12 @@ def _verified_delivery(
     """The dispatch of a delivery whose signature already matched."""
     if event_name == "ping":
         return HttpResult(200, b"pong\n", "ping")
-    if event_name == "installation.deleted":
+    if event_name == INSTALLATION_EVENT:
         # The uninstall webhook (config slice S10, D81 §7 decision 8):
         # the installation's stored state -- credentials, cap and
         # consent -- is deleted here. The delivery was already
         # signature-verified above.
-        return _uninstall_delivery(body, installations, telemetry)
+        return _installation_delivery(body, installations, telemetry)
     if event_name == COMMENT_EVENT:
         return _comment_delivery(
             body,
@@ -1490,16 +1490,27 @@ def _delivery_installation(payload: Mapping[str, Any]) -> str:
     return ""
 
 
-def _uninstall_delivery(
+# The `X-GitHub-Event` value of every App installation event. The header
+# names only the event: GitHub's documentation writes an uninstall as
+# `installation.deleted`, but the `deleted` arrives as the body's `action`.
+INSTALLATION_EVENT = "installation"
+
+
+def _installation_delivery(
     body: bytes,
     installations: InstallationStore | None,
     telemetry: Telemetry | None,
 ) -> HttpResult:
-    """The `installation.deleted` delivery's parse and dispatch: an
-    unparseable body is acknowledged and ignored, like any other."""
+    """The `installation` event's parse and dispatch: an unparseable body
+    is acknowledged and ignored, like any other, and only the `deleted`
+    action deletes anything. Every other one (`created`, `suspend`,
+    `unsuspend`, `new_permissions_accepted`) is an installation that is
+    still there."""
     payload = parse_delivery(body)
     if payload is None:
         return HttpResult(202, b"ignored\n", "ignored:body")
+    if payload.get("action") != "deleted":
+        return HttpResult(202, b"ignored\n", "ignored:action")
     return _installation_deleted(payload, installations, telemetry)
 
 
@@ -1508,8 +1519,8 @@ def _installation_deleted(
     installations: InstallationStore | None,
     telemetry: Telemetry | None,
 ) -> HttpResult:
-    """The `installation.deleted` webhook (config slice S10, D81 §7
-    decision 8): the installation's stored state -- credentials, daily
+    """The uninstall webhook, `installation` with the action `deleted`
+    (config slice S10, D81 §7 decision 8): the installation's stored state -- credentials, daily
     cap and consent -- is deleted now, and the retention sweep
     (`ATLAS_INSTALLATION_RETENTION_DAYS`) catches a delivery this
     handler never saw.
@@ -1517,10 +1528,13 @@ def _installation_deleted(
     A delivery whose payload does not identify an installation is
     acknowledged and ignored, with the gap recorded: nothing can be
     deleted for an installation the delivery does not name. A store the
-    service cannot read right now is answered **500**, not 202 -- GitHub
-    re-delivers a webhook it did not receive an acceptance for, so the
-    deletion is retried instead of lost -- with the store's failure
-    named on the telemetry."""
+    service cannot read right now is answered **500**, not 202, with the
+    store's failure named on the telemetry. GitHub does not send a failed
+    delivery again by itself (D1223). With the intake inbox on, the 500 is
+    the inbox entry's outcome and the intake thread retries it for about
+    34 minutes (`service_inbox.RETRY_DELAYS_S`); with it off, GitHub
+    records the failed delivery and the next boot's redelivery pass asks
+    for it again."""
     ident = _delivery_installation(payload)
     if not ident:
         _record(
