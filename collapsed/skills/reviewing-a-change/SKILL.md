@@ -16,6 +16,21 @@ provenance:
 
 Review a diff, pull request, or code change with the code-quality-atlas lenses. Use for "review this PR / diff / change / what I pushed". Ranks the relevant diff lenses by relevance and runs them at the chosen depth (review = top few; comprehensive = all relevant), then synthesizes one verdict. The collapsed, repo-independent entrypoint for change review.
 
+**For local changes with no pull request, find all of the change first.** "My changes" or "the working tree" means everything since the branch left the default branch: commits (pushed or not), staged and unstaged edits, and untracked files. No single `git diff` shows all of that, so run both commands from the repository root:
+
+```sh
+git diff -M "$(git merge-base <default-branch> HEAD)"
+git ls-files --others --exclude-standard
+```
+
+"What I pushed" means the pushed commits, and nothing that is only local:
+
+```sh
+git diff -M <default-branch>...@{upstream}
+```
+
+`<default-branch>` is its remote-tracking ref (`origin/main`) where there is one. An untracked file is an added file: read it in full, and name any binary or very large file you skip. Stop with "nothing to review" only when the diff and the untracked list are both empty. Say in the coverage line which parts were included (committed, uncommitted, untracked) and which were left out.
+
 ## How this works
 
 Rank the relevant lenses below by relevance to what is being reviewed, pick the breadth from the depth mode (default **review**), then for each selected lens **load its bundle** and apply it:
