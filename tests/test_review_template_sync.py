@@ -85,10 +85,12 @@ _GUIDELINES_LIST = re.compile(
     re.DOTALL,
 )
 # The seventh allowed difference: the opt-in lines this repo turns on for its
-# own reviews (merge verdict, one-click suggestions). They are live in the
+# own reviews (merge verdict, one-click suggestions) and its own audit
+# exclusions (mirror folders). They are live in the
 # root copy and absent from the template, whose copies stay off by default.
 _OWN_OPT_IN_LINES = re.compile(
-    r"^review_(?:merge_verdict|suggestions): on[ \t]+# this repo's own setting[^\n]*\n",
+    r"^(?:review_(?:merge_verdict|suggestions): on|audit_paths_exclude:[^\n#]*)"
+    r"[ \t]+# this repo's own setting[^\n]*\n",
     re.MULTILINE,
 )
 _NORMALIZED = "<configured line>"
