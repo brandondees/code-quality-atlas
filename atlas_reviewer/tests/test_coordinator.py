@@ -10405,6 +10405,34 @@ def test_a_merge_that_fails_twice_names_the_tools_fault_too(tmp_path, ends):
     assert why in note and "its tools had failed first: BoundaryError: x" in note
 
 
+@pytest.mark.parametrize(
+    ("tools", "fallback"), [(5000, 5000), (5000, 0), (0, 5000), (0, 0)]
+)
+def test_a_merge_that_fails_twice_names_both_faults_however_long(
+    tmp_path, tools, fallback
+):
+    """The draft cuts the whole note to one quoted span, and the tools' fault
+    comes last: a long second fault used to hide it."""
+
+    class Twice(ToolMergeModel):
+        def turn(self, request):
+            if self.merge_turns == 1:
+                raise BoundaryError("the fallback failed" + "f" * fallback)
+            return super().turn(request)
+
+    failure = BoundaryError("the route failed" + "t" * tools)
+    model = Twice([READ_ALL, final(finding())], merge={}, fail_after=1, failure=failure)
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and not result.merge.applied
+    note = section(render_draft(result, Redactor()), "Synthesis merge")
+    assert "not applied: BoundaryError: the fallback failed" in note
+    assert "its tools had failed first: BoundaryError: the route failed" in note
+    # A short fault leaves its room to the other one.
+    assert (max(note.count("t" * 400), note.count("f" * 400)) == 1) is (
+        bool(tools) != bool(fallback)
+    )
+
+
 def test_a_model_that_keeps_asking_for_tools_is_cut_off_at_the_turn_budget(
     tmp_path, monkeypatch
 ):

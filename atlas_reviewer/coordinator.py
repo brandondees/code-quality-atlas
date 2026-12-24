@@ -5161,7 +5161,12 @@ def _with_merge(
 
     def not_applied(detail: str) -> AgenticReview:
         if tools_fault:
-            detail += f" (its tools had failed first: {tools_fault})"
+            first = " (its tools had failed first: "
+            # The draft cuts the whole note to one quoted span. Each fault
+            # gets half the room, and what the other one leaves.
+            room = QUOTED_CHARS - len(_NOT_APPLIED) - len(first) - 1
+            detail = _clipped(detail, max(room // 2, room - len(tools_fault)))
+            detail += f"{first}{_clipped(tools_fault, room - len(detail))})"
         return _merge_not_applied(review, spend, detail)
 
     try:
@@ -5322,6 +5327,9 @@ def _merge_room(
     return spend.left() >= needed
 
 
+_NOT_APPLIED = "the merge call was not applied: "
+
+
 def _merge_not_applied(
     review: AgenticReview, spend: Spend, detail: str
 ) -> AgenticReview:
@@ -5331,7 +5339,7 @@ def _merge_not_applied(
     settle, and the review fails closed with the cause named."""
     return replace(
         review,
-        merge=MergeResult(False, note=f"the merge call was not applied: {detail}"),
+        merge=MergeResult(False, note=f"{_NOT_APPLIED}{detail}"),
         model_calls=spend.calls,
         committed_usd=str(spend.committed_usd),
         billed_usd=str(spend.billed_usd()),
