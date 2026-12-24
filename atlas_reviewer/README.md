@@ -599,7 +599,7 @@ running review of the dropped commit gets the decision above, with two
 exceptions that cancel it without one: going back to a commit whose own
 review failed, and an `/atlas review` comment on a commit that was already
 reviewed. An older or equally old delivery of a known commit is a replay
-and stays `stale`.
+and is refused: `duplicate` if that commit's review finished, else `stale`.
 
 A kept head does not hold a queue slot while it waits: the queue records
 it as the pull request's pending follow-up, and queues it when the
