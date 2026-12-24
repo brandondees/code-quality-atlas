@@ -287,6 +287,8 @@ names — cannot be expressed (the text from there on reads as a comment
 or the next entry, which can only match differently, never wider than
 the operator envelope), and a leading byte-order mark is not prose — it
 is stripped, so a BOM'd first key line still parses or is still named.
+A line inside a fenced code block is an example and is not applied; a key
+set only inside a fence is named on the telemetry the same way (#1436).
 These are this schema's
 own bounds, not GitHub's: an entry is at most 64 characters, a line
 carries at most 32 entries, and a `review_skip_events:` entry must be one
