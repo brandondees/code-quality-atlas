@@ -2926,8 +2926,8 @@ def test_the_agentic_command_builds_its_github_client_from_the_read_token(
     token = "ghs_readonly_token_value"
     seen = {}
 
-    def github(_transport, tokens):
-        seen["tokens"] = tokens
+    def github(transport, tokens):
+        seen["tokens"], seen["transport"] = tokens, transport
         raise BoundaryError("stop before the first GitHub read")
 
     monkeypatch.setattr(cli, "GitHubClient", github)
@@ -2952,6 +2952,8 @@ def test_the_agentic_command_builds_its_github_client_from_the_read_token(
     assert code == cli.EXIT_BOUNDARY, err.getvalue()
     assert "stop before the first GitHub read" in err.getvalue()
     assert cli.ENV_APP_ID not in err.getvalue()
+    # A review's reads are retried (issue #1392).
+    assert isinstance(seen["transport"], cli.RetryingTransport)
     assert isinstance(seen["tokens"], cli._FixedToken)
     assert seen["tokens"].token() == token
 

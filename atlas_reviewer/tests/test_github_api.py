@@ -7,7 +7,13 @@ import pytest
 from atlas_reviewer.fakes import StaticToken
 from atlas_reviewer.github_api import GitHubClient
 from atlas_reviewer.pagination import next_link
-from atlas_reviewer.ports import BoundaryError, NotFoundError, ResponseTooLargeError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    NotFoundError,
+    RateLimitedError,
+    ResponseTooLargeError,
+)
+from atlas_reviewer.retry import RetryingTransport
 
 from .helpers import HEAD, Recorder, fake_token, ok
 
@@ -319,6 +325,68 @@ def test_a_404_without_a_redirect_keeps_the_apis_own_message():
 def test_github_errors_are_boundary_errors(response, error):
     with pytest.raises(error):
         github(Recorder(response)).get_pull("o/r", 1)
+
+
+def retrying(transport, waits):
+    return github(RetryingTransport(transport, sleep=waits.append))
+
+
+def test_a_read_lost_in_passing_is_sent_again_when_the_transport_retries():
+    """Issue #1392: every read was sent once, so one 502 ended a review with
+    a good answer a second away."""
+    waits: list[float] = []
+    t = Recorder(ok(status=502), ok({"number": 1}))
+    assert retrying(t, waits).get_pull("o/r", 1) == {"number": 1}
+    assert len(waits) == 1
+    limited = ok(status=429, headers={"Retry-After": "30"})
+    t = Recorder(limited, ok({"number": 1}))
+    assert retrying(t, waits).get_pull("o/r", 1) == {"number": 1}
+    assert waits[1] >= 30
+
+
+def test_a_retry_never_sends_the_token_past_a_redirect_off_the_api():
+    blob = "https://blob.example/logs.txt?sig=1"
+    t = Recorder(
+        ok(status=502),
+        redirect(blob, status=302),
+        ok(status=503),
+        ok(body=b"logbytes"),
+    )
+    assert retrying(t, []).get_job_logs("o/r", 5, max_bytes=50) == b"logbytes"
+    sent = [(r[1] == blob, "Authorization" in r[2]) for r in t.requests]
+    assert sent == [(False, True), (False, True), (True, False), (True, False)]
+
+
+def test_a_refusal_says_whether_to_wait_to_fix_a_permission_or_that_it_is_too_big():
+    """Issue #1392: a rate limit, a missing permission and an oversized diff
+    all read `GitHub HTTP <status>`, with GitHub's own words dropped."""
+    waits: list[float] = []
+
+    def refused(response, read="get_pull"):
+        t = Recorder(response)
+        with pytest.raises(BoundaryError) as info:
+            getattr(retrying(t, waits), read)("o/r", 1)
+        assert info.value.http_status == response.status
+        assert len(t.requests) == 1
+        return info.value
+
+    spent = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "99999999999"}
+    limited = refused(ok(status=403, headers=spent))
+    assert isinstance(limited, RateLimitedError)
+    assert limited.retry_after is not None and limited.retry_after > 60
+    assert "rate limited, try again in" in str(limited)
+
+    denied = refused(
+        ok({"message": "Resource not accessible by integration"}, status=403)
+    )
+    assert not isinstance(denied, RateLimitedError)
+    assert "is an App permission missing?" in str(denied)
+    assert "Resource not accessible by integration" in denied.body_excerpt
+    assert "Resource not accessible" not in str(denied)
+
+    big = refused(ok(status=406), "get_pull_diff")
+    assert "over what GitHub serves" in str(big)
+    assert waits == []
 
 
 def test_github_error_messages_do_not_carry_query_strings():

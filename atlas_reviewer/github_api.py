@@ -9,6 +9,10 @@ Every list endpoint is followed through its `Link: rel="next"` pages up to
 a hard page cap; a list cut off by the cap comes back `truncated`, and the
 caller reports what it did not read. A `next` link pointing anywhere but
 this API is refused, so the token is never sent to another host.
+
+The client sends each read once. A review wraps its transport in
+`retry.RetryingTransport`, which repeats a read lost in passing; the webhook
+process, which answers GitHub within seconds, does not.
 """
 
 from __future__ import annotations
@@ -23,8 +27,11 @@ from atlas_reviewer.ports import (
     Json,
     Listing,
     NotFoundError,
+    RateLimitedError,
     TokenSource,
+    body_excerpt,
 )
+from atlas_reviewer.retry import rate_limit_wait, rate_limited
 
 API_URL = "https://api.github.com"
 _JSON = "application/vnd.github+json"
@@ -82,7 +89,7 @@ class GitHubClient:
             resp = self._transport.request(
                 "GET", location, headers, None, self._timeout_s, max_bytes
             )
-        _check(resp, url, answered)
+        _check(resp, url, answered, accept)
         return resp
 
     def _get(
@@ -258,13 +265,42 @@ def _array(body: bytes, path: str) -> list[Json]:
     return data
 
 
-def _check(resp: HttpResponse, url: str, answered: str) -> None:
+def _check(resp: HttpResponse, url: str, answered: str, accept: str) -> None:
+    """Refuse an answer that is not a 2xx, in words that tell a wait from a
+    missing permission from a pull request GitHub will not serve (issue
+    #1392). GitHub's own text rides as the bounded excerpt, not in the
+    message."""
+    if 200 <= resp.status < 300:
+        return
+    where = safe_url(url)
+    error: BoundaryError
     if resp.status == 404:
-        raise NotFoundError(
-            f"GitHub 404 for {safe_url(url)}{_answered_by(url, answered)}"
+        error = NotFoundError(f"GitHub 404 for {where}{_answered_by(url, answered)}")
+    elif rate_limited(resp):
+        wait = rate_limit_wait(resp)
+        error = RateLimitedError(
+            f"GitHub HTTP {resp.status} for {where}: rate limited, "
+            f"try again in {wait:.0f}s",
+            retry_after=wait,
         )
-    if not 200 <= resp.status < 300:
-        raise BoundaryError(f"GitHub HTTP {resp.status} for {safe_url(url)}")
+    else:
+        error = BoundaryError(
+            f"GitHub HTTP {resp.status} for {where}{_why(resp.status, accept)}"
+        )
+    error.http_status = resp.status
+    error.body_excerpt = body_excerpt(resp.body)
+    raise error
+
+
+def _why(status: int, accept: str) -> str:
+    if status == 403:
+        return ": refused, not a rate limit; is an App permission missing?"
+    if status == 406 and accept == _DIFF:
+        return (
+            ": the pull request's diff is over what GitHub serves "
+            "(300 files, or its line or size limit)"
+        )
+    return ""
 
 
 def _answered_by(url: str, answered: str) -> str:

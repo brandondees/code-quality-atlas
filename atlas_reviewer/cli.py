@@ -312,6 +312,7 @@ from atlas_reviewer.repo_config import (
     parse_setup_commands,
     read_repo_config,
 )
+from atlas_reviewer.retry import RetryingTransport
 from atlas_reviewer.review_mode import DEEP, choose_mode, operator_mode_cap
 from atlas_reviewer.review_wide import (
     DEFAULT_REVIEW_CEILING_USD,
@@ -970,7 +971,7 @@ def _live_wiring(
     sprites = args.sprites_factory(env)
     _require_runner_absent(sprites, runner)
     deps = Deps(
-        github=GitHubClient(transport, tokens),
+        github=GitHubClient(RetryingTransport(transport), tokens),
         sprites=sprites,
         ledger=FileLedger(
             _state_dir(args, env) / "runners.ledger",
@@ -2470,7 +2471,7 @@ def _live_github(
     )
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
-    return GitHubClient(transport, tokens)
+    return GitHubClient(RetryingTransport(transport), tokens)
 
 
 def _wall_max(env: Mapping[str, str]) -> float:
@@ -3201,7 +3202,9 @@ def _probe_source(
     transport = UrllibTransport(max_bytes=limits.max_archive_bytes)
     tokens = _review_tokens(env, event, False, transport)
     credentials.register(tokens.secrets)
-    github = InstrumentedGitHub(GitHubClient(transport, tokens), telemetry)
+    github = InstrumentedGitHub(
+        GitHubClient(RetryingTransport(transport), tokens), telemetry
+    )
     return github.get_tarball(event.repo, event.head_sha, limits.max_archive_bytes)
 
 

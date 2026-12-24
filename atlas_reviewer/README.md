@@ -2471,6 +2471,16 @@ non-read permission is refused. The webhook poster asks for
 `pull_requests` write and refuses every other write permission.
 The token is cached until five minutes before its `expires_at`.
 
+**Retries for GitHub** (`retry.py`, issue #1392). A review's GitHub reads and
+the service's read-token mint are sent up to twice more after a transport
+error, a 502, 503 or 504, or a rate limit. A wait GitHub names is kept in
+full; one over 60 seconds ends the retries instead. All of one review's
+retries together may add about two minutes, and the mint's about one. The
+webhook process's own reads are sent once, because it answers GitHub within
+seconds. The error that is left says whether GitHub is rate limiting, refusing
+a permission, or not serving a diff that large; a mint lost this way shows on
+the pull request as "GitHub did not answer", not as refused credentials.
+
 **CI evidence ingestion** (`gather.py`, `archive.py`). Every GitHub list
 (check runs, workflow runs, the PR's commits, jobs, artifacts) follows
 `Link: rel="next"` up to 10 pages. Workflow runs listed by branch name are
@@ -4042,6 +4052,7 @@ D41 records the 2026-11-12 probe that did.
 | `harness.py` | skill-bundle harness: loads `collapsed/skills/reviewing-a-change/SKILL.md` | reads the bundle |
 | `providers.py` | `OfflineProvider` (the default) | no |
 | `github_api.py`, `github_auth.py`, `sprites_api.py`, `openrouter.py`, `http.py` | live adapters | network |
+| `retry.py` | the shared `Backoff` schedule, the reading of a GitHub rate limit, and `RetryingTransport`, which repeats a request lost in passing | via `Transport` |
 | `github_fixture.py`, `fakes.py`, `ledger.py`, `clock.py` | offline adapters, local state | local files |
 | `local_runner.py` | the dry-run runner: `LocalSprites` runs each exec's wrapper locally (the same class the bridge and lens-loop tests use) and `LocalTasks` answers the keepalive hold on a unix socket | subprocesses, a local socket |
 | `lens_script.py` | the dry-run lens script: the scripted reviewer's fixed reading behavior and the JSON scenarios the fixture ships | reads the script file |

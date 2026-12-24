@@ -3862,7 +3862,9 @@ def _remote_runner(
         registry=registry,
         # The installation token is minted again when the worker asks,
         # so its hour starts with the child, not at submit.
-        token_source=lambda event: _read_token(env, event)[0],
+        # Not retried: the worker's request waits a few seconds, and a
+        # refresh that fails keeps the token minted at submit.
+        token_source=lambda event: _read_token(env, event, retry=False)[0],
         wake=None if scaler is None else scaler.nudge,
     )
     try:

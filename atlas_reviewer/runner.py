@@ -90,7 +90,6 @@ from __future__ import annotations
 import hashlib
 import itertools
 import os
-import random
 import re
 import secrets
 import shlex
@@ -152,6 +151,7 @@ from atlas_reviewer.ports import (
     TransportTimeoutError,
     context_target,
 )
+from atlas_reviewer.retry import Backoff
 from atlas_reviewer.source_archive import (
     DEFAULT_UNPACK,
     UnpackLimits,
@@ -2078,49 +2078,6 @@ def _upload_check(run: _Run) -> str:
     names = [str(size) for size in UPLOAD_CHECK_BYTES]
     sizes = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     return f"ok: uploaded {sizes} bytes"
-
-
-@dataclass(frozen=True)
-class Backoff:
-    """One retry contract's shape -- the parameters every retry loop
-    shares instead of each carrying its own schedule (#943): `retries`
-    waits after the first attempt, each doubling from `base_s` and capped
-    at `cap_s`; a scheduled wait is drawn under jitter so pooled callers
-    do not retry in step, half-jitter (half to the whole of the wait) by
-    default and full jitter (uniform from zero up to the wait) when
-    `full_jitter` is set; and a Retry-After the server named is honored
-    over the schedule, never earlier than it says (at most a tenth more,
-    so pooled callers still do not retry in step), clamped to
-    `retry_after_cap_s` when the contract sets one and to `cap_s`
-    otherwise."""
-
-    retries: int
-    base_s: float
-    cap_s: float
-    full_jitter: bool = False
-    retry_after_cap_s: float | None = None
-
-    def waits(self) -> tuple[float, ...]:
-        """The scheduled wait ceilings, one per retry."""
-        return tuple(
-            min(self.base_s * 2**i, self.cap_s) for i in range(max(self.retries, 0))
-        )
-
-    def wait(self, attempt: int, retry_after: float | None = None) -> float:
-        """The wait before retry number `attempt` (0-based): the server's
-        Retry-After when it named one, else the scheduled wait, jittered."""
-        if retry_after is not None:
-            cap = (
-                self.retry_after_cap_s
-                if self.retry_after_cap_s is not None
-                else self.cap_s
-            )
-            base = min(max(retry_after, 0.0), cap)
-            return base * random.uniform(1.0, 1.1)
-        scheduled = min(self.base_s * 2 ** max(attempt, 0), self.cap_s)
-        if self.full_jitter:
-            return random.uniform(0.0, scheduled)
-        return scheduled * random.uniform(0.5, 1.0)
 
 
 CREATE_BACKOFF = Backoff(
