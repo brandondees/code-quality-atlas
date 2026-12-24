@@ -719,8 +719,10 @@ call** judges the earlier review's findings — the round log's records at
   nothing was recorded (round-1 m1).
 
 A finding identical to a carried one (same re-anchored location and
-text) is posted once, as the carried copy; two records at the same
-`delta_from` carrying the same finding are carried once too. The carry
+text) is posted once, as the carried copy. A commit reviewed twice has
+two records at `delta_from`: a finding both hold, with the same location,
+severity and text, is one prior under one label, and a finding either
+holds alone is carried (#1425). The carry
 assessor adds no findings: the instructions ask for dispositions only,
 and an entry with no `revises` label is dropped and named (round-1 m5).
 The delta review's post cites the review it builds on — the post says

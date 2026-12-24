@@ -2580,6 +2580,7 @@ def _review_lenses(
             redactor,
             pr_body,
             unpack=unpack,
+            optional=limits.advisory_lenses,
         )
         # The reused lenses' D73 re-assessment (round-1 review of #760,
         # Major B) composes after the carry-forward: its priors are the
@@ -4617,6 +4618,7 @@ def _with_carryforward(
     redactor: Redactor,
     pr_body: str = "",
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    optional: frozenset[str] = frozenset(),
 ) -> AgenticReview:
     """The delta review's carry-forward step (#702, D79): the earlier
     review's findings -- the round log's records at `delta_from`, read
@@ -4643,29 +4645,10 @@ def _with_carryforward(
     never raises."""
     review = replace(review, delta_note=delta.note or delta.identical_note)
     delta_from = delta.delta_from
-    prior: list[tuple[str, Finding, str]] = []
-    raw_lines: list[str] = []
-    for record in records:
-        for position, line in enumerate(record.findings):
-            attribution = _prior_attribution(record, position, line)
-            found = parse_prior_line(line)
-            if found is None:
-                # Never dropped (D73): the raw line travels to the draft's
-                # carried section and back into this review's record.
-                raw_lines.append(line)
-            else:
-                # The carry-forward labels the priors by position (P1,
-                # P2, ...), the labels `prior_findings_block` renders and
-                # the reply's `revises`/`withdrawn` entries resolve
-                # against; the record's own stored id stays in the record,
-                # and the lens the line is attributed to travels with it
-                # -- the per-lens re-assessment's (D73) input. When no
-                # rule can pin the line, the attribution stays empty:
-                # a legacy record's whole comma-joined lens list is
-                # never stored as if it were one lens (round-2 review of
-                # #760, Nit 2).
-                prior.append((f"P{len(prior) + 1}", found[1], attribution))
-    omitted = sum(record.findings_omitted for record in records)
+    prior, raw_lines = _prior_findings(records, optional)
+    # Two reviews of one commit can each have left out the same findings,
+    # so the largest count is what is known to be missing (issue #1425).
+    omitted = max((record.findings_omitted for record in records), default=0)
     if not prior and not raw_lines and not omitted:
         # An unreadable log is not "no findings recorded" -- nothing is
         # known -- so only the read failure is named (round-1 m1).
@@ -4722,6 +4705,60 @@ def _with_carryforward(
         omitted,
         log_note,
     )
+
+
+def _prior_findings(
+    records: Sequence[RoundRecord], optional: frozenset[str]
+) -> tuple[list[tuple[str, Finding, str]], list[str]]:
+    """The records' finding lines as the carry-forward's labeled priors,
+    `(label, finding, lens)`, and the lines that do not parse.
+
+    A comment can ask for another review of a reviewed commit (D1160), so
+    two records can hold one finding. The same location, severity and text
+    is one prior under one label (issue #1425): with two, fixing the defect
+    would clear only the copy the reply named. A finding only one record
+    holds is kept, whichever record that is."""
+    lenses: dict[tuple[str, Severity, str], list[str]] = {}
+    findings: dict[tuple[str, Severity, str], Finding] = {}
+    raw: dict[str, None] = {}
+    for record in records:
+        for position, line in enumerate(record.findings):
+            found = parse_prior_line(line)
+            if found is None:
+                # Never dropped (D73): the raw line travels to the draft's
+                # carried section and back into this review's record.
+                raw.setdefault(line)
+                continue
+            finding = found[1]
+            key = (str(finding.location), finding.severity, finding.finding)
+            findings.setdefault(key, finding)
+            lenses.setdefault(key, []).append(
+                _prior_attribution(record, position, line)
+            )
+    # The carry-forward labels the priors by position (P1, P2, ...), the
+    # labels `prior_findings_block` renders and the reply's
+    # `revises`/`withdrawn` entries resolve against; the record's own
+    # stored id stays in the record, and the lens the line is attributed
+    # to travels with it -- the per-lens re-assessment's (D73) input. When
+    # no rule can pin the line, the attribution stays empty: a legacy
+    # record's whole comma-joined lens list is never stored as if it were
+    # one lens (round-2 review of #760, Nit 2).
+    prior = [
+        (f"P{number}", findings[key], _one_attribution(names, optional))
+        for number, (key, names) in enumerate(lenses.items(), 1)
+    ]
+    return prior, list(raw)
+
+
+def _one_attribution(names: Sequence[str], optional: frozenset[str]) -> str:
+    """The one lens a prior finding is carried under: the first known one,
+    except that an optional lens never displaces a required or an unknown
+    one, which counts toward the verdict (`with_advisory`)."""
+    known = [name for name in names if name]
+    required = [name for name in known if name not in optional]
+    if required:
+        return required[0]
+    return known[0] if len(known) == len(names) else ""
 
 
 def _records_at(

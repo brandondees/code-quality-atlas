@@ -6953,6 +6953,94 @@ def test_two_records_carrying_the_same_finding_post_it_once(tmp_path):
     assert [(f.id, f.carried) for f in result.findings] == [("P1", True)]
 
 
+def _twice_reviewed(tmp_path, first: tuple[str, ...], second: tuple[str, ...], **kw):
+    """A round log whose delta base was reviewed twice (D1160)."""
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    for lines in (first, second):
+        log.append(
+            RoundRecord(
+                EVENT.repo, EVENT.pr_number, OLD, LENS, "COMMENT", lines, False, **kw
+            )
+        )
+    return log
+
+
+def test_a_finding_two_records_hold_resolves_under_its_one_label(tmp_path):
+    """Issue #1425: a commit reviewed twice has two records. The finding
+    both hold is one prior, so accepting its fix leaves no copy standing."""
+    log = _twice_reviewed(tmp_path, (PRIOR_LINE,), (PRIOR_LINE,))
+    model = ScriptedLensModel(
+        [READ_ALL, final(), _carry_reply((), (("P1", "fixed", REMOVED_LINE),))]
+    )
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        delta=_delta_scope(removed={"calc.py": ((2, REMOVED_LINE),)}),
+    )
+    assert [identifier for identifier, _r, _f in result.resolved] == ["P1"]
+    assert result.carried_unverified == ()
+    assert result.verdict is Verdict.APPROVE
+
+
+def test_two_records_priors_are_carried_whole_and_once(tmp_path):
+    """Issue #1425: what the reply says nothing about goes back into the new
+    record once, a finding or an unparsed line only one record holds
+    included, and the omissions both records name are not added up."""
+    other = 'L1-F2 minor "config/keys.py:1" a hard-coded credential'
+    raw = "not a finding line"
+    log = _twice_reviewed(
+        tmp_path, (PRIOR_LINE, raw), (PRIOR_LINE, other, raw), findings_omitted=3
+    )
+    model = ScriptedLensModel([READ_ALL, final(), _carry_reply(())])
+    result, _sprites = _lenses(
+        tmp_path, [LENS], model, round_log=log, delta=_delta_scope()
+    )
+    record = log.read().records[-1]
+    assert record.findings == (
+        f'P1 major "calc.py:2" {PRIOR_TEXT}',
+        'P2 minor "config/keys.py:1" a hard-coded credential',
+        raw,
+    )
+    assert record.findings_omitted == result.carried_omitted == 3
+
+
+def test_the_same_text_at_another_severity_or_line_stays_its_own_prior(tmp_path):
+    from atlas_reviewer.coordinator import _prior_findings
+
+    lines = (PRIOR_LINE, PRIOR_LINE.replace("major", "blocker"))
+    log = _twice_reviewed(tmp_path, lines, (PRIOR_LINE.replace(":2 ", ":9 "),))
+    prior, raw = _prior_findings(log.read().records, frozenset())
+    assert [(f.severity.value, str(f.location)) for _id, f, _lens in prior] == [
+        ("major", "calc.py:2"),
+        ("blocker", "calc.py:2"),
+        ("major", "calc.py:9"),
+    ]
+    assert raw == []
+
+
+@pytest.mark.parametrize(
+    ("names", "kept"),
+    [
+        (("", "tracing"), "tracing"),
+        (("tracing", "naming"), "tracing"),
+        (("issues", "tracing"), "tracing"),
+        (("issues", ""), ""),
+        (("issues", "issues"), "issues"),
+        (("", ""), ""),
+    ],
+)
+def test_an_optional_lens_never_takes_a_shared_prior_off_the_verdict(names, kept):
+    """An optional lens's findings do not count toward the verdict, so its
+    name is kept only when no required or unknown lens reported it too."""
+    from atlas_reviewer.coordinator import _one_attribution
+
+    assert _one_attribution(names, frozenset({"issues"})) == kept
+
+
 def test_a_delta_review_with_no_prior_findings_says_so(tmp_path):
     """A delta whose base has no recorded findings carries nothing and
     names that, instead of an unexplained empty carry section. The
