@@ -1317,12 +1317,15 @@ def _key_refusal_review(
     limits: AgenticLimits,
     picker_spend: PickerSpend,
     model: LensModel,
+    diff: str,
 ) -> AgenticReview:
     """The error review a refused key renders when the review stopped
     before any lens was planned (D92): the picker's own call was the one
     refused, so no lens ran and none is listed -- the draft and the post
     name the fixed cause, and the review's spend records the picker's
-    calls against the review's limits. A refusal settles at $0 (D93)."""
+    calls against the review's limits. A refusal settles at $0 (D93). The
+    draft still lists the possible committed secrets in `diff`, which no
+    lens or model call is needed to find (issue #1417)."""
     spend = spend_for_picker(
         limits.resolve(cross_limits=False),
         picker_spend,
@@ -1333,6 +1336,7 @@ def _key_refusal_review(
         spend=spend,
         endpoint_class=endpoint_class(model),
         funding_source=noted_funding_source(),
+        diff_secrets=scan_diff(diff),
     )
 
 
@@ -1982,7 +1986,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             # cause names is what renders and posts.
             review = _key_refusal_review(
                 exc.review_error, limits, _picker_spend(picker_provider),
-                lens_model,
+                lens_model, diff,
             )  # fmt: skip
         finally:
             release_shared()

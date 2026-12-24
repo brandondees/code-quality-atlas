@@ -8931,6 +8931,7 @@ def test_the_review_entries_pass_the_funding_source_through(tmp_path, monkeypatc
         LIMITS,
         (0, Decimal(0)),
         ScriptedLensModel([]),
+        DIFF,
     )
     assert "Funding source: subs-a." in render_draft(refused, Redactor())
 
