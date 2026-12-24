@@ -10,6 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,6 +45,7 @@ from atlas_reviewer.coordinator import (
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
 from atlas_reviewer.fakes import FakeSprites, MemoryLedger, ScriptedLensModel
 from atlas_reviewer.history_source import HistoryBundle
+from atlas_reviewer.http import UrllibTransport
 from atlas_reviewer.lens_contract import (
     Attribution,
     Finding,
@@ -85,6 +87,7 @@ from atlas_reviewer.runner import (
 from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.sprites_api import parse_retry_after
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
+from atlas_reviewer.tool_model import OpenRouterLensModel
 from atlas_reviewer.verdict import ReviewEvent, parse_status
 
 from .agentic import (
@@ -103,7 +106,16 @@ from .agentic import (
     tools,
     trees,
 )
-from .helpers import HEAD, OLD, FakeClock, LocalSprites, StubLibrary, source_tarball
+from .helpers import (
+    CUT_REPLIES,
+    HEAD,
+    OLD,
+    FakeClock,
+    LocalSprites,
+    StubLibrary,
+    raw_server,
+    source_tarball,
+)
 
 EVENT = PrEvent("example-org/example-app", 7, HEAD)
 # The ledger key a run over the standard DIFF computes (round-5 review
@@ -5563,6 +5575,42 @@ def test_a_fatal_error_in_one_lens_stops_the_lenses_that_have_not_started(tmp_pa
     deleted = [call[1] for call in sprites.calls if call[0] == "delete"]
     assert len(created) == 1
     assert set(created) <= set(deleted)
+
+
+@pytest.mark.parametrize("cut_reply", ["200, chunked, cut", "200, length 100, 5 sent"])
+def test_a_cut_model_reply_costs_one_lens_and_keeps_the_others_findings(
+    tmp_path, cut_reply
+):
+    """Issue #1398: one dropped connection used to raise a raw
+    `IncompleteRead` through the review, which posted nothing. The lens
+    whose reply was cut fails with its cause, its reservation is held
+    (the provider may have billed it), and the other lens's finding
+    stands."""
+    adapter = OpenRouterLensModel(
+        SimpleNamespace(_transport=UrllibTransport(allowed_schemes=frozenset({"http"})))
+    )
+    with raw_server(CUT_REPLIES[cut_reply]) as port:
+        url = f"http://127.0.0.1:{port}/chat/completions"
+
+        def cut(request):
+            return adapter._send(url, {}, b"{}", 5)
+
+        models = [
+            ScriptedLensModel([READ_ALL, final(finding())]),
+            ScriptedLensModel([cut]),
+            ScriptedLensModel([cut]),  # the cut lens's continuation
+        ]
+        result, _ = _lenses(
+            tmp_path, [LENS, OTHER], models[0], models=models,
+            limits=replace(LIMITS, retries=0, call_retries=0),
+        )  # fmt: skip
+    kept, lost = result.lenses[0], result.lenses[1]
+    assert kept.state is LensState.CLEAN
+    assert [f.finding.severity for f in result.verified] == [Severity.MAJOR]
+    assert lost.state is LensState.FAILED
+    assert Cause.TRANSPORT_ERROR in lost.outcome.causes
+    assert not result.coverage_complete
+    assert Decimal(result.held_usd) > 0
 
 
 def test_a_sibling_lens_failure_still_deletes_every_runner(tmp_path):

@@ -2,9 +2,11 @@
 """The tenant endpoint's egress guard (config slice S10, D81 §4): every
 blocked range over IPv4 and IPv6, the rebinding double that refuses the
 whole host, the pinned connect, the HTTPS-only URL check, and the
-transport's byte cap and redirect pass-through. Offline: no socket ever
-connects -- the resolver and the connect are test seams."""
+transport's byte cap and redirect pass-through. Offline: the resolver and
+the connect are test seams, and the only socket opened is to a loopback
+server."""
 
+import http.client
 import ipaddress
 import socket
 
@@ -22,6 +24,8 @@ from atlas_reviewer.egress import (
     resolve_and_check,
 )
 from atlas_reviewer.ports import BoundaryError, ResponseTooLargeError
+
+from .helpers import CUT_REPLIES, raw_server
 
 PUBLIC_V4 = ipaddress.ip_address("8.8.8.8")
 PUBLIC_V6 = ipaddress.ip_address("2606:4700:4700::1111")
@@ -262,6 +266,8 @@ class _FakeConn:
 
     def getresponse(self):
         class _Resp:
+            length = None  # no declared Content-Length
+
             def __init__(self, conn):
                 self._conn = conn
 
@@ -337,6 +343,17 @@ def test_a_transport_failure_is_a_boundary_error_with_the_url_named(monkeypatch)
         transport.request("POST", "https://api.example.invalid/v1", {}, b"{}", 30.0)
     assert "connection refused" in str(exc.value)
     assert "api.example.invalid" in str(exc.value)
+
+
+@pytest.mark.parametrize("reply", CUT_REPLIES.values(), ids=CUT_REPLIES)
+def test_a_cut_or_garbled_reply_is_a_boundary_error(monkeypatch, reply):
+    """Issue #1398: the tenant endpoint's short body is an error too, not a
+    complete reply."""
+    with raw_server(reply) as port:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        transport, _seen, _c = _transport(monkeypatch, conn=conn)
+        with pytest.raises(BoundaryError, match="failed"):
+            transport.request("POST", "https://api.example.invalid/v1", {}, b"{}", 5)
 
 
 def test_a_non_https_url_never_reaches_the_resolver(monkeypatch):

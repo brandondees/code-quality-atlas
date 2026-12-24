@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
 import ast
+import contextlib
 import io
 import json
+import socket
 import tarfile
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -46,6 +49,64 @@ def ast_with_parse(parse: Callable[..., ast.AST]) -> SimpleNamespace:
     failure inside the test into an INTERNALERROR that aborts the run
     (issue #876)."""
     return SimpleNamespace(**{**vars(ast), "parse": parse})
+
+
+CUT_REPLIES = {
+    "200, chunked, cut": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nhello",
+    "garbled status line": b"not http at all\r\n\r\n",
+    "503, chunked, cut": (
+        b"HTTP/1.1 503 Busy\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nhello"
+    ),
+    "200, length 100, 5 sent": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello",
+    "404, length 100, 5 sent": (
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\nhello"
+    ),
+}
+"""Answers a dropped connection leaves behind (issue #1398), by name."""
+
+
+@contextlib.contextmanager
+def raw_server(reply: bytes, *, stall: bool = False) -> Iterator[int]:
+    """A loopback server that answers every connection with exactly these
+    bytes and closes it, or with `stall` keeps it open and silent. Yields
+    its port."""
+    done = threading.Event()
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def answer(conn: socket.socket) -> None:
+        with conn, contextlib.suppress(OSError):
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += conn.recv(65536)
+            conn.sendall(reply)
+            if stall:
+                done.wait(10)
+            # Ends the reply without a reset the client could see first.
+            conn.shutdown(socket.SHUT_WR)
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            if done.is_set():
+                conn.close()
+                return
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    port: int = listener.getsockname()[1]
+    try:
+        yield port
+    finally:
+        done.set()
+        with contextlib.suppress(OSError):
+            # Wakes the accept; closing the listener alone does not.
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        thread.join(5)
+        listener.close()
 
 
 def source_tarball(files: dict[str, bytes] | None = None, top: str = "src") -> bytes:
