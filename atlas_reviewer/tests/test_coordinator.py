@@ -2037,6 +2037,198 @@ def test_committed_secrets_the_tools_read_are_controller_findings(tmp_path):
     assert TOKEN not in draft
 
 
+KEYS_SECRET = BridgeSecret("github-token", "config/keys.py", 1, False, in_diff=True)
+
+
+def test_a_secret_in_the_diff_is_listed_when_no_lens_reads_it_with_a_tool(tmp_path):
+    """Issue #1417: a lens given the whole diff in its prompt never calls
+    `diff_file`, so the tools reported nothing and the review approved a
+    committed credential with no warning. A second review of the same head
+    reuses the settled lens and lists it too. The one line carries the
+    vendor's pattern, not the generic `assignment` one beside it."""
+    from .test_lens_loop import RoomModel
+
+    for script in ([final(), final()], []):
+        result, _ = _lenses(tmp_path, [LENS], RoomModel(script))
+        assert result.secrets == (KEYS_SECRET,)
+        assert TOKEN in result.flagged
+        draft = render_draft(result, Redactor())
+        (line,) = [x for x in draft.splitlines() if "possible committed secret" in x]
+        assert "github-token" in line
+        assert "config/keys.py:1" in line
+        assert "introduced; rotate if real" in line
+        assert TOKEN not in draft
+        # A hit is a warning, as a tool's always was.
+        assert result.event is ReviewEvent.APPROVE
+
+
+def test_a_delta_review_that_runs_no_lens_still_lists_and_scrubs_the_secret(tmp_path):
+    """Issue #1417: every lens is reused, so no lens run scans the diff.
+    The value here matches no vendor pattern, so nothing but the scan of
+    the diff can keep the coordinator reply's copy out of the draft."""
+    value = "hunter2hunter2"
+    diff = DIFF.replace(f'TOKEN = "{TOKEN}"', f'DB_PASSWORD = "{value}"')
+    model = ScriptedLensModel(
+        [_carry_reply((_restated(),))],
+        decisions=(
+            _decided(lens=LENS, decision="reuse", reason=f"only {value} changed"),
+        ),
+    )
+    result, _ = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        diff=diff,
+        round_log=_round_log_with_prior(tmp_path),
+        delta=_delta_scope(resolution_paths=frozenset()),
+    )
+    assert result.lenses == ()
+    assert [(s.label, s.path, s.line) for s in result.secrets] == [
+        ("assignment", "config/keys.py", 1)
+    ]
+    assert result.flagged == (value,)
+    draft = render_draft(result, Redactor())
+    assert "possible committed secret (assignment)" in draft
+    assert "reused -- " in draft
+    assert value not in draft
+
+
+def test_the_review_lists_each_secret_line_once_with_the_diffs_first():
+    """Issue #1417: added lines come first, then what the diff only shows,
+    then what a tool met elsewhere. A tool's hit on a line the scan lists
+    adds nothing, whichever revision's bookkeeping it carries."""
+    from atlas_reviewer.committed_secrets import CommittedSecret, DiffSecrets
+    from atlas_reviewer.coordinator import merged_secrets
+
+    diff = DiffSecrets(
+        (
+            CommittedSecret("a.py", 4, "removed", "aws-key-id"),
+            CommittedSecret("a.py", 4, "added", "assignment"),
+            CommittedSecret("a.py", 4, "added", "github-token"),
+            CommittedSecret("a.py", 4, "added", "slack-token"),
+        ),
+        ("v1", "v2"),
+    )
+    elsewhere = BridgeSecret("github-token", "old.py", 9, True)
+    found = [
+        BridgeSecret("assignment", "a.py", 4, True),
+        BridgeSecret("github-token", "a.py", 4, False),
+        elsewhere,
+        elsewhere,
+    ]
+    assert merged_secrets(diff, found) == (
+        BridgeSecret("github-token, slack-token", "a.py", 4, False, in_diff=True),
+        BridgeSecret("aws-key-id", "a.py", 4, True, in_diff=True, removed=True),
+        elsewhere,
+    )
+    assert merged_secrets(DiffSecrets(), found[1:]) == (found[1], elsewhere)
+
+
+def test_the_post_carries_the_diffs_secrets_and_not_the_tools(tmp_path):
+    """Issue #1417, through the real draft: the posted body names path,
+    line and pattern and never the value. A hit in code the diff does not
+    show stays in the draft."""
+    from atlas_reviewer.service_post import render_comment
+    from atlas_reviewer.service_run import summarize_draft
+
+    from .test_lens_loop import RoomModel
+
+    result, _ = _lenses(tmp_path, [LENS], RoomModel([final(), final()]))
+    old = BridgeSecret("aws-key-id", "legacy.py", 3, True)
+    shown = BridgeSecret("slack-token", "calc.py", 1, True, in_diff=True)
+    result = replace(result, secrets=(*result.secrets, shown, old))
+    draft = render_draft(result, Redactor())
+    assert "legacy.py:3" in draft
+    report = summarize_draft(draft)
+    assert len(report.secrets) == 2
+    body = render_comment(report, "k", lambda text: Redactor()(text).text)
+    part = body.split("## Possible committed secrets", 1)[1].split("\n## ", 1)[0]
+    assert "(github-token) in `config/keys.py:1`, introduced; rotate if real" in part
+    assert "(slack-token) in `calc.py:1`, pre-existing, in the diff" in part
+    assert "legacy.py" not in body
+    assert TOKEN not in body
+
+
+def test_a_secret_the_diff_never_shows_is_not_posted_from_a_changed_file(tmp_path):
+    """Issue #1417: a lens reads all of `calc.py`, which the diff changes
+    on line 2 only, and meets a credential that was already on line 200.
+    The draft lists it without calling it introduced, and the post, which
+    says it scanned the diff, does not tell the world where it is."""
+    from atlas_reviewer.service_post import render_comment
+    from atlas_reviewer.service_run import summarize_draft
+
+    from .agentic import BASE_FILES, HEAD_FILES
+
+    tail = b"#\n" * 197 + f'OLD_TOKEN = "{TOKEN}"\n'.encode()
+    base = {**BASE_FILES, "calc.py": BASE_FILES["calc.py"] + tail}
+    head = {**HEAD_FILES, "calc.py": HEAD_FILES["calc.py"] + tail}
+    read = tools(("read_file", {"path": "calc.py", "rev": "HEAD"}))
+    the_trees = SourceTrees(
+        source_tarball(base, TOP), source_tarball(head, TOP), OLD, HEAD
+    )
+    result, _, _ = review(tmp_path, [read, final(), final()], the_trees=the_trees)
+    draft = render_draft(result, Redactor())
+    (line,) = [
+        x for x in draft.splitlines() if "(github-token)" in x and "calc.py" in x
+    ]
+    assert "calc.py:200" in line
+    assert "introduced" not in line
+    body = render_comment(
+        summarize_draft(draft), "k", lambda text: Redactor()(text).text
+    )
+    assert "config/keys.py:1" in body
+    assert "calc.py:200" not in body
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_only_a_hit_the_diff_scan_made_reaches_the_post(preexisting):
+    """The post selects by `in_diff`. A tool's hit stays in the draft
+    whichever attribution the bridge gave it, located or not."""
+    from atlas_reviewer.service_run import summarize_draft
+
+    found = (
+        BridgeSecret("github-token", "a.py", 200, preexisting),
+        BridgeSecret("github-token", "a.py", None, preexisting),
+        BridgeSecret("github-token", None, None, preexisting),
+    )
+    shown = tuple(replace(secret, in_diff=True) for secret in found[:2])
+    result = synthesize([lens_result(clean())])
+    draft = render_draft(replace(result, secrets=(*shown, *found)), Redactor())
+    assert draft.count("possible committed secret (github-token)") == 5
+    assert len(summarize_draft(draft).secrets) == 2
+
+
+def test_a_removed_line_and_a_kept_line_with_one_number_are_two_secrets():
+    """A removed line is numbered on the old side and a kept one on the
+    new side, so the two can share a number. Each is listed, the removed
+    one as removed, and neither hides a read of HEAD at that number."""
+    from atlas_reviewer.committed_secrets import scan_diff
+    from atlas_reviewer.coordinator import merged_secrets
+    from atlas_reviewer.service_run import summarize_draft
+
+    line = f'TOKEN = "{TOKEN}"'
+    both = scan_diff(
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        f"@@ -4,2 +3,2 @@\n-{line}\n+x = 1\n {line}\n"
+    )
+    assert {(hit.side, hit.line) for hit in both.findings} == {
+        ("removed", 4), ("context", 4)
+    }  # fmt: skip
+    listed = merged_secrets(both, ())
+    assert len(listed) == 2
+    result = replace(synthesize([lens_result(clean())]), secrets=listed)
+    posted = summarize_draft(render_draft(result, Redactor())).secrets
+    assert sum("removed, in the diff" in bullet for bullet in posted) == 1
+    assert sum("pre-existing, in the diff" in bullet for bullet in posted) == 1
+
+    removed = replace(
+        both, findings=tuple(hit for hit in both.findings if hit.side == "removed")
+    )
+    at_head = BridgeSecret("github-token", "a.py", 4, False)
+    at_base = BridgeSecret("github-token", "a.py", 4, True)
+    assert merged_secrets(removed, (at_base, at_head))[1:] == (at_head,)
+
+
 def test_a_quote_matched_within_the_window_is_tagged_in_the_draft():
     """The posted tag is the match's own distance, not the configured
     window's (round-1 review of #703, Minor 1)."""
@@ -2897,6 +3089,56 @@ def test_a_downgrade_that_is_not_lower_is_ignored_and_the_review_stays_complete(
     assert "not below its own" in draft
 
 
+@pytest.mark.parametrize(
+    ("entry", "shown"),
+    [
+        (
+            {"action": "downgrade", "severity": "nit", "reason": "x" * 601},
+            "merge proposal: downgrade to nit",
+        ),
+        (
+            {"action": "drop", "severity": "nit", "reason": "x"},
+            "disposition 1: a drop carries no severity",
+        ),
+        (
+            {"action": "downgrade", "severity": "Nit ", "reason": "x"},
+            "merge proposal: downgrade to nit",
+        ),
+        ({"ids": ["L1-F1"], "reason": "x"}, "cluster 1: a cluster merges two or more"),
+        (
+            {"action": "drop", "reason": "x", "note": "y"},
+            "disposition 1: has keys outside the contract",
+        ),
+        ({"action": "keep", "reason": "x"}, "disposition 1: action must be exactly"),
+    ],
+    ids=["long-reason", "drop-severity", "case", "lone-cluster", "key", "action"],
+)
+def test_one_bad_merge_entry_leaves_the_review_complete_and_the_rest_applied(
+    tmp_path, entry, shown
+):
+    """Issue #1376: each of these refused the whole merge reply, and a
+    review whose lenses had all run was posted as REVIEW INCOMPLETE."""
+    other = finding(
+        location="config/keys.py:1",
+        evidence=f'TOKEN = "{TOKEN}"',
+        finding="a credential ships in the config file",
+    )
+    sibling = {"id": "L1-F2", "action": "downgrade", "severity": "nit", "reason": "r"}
+    merge = {"dispositions": [sibling]}
+    if "ids" in entry:
+        merge["clusters"] = [entry]
+    else:
+        merge["dispositions"].insert(0, {"id": "L1-F1", **entry})
+    model = merge_model([READ_ALL, final(finding(), other)], merge=merge)
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.coverage_complete
+    assert result.merge is not None and result.merge.applied
+    assert ("L1-F2", "merge proposal: downgrade to nit -- r") in result.merge.proposals
+    draft = render_draft(result, Redactor())
+    assert "REVIEW INCOMPLETE" not in draft
+    assert shown in draft
+
+
 def test_a_merge_reply_that_names_a_finding_a_second_time_still_applies(tmp_path):
     """r3's shape (issue #1011): a disposition naming a finding the
     reply's cluster already named no longer refuses the whole merge --
@@ -3678,6 +3920,43 @@ def test_unread_files_go_to_a_continuation_of_the_same_lens_and_can_approve(tmp_
     assert result.lenses[1].state is LensState.CLEAN
     created = [call[1] for call in sprites.calls if call[0] == "create"]
     assert len(created) == 2 and len(set(created)) == 2
+
+
+@pytest.mark.parametrize("path", ["unread-files", "zero-call"])
+def test_a_blocker_reported_before_a_nudge_still_requests_changes(tmp_path, path):
+    """Issue #1454: the lens verified a Blocker, was sent back to read or
+    trace more, and answered only for that. The review approved."""
+    from .test_lens_loop import RoomModel
+
+    blocker = final(finding(severity="blocker"))
+    keys = tools(("diff_file", {"path": "config/keys.py"}))
+    model = (
+        ScriptedLensModel([READ_DIFF, blocker, keys, final()])
+        if path == "unread-files"
+        else RoomModel([blocker, READ_DIFF, final()])
+    )
+    result, _ = _lenses(tmp_path, [LENS], model)
+    assert result.lenses[0].outcome.nudges == (path,)
+    assert [c.finding.severity for c in result.findings] == [Severity.BLOCKER]
+    assert result.event is ReviewEvent.REQUEST_CHANGES
+
+
+def test_an_unreadable_severity_blocks_approval_after_a_quote_repair(tmp_path):
+    """Issue #1454: the corrected reply leaves the dropped finding out, so
+    nothing says it was not a Blocker."""
+    model = ScriptedLensModel(
+        [
+            READ_ALL,
+            final(
+                finding(severity="catastrophic"),
+                finding(evidence="never said in the file"),
+            ),
+            final(),
+        ]
+    )
+    result, _ = _lenses(tmp_path, [LENS], model)
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
 
 
 def test_a_continuation_that_makes_no_progress_stops(tmp_path):
@@ -8756,6 +9035,7 @@ def test_the_review_entries_pass_the_funding_source_through(tmp_path, monkeypatc
         LIMITS,
         (0, Decimal(0)),
         ScriptedLensModel([]),
+        DIFF,
     )
     assert "Funding source: subs-a." in render_draft(refused, Redactor())
 

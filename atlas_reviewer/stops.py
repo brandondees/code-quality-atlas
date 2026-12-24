@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: MIT
 """Stop signals as `KeyboardInterrupt`, held while a runner is deleted.
 
-The first SIGINT or SIGTERM unwinds the stack, so `finally` blocks still
-delete the runner Sprite; later ones are ignored, so a second stop cannot
-cut that cleanup short (`CLEANUP_BUDGET_S` bounds it; SIGKILL still ends
-the process). A stop that arrives inside `held()` waits out the block.
-If that block is already unwinding another exception, the stop is dropped
-and that exception stays the one that propagates. If the block finishes,
+The first SIGINT or SIGTERM unwinds the main thread's stack, so `finally`
+blocks there still delete the runner Sprite. An agentic review's runners
+live on pool and background threads, which the signal does not reach: the
+review ends those itself as the exception passes through it
+(`coordinator._LensPool`, `runner.review_runners`). Later signals are
+ignored, so a second stop cannot cut that cleanup short
+(`CLEANUP_BUDGET_S` bounds it; SIGKILL still ends the process).
+
+A stop that arrives inside `held()` waits out the block. If that block
+is already unwinding another exception, the stop is dropped and that
+exception stays the one that propagates. If the block finishes,
 the stop stays pending until `raise_if_stopped`. `run_review` raises it
 as soon as the runner phase returns, before any further GitHub or model
 work. A caller that never raises it leaves the stop pending. A

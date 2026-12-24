@@ -19,12 +19,14 @@ from atlas_reviewer.installation_store import TenantCredentials
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
     FinalReply,
+    Spend,
     ToolCalls,
     ToolRequest,
     TurnRequest,
     UserText,
     resolve_per_call,
 )
+from atlas_reviewer.limit_stop import LimitRefused
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
     KEY_OUT_OF_CREDIT,
@@ -854,6 +856,64 @@ def test_the_adapter_refuses_a_served_model_mismatch_by_name():
     with pytest.raises(BoundaryError) as exc:
         model.turn(_request(UserText("go")))
     assert "served 'other/model'" in str(exc.value)
+
+
+def _length_stopped_operator():
+    from .test_tool_model import model, tool_response
+
+    return model(tool_response(finish="length"))[0], Decimal("0.0123")
+
+
+def _length_stopped_tenant(body=None):
+    body = body or _completion_body(
+        prompt_tokens=1000, completion_tokens=2000, finish="length"
+    )
+    provider, _transport = _provider([(200, body)])
+    provider.preflight()
+    return TenantLensModel(provider, per_call=_resolved()), Decimal("0.0165")
+
+
+@pytest.mark.parametrize(
+    "adapter",
+    [_length_stopped_operator, _length_stopped_tenant],
+    ids=["operator", "go"],
+)
+def test_a_length_stop_carries_its_cost_on_both_adapters(adapter):
+    """Issue #913's rule on both clients (#1474): an answer cut at the
+    output cap was served and billed, so the refusal carries the cost."""
+    model, cost = adapter()
+    with pytest.raises(LimitRefused) as caught:
+        model.turn(_request(UserText("go")))
+    assert caught.value.hit.limit == "max_output_tokens"
+    assert caught.value.hit.observed == "finish_reason=length"
+    assert caught.value.reported_cost == cost
+
+
+@pytest.mark.parametrize("usage", [True, False], ids=["usage", "no-usage"])
+def test_a_controller_call_cut_at_length_is_booked_as_served(usage):
+    """Issue #1474: the merge, carry-forward and decision calls read a
+    refusal with no cost as never served and released it at $0. With usage
+    the call settles at its cost; without, the reservation stands (D43)."""
+    from atlas_reviewer.coordinator import _reserved_model_turn
+
+    from .helpers import FakeClock
+
+    body = json.loads(
+        _completion_body(prompt_tokens=1000, completion_tokens=2000, finish="length")
+    )
+    if not usage:
+        del body["usage"]
+    model, cost = _length_stopped_tenant(json.dumps(body).encode())
+    request = _request(UserText("go"))
+    spend = Spend(AgenticLimits().resolve())
+    with pytest.raises(LimitRefused):
+        _reserved_model_turn(
+            model, request, spend, FakeClock(), 600.0,
+            fit=False, what="the merge call", usage_lens="merge",
+        )  # fmt: skip
+    expected = cost if usage else model.worst_case_usd(request)
+    assert spend.settled_usd == spend.billed_usd() == expected
+    assert spend.held_usd == Decimal(0)
 
 
 def test_the_adapter_refuses_an_output_length_stop():

@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from http.client import HTTPConnection
+from http.client import BadStatusLine, HTTPConnection, IncompleteRead
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +26,9 @@ from cryptography.fernet import Fernet
 from atlas_reviewer.budget import DailySpend, no_installation_cap, spend_file
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ledger import FileLedger, carry_runner_ledger
-from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
+from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT, BoundaryError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import event_runner_name
 from atlas_reviewer.service import (
@@ -55,7 +56,7 @@ from atlas_reviewer.service import (
 )
 from atlas_reviewer.service_admit import signature_matches
 from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
-from atlas_reviewer.service_run import ReviewReport, ReviewRun, run_dir
+from atlas_reviewer.service_run import APP_KEY_ENV, ReviewReport, ReviewRun, run_dir
 from atlas_reviewer.telemetry import JsonlSink, Telemetry
 
 SECRET = "webhook-secret-value"
@@ -387,6 +388,311 @@ def test_an_older_redelivery_does_not_cancel_the_newer_head(tmp_path):
         == b"stale\n"
     )
     assert hooked.states() == ((SHA_B, JobState.QUEUED),)
+
+
+# ------------------------------------------ a head gone back to (#1469)
+
+A, B, C = (PrEvent(REPO, 7, sha) for sha in (SHA_A, SHA_B, SHA_C))
+
+
+def _at(minute: int) -> datetime:
+    return datetime(2026, 12, 1, 12, minute, tzinfo=UTC)
+
+
+def test_a_push_back_to_a_superseded_head_reviews_it(tmp_path):
+    """Push A, push B, force-push back to A: A was never reviewed and is
+    the commit that will be merged, so it is queued and B is not run."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    board.enqueue(B, at=_at(1))
+    superseded: list[Any] = []
+    assert board.enqueue(A, at=_at(2), superseded=superseded) is Enqueue.QUEUED
+    assert [job.event for job in superseded] == [B]
+    assert board.states() == (
+        (SHA_B, JobState.SUPERSEDED),
+        (SHA_A, JobState.QUEUED),
+    )
+    # And back again, after a restart: B is as unreviewed as A was.
+    board = Board(tmp_path / "queue.json")
+    assert board.enqueue(A, at=_at(2)) is Enqueue.DUPLICATE
+    assert board.enqueue(B, at=_at(3)) is Enqueue.QUEUED
+    job = board.claim()
+    assert job is not None and job.event == B
+    assert board.claim() is None
+
+
+@pytest.mark.parametrize("at", [None, _at(0), _at(1)])
+def test_a_replay_of_a_superseded_head_stays_stale(tmp_path, at):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    board.enqueue(B, at=_at(1))
+    assert board.enqueue(A, at=at) is Enqueue.STALE
+    assert board.keep_head(A, at=at) is Enqueue.STALE
+    assert board.head_change_candidate(A, at=at) is None
+    # A comment older than the head the queue accepted read an older head.
+    assert board.enqueue(A, at=_at(0), request_id=9) is Enqueue.STALE
+    assert board.states()[1] == (SHA_B, JobState.QUEUED)
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_a_push_back_to_a_reviewed_head_does_not_review_it_twice(tmp_path, cancelled):
+    """The running review of the dropped head goes through the ordinary
+    keep-or-cancel decision, and the head returned to has its review."""
+    board = Board(tmp_path / "queue.json")
+    config = _config(tmp_path)
+    telemetry = Telemetry(SystemClock())
+
+    def deliver(sha: str, minute: int) -> bytes:
+        return _deliver(
+            config,
+            board,
+            _body(sha=sha, updated_at=_at(minute).isoformat()),
+            classifier=_code_push if cancelled else _docs_push,
+            telemetry=telemetry,
+        ).body
+
+    assert deliver(SHA_A, 0) == b"queued\n"
+    first = board.claim()
+    assert first is not None
+    board.settle(first, JobState.DONE)
+    assert deliver(SHA_B, 1) == b"queued\n"
+    second = board.claim()
+    assert second is not None
+    assert deliver(SHA_A, 2) == b"duplicate\n"
+    assert second.cancel.is_set() is cancelled
+    (decision,) = [e for e in telemetry.events if e.step == "head change"]
+    assert decision.fields["from"] == SHA_B[:12]
+    board.settle(second, JobState.DONE)
+    assert board.claim() is None
+    # A comment can now review it again, as it can any current head.
+    assert board.enqueue(A, at=_at(3), request_id=9) is Enqueue.QUEUED
+    again = board.claim()
+    assert again is not None and again.event == dataclass_replace(A, rerun=9)
+
+
+def test_a_comment_on_a_reviewed_head_gone_back_to_reviews_it_again(tmp_path):
+    """The comment is the first delivery to name the head: no push event
+    moved the queue back to it."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    first = board.claim()
+    assert first is not None
+    board.settle(first, JobState.DONE)
+    board.enqueue(B, at=_at(1))
+    running = board.claim()
+    assert running is not None
+    assert board.head_change_candidate(A, at=_at(2), request_id=9) is None
+    assert board.enqueue(A, at=_at(2), request_id=9) is Enqueue.QUEUED
+    assert running.cancel.is_set()
+    again = board.claim()
+    assert again is not None and again.event == dataclass_replace(A, rerun=9)
+    assert board.enqueue(A, at=_at(2), request_id=9) is Enqueue.DUPLICATE
+
+
+def test_a_push_back_to_the_running_head_drops_the_follow_up(tmp_path):
+    """A is running and B waits as its follow-up. Back at A, A's review is
+    the one the pull request needs, and B is not reviewed after it."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    running = board.claim()
+    assert running is not None
+    assert board.keep_head(B, at=_at(1)) is Enqueue.KEPT
+    assert board.head_change_candidate(A, at=_at(2)) is None
+    assert board.enqueue(A, at=_at(2)) is Enqueue.DUPLICATE
+    assert board.pending_heads() == ()
+    assert board.still_current(running)
+    assert board.settle(running, JobState.DONE) == (JobState.DONE, None)
+    assert board.recover_pending() == ()
+
+
+def test_a_push_back_to_a_follow_up_a_newer_push_replaced_queues_it(tmp_path):
+    """B waited behind A, then C cancelled A. Going back to B before A has
+    settled queues B: the entry that held it back went with C's push."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    running = board.claim()
+    assert running is not None
+    board.keep_head(B, at=_at(1))
+    assert board.enqueue(C, at=_at(2)) is Enqueue.QUEUED
+    assert board.pending_heads() == ()
+    assert board.enqueue(B, at=_at(3)) is Enqueue.QUEUED
+    board.settle(running, JobState.SUPERSEDED)
+    job = board.claim()
+    assert job is not None and job.event == B
+    assert board.claim() is None
+
+
+@pytest.mark.parametrize("b_runs", [False, True])
+def test_a_head_whose_cancelled_run_is_ending_waits_for_it(tmp_path, b_runs):
+    """The cancelled run of A still has A's run directory, so the new
+    review of A starts only once that run has settled."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    ending = board.claim()
+    assert ending is not None
+    board.enqueue(B, at=_at(1))
+    second = board.claim() if b_runs else None
+    # Asked twice, the way a redelivery would.
+    assert board.enqueue(A, at=_at(2)) is Enqueue.KEPT
+    assert board.enqueue(A, at=_at(2)) is Enqueue.DUPLICATE
+    if second is not None:
+        assert second.cancel.is_set()
+        board.settle(second, JobState.DONE)
+    assert board.claim() is None
+    assert board.recover_pending() == ()
+    assert board.pending_heads() == ((REPO, 7, SHA_A),)
+    board.settle(ending, JobState.DONE)
+    assert board.recover_pending() == (A,)
+    job = board.claim()
+    assert job is not None and job.event == A
+    assert [sha for sha, _state in board.states()].count(SHA_A) == 1
+
+
+def test_a_kept_review_settling_first_leaves_the_waiting_head_waiting(tmp_path):
+    """Two workers: A's cancelled run is still ending when the review of B,
+    kept through the push back to A, settles."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    ending = board.claim()
+    board.enqueue(B, at=_at(1))
+    kept = board.claim()
+    assert ending is not None and kept is not None
+    assert board.head_change_candidate(A, at=_at(2)) is kept
+    assert board.keep_head(A, at=_at(2)) is Enqueue.KEPT
+    assert board.settle(kept, JobState.DONE) == (JobState.DONE, None)
+    assert board.pending_heads() == ((REPO, 7, SHA_A),)
+    board.settle(ending, JobState.SUPERSEDED)
+    assert board.recover_pending() == (A,)
+
+
+def test_a_kept_review_queues_the_head_gone_back_to_as_its_follow_up(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(A, at=_at(0))
+    board.enqueue(B, at=_at(1))
+    kept = board.claim()
+    assert kept is not None and kept.event == B
+    assert board.keep_head(A, at=_at(2)) is Enqueue.KEPT
+    assert not kept.cancel.is_set()
+    _state, follow_up = board.settle(kept, JobState.DONE)
+    assert follow_up == dataclass_replace(A, delta_from=SHA_B)
+
+
+def test_a_cancelled_runs_directory_goes_before_its_settle_is_stored(
+    tmp_path, monkeypatch
+):
+    """From the settle on, another worker may start the same head."""
+    board = Board(tmp_path / "queue.json")
+    found: list[bool] = []
+    settle = board.settle
+
+    def recorded(job, state, **kwargs):
+        found.append(run_dir(tmp_path, job.event).is_dir())
+        return settle(job, state, **kwargs)
+
+    def runner(event, cancel):
+        run_dir(tmp_path, event).mkdir(parents=True)
+        board.enqueue(B, at=_at(1))
+        return ReviewRun(True, REPORT)
+
+    monkeypatch.setattr(board, "settle", recorded)
+    board.enqueue(A, at=_at(0))
+    assert _worker(board, runner, root=tmp_path).run_one() is True
+    assert found == [False]
+
+
+def test_two_workers_run_a_head_gone_back_to_in_a_clean_directory(tmp_path):
+    """The cancelled run's directory is gone before the head's new review
+    starts, and nothing removes the new one's directory under it."""
+    board = Board(tmp_path / "queue.json")
+    started = threading.Event()
+    finish = threading.Event()
+    seen: list[tuple[str, list[str]]] = []
+    kept: list[bool] = []
+
+    def runner(event, cancel):
+        run = run_dir(tmp_path, event)
+        seen.append((event.head_sha, sorted(p.name for p in run.glob("*"))))
+        run.mkdir(parents=True, exist_ok=True)
+        (run / f"run-{len(seen)}").touch()
+        if len(seen) == 1:
+            started.set()
+            finish.wait(5)
+        else:
+            time.sleep(0.05)
+            kept.append(run.is_dir())
+        return ReviewRun(True, REPORT)
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        None,
+        state_root=tmp_path,
+        concurrency=2,
+    )
+    worker.start()
+    try:
+        board.enqueue(A, at=_at(0))
+        assert started.wait(5)
+        board.enqueue(B, at=_at(1))
+        assert board.enqueue(A, at=_at(2)) is Enqueue.KEPT
+        finish.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (
+            (SHA_A, JobState.DONE) not in board.states()
+        ):
+            time.sleep(0.01)
+    finally:
+        finish.set()
+        worker.stop()
+    assert [files for sha, files in seen if sha == SHA_A] == [[], []]
+    assert kept and all(kept)
+
+
+def test_a_failed_save_does_not_go_back(tmp_path, monkeypatch):
+    """Each way back rolls back to the accepted head: a reviewed head, one
+    that is queued again, and one whose cancelled run is ending."""
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk")
+
+    for reviewed, ending in ((True, False), (False, False), (False, True)):
+        path = tmp_path / f"queue-{reviewed}-{ending}.json"
+        board = Board(path)
+        board.enqueue(A, at=_at(0))
+        if reviewed or ending:
+            first = board.claim()
+            assert first is not None
+            if reviewed:
+                board.settle(first, JobState.DONE)
+        board.enqueue(B, at=_at(1))
+        with monkeypatch.context() as patch:
+            patch.setattr(board._store, "write", boom)
+            with pytest.raises(OSError, match="disk"):
+                board.enqueue(A, at=_at(2))
+        assert board.pending_heads() == ()
+        assert board._heads[(REPO, 7)] == (SHA_B, _at(1))
+        board._save_retry_at = 0.0
+        # The retried delivery is accepted, and until then B is the head.
+        assert (SHA_B, JobState.QUEUED) in board.states()
+        assert board.enqueue(A, at=_at(2)) is not Enqueue.STALE
+
+
+def test_a_full_queue_refuses_the_head_gone_back_to(tmp_path):
+    board = Board(tmp_path / "queue.json", max_remembered=1)
+    board.enqueue(A, at=_at(0))
+    board.enqueue(B, at=_at(1))
+    job = board.claim()
+    assert job is not None
+    board.settle(job, JobState.DONE)
+    assert board.enqueue(PrEvent(REPO, 8, SHA_C), at=_at(1)) is Enqueue.QUEUED
+    assert board.enqueue(A, at=_at(2)) is Enqueue.FULL
+    other = board.claim()
+    assert other is not None
+    board.settle(other, JobState.DONE)
+    # Its superseded record has been trimmed by now. It was never reviewed,
+    # so the delivery is still a new head and not a duplicate.
+    assert board.enqueue(A, at=_at(2)) is Enqueue.QUEUED
 
 
 def test_a_failed_review_is_recorded_and_not_published(tmp_path):
@@ -6810,7 +7116,7 @@ def _installation_store(tmp_path: Path):
     return InstallationStore.open(tmp_path, env)
 
 
-def _installation_body(action="installation.deleted", installation=_INSTALLATION):
+def _installation_body(action="deleted", installation=_INSTALLATION):
     return json.dumps({"action": action, "installation": {"id": installation}}).encode()
 
 
@@ -6832,11 +7138,38 @@ def test_an_installation_deleted_delivery_deletes_the_stored_state(tmp_path):
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         installations=store,
     )
     assert result.status == 200
     assert store.load(str(_INSTALLATION)) is None
+
+
+@pytest.mark.parametrize(
+    ("event", "action"),
+    [
+        ("installation", "created"),
+        ("installation", "suspend"),
+        ("installation", "unsuspend"),
+        ("installation", "new_permissions_accepted"),
+        ("installation", None),
+        ("installation_repositories", "deleted"),
+    ],
+)
+def test_only_an_uninstall_deletes_the_stored_state(tmp_path, event, action):
+    """Issue #1408: matching the `installation` event alone would delete a
+    live installation's key on every other action GitHub sends with it."""
+    store = _installation_store(tmp_path)
+    store.set_cap(str(_INSTALLATION), Decimal("8.00"))
+    result = _deliver(
+        _config(tmp_path),
+        Board(tmp_path / "queue.json"),
+        _installation_body(action=action),
+        event=event,
+        installations=store,
+    )
+    assert result.status == 202
+    assert store.load(str(_INSTALLATION)) is not None
 
 
 def test_an_installation_deleted_delivery_without_an_id_is_ignored_and_named(
@@ -6850,7 +7183,7 @@ def test_an_installation_deleted_delivery_without_an_id_is_ignored_and_named(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(installation=None),
-        event="installation.deleted",
+        event="installation",
         telemetry=telemetry,
         installations=store,
     )
@@ -6864,8 +7197,8 @@ def test_an_installation_deleted_delivery_on_a_broken_store_answers_500(
     tmp_path,
 ):
     """A store the service cannot read right now must not swallow the
-    deletion: the 500 makes GitHub re-deliver, so the deletion is
-    retried instead of lost, and the gap is on the telemetry."""
+    deletion: the 500 is what the intake inbox retries, and the gap is on
+    the telemetry."""
     # A record on disk with no key configured: the broken store.
     from atlas_reviewer.installation_store import InstallationStore, store_root
     from atlas_reviewer.ledger import make_private_dirs
@@ -6880,7 +7213,7 @@ def test_an_installation_deleted_delivery_on_a_broken_store_answers_500(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         telemetry=telemetry,
         installations=store,
     )
@@ -6901,7 +7234,7 @@ def test_an_installation_deleted_delivery_on_an_unconfigured_store_answers_ok(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         installations=store,
     )
     assert result.status == 200
@@ -7160,10 +7493,229 @@ def test_the_sweep_boot_log_names_the_skipped_strays(tmp_path):
     )
     config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
     lines: list[str] = []
-    _retention_sweep(store, config, lines.append)
+    _retention_sweep(
+        store, config, lines.append, _uninstall_check(_AppApi({"/app": 200}))
+    )
     assert any("deleted 1 record(s)" in line for line in lines)
     assert any("skipped 1 non-record file(s)" in line for line in lines)
     assert store.load(str(_INSTALLATION)) is None
+
+
+class _AppApi:
+    """GitHub's `/app` routes: a status per path, 404 for any other
+    installation, or an exception to raise."""
+
+    def __init__(self, answers, app_id=77):
+        self.answers = answers
+        self.app_id = app_id
+        self.asked: list[str] = []
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        assert method == "GET" and headers["Authorization"] == "Bearer app-jwt"
+        path = url.removeprefix("https://api.github.com")
+        self.asked.append(path)
+        answer = self.answers.get(path, 404)
+        if isinstance(answer, Exception):
+            raise answer
+        return HttpResponse(answer, {}, json.dumps({"id": self.app_id}).encode())
+
+
+def _uninstall_check(api):
+    from atlas_reviewer.uninstall_check import UninstallCheck
+
+    return UninstallCheck(api, lambda: "app-jwt", "77")
+
+
+def _month_old_store(tmp_path):
+    """A tenant's record last saved 31 days ago."""
+    store = _installation_store(tmp_path)
+    clock = store.clock
+    store.clock = lambda: clock() - timedelta(days=31)
+    store.record_consent(str(_INSTALLATION))
+    store.store_credentials(
+        str(_INSTALLATION),
+        "https://models.example.invalid/api/v1",
+        _TENANT_KEY,
+        "openai/gpt-4o",
+    )
+    store.clock = clock
+    return store
+
+
+_INSTALLATION_PATH = f"/app/installations/{_INSTALLATION}"
+
+
+def test_the_sweep_asks_github_before_it_deletes_a_record(tmp_path):
+    """Issue #1407: 404 for the installation, from the App GitHub
+    confirmed, is what deletes; a live installation keeps its record."""
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+    installed = _AppApi({"/app": 200, _INSTALLATION_PATH: 200})
+    _retention_sweep(store, config, lines.append, _uninstall_check(installed))
+    assert installed.asked == ["/app", _INSTALLATION_PATH]
+    assert store.load(str(_INSTALLATION)) is not None
+    assert lines == []
+
+    gone = _AppApi({"/app": 200, _INSTALLATION_PATH: 404})
+    _retention_sweep(store, config, lines.append, _uninstall_check(gone))
+    assert store.load(str(_INSTALLATION)) is None
+    assert len(lines) == 1 and "deleted 1 record(s)" in lines[0]
+
+
+@pytest.mark.parametrize(
+    ("api", "reason"),
+    [
+        (_AppApi({"/app": 200, _INSTALLATION_PATH: 500}), "HTTP 500"),
+        (
+            _AppApi({"/app": 200, _INSTALLATION_PATH: BoundaryError("timed out")}),
+            "could not be asked",
+        ),
+        (
+            _AppApi({"/app": 200, _INSTALLATION_PATH: BadStatusLine("garbage")}),
+            "could not be asked (BadStatusLine)",
+        ),
+        (_AppApi({"/app": IncompleteRead(b"")}), "could not be asked"),
+        (_AppApi({"/app": 401}), "HTTP 401 for the App itself"),
+        (_AppApi({"/app": BoundaryError("timed out")}), "could not be asked"),
+        # The credentials work, for some other App: its 404 says nothing.
+        (_AppApi({"/app": 200}, app_id=78), "did not confirm the configured App"),
+        (None, "no usable App credentials"),
+    ],
+    ids=[
+        "500",
+        "timeout",
+        "garbled",
+        "app cut",
+        "app 401",
+        "app timeout",
+        "another app",
+        "no credentials",
+    ],
+)
+def test_the_sweep_keeps_a_record_when_github_cannot_tell(tmp_path, api, reason):
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+    check = None if api is None else _uninstall_check(api)
+    _retention_sweep(store, config, lines.append, check)
+    record = store.load(str(_INSTALLATION))
+    assert record is not None and record.key == _TENANT_KEY
+    assert len(lines) == 1
+    assert "kept 1 record(s)" in lines[0] and reason in lines[0]
+    for value in (_TENANT_KEY, "models.example.invalid", str(_INSTALLATION)):
+        assert value not in lines[0]
+
+
+def test_one_unanswered_question_ends_the_asking():
+    """A GitHub that does not answer costs one timeout, not one per
+    record."""
+    api = _AppApi({"/app": 200, "/app/installations/1": BoundaryError("timed out")})
+    check = _uninstall_check(api)
+    assert check("1") is None
+    assert check("2") is None
+    assert api.asked == ["/app", "/app/installations/1"]
+
+
+def test_the_uninstall_check_needs_the_app_credentials():
+    from atlas_reviewer.service import _uninstall_check as from_env
+
+    assert from_env({}) is None
+    assert from_env({"ATLAS_GITHUB_APP_ID": "77"}) is None
+    assert (
+        from_env({"ATLAS_GITHUB_APP_ID": "77", APP_KEY_ENV: "not-a-real-key"})
+        is not None
+    )
+
+
+def test_the_boot_sweep_is_given_the_uninstall_check(tmp_path, monkeypatch):
+    """The wiring from `main` to the sweep: with it dropped, the boot
+    would keep every record and never catch a missed uninstall."""
+    import atlas_reviewer.service as service_mod
+
+    env = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        "ATLAS_GITHUB_APP_ID": "77",
+        "ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION),
+        "ATLAS_GITHUB_APP_SLUG": "atlas-test",
+        APP_KEY_ENV: "not-a-real-key",
+        "ATLAS_INSTALLATION_STORE_KEY": Fernet.generate_key().decode("ascii"),
+    }
+    check = _uninstall_check(_AppApi({}))
+    served: dict[str, object] = {}
+    with monkeypatch.context() as patched:
+        patched.setattr(service_mod, "_uninstall_check", lambda given: check)
+        patched.setattr(
+            service_mod, "serve", lambda config, env, **kwargs: served.update(kwargs)
+        )
+        main(env=env)
+    assert served["uninstall_check"] is check
+
+    # The sweep must not hold up the start: GitHub can take seconds for each
+    # record, so this one ends only once the service is serving.
+    serving, swept = threading.Event(), threading.Event()
+    given: list[object] = []
+
+    def slow_sweep(store, config, log, check=None):
+        given.append((check, serving.wait(5)))
+        swept.set()
+
+    def serve_forever(self):
+        serving.set()
+        assert swept.wait(5)
+
+    monkeypatch.setattr(service_mod, "_retention_sweep", slow_sweep)
+    monkeypatch.setattr(ReviewServer, "serve_forever", serve_forever)
+    config = dataclass_replace(config_from_env(env), host="127.0.0.1", port=0)
+    assert serve(config, env, log=lambda line: None, uninstall_check=check) == 0
+    assert given == [(check, True)]
+
+
+def test_a_sweep_that_breaks_is_named_without_a_stored_value(tmp_path):
+    """It runs on its own thread, where an error would only reach stderr."""
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+
+    def broken(_ident):
+        raise ValueError(_TENANT_KEY)
+
+    _retention_sweep(store, config, lines.append, broken)
+    assert lines == [
+        "atlas-reviewer: the installation retention sweep failed: ValueError"
+    ]
+    assert store.load(str(_INSTALLATION)) is not None
+
+
+def test_the_service_names_its_installation_on_the_ledger(tmp_path, monkeypatch):
+    """Issue #1380: the cap adds up the lines of one installation, so the
+    service's own ledger must name the one it reviews for."""
+    given: list[DailySpend] = []
+    real_init = Worker.__init__
+
+    def init(self, *args, **kwargs):
+        given.append(kwargs["spend"])
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Worker, "__init__", init)
+    monkeypatch.setattr(ReviewServer, "serve_forever", lambda self: None)
+    env = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        "ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION),
+    }
+    config = dataclass_replace(config_from_env(env), host="127.0.0.1", port=0)
+    assert serve(config, env, log=lambda line: None) == 0
+    assert [spend.installation for spend in given] == [str(_INSTALLATION)]
 
 
 def test_the_worker_runs_on_the_source_chosen_at_claim_time(tmp_path):

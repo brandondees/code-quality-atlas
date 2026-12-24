@@ -4318,6 +4318,9 @@ def test_a_refused_key_on_the_agentic_picker_is_the_error_not_a_fallback(
     assert "## Findings" not in draft
     # The picker's call was the only one: no lens ran on the refused key.
     assert len(fake.chat_requests()) == 1
+    # Issue #1417: the draft lists the diff's secrets though no lens ran.
+    assert 'possible committed secret (aws-key-id) in `"settings.ini:2"`' in draft
+    assert "AKIAIOSFODNN7EXAMPLE" not in draft
 
 
 def test_a_key_short_of_its_planned_minimum_refuses_before_any_lens_fans_out(

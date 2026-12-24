@@ -77,13 +77,15 @@ import re
 import secrets
 import tarfile
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from contextlib import AbstractContextManager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
+from types import TracebackType
 from typing import Any, Self, cast
 
 from atlas_reviewer import skip_causes
@@ -126,7 +128,7 @@ from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
 from atlas_reviewer.call_facts import report_call
-from atlas_reviewer.committed_secrets import DiffSecrets, scan_diff
+from atlas_reviewer.committed_secrets import NO_SECRETS, DiffSecrets, scan_diff
 from atlas_reviewer.dedupe import dedupe
 from atlas_reviewer.delta import (
     DELTA_DIFF_CHARS,
@@ -279,7 +281,7 @@ from atlas_reviewer.reassess import (
     reassess_system,
     reassess_turn,
 )
-from atlas_reviewer.redact import Redactor
+from atlas_reviewer.redact import ASSIGNMENT, Redactor
 from atlas_reviewer.repo_config import read_repo_config
 from atlas_reviewer.review_wide import (
     InstallationLimits,
@@ -302,14 +304,19 @@ from atlas_reviewer.rounds import (
     slow_commands,
 )
 from atlas_reviewer.runner import (
+    CLEANUP_BUDGET_S,
     DEFAULT_CREATE_RETRIES,
     LEASE_LOST,
     TOOLCHAIN_ROOT,
     CreateRefusedError,
+    DeadlineExceededError,
     Session,
     SetupSpec,
     event_runner_name,
     lens_runner_name,
+    review_runners,
+    review_stopped,
+    stop_review_runners,
     wakefulness_of,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
@@ -606,6 +613,12 @@ class AgenticReview:
     runners: tuple[RunnerReport, ...] = ()
     """Every lens runner's report, so an unverified delete is named."""
     selection_note: str = ""
+    settings_notes: tuple[str, ...] = ()
+    """What the review did with the repo's settings (#1415): the lines it
+    could not use, the tier and mode it ran on and any cap, the risk level,
+    the merge verdict's reasons and the declared commands it had no time
+    for. Controller text only, unlike `selection_note`, which quotes the
+    lens picker's reply too, so the post can show it."""
     not_picked: tuple[tuple[str, str], ...] = ()
     """Picked names that did not run, with why."""
     planned_lenses: tuple[str, ...] = ()
@@ -960,6 +973,42 @@ def with_advisory(review: AgenticReview, lenses: frozenset[str]) -> AgenticRevie
     )
 
 
+def merged_secrets(
+    diff: DiffSecrets, found: Sequence[BridgeSecret]
+) -> tuple[BridgeSecret, ...]:
+    """The review's possible committed secrets (D33, issue #1417): the
+    controller's scan of the whole diff first, the lines this pull request
+    adds ahead of the ones it only shows, then what the lenses' tools hit
+    elsewhere. A diff line is listed once, under its vendor pattern rather
+    than the generic `assignment` one, and a tool's hit on a line the scan
+    already lists adds nothing. A removed line is numbered on the old side
+    and any other on the new one, so two with one number are two places,
+    and a removed one does not cover a tool's read of HEAD."""
+    labels: dict[tuple[str, int | None, str], list[str]] = {}
+    for hit in diff.findings:
+        labels.setdefault((hit.path, hit.line, hit.side), []).append(hit.label)
+    in_diff: list[BridgeSecret] = []
+    covered: set[tuple[str | None, int | None, str, bool]] = set()
+    for (path, line, side), names in labels.items():
+        vendor = [name for name in names if name != ASSIGNMENT]
+        label = ", ".join(dict.fromkeys(vendor or names))
+        removed = side == "removed"
+        old = removed or side == "context"
+        in_diff.append(
+            BridgeSecret(label, path, line, old, in_diff=True, removed=removed)
+        )
+        covered |= {
+            (path, line, name, preexisting)
+            for name in (*names, ASSIGNMENT)
+            for preexisting in ((True,) if removed else (True, False))
+        }
+    in_diff.sort(key=lambda secret: secret.preexisting)
+    elsewhere = (
+        s for s in found if (s.path, s.line, s.label, s.preexisting) not in covered
+    )
+    return (*in_diff, *dict.fromkeys(elsewhere))
+
+
 def synthesize(
     lenses: Sequence[LensResult],
     secrets_found: Sequence[BridgeSecret] = (),
@@ -974,17 +1023,22 @@ def synthesize(
     endpoint_class: str = "",
     funding_source: str = "",
     advisory: frozenset[str] = frozenset(),
+    diff_secrets: DiffSecrets = NO_SECRETS,
 ) -> AgenticReview:
+    """The review's mechanical synthesis. `diff_secrets` is the
+    controller's scan of the whole diff: its hits are listed and its
+    values scrubbed whatever the lenses read, so neither depends on a
+    tool call or on a lens having run (issue #1417)."""
     findings = rank(dedupe(mint(lenses, advisory)))
     return AgenticReview(
         tuple(lenses),
         findings,
         decide(findings),
-        tuple(dict.fromkeys(secrets_found)),
+        merged_secrets(diff_secrets, secrets_found),
         runner,
         "0" if spend is None else str(spend.committed_usd),
         0 if spend is None else spend.calls,
-        tuple(dict.fromkeys(flagged)),
+        tuple(dict.fromkeys((*diff_secrets.values, *flagged))),
         context_omissions=tuple(context_omissions),
         other_pull_requests=other_pull_requests,
         ceiling_note=ceiling_note,
@@ -1240,6 +1294,8 @@ def review_lens(
     if declared is not None and declared != resolved:
         raise ValueError("the model's per-call limits differ from this review's limits")
 
+    diff_secrets = scan_diff(diff)
+
     def one(active: ReviewTrace) -> AgenticReview:
         blocks, omissions, other_pull_requests, _slow = _review_context(
             event, context, context_omissions, round_log, prior_chars, redactor
@@ -1277,6 +1333,7 @@ def review_lens(
             tool_log=tool_log,
             ci_backing=ci_backing,
             unpack=unpack,
+            diff_secrets=diff_secrets,
         )
         single = synthesize(
             [ran.result],
@@ -1294,6 +1351,7 @@ def review_lens(
             other_pull_requests=other_pull_requests,
             endpoint_class=endpoint_class(model),
             funding_source=funding,
+            diff_secrets=diff_secrets,
         )
         # The evidence digest is stored with the record (D73) whether the
         # review ran one lens or the whole plan: a later delta review's
@@ -1549,6 +1607,9 @@ def review_lenses(
         )
 
     derived, derivation = derive()
+    # Scanned once per review, over the whole diff (D33): the lenses scrub
+    # with the values, and the synthesis reports the hits.
+    diff_secrets = scan_diff(diff)
     refusal = _credit_refusal(model, derivation.per_lens_usd)
     if refusal:
         # The key's remaining credit cannot fund the review's smallest
@@ -1570,6 +1631,7 @@ def review_lenses(
             ceiling_note=_limits_note(derivation),
             endpoint_class=endpoint_class(model),
             funding_source=funding,
+            diff_secrets=diff_secrets,
         )
 
         def refused(active: ReviewTrace) -> AgenticReview:
@@ -1626,12 +1688,17 @@ def review_lenses(
             derived, derivation = derive()
 
     def run(active: ReviewTrace) -> AgenticReview:
+        with review_runners():
+            return run_lenses(active)
+
+    def run_lenses(active: ReviewTrace) -> AgenticReview:
         review = _review_lenses(
             active,
             event,
             lenses,
             diff,
             trees,
+            diff_secrets=diff_secrets,
             library=library,
             model=model,
             limits=limits,
@@ -2175,6 +2242,7 @@ def _review_lenses(
     diff: str,
     trees: SourceTrees,
     *,
+    diff_secrets: DiffSecrets,
     library: LensLibrary,
     model: LensModel,
     limits: AgenticLimits,
@@ -2455,11 +2523,12 @@ def _review_lenses(
             unpack=unpack,
             fleet=fleet,
             first_provisions=first_provisions,
+            diff_secrets=diff_secrets,
         )
 
     pass_bytes = doc_claims_pass_bytes(os.environ)
     other_pass_bytes = lens_pass_bytes(os.environ)
-    with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
+    with _LensPool(resolved.pool_size, spend) as pool:
         futures = [
             submit_with_review_context(
                 pool,
@@ -2537,6 +2606,7 @@ def _review_lenses(
         endpoint_class=endpoint_class(model),
         funding_source=funding,
         advisory=limits.advisory_lenses,
+        diff_secrets=diff_secrets,
     )
     review = _with_merge(
         review,
@@ -2839,7 +2909,7 @@ def _run_round(
     if not batch:
         return runs
     first = len(runs) + 1
-    with ThreadPoolExecutor(max_workers=max(1, min(pool_size, len(batch)))) as pool:
+    with _LensPool(max(1, min(pool_size, len(batch))), spend) as pool:
         futures = [
             submit_with_review_context(pool, run, lens, paths, first + offset, at)
             for offset, (lens, paths, at) in enumerate(batch)
@@ -2856,6 +2926,49 @@ def _run_round(
                 funding_source=funding_source,
             )
     return [*runs, *(completed[index] for index in sorted(completed))]
+
+
+class _LensPool(ThreadPoolExecutor):
+    """The pool a review's lenses run on, which ends them when its block is
+    left before their results were collected: a stop signal interrupts only
+    the main thread, and a plain pool's exit then waits for every lens,
+    the queued ones included, to run to its end.
+
+    No lens reserves another model call and no queued one starts; every
+    runner of the review is destroyed, so a lens blocked in a sandbox
+    command ends; and what is left -- a model call in flight, which cannot
+    be recalled -- is waited for until `CLEANUP_BUDGET_S` is spent. That
+    bounds the review, not the process: Python joins the worker thread at
+    exit, so the process stays until the call returns or it is killed."""
+
+    def __init__(self, workers: int, spend: Spend) -> None:
+        super().__init__(max_workers=workers)
+        self._spend = spend
+        self._submitted: list[Future[Any]] = []
+
+    def submit(
+        self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> Future[Any]:
+        future = super().submit(fn, *args, **kwargs)
+        self._submitted.append(future)
+        return future
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        if exc_type is None:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        until = time.monotonic() + CLEANUP_BUDGET_S
+        self._spend.halt()
+        self.shutdown(wait=False, cancel_futures=True)
+        stop_review_runners(until)
+        # `wait` never sees a future cancelled in the queue as done.
+        running = [future for future in self._submitted if not future.cancelled()]
+        wait(running, timeout=max(until - time.monotonic(), 0.0))
+        return None
 
 
 def _continuation_blocked(
@@ -3316,6 +3429,7 @@ def _review_one(
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     resume: tuple[tuple[str, int], ...] = (),
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    diff_secrets: DiffSecrets,
     trace: ReviewTrace,
 ) -> _LensRun:
     # The per-call bounds only; the cross-limit relations were checked by
@@ -3369,7 +3483,6 @@ def _review_one(
         telemetry.record(
             "run approvals", "configured", {"proposals": len(run_proposals)}
         )
-    diff_secrets = scan_diff(diff)
     ledger_lens = lens
     if continuation:
         # A continuation is its own ledger entry. The lens's own attempt
@@ -3591,7 +3704,7 @@ def _review_one(
     _record_lens_failure(telemetry, scrub, lens, result)
     _record_not_run(telemetry, scrub, lens, result, report.note)
     secrets = list(session.secrets)
-    flagged = tuple(diff_secrets.values) + tuple(session.flagged())
+    flagged = tuple(session.flagged())
     return _LensRun(
         result, secrets, report, spend, flagged, earlier_reports=earlier_reports
     )
@@ -5843,6 +5956,12 @@ def _attempts(
             raise
         else:
             session.secrets.extend(secrets_seen)
+            if review_stopped() and outcome.attestation is not Attestation.ATTESTED:
+                # The stop cut this attempt short; it says nothing about
+                # the lens. Left unfinished it reads as abandoned, which
+                # the next review of this head may retry. Recorded, it and
+                # its instant retry would settle the lens as failed.
+                raise DeadlineExceededError("the review was stopped")
             ledger.finish(
                 key, step.number, outcome, scrub=scrub, evidence_digest=evidence_digest
             )
@@ -6381,6 +6500,8 @@ def status_line(review: AgenticReview) -> str:
         # synthesis ran from one where it did not, the way it reads the
         # lens states.
         fields["merge"] = "applied" if review.merge.applied else "not_applied"
+    if review.settings_notes:
+        fields["settings_notes"] = list(review.settings_notes)
     if review.trace_id:
         fields["trace_id"] = review.trace_id
     if review.merge_verdict is not None:
@@ -7339,7 +7460,8 @@ def _omission_and_secret_lines(
     review: AgenticReview, scrub: Callable[[str], str]
 ) -> list[str]:
     """The controller's own findings sections: the context the review
-    could not gather whole, and the committed secrets the tools read."""
+    could not gather whole, and the possible committed secrets in the diff
+    and in what the tools read (`merged_secrets`)."""
     lines: list[str] = []
     if review.context_omissions:
         lines += ["", "## Context omissions", ""]
@@ -7416,7 +7538,20 @@ def _secret_line(s: BridgeSecret, scrub: Callable[[str], str]) -> str:
         if s.path
         else "an unlocated result"
     )
-    kind = "pre-existing" if s.preexisting else "introduced"
+    # `service_run` reads the kind off this line: the post carries what the
+    # diff scan located, and leaves out what only a tool met, which may sit
+    # on a line the PR never shows. So the first three kinds are for an
+    # `in_diff` hit alone, and the last two for a tool's.
+    if s.in_diff:
+        kind = "pre-existing, in the diff" if s.preexisting else "introduced"
+        if s.removed:
+            kind = "removed, in the diff"
+    else:
+        kind = (
+            "pre-existing"
+            if s.preexisting
+            else "in a changed file, not found by the diff scan"
+        )
     return f"- possible committed secret ({s.label}) in {where}, {kind}; rotate if real"
 
 

@@ -725,9 +725,13 @@ def _tenant_turn(
     finish = choice.get("finish_reason")
     _remember(data, usage_obj, served, finish)
     if finish == "length":
-        raise LimitRefused(
+        # Served and billed before the turn was rejected, as on the operator
+        # path (#913): without the cost a lens turn's settle keeps the whole
+        # reservation and a controller call's releases it at $0 (#1474).
+        refusal = LimitRefused(
             hit("max_output_tokens", bounds.max_output_tokens, "finish_reason=length")
         )
+        raise _priced(refusal, cost)
     message = choice.get("message")
     if not isinstance(message, dict):
         raise _priced(

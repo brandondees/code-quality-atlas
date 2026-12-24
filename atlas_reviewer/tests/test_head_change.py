@@ -9,6 +9,7 @@ or model call; `classify_delivery`'s reads are pinned against a fake
 reader, the way the poster's are against a recorder transport."""
 
 import json
+import subprocess
 from decimal import Decimal
 from pathlib import Path
 
@@ -35,6 +36,8 @@ from atlas_reviewer.ports import BoundaryError, NotFoundError
 OLD = "a" * 40
 NEW = "b" * 40
 BASE = "c" * 40
+OWN = frozenset({OLD, NEW})
+"""The pull request's own commits, as `base...new` lists them."""
 
 
 def _merge(parent: str, second: str) -> dict[str, object]:
@@ -49,40 +52,72 @@ def _commit(sha: str) -> dict[str, object]:
 
 
 def test_a_range_of_base_merges_is_merge_only():
-    push = classify_push([_merge(OLD, BASE)], ["src/x.py"], base_tip=BASE)
-    # Mutant: the base-tip comparison dropped, which reads every merge as
+    push = classify_push([_merge(OLD, BASE)], ["src/x.py"], own=OWN)
+    # Mutant: the second parent's origin not read, which reads every merge as
     # code and cancels reviews a merge of main should have kept.
     assert push.kind is PushKind.MERGE_ONLY
 
 
 def test_a_feature_branch_merge_is_not_a_base_merge():
     other = "d" * 40
-    push = classify_push([_merge(OLD, other)], ["src/x.py"], base_tip=BASE)
+    push = classify_push([_merge(OLD, other)], ["src/x.py"], own={*OWN, other})
     # Mutant: every merge treated as a base merge, which would keep a
     # review through a push that merges new code in.
     assert push.kind is PushKind.CODE
 
 
+def test_the_base_commits_a_merge_brought_in_are_not_judged():
+    """GitHub lists what `git log old..new` lists, so a base merge arrives
+    with the base's own commits: plain ones, and merges of other pull
+    requests. Mutant: every listed commit judged, which reads every real
+    base merge as code and cancels the review."""
+    side = "d" * 40
+    brought = [
+        {"sha": side, "parents": [{"sha": "e" * 40}]},
+        {"sha": BASE, "parents": [{"sha": "e" * 40}, {"sha": side}]},
+    ]
+    listed = [*brought, _merge(OLD, BASE)]
+    push = classify_push(listed, ["src/x.py"], own=OWN)
+    assert push.kind is PushKind.MERGE_ONLY
+    own_work = {"sha": "f" * 40, "parents": [{"sha": OLD}]}
+    push = classify_push([*listed, own_work], ["src/x.py"], own={*OWN, "f" * 40})
+    assert push.kind is PushKind.CODE
+
+
+@pytest.mark.parametrize(
+    "merge",
+    [
+        {"sha": NEW, "parents": [{"sha": OLD}, {"sha": BASE}, {"sha": "d" * 40}]},
+        {"sha": NEW, "parents": [{"sha": OLD}, {}]},
+        {"sha": NEW, "parents": [{"sha": OLD}, None]},
+        {"sha": NEW},
+        {"parents": [{"sha": OLD}, {"sha": BASE}]},
+    ],
+)
+def test_a_merge_the_reply_does_not_spell_out_reads_as_code(merge):
+    assert classify_push([merge], ["src/x.py"], own=OWN).kind is PushKind.CODE
+
+
 def test_a_regular_commit_is_never_a_base_merge():
-    push = classify_push([_commit(NEW)], ["src/x.py"], base_tip=BASE)
+    push = classify_push([_commit(NEW)], ["src/x.py"], own=OWN)
     assert push.kind is PushKind.CODE
 
 
 def test_docs_and_tests_only_paths_are_their_own_kind():
     push = classify_push(
-        [_commit(NEW)], ["docs/guide.md", "tests/test_x.py", "README.md"], base_tip=BASE
+        [_commit(NEW)], ["docs/guide.md", "tests/test_x.py", "README.md"], own=OWN
     )
     assert push.kind is PushKind.DOCS_TESTS
 
 
 def test_one_code_path_makes_the_push_code():
-    push = classify_push([_commit(NEW)], ["docs/guide.md", "src/x.py"], base_tip=BASE)
+    push = classify_push([_commit(NEW)], ["docs/guide.md", "src/x.py"], own=OWN)
     assert push.kind is PushKind.CODE
 
 
 def test_a_merge_whose_base_side_cannot_be_identified_reads_as_code():
-    push = classify_push([_merge(OLD, BASE)], ["src/x.py"], base_tip=None)
-    # Mutant: the unknown-tip merge claimed benign, keeping reviews
+    push = classify_push([_merge(OLD, BASE)], ["src/x.py"], own=None)
+    # Mutant: an unknown list of own commits claimed benign, keeping reviews
     # through pushes no evidence called benign.
     assert push.kind is PushKind.CODE
 
@@ -92,19 +127,17 @@ def test_a_cut_commit_list_reads_as_code():
     # list is not the whole range, so the benign kind is unprovable.
     # Mutant: the truncated guard dropped -- this input is all base
     # merges, which the dropped guard would read as MERGE_ONLY.
-    push = classify_push(
-        [_merge(OLD, BASE)], ["src/x.py"], base_tip=BASE, truncated=True
-    )
+    push = classify_push([_merge(OLD, BASE)], ["src/x.py"], own=OWN, truncated=True)
     assert push.kind is PushKind.CODE
 
 
 def test_an_empty_range_changes_nothing_the_review_reads():
-    push = classify_push([], [], base_tip=BASE)
+    push = classify_push([], [], own=OWN)
     assert push.kind is PushKind.MERGE_ONLY
 
 
 def test_the_push_carries_its_changed_paths():
-    push = classify_push([_commit(NEW)], ["src/x.py", "docs/a.md"], base_tip=BASE)
+    push = classify_push([_commit(NEW)], ["src/x.py", "docs/a.md"], own=OWN)
     assert push.paths == ("src/x.py", "docs/a.md")
 
 
@@ -134,13 +167,13 @@ def _code() -> PushClass:
 
 
 def test_a_merge_of_the_base_branch_keeps_a_running_review():
-    push = classify_push([_merge(OLD, BASE)], ["src/x.py"], base_tip=BASE)
+    push = classify_push([_merge(OLD, BASE)], ["src/x.py"], own=OWN)
     verdict = decide(push, _progress(done=0), 0.5)
     assert verdict.cancel is False
 
 
 def test_a_docs_and_tests_push_keeps_a_running_review():
-    push = classify_push([_commit(NEW)], ["docs/a.md"], base_tip=BASE)
+    push = classify_push([_commit(NEW)], ["docs/a.md"], own=OWN)
     assert decide(push, None, 0.5).cancel is False
 
 
@@ -484,8 +517,12 @@ def _compare(
 def test_the_range_is_classified_from_three_reads():
     github = _FakeGitHub(
         _pull(),
-        _compare([_merge(OLD, BASE)], ["src/x.py"], OLD),
-        {"merge_base_commit": {"sha": BASE}},
+        _compare(
+            [{"sha": BASE, "parents": [{"sha": "e" * 40}]}, _merge(OLD, BASE)],
+            ["src/x.py"],
+            OLD,
+        ),
+        _compare([_commit(OLD), _merge(OLD, BASE)], [], BASE),
     )
     push = classify_delivery(github, PrEvent("o/r", 7, OLD), PrEvent("o/r", 7, NEW))
     assert push.kind is PushKind.MERGE_ONLY
@@ -494,6 +531,104 @@ def test_the_range_is_classified_from_three_reads():
         ("get_compare", "o/r", f"{OLD}...{NEW}"),
         ("get_compare", "o/r", f"main...{NEW}"),
     ]
+
+
+@pytest.mark.parametrize(
+    "own",
+    [
+        {"merge_base_commit": {"sha": BASE}},
+        {"commits": [_commit(OLD)], "total_commits": 2},
+        {"commits": [_commit(OLD)]},
+        {"commits": [_commit(OLD), {}], "total_commits": 2},
+        {"commits": [_commit(OLD), None], "total_commits": 2},
+        [],
+    ],
+)
+def test_an_incomplete_list_of_own_commits_reads_as_code(own):
+    """An own commit the list left out would read as one of the base's."""
+    github = _FakeGitHub(_pull(), _compare([_merge(OLD, BASE)], ["src/x.py"], OLD), own)
+    push = classify_delivery(github, PrEvent("o/r", 7, OLD), PrEvent("o/r", 7, NEW))
+    assert push.kind is PushKind.CODE
+
+
+class _GitHistory:
+    """A real repository whose comparisons are built from git the way
+    GitHub documents them: the commits of `git log base..head`, oldest
+    first, the files of `git diff base...head` and the merge base."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._git("init", "-q", "-b", "main")
+        self.commit("start.py")
+        self._git("checkout", "-q", "-b", "work")
+        self.reviewed = self.commit("work.py")
+
+    def _git(self, *args: str) -> str:
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+        done = subprocess.run(
+            ["git", *identity, *args],
+            cwd=self._root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return done.stdout.strip()
+
+    def commit(self, name: str, branch: str | None = None) -> str:
+        if branch is not None:
+            self._git("checkout", "-q", branch)
+        (self._root / name).write_text("x\n", encoding="utf-8")
+        self._git("add", name)
+        self._git("commit", "-q", "-m", name)
+        sha = self._git("rev-parse", "HEAD")
+        if branch is not None:
+            self._git("checkout", "-q", "work")
+        return sha
+
+    def merge(self, branch: str) -> None:
+        self._git("merge", "-q", "--no-ff", "--no-edit", branch)
+
+    def side_branch(self, name: str) -> None:
+        self._git("branch", "side", self.reviewed)
+        self.commit(name, "side")
+
+    def get_pull(self, repo: str, number: int) -> object:
+        return _pull()
+
+    def get_compare(self, repo: str, base: str, head: str) -> object:
+        lines = self._git("rev-list", "--reverse", "--parents", f"{base}..{head}")
+        commits = [
+            {"sha": sha, "parents": [{"sha": parent} for parent in parents]}
+            for sha, *parents in (line.split() for line in lines.splitlines())
+        ]
+        files = self._git("diff", "--name-only", f"{base}...{head}").splitlines()
+        return _compare(commits, files, self._git("merge-base", base, head))
+
+    def classify(self) -> PushKind:
+        head = self._git("rev-parse", "HEAD")
+        old, new = PrEvent("o/r", 7, self.reviewed), PrEvent("o/r", 7, head)
+        return classify_delivery(self, old, new).kind
+
+
+def test_a_real_merge_of_main_is_a_base_merge_and_nothing_else_is(tmp_path):
+    history = _GitHistory(tmp_path)
+    history.commit("base.py", "main")
+    history.merge("main")
+    assert history.classify() is PushKind.MERGE_ONLY
+    history.commit("later.py", "main")
+    history.merge("main")
+    assert history.classify() is PushKind.MERGE_ONLY
+    history.commit("more.py")
+    assert history.classify() is PushKind.CODE
+
+
+def test_a_real_merge_of_a_feature_branch_is_code(tmp_path):
+    history = _GitHistory(tmp_path)
+    history.commit("base.py", "main")
+    history.merge("main")
+    history.side_branch("feature.py")
+    history.merge("side")
+    assert history.classify() is PushKind.CODE
 
 
 def test_a_diverged_history_reads_as_code_without_the_base_read():

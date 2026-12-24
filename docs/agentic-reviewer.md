@@ -171,11 +171,12 @@ D31's "every bridge result is redacted":
   bridge result that returns file content at BASE, HEAD or DEFAULT,
   changed or unchanged: reads, grep matches and `git diff` output. It is
   already in the repository. The controller scans each result with
-  `detect_secrets` before sending it. Each hit becomes a controller
-  finding (HIGH, "possible committed secret in `<path>`; rotate if real")
-  with the path, line and pattern label, never the value. A hit in an
-  unchanged file is reported as pre-existing, not as introduced by the PR.
-  Detection removes no text.
+  `detect_secrets` before sending it, and scans the whole diff once per
+  review, so a secret in it is reported whatever the lenses read. Each
+  hit becomes a controller finding (HIGH, "possible committed secret in
+  `<path>`; rotate if real") with the path, line and pattern label, never
+  the value. A hit in an unchanged file is reported as pre-existing, not
+  as introduced by the PR. Detection removes no text.
 - **Flagged values are scrubbed from the output.** Every value the scan
   found is scrubbed from the model's findings, the merge and the draft.
   The system prompt tells each lens never to repeat a value.
