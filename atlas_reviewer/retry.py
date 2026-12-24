@@ -70,7 +70,9 @@ GITHUB_BACKOFF = Backoff(retries=2, base_s=1.0, cap_s=8.0, retry_after_cap_s=60.
 RETRY_TOTAL_S = 120.0
 """What one `RetryingTransport` may add to its caller's run by default, over
 all its requests: a review makes dozens of reads, and an outage must not
-cost each of them a full schedule."""
+cost each of them a full schedule. It decides whether another retry starts,
+not how long one may take: a retry sent just before the total runs out still
+has its caller's own timeout."""
 
 PASSING_STATUSES = frozenset({502, 503, 504})
 """A gateway's answer for a server that could not be reached in time."""
@@ -172,10 +174,12 @@ class RetryingTransport:
             if wait is None:
                 break
             started = self._monotonic()
-            (self._sleep or time.sleep)(wait)
-            result = attempt()
-            with self._lock:
-                self._left -= self._monotonic() - started
+            try:
+                (self._sleep or time.sleep)(wait)
+                result = attempt()
+            finally:
+                with self._lock:
+                    self._left -= self._monotonic() - started
         if isinstance(result, TransportError):
             raise result
         return result
@@ -187,11 +191,17 @@ class RetryingTransport:
         if answer is not None:
             if rate_limited(answer):
                 named = rate_limit_wait(answer, self._now)
-                cap = self._backoff.retry_after_cap_s
-                if cap is not None and named > cap:
-                    return None
-            elif answer.status not in PASSING_STATUSES:
+            elif answer.status in PASSING_STATUSES:
+                # A zero names no wait, so the schedule's own stands.
+                named = parse_retry_after(answer.header("Retry-After")) or None
+            else:
+                return None
+            cap = self._backoff.retry_after_cap_s
+            if cap is not None and named is not None and named > cap:
                 return None
         wait = self._backoff.wait(number, named)
         with self._lock:
+            if named is not None and named <= self._left:
+                # Only the jitter may be cut to fit, never the named wait.
+                wait = min(wait, self._left)
             return wait if wait <= self._left else None

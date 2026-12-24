@@ -148,6 +148,29 @@ def test_a_rate_limit_waits_as_long_as_github_asks(limited, least):
     assert least <= waits[0] <= least * 1.1
 
 
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_gateway_error_that_names_a_wait_is_given_it(status):
+    named = ok(status=status, headers={"Retry-After": "30"})
+    result, calls, waits = send(named, FINE)
+    assert (result, calls) == (FINE, 2)
+    assert 30.0 <= waits[0] <= 33.0
+    too_long = ok(status=status, headers={"Retry-After": "600"})
+    assert send(too_long) == (too_long, 1, [])
+    unreadable = ok(status=status, headers={"Retry-After": "soon"})
+    _, _, waits = send(unreadable, FINE)
+    assert waits[0] <= GITHUB_BACKOFF.base_s
+
+
+@pytest.mark.parametrize("draw", [1.0, 1.1])
+def test_a_wait_that_just_fits_the_total_is_not_lost_to_its_jitter(monkeypatch, draw):
+    """GitHub's own minute against the mint's one-minute total: the jitter
+    is there to spread callers, not to refuse the wait."""
+    monkeypatch.setattr("atlas_reviewer.retry.random.uniform", lambda _a, _b: draw)
+    limited = ok(status=429)
+    assert send(limited, FINE, total_s=60.0) == (FINE, 2, [60.0])
+    assert send(limited, total_s=59.9) == (limited, 1, [])
+
+
 @pytest.mark.parametrize(
     "limited",
     [
@@ -180,6 +203,24 @@ def test_the_total_bounds_every_request_the_transport_makes():
     # The attempt that crosses the total still ends.
     assert RETRY_TOTAL_S - 10 <= extra <= RETRY_TOTAL_S + 31
     assert inner.calls < 26
+
+
+def test_a_retry_that_raises_is_charged_to_the_total():
+    """Log collection skips an oversized log and reads the next one, so an
+    uncharged wait would be free every time."""
+    clock = FakeClock()
+    limited = ok(status=429, headers={"Retry-After": "30"})
+    inner = Scripted(*[limited, ResponseTooLargeError("over")] * 10, clock=clock)
+    transport = RetryingTransport(
+        inner, sleep=clock.advance, monotonic=clock.monotonic, now=lambda: 0.0
+    )
+    for _ in range(10):
+        try:
+            transport.request("GET", URL, {}, None, 30.0)
+        except ResponseTooLargeError:
+            continue
+        break
+    assert clock.monotonic() <= RETRY_TOTAL_S
 
 
 def test_an_ordinary_403_with_requests_left_is_not_a_rate_limit():

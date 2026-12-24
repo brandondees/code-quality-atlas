@@ -1702,7 +1702,7 @@ def _quoted_strings(text: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-# What the mint retries may add to a review's start, and the statuses with
+# After how many seconds no further mint retry starts, and the statuses with
 # which GitHub refuses the App's credentials or grant rather than failing.
 MINT_RETRY_TOTAL_S = 60.0
 _MINT_REFUSALS = frozenset({401, 403, 404, 422})

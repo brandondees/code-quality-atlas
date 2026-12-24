@@ -2477,10 +2477,11 @@ The token is cached until five minutes before its `expires_at`.
 **Retries for GitHub** (`retry.py`, issue #1392). A review's GitHub reads and
 the service's read-token mint are sent up to twice more after a transport
 error, a 502, 503 or 504, or a rate limit. A wait GitHub names is kept in
-full; one over 60 seconds ends the retries instead. All of one review's
-retries together may add about two minutes, and the mint's about one. The
-webhook process's own reads are sent once, because it answers GitHub within
-seconds. The error that is left says whether GitHub is rate limiting, refusing
+full; one over 60 seconds ends the retries instead. No further retry starts
+once one review's retries have added two minutes, or the mint's one; a retry
+already sent still has its request timeout. An error answer whose body was cut
+off counts by its status, as a whole one does. The webhook process's own reads
+are sent once, because it answers GitHub within seconds. The error that is left says whether GitHub is rate limiting, refusing
 a permission, or not serving a diff that large; a mint lost this way shows on
 the pull request as "GitHub did not answer", not as refused credentials.
 
