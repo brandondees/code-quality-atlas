@@ -2956,7 +2956,8 @@ paths too, and the note records which were auto-included. A repo
 preference's `exclude` still drops one the way it drops the
 controller-added process-hygiene lens, and triage is never widened. The
 detection is heuristic (the decisions log by its
-known path, decision-record directory names and ADR/RFC basenames, the
+known path, documentation in decision-record directories or with an
+ADR/RFC file name -- never source code such as `rfc3339.go` -- the
 diff's `rename from`/`rename to` records, an existing record read off the
 diff's context and removed lines); a rename a diff serves as
 delete-plus-add is not detected, and no shape is stated for it.

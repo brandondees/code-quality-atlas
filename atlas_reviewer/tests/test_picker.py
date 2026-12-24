@@ -9,6 +9,8 @@ import pytest
 from atlas_reviewer.lenses import LensLibrary, LensStatus, plan_lenses
 from atlas_reviewer.picker import (
     CRITICAL_TIER,
+    DECISION_CURRENCY_LENS,
+    DECISION_LENS,
     FLOOR_TIER,
     GENERALIST_LENS,
     PICKER_PATH,
@@ -1325,6 +1327,40 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
     # A docs-only change gets the docs lenses, not the first read of code.
     assert GENERALIST_LENS not in shape_auto_includes(("README.md", "docs/other.md"))
     assert shape_auto_includes(()) == ()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/rfc3339.go",
+        "rfc822.py",
+        "src/adrenaline.ts",
+        "lib/decisions/engine.py",
+        "docs/adrenaline.md",
+    ],
+)
+def test_a_file_that_only_looks_like_a_decision_record_adds_no_lens(path):
+    """Issue #1512: each wrong match cost two whole lens runs."""
+    added = shape_auto_includes((path,))
+    assert not {DECISION_LENS, DECISION_CURRENCY_LENS} & set(added)
+    assert not any("decision record" in s for s in guideline_shapes((path,), scrub=str))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/open-questions.md",
+        "docs/adr/0001-x.md",
+        "adr/0002-y.md",
+        "rfc-12.md",
+        "docs/rfc/007-new.md",
+        "notes/ADR0003.md",
+        "docs/adr 4.txt",
+        "rfcs/0005-auth-tokens.mdx",
+    ],
+)
+def test_a_decision_record_still_adds_its_lenses(path):
+    assert {DECISION_LENS, DECISION_CURRENCY_LENS} <= set(shape_auto_includes((path,)))
 
 
 def test_a_rename_change_auto_includes_the_restructuring_route_lenses():
