@@ -3698,6 +3698,23 @@ def test_a_suggestion_that_fails_a_check_leaves_only_the_prose_fix(tmp_path):
     assert "Suggestion" not in _posted_body(github)["body"]
 
 
+def test_an_optional_findings_suggestion_posts_as_a_block(tmp_path):
+    """Issue #1412: the optional tag is one more tag on the line, not a sign
+    that the quote check moved the finding."""
+    from atlas_reviewer.coordinator import OPTIONAL_TAG
+
+    optional = _suggested("cleaned = [round(x, 4) for x in xs]").replace(
+        "[minor]", f"[minor, defect, route: eng, introduced, {OPTIONAL_TAG}]"
+    )
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(optional))
+    (comment,) = _posted_body(github)["comments"]
+    assert (
+        "```suggestion\n    cleaned = [round(x, 4) for x in xs]\n```" in comment["body"]
+    )
+
+
 def test_a_relocated_finding_gets_no_suggestion_block(tmp_path):
     """A finding whose quote moved (a drift tag) was written against other
     lines than it posts on, so its replacement is not offered."""

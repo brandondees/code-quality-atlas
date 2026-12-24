@@ -165,7 +165,7 @@ from atlas_reviewer.domain import (
     RunnerReport,
     RunnerStatus,
 )
-from atlas_reviewer.findings import MintedFinding
+from atlas_reviewer.findings import OPTIONAL_TAG, MintedFinding
 from atlas_reviewer.fleet import ReviewFleet
 from atlas_reviewer.funding import noted_funding_source
 from atlas_reviewer.grounding import (
@@ -261,6 +261,7 @@ from atlas_reviewer.notes import (
     setup_failed_banner_text,
 )
 from atlas_reviewer.openrouter import OpenRouterProvider
+from atlas_reviewer.picker import FLOOR_TIER
 from atlas_reviewer.ports import (
     KEY_OUT_OF_CREDIT,
     WAKEFULNESS_LEASE,
@@ -919,11 +920,6 @@ def decide(
     if any(s is Severity.MAJOR or s is Severity.MINOR for s in setting):
         return Verdict.APPROVE_WITH_CHANGES
     return Verdict.APPROVE
-
-
-# The tag an optional lens's finding carries in the draft: reported, but
-# not counted toward the verdict (`with_advisory`).
-OPTIONAL_TAG = "optional: not counted toward the verdict"
 
 
 def _marked(finding: MintedFinding, lenses: frozenset[str]) -> MintedFinding:
@@ -4781,11 +4777,12 @@ def _prior_findings(
 def _one_attribution(names: Sequence[str], optional: frozenset[str]) -> str:
     """The one lens a prior finding is carried under: the first known one,
     except that an optional lens never displaces a required or an unknown
-    one, which counts toward the verdict (`with_advisory`)."""
+    one, which counts toward the verdict (`with_advisory`), and a floor-tier
+    lens goes first, as in the record (`_recorded_lens`)."""
     known = [name for name in names if name]
     required = [name for name in known if name not in optional]
     if required:
-        return required[0]
+        return next((name for name in required if name in FLOOR_TIER), required[0])
     return known[0] if len(known) == len(names) else ""
 
 
@@ -6128,7 +6125,7 @@ def _round_record(
     # carried line's lens is the one the record's attribution pinned it
     # to, an unparsable line's is unknown.
     attributions = (
-        tuple(item.lens for item in review.verified)
+        tuple(_recorded_lens(item) for item in review.verified)
         + tuple(
             lens_name for _identifier, _finding, lens_name in review.carried_unverified
         )
@@ -6206,6 +6203,15 @@ def _round_record(
             record, findings_omitted=record.findings_omitted + review.carried_omitted
         )
     return record
+
+
+def _recorded_lens(item: MintedFinding) -> str:
+    """The one lens the round record keeps for a finding: its own, or a
+    floor-tier lens that reported it too (issue #1412). The post's severity
+    floor never holds a floor-tier lens's finding, and a follow-up knows only
+    the recorded name."""
+    names = (item.lens, *item.lenses)
+    return next((name for name in names if name in FLOOR_TIER), item.lens)
 
 
 def _description_quote(finding: Finding, scrub: Callable[[str], str]) -> str:

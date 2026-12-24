@@ -65,6 +65,7 @@ from atlas_reviewer.agentic_config import load_agentic_limits
 from atlas_reviewer.approval import ENV_PREAPPROVED_TEST_COMMANDS
 from atlas_reviewer.attribution import ENV_DEPLOY_ENV, FLY_APP_NAME
 from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.findings import OPTIONAL_TAG
 from atlas_reviewer.funding import (
     ENV_FUNDING_BYOK,
     ENV_FUNDING_SOURCE,
@@ -78,7 +79,7 @@ from atlas_reviewer.funding import (
 )
 from atlas_reviewer.installation_store import InstallationStoreError
 from atlas_reviewer.ledger import make_private_dirs
-from atlas_reviewer.lens_contract import Severity
+from atlas_reviewer.lens_contract import Attribution, Route, Severity, Valence
 from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.model_tier import (
     ENV_FAST_WALL_FACTOR,
@@ -1306,8 +1307,9 @@ def _findings(draft: str) -> tuple[str, ...]:
 # minted id, the controller-made tags bracket -- whose first tag is the
 # finding's severity, after the carried tag's own word when the finding
 # was carried forward (#702) -- the location as one inert code span, and
-# the lens that raised the finding in the parenthesis that names it,
-# before the finding text's own code span begins. The leading `- ` is
+# the lens or lenses that raised the finding in the parenthesis that names
+# them, plain or, on a carried line, as a code span of their own, before
+# the finding text's own code span begins. The leading `- ` is
 # the draft's own bullet; `summarize_draft` strips it from the report's
 # findings, so the parse reads both shapes. Every field the tags bracket
 # and the lens parenthesis name is controller-made (`Severity`'s own
@@ -1316,19 +1318,57 @@ def _findings(draft: str) -> tuple[str, ...]:
 # and a code span never carries a raw backtick (`quote_untrusted` escapes
 # them), so the span boundary is unambiguous.
 _FINDING_LINE = re.compile(
-    r"^(?:- )?\*\*[^*]+\*\* "
+    r"^(?:- )?\*\*(?P<id>[^*]+)\*\* "
     r"\[(?P<tags>[^\]]*)\] "
     r"`(?P<location>[^`]*)` "
-    r"\((?P<lens>`?[a-z0-9]+(?:-[a-z0-9]+)*`?)\): "
+    r"\((?P<lenses>`[^`]*`|[^)]*)\): "
+)
+_LENS_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# Every tag that says nothing about where the quote was found. The rest are
+# the quote check's own (a removed line, a drift label), and one this parser
+# does not know reads as such a tag too: it costs a suggestion block, never
+# one on the wrong lines (D1328).
+_PLACE_FREE_TAGS = frozenset(
+    (
+        "carried",
+        OPTIONAL_TAG,
+        *(severity.value for severity in Severity),
+        *(valence.value for valence in Valence),
+        *(f"route: {route.value}" for route in Route),
+        *(attribution.value for attribution in Attribution),
+    )
 )
 
 
+def _span_text(content: str) -> str:
+    """A code span's text: `quote_untrusted` writes the JSON string literal
+    of the text, so one `json.loads` reads it back; a span some other writer
+    left plain is read literally, and a value that loads to something other
+    than a string is not a span's text."""
+    try:
+        loaded = json.loads(content)
+    except json.JSONDecodeError:
+        return content
+    return loaded if isinstance(loaded, str) else content
+
+
+def _named_severity(tags: Sequence[str]) -> Severity | None:
+    """The severity a tags bracket names: its first tag, or the one after
+    the carried tag's own word (#702)."""
+    name = tags[1] if tags[0] == "carried" and len(tags) > 1 else tags[0]
+    try:
+        return Severity(name)
+    except ValueError:
+        return None
+
+
 def finding_class(line: str) -> tuple[Severity | None, str]:
-    """The (severity, lens) one controller-rendered finding line carries,
-    or ``(None, lens-or-"")`` when the line does not parse as one: the
-    severity is the tags bracket's first tag, or the tag after the
-    carried tag's own word (#702), and the lens is the parenthesis
-    between the location span and the finding text. The severity floor
+    """The severity one controller-rendered finding line carries and the
+    lenses it is attributed to, comma-separated as the line names them, or
+    ``(None, lenses-or-"")`` when the line does not parse as one: the
+    severity is the tags bracket's (`_named_severity`), and the lenses are
+    the parenthesis between the location span and the finding text, whose
+    names must all read as lens names (issue #1412). The severity floor
     keeps what this cannot classify -- dropping an unclassifiable
     finding would be the silent suppression the floor exists to bound --
     so the parse's miss is the safe direction, and the round-trip
@@ -1338,15 +1378,10 @@ def finding_class(line: str) -> tuple[Severity | None, str]:
     match = _FINDING_LINE.match(line)
     if match is None:
         return None, ""
-    lens = match.group("lens").strip("`")
-    tags = match.group("tags").split(", ")
-    if not tags:
-        return None, lens
-    name = tags[1] if tags[0] == "carried" else tags[0]
-    try:
-        return Severity(name), lens
-    except ValueError:
-        return None, lens
+    lenses = _span_text(match.group("lenses").strip("`"))
+    if not all(_LENS_NAME.fullmatch(name) for name in lenses.split(", ")):
+        return None, ""
+    return _named_severity(match.group("tags").split(", ")), lenses
 
 
 @dataclass(frozen=True)
@@ -1374,19 +1409,13 @@ class ParsedFinding:
     also_cited_at: str = ""
     suggestion: str = ""
     relocated: bool = False
-    """True when the line's tags carry a source tag beyond the four a
-    lens-cited finding has (severity, valence, route, attribution): the
-    quote check moved the location (a removed line, or a drift-corrected
-    window), so a replacement written for the lens's cited lines no longer
-    names the lines the location does (D1328)."""
+    """True when the line's tags carry a source tag: the quote check moved
+    the location (a removed line, or a drift-corrected window), so a
+    replacement written for the lens's cited lines no longer names the lines
+    the location does (D1328). Read from the tag itself, not from how many
+    there are: an optional lens's finding carries one more (issue #1412)."""
 
 
-_DRAFT_FINDING = re.compile(
-    r"^(?:- )?\*\*(?P<id>[^*]+)\*\* "
-    r"\[(?P<tags>[^\]]*)\] "
-    r"`(?P<location>[^`]*)` "
-    r"\([^)]*\): "
-)
 _SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
     ("finding", None),
     ("fix", ". Fix: "),
@@ -1422,22 +1451,9 @@ def parsed_finding(line: str) -> ParsedFinding | None:
     for labels, and a span never carries a raw backtick. The span
     content is `quote_untrusted`'s JSON string literal, undone by one
     `json.loads`; a span another writer left plain is read literally."""
-    match = _DRAFT_FINDING.match(line)
+    match = _FINDING_LINE.match(line)
     if match is None:
         return None
-
-    def unescaped(content: str) -> str:
-        """The span content's text: `quote_untrusted` writes the JSON
-        string literal of the text, so one `json.loads` reads it back; a
-        span some other writer left plain is read literally, and a value
-        that loads to something other than a string is not a span's
-        text."""
-        try:
-            loaded = json.loads(content)
-        except json.JSONDecodeError:
-            return content
-        return content if not isinstance(loaded, str) else loaded
-
     rest = line[match.end() :]
     spans: dict[str, str] = {}
     position = 0
@@ -1453,30 +1469,23 @@ def parsed_finding(line: str) -> ParsedFinding | None:
         end = rest.find("`", position + 1)
         if end < 0:
             break
-        text = unescaped(rest[position + 1 : end])
+        text = _span_text(rest[position + 1 : end])
         spans[label] = text
         position = end + 1
     if "finding" not in spans:
         return None
-    location_text = unescaped(match.group("location"))
+    location_text = _span_text(match.group("location"))
     tags = match.group("tags").split(", ")
-    name = ""
-    if tags:
-        name = tags[1] if tags[0] == "carried" and len(tags) > 1 else tags[0]
-    try:
-        severity: Severity | None = Severity(name)
-    except ValueError:
-        severity = None
     return ParsedFinding(
         match.group("id"),
-        severity,
+        _named_severity(tags),
         location_text,
         spans["finding"],
         spans.get("fix", ""),
         spans.get("evidence", ""),
         spans.get("also_at", ""),
         spans.get("suggestion", ""),
-        len(tags) > 4 and tags[0] != "carried",
+        not _PLACE_FREE_TAGS.issuperset(tags),
     )
 
 
@@ -1492,17 +1501,21 @@ def apply_severity_floor(
     named by the post's count, never silently: the floor suppresses the
     post's noise, not the record. A finding from one of the manifest's
     floor-tier lenses (`picker.FLOOR_TIER`, D69's 5:13 PM CT update) is
-    never held whatever its severity -- the tier rule carries over
-    unchanged (D81 Q3) -- and neither is a line the parse cannot
-    classify. The default floor (``None``, the repo raised nothing)
-    keeps every finding."""
+    never held whatever its severity, also when other lenses reported it
+    too -- the tier rule carries over unchanged (D81 Q3) -- and neither is
+    a line the parse cannot classify. The default floor (``None``, the repo
+    raised nothing) keeps every finding."""
     if floor is None:
         return findings, 0
     kept: list[str] = []
     held = 0
     for line in findings:
-        severity, lens = finding_class(line)
-        if severity is None or lens in FLOOR_TIER or severity.rank <= floor.rank:
+        severity, lenses = finding_class(line)
+        if (
+            severity is None
+            or severity.rank <= floor.rank
+            or not set(FLOOR_TIER).isdisjoint(lenses.split(", "))
+        ):
             kept.append(line)
         else:
             held += 1

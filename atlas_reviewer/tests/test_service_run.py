@@ -2379,6 +2379,77 @@ def test_a_tenant_source_store_failure_registers_nothing(tmp_path):
 # ------------------------------------------------- the finding-line parse
 
 
+RESTRAINT = "checking-restraint"
+CONTRACT = "reviewing-api-contract-safety"
+TRACING = "tracing-correctness-and-invariants"
+
+
+@pytest.mark.parametrize(
+    ("fields", "held", "relocated"),
+    [
+        ({}, True, False),
+        ({"carried": True}, True, False),
+        ({"carried": True, "advisory": True}, True, False),
+        ({"lenses": (RESTRAINT, CONTRACT)}, True, False),
+        ({"lenses": (RESTRAINT, CONTRACT), "carried": True}, True, False),
+        ({"lenses": (RESTRAINT, TRACING)}, False, False),
+        ({"lenses": (RESTRAINT, TRACING), "carried": True}, False, False),
+        ({"advisory": True}, True, False),
+        ({"source": "removed lines"}, True, True),
+        ({"source": "removed lines", "advisory": True}, True, True),
+        ({"source": "head near the citation", "drift": 2}, True, True),
+        ({"source": "head near the citation", "drift": 1}, True, True),
+        ({"source": "head near the citation"}, True, True),
+        # A lens no record could name, or a name cut at the quoting cap.
+        ({"lens": "", "carried": True}, False, False),
+        ({"lenses": ("", RESTRAINT), "carried": True}, False, False),
+        ({"lens": "a" * 700, "carried": True}, False, False),
+    ],
+)
+def test_every_rendered_finding_line_reads_back_its_lenses_and_its_place(
+    fields, held, relocated
+):
+    """Issue #1412: each form is the coordinator's own line, so the writer
+    and the two readers cannot drift apart. A Nit is under the Major floor
+    unless a floor-tier lens, or one the line cannot name, reported it."""
+    from atlas_reviewer.coordinator import _finding_line
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.quotes import QuoteSource
+    from atlas_reviewer.service_run import parsed_finding
+
+    nit = Finding(
+        LineRange("calc.py", 2, 3),
+        Severity.NIT,
+        Valence.DEFECT,
+        Route.ENG,
+        Attribution.INTRODUCED,
+        "a (magic): constant",
+        "name it",
+        evidence="x = 3",
+    )
+    minted = MintedFinding(
+        **{
+            "id": "L1-F1",
+            "lens": RESTRAINT,
+            "finding": nit,
+            "verified": True,
+            "source": "head",
+            **fields,
+        }
+    )
+    assert minted.source in {source.value for source in QuoteSource}
+    line = _finding_line(minted, str)
+    kept, count = apply_severity_floor((line,), Severity.MAJOR)
+    assert (kept, count) == (((), 1) if held else ((line,), 0))
+    parsed = parsed_finding(line)
+    assert parsed is not None
+    assert (parsed.severity, parsed.finding) == (Severity.NIT, nit.finding)
+    assert parsed.relocated is relocated
+    if held:
+        lenses = ", ".join(minted.lenses or (minted.lens,))
+        assert finding_class(line) == (Severity.NIT, lenses)
+
+
 def test_a_finding_line_round_trips_through_the_real_renderer():
     """The parse reads the line the coordinator renders, not a test
     double of it: a finding with a fix and a multi-line evidence, whose

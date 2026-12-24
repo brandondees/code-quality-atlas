@@ -7152,6 +7152,7 @@ def test_the_same_text_at_another_severity_or_line_stays_its_own_prior(tmp_path)
         (("issues", "tracing"), "tracing"),
         (("issues", ""), ""),
         (("issues", "issues"), "issues"),
+        (("naming", "hunting-silent-failures"), "hunting-silent-failures"),
         (("", ""), ""),
     ],
 )
@@ -7161,6 +7162,24 @@ def test_an_optional_lens_never_takes_a_shared_prior_off_the_verdict(names, kept
     from atlas_reviewer.coordinator import _one_attribution
 
     assert _one_attribution(names, frozenset({"issues"})) == kept
+
+
+def test_the_record_names_a_floor_tier_lens_a_merged_finding_has():
+    """Issue #1412: the next follow-up reads one lens from the record, and
+    the post's severity floor never holds a floor-tier lens's finding."""
+    from atlas_reviewer.coordinator import _round_record
+
+    review = synthesize([lens_result(clean(checked(Severity.NIT)))])
+    (nit,) = review.findings
+
+    def recorded(*lenses: str) -> tuple[str, ...]:
+        merged = replace(nit, lens="naming", lenses=lenses)
+        shown = replace(review, findings=(merged,))
+        return _round_record(EVENT, LENS, shown, str).attributions
+
+    floor = "hunting-silent-failures"
+    assert recorded("naming", floor) == (floor,)
+    assert recorded("naming", "other") == recorded() == ("naming",)
 
 
 def test_a_delta_review_with_no_prior_findings_says_so(tmp_path):

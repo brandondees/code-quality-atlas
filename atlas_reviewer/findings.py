@@ -14,6 +14,11 @@ from dataclasses import dataclass
 
 from atlas_reviewer.lens_contract import Finding, Location
 
+OPTIONAL_TAG = "optional: not counted toward the verdict"
+"""The tag an optional lens's finding carries in the draft: reported, but
+not counted toward the verdict (`coordinator.with_advisory`). The post's
+parser reads it back (`service_run.parsed_finding`)."""
+
 
 @dataclass(frozen=True)
 class CoCitation:

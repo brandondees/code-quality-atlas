@@ -444,7 +444,9 @@ the `review_severity_floor:` key and the level that took effect.
 The manifest's `tier: floor` split carries over unchanged (D81 Q3): the
 five floor-tier lenses' findings post at any severity under any floor —
 the same protection the merge-base lens preference's exclude cannot
-cross. The team-preferences overlay's `acknowledge` rule carries over
+cross. That holds for a finding several lenses reported when one of them is
+floor-tier; when none is, a merged finding, and one a follow-up review
+carries, is held like any other (#1412). The team-preferences overlay's `acknowledge` rule carries over
 with it: the service reads no overlay today, so the floor is the only
 suppression this post path applies, and it applies only to
 preference-tier findings.
