@@ -5743,7 +5743,13 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
     kept = [t for t in tracked if not any(rx.search(t) for rx in excluded)]
     try:
         out, unread = audit_fixture.build_shard_fixture(
-            root, kept, shard.name, shard.paths, Path(args.out), repo=args.repo
+            root,
+            kept,
+            shard.name,
+            shard.paths,
+            Path(args.out),
+            repo=args.repo,
+            ceiling_usd=plan.budget_usd,
         )
     except FileExistsError as exc:
         raise UsageError(f"audit-fixture: {exc}") from None
@@ -5763,9 +5769,8 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
             f"{', '.join(unread)}\n"
         )
     run.out.write(
-        "ceiling: eval-run applies the PR-review ceiling (the repo's REVIEW.md "
-        "review_ceiling_usd if the base tree has one, else its default), not the "
-        f"audit budget (${plan.budget_usd:.2f} for the run); the estimate above is not a cap\n"
+        f"ceiling: ${plan.budget_usd:.2f} (the audit budget for the run), written into "
+        "the fixture's base REVIEW.md as review_ceiling_usd; the estimate above is not a cap\n"
     )
     run.out.write(f"run: python -m atlas_reviewer eval-run --fixture {out}\n")
     run.out.write(

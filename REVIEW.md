@@ -364,6 +364,7 @@ merge base.
 review_ceiling_usd: 25   # this repo's own setting; not a default for copies
 review_merge_verdict: on   # this repo's own setting; not a default for copies
 review_suggestions: on   # this repo's own setting; not a default for copies
+audit_paths_exclude: ^\.claude/skills/(?!icm-architect/), ^collapsed/   # this repo's own setting: mirrors of skills/, reviewed at their sources
 
 ## When the reviewer service runs (the service's admission settings)
 

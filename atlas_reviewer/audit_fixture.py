@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from collections.abc import Sequence
+from decimal import Decimal
 from pathlib import Path
 
 DEFAULT_REPO = "local/audit"
@@ -54,6 +56,19 @@ def added_file_diff(path: str, text: str) -> str:
     if not trailing_newline:
         body += "\\ No newline at end of file\n"
     return f"{head}@@ -0,0 +1,{len(lines)} @@\n{body}"
+
+
+_CEILING_LINE = re.compile(r"^review_ceiling_usd:.*(?:\n|$)", re.MULTILINE)
+
+
+def with_ceiling(review_md: str, ceiling_usd: Decimal) -> str:
+    """`review_md` with its `review_ceiling_usd:` line replaced by this
+    one (the product reads the line from the merge-base REVIEW.md and
+    clamps it to the operator max, so it can lower but not raise)."""
+    rest = _CEILING_LINE.sub("", review_md)
+    if rest and not rest.endswith("\n"):
+        rest += "\n"
+    return f"{rest}review_ceiling_usd: {ceiling_usd:.2f}\n"
 
 
 def _write_json(path: Path, value: object) -> None:
@@ -94,12 +109,15 @@ def build_shard_fixture(
     out: Path,
     *,
     repo: str = DEFAULT_REPO,
+    ceiling_usd: Decimal | None = None,
 ) -> tuple[Path, tuple[str, ...]]:
     """Write the fixture for one shard under `out` (created; refused when
     it already holds files, so a rerun never mixes two shards). Returns the
     directory and the shard paths left out (not UTF-8 text, or a symlink or
     a path outside the checkout): the caller must report them as not
-    reviewed, never as clean."""
+    reviewed, never as clean. `ceiling_usd` is written into the base tree's
+    REVIEW.md, so the run's per-review ceiling is the audit's budget and
+    not the repo's PR-review ceiling."""
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} is not empty")
     out.mkdir(parents=True, exist_ok=True)
@@ -178,8 +196,19 @@ def build_shard_fixture(
     _copy_tree(root, tracked, out / "source")
     base_paths = [p for p in tracked if p not in in_shard]
     _copy_tree(root, base_paths, out / f"source-{base_sha[:7]}")
-    if not base_paths:
-        base_dir = out / f"source-{base_sha[:7]}"
+    base_dir = out / f"source-{base_sha[:7]}"
+    if ceiling_usd is not None:
+        text = ""
+        if "REVIEW.md" in base_paths and is_inside_checkout(root, "REVIEW.md"):
+            try:
+                text = (root / "REVIEW.md").read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                text = ""
+        base_dir.mkdir(parents=True, exist_ok=True)
+        (base_dir / "REVIEW.md").write_text(
+            with_ceiling(text, ceiling_usd), encoding="utf-8"
+        )
+    elif not base_paths:
         base_dir.mkdir(parents=True, exist_ok=True)
         (base_dir / _EMPTY_BASE_PLACEHOLDER).write_text("", encoding="utf-8")
     return out, tuple(unreadable)
