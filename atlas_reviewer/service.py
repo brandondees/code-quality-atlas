@@ -180,7 +180,14 @@ from atlas_reviewer.service_pg import (
     PgStore,
     backend_from_env,
 )
-from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
+from atlas_reviewer.service_queue import (
+    SAVE_BACKOFF_S,
+    Board,
+    Enqueue,
+    Job,
+    JobState,
+    QueueError,
+)
 from atlas_reviewer.service_redeliver import Redeliverer, app_jwt
 from atlas_reviewer.service_redeliver import start_after as start_redelivery
 from atlas_reviewer.service_run import (
@@ -1937,6 +1944,10 @@ def _posted_phase(report: ReviewReport) -> str:
 MAX_REVIEW_INTERRUPTIONS = 3
 
 
+class _StoppedUnsaved(Exception):
+    """The service is stopping and a job's change could not be saved."""
+
+
 class Worker:
     """Claims queued jobs and runs them. A publisher, when set, is called
     only after a review that was not superseded and did not fail."""
@@ -2108,6 +2119,8 @@ class Worker:
                 self._give_up_crashing(job)
             else:
                 self._execute(job)
+        except _StoppedUnsaved as exc:
+            self._left_unsaved(job, exc)
         except Exception as exc:  # noqa: BLE001 -- one job must not kill the worker
             self._fail_closed(job, exc)
         return True
@@ -2155,6 +2168,7 @@ class Worker:
                 if self._stop.is_set():
                     return
                 self._retry_post()
+                self._board.retry_save()
             except Exception as exc:  # noqa: BLE001 -- the thread has to outlive one failure
                 event = getattr(exc, "event", None)
                 try:
@@ -2178,6 +2192,8 @@ class Worker:
             return
         try:
             self._publish_saved(job)
+        except _StoppedUnsaved as exc:
+            self._left_unsaved(job, exc)
         except Exception as exc:  # noqa: BLE001 -- a post retry must not kill the worker
             self._fail_closed(job, exc)
 
@@ -2212,10 +2228,55 @@ class Worker:
                 error=f"pending-head recovery failed: {type(exc).__name__}: {exc}",
             )
 
+    def _saved[T](self, job: Job, transition: Callable[[], T]) -> T:
+        """The Board's ``transition`` of a claimed job, tried until its save
+        works (issue #1472).
+
+        A failed save says nothing about the review: the Board has rolled
+        the change back, so the job, its run directory and the state it was
+        headed for all stand. The worker waits here rather than going on:
+        with the store down it could claim nothing else, and ``/health``
+        reports the store meanwhile. A stop ends the wait after one last
+        try, and the job then stays as it was, for the next boot."""
+        failed = False
+        while True:
+            stopping = self._stop.is_set()
+            try:
+                result = transition()
+            except (OSError, QueueError) as exc:
+                if stopping:
+                    raise _StoppedUnsaved(f"{type(exc).__name__}: {exc}") from exc
+                if not failed:
+                    _record(
+                        self._telemetry,
+                        "queue save failed, trying again",
+                        _fields(job.event),
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                failed = True
+                self._stop.wait(SAVE_BACKOFF_S)
+                continue
+            if failed:
+                _record(self._telemetry, "queue save recovered", _fields(job.event))
+            return result
+
+    def _left_unsaved(self, job: Job, exc: _StoppedUnsaved) -> None:
+        """The service stopped with a job's last change unsaved. The job
+        and its run directory are left alone: a restart queues a running
+        job again, and posts a posting one from its draft, unless the
+        review is already on the pull request."""
+        _record(
+            self._telemetry,
+            "worker error",
+            _fields(job.event),
+            error=f"stopped with the queue unsaved: {exc}",
+        )
+
     def _fail_closed(self, job: Job, exc: BaseException) -> None:
-        """The job stays FAILED when the save works. When the save itself
-        raises, the in-memory state is left as it was so a restart can
-        queue a ``running`` job again, and the thread keeps going."""
+        """The job stays FAILED when the save works. A failed queue save is
+        not what brought it here: `_saved` retries those. When the service
+        stops before this save works, the in-memory state is left as it was
+        so a restart can queue a ``running`` job again."""
         note = f"{type(exc).__name__}: {exc}"
         if job.state in {
             JobState.DONE,
@@ -2356,7 +2417,9 @@ class Worker:
             },
         )
         self._drop_run_dir(job)
-        self._stored_supersede(job, self._board.release_claim(job))
+        self._stored_supersede(
+            job, self._saved(job, lambda: self._board.release_claim(job))
+        )
         return True
 
     def _budget_stops(self, job: Job, fields: dict[str, str | int]) -> bool:
@@ -2711,8 +2774,11 @@ class Worker:
             # Keep the draft. This process publishes nothing, and the
             # draft is the record of the review. The child's stderr is
             # not: it can hold a secret the log scrubber would remove.
-            committed, follow_up = self._board.settle(
-                job, JobState.DONE, covered=report.coverage_complete is True
+            committed, follow_up = self._saved(
+                job,
+                lambda: self._board.settle(
+                    job, JobState.DONE, covered=report.coverage_complete is True
+                ),
             )
             if committed is JobState.SUPERSEDED:
                 self._drop_run_dir(job)
@@ -2745,7 +2811,7 @@ class Worker:
     def _send(self, job: Job, report: ReviewReport) -> None:
         assert self._publisher is not None
         fields = _fields(job.event)
-        if not self._board.begin_post(job):
+        if not self._saved(job, lambda: self._board.begin_post(job)):
             self._stopped_or_superseded(job, fields)
             return
         # stop() can land after the claim moved the job to POSTING and
@@ -3239,7 +3305,9 @@ class Worker:
         that did not read every changed file queues its follow-up as an
         ordinary full review, not as a delta on top of it (round-5
         review of #748)."""
-        committed, follow_up = self._board.settle(job, state, covered=covered)
+        committed, follow_up = self._saved(
+            job, lambda: self._board.settle(job, state, covered=covered)
+        )
         if committed in {JobState.DONE, JobState.FAILED, JobState.SUPERSEDED}:
             self._forget_head_cause(job)
             self._drop_run_dir(job)

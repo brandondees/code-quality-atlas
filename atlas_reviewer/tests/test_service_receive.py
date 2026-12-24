@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Webhook admission: signature, allowlist, duplicate delivery, and a moved head."""
 
+import contextlib
 import dataclasses
 import hashlib
 import hmac
@@ -50,6 +51,7 @@ from atlas_reviewer.service import (
     main,
     read_bounded,
     serve,
+    status_body,
 )
 from atlas_reviewer.service_admit import signature_matches
 from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
@@ -1854,6 +1856,237 @@ def test_a_persistent_save_failure_does_not_hot_loop(tmp_path, monkeypatch):
         server.shutdown()
         listener.join(timeout=2)
         server.server_close()
+
+
+def _failing_store(board, monkeypatch, wanted, times):
+    """The next ``times`` queue writes that hold a job in a ``wanted``
+    state fail with a full disk; every other write works. The backoff is
+    short, so a test does not sleep a second per failure."""
+    monkeypatch.setattr("atlas_reviewer.service_queue.SAVE_BACKOFF_S", 0.05)
+    monkeypatch.setattr("atlas_reviewer.service.SAVE_BACKOFF_S", 0.05)
+    real, left = board._store.write, [times]
+
+    def write(doc):
+        if left[0] and wanted & {job["state"] for job in doc["jobs"]}:
+            left[0] -= 1
+            raise OSError(28, "No space left on device")
+        real(doc)
+
+    monkeypatch.setattr(board._store, "write", write)
+    return left
+
+
+class _Phases:
+    """A status sink that keeps each published phase and reason."""
+
+    def __init__(self):
+        self.seen = []
+
+    def publish(self, event, phase, reason="", *, covered_by_post=False):
+        self.seen.append((event.head_sha, phase, reason))
+        return ""
+
+
+@pytest.mark.parametrize("times", [1, 3])
+@pytest.mark.parametrize("state", ["posting", "done"])
+def test_a_failed_save_never_costs_a_finished_review(
+    tmp_path, monkeypatch, state, times
+):
+    """Issue #1472: one failed write as the post begins stored the paid
+    review FAILED, unposted, with its draft deleted; one as it settled
+    called a posted review failed. Two failed writes in a row left the job
+    in flight for good."""
+    board = Board(tmp_path / "queue.json")
+    left = _failing_store(board, monkeypatch, {state, "failed"}, times)
+    posts, drafts, status = [], [], _Phases()
+    draft = run_dir(tmp_path, PrEvent(REPO, 7, SHA_A)) / "draft.md"
+
+    def runner(_event, _cancel):
+        draft.parent.mkdir(parents=True)
+        draft.write_text("the review\n", encoding="utf-8")
+        return ReviewRun(True, REPORT)
+
+    def publish(event, _report):
+        posts.append(event.head_sha)
+        drafts.append(draft.is_file())
+        return False
+
+    worker = Worker(
+        board, runner, Telemetry(SystemClock()), publish, state_root=tmp_path,
+        status=status,
+    )  # fmt: skip
+    board.enqueue(PrEvent(REPO, 7, SHA_A))
+    assert worker.run_one()
+    assert left == [0]
+    assert (posts, drafts) == ([SHA_A], [True])
+    assert board.states() == ((SHA_A, JobState.DONE),)
+    assert [phase for _sha, phase, _why in status.seen] == ["started", "completed"]
+    assert board.saves_ok()
+    assert not draft.exists()
+    steps = [event.step for event in worker._telemetry.events]
+    assert steps.count("queue save failed, trying again") == 1
+    assert steps.count("queue save recovered") == 1
+
+
+@pytest.mark.parametrize("path", ["the review failed", "no publisher", "advance"])
+def test_the_other_settles_wait_out_a_failed_save_too(tmp_path, monkeypatch, path):
+    """The sweep of issue #1472: every change of a claimed job takes the
+    same retry, so none of them ends FAILED for the store's sake."""
+    from types import SimpleNamespace
+
+    board = Board(tmp_path / "queue.json")
+    wanted = {
+        "the review failed": JobState.FAILED,
+        "no publisher": JobState.DONE,
+        "advance": JobState.QUEUED,
+    }[path]
+    run = ReviewRun(path != "the review failed", REPORT, error="it broke")
+    worker = _worker(board, lambda _event, _cancel: run, root=tmp_path)
+    board.enqueue(PrEvent(REPO, 7, SHA_A))
+    left = _failing_store(board, monkeypatch, {wanted.value}, 2)
+    if path == "advance":
+        job = board.claim()
+        assert job is not None
+        worker._funding = SimpleNamespace(mark_refused=lambda _name, _why: True)
+        report = dataclasses.replace(REPORT, review_error=KEY_OUT_OF_CREDIT)
+        choice = SimpleNamespace(name="first")
+        assert worker._advance_on_refusal(job, report, choice)
+    else:
+        assert worker.run_one()
+    assert left == [0]
+    assert board.states() == ((SHA_A, wanted),)
+
+
+def _health(server):
+    connection = HTTPConnection(*server.server_address, timeout=2)
+    try:
+        connection.request("GET", "/health")
+        return connection.getresponse().status
+    finally:
+        connection.close()
+
+
+@contextlib.contextmanager
+def _serving(tmp_path, board, worker):
+    server = ReviewServer(_config(tmp_path), board, lambda line: None)
+    server.worker = worker
+    listener = threading.Thread(target=server.serve_forever, daemon=True)
+    listener.start()
+    worker.start()
+    try:
+        yield server
+    finally:
+        worker.stop(2)
+        server.shutdown()
+        listener.join(timeout=2)
+        server.server_close()
+
+
+def _becomes_true(condition, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and not condition():
+        time.sleep(0.01)
+    return condition()
+
+
+def test_the_service_heals_after_a_settles_saves_fail_with_nothing_else_queued(
+    tmp_path, monkeypatch
+):
+    """Issue #1472: with both the settle and the fail-closed save lost, the
+    job stayed posting, ``/health`` stayed 503 after the store was back, so
+    no webhook could reach it, and a held-back push was never reviewed. It
+    took a restart."""
+    board = Board(tmp_path / "queue.json")
+    down = threading.Event()
+    posts = []
+
+    def publish(event, _report):
+        posts.append(event.head_sha)
+        if event.head_sha == SHA_A:
+            kept = board.keep_head(
+                PrEvent(REPO, 7, SHA_B), at=datetime(2026, 11, 12, 21, tzinfo=UTC)
+            )
+            assert kept is Enqueue.KEPT
+            down.set()
+        return False
+
+    worker = _worker(
+        board, lambda _event, _cancel: ReviewRun(True, REPORT), publish, tmp_path
+    )
+    monkeypatch.setattr("atlas_reviewer.service_queue.SAVE_BACKOFF_S", 0.05)
+    monkeypatch.setattr("atlas_reviewer.service.SAVE_BACKOFF_S", 0.05)
+    real = board._store.write
+
+    def write(doc):
+        if down.is_set():
+            raise OSError(28, "No space left on device")
+        real(doc)
+
+    monkeypatch.setattr(board._store, "write", write)
+    board.enqueue(PrEvent(REPO, 7, SHA_A), at=datetime(2026, 11, 12, 20, tzinfo=UTC))
+    with _serving(tmp_path, board, worker) as server:
+        assert _becomes_true(lambda: down.is_set() and not board.saves_ok())
+        time.sleep(0.2)  # several failed saves
+        assert _health(server) == 503
+        assert board.states() == ((SHA_A, JobState.POSTING),)
+        down.clear()
+        assert _becomes_true(
+            lambda: board.states() == ((SHA_A, JobState.DONE), (SHA_B, JobState.DONE))
+        )
+        assert _health(server) == 200
+        assert json.loads(status_body(board, worker))["idle"] is True
+    assert posts == [SHA_A, SHA_B]
+
+
+def test_health_recovers_after_a_refused_delivery_leaves_the_queue_empty(
+    tmp_path, monkeypatch
+):
+    """The enqueue's own save fails and rolls back, so nothing is queued and
+    nothing would save again."""
+    board = Board(tmp_path / "queue.json")
+    left = _failing_store(board, monkeypatch, {"queued"}, 1)
+    with pytest.raises(OSError, match="No space"):
+        board.enqueue(PrEvent(REPO, 7, SHA_A))
+    assert left == [0]
+    worker = _worker(board, lambda _e, _c: ReviewRun(True, REPORT), root=tmp_path)
+    with _serving(tmp_path, board, worker) as server:
+        assert _becomes_true(board.saves_ok)
+        assert _health(server) == 200
+    assert board.states() == ()
+
+
+def test_a_stop_while_a_settle_waits_keeps_the_posted_reviews_job_and_draft(
+    tmp_path, monkeypatch
+):
+    """After the post the review may not become FAILED, whatever the store
+    does. A stop leaves the job posting with its draft; the next boot finds
+    the review on the pull request and settles it done."""
+    board = Board(tmp_path / "queue.json")
+    _failing_store(board, monkeypatch, {"done", "failed"}, 10_000)
+    event = PrEvent(REPO, 7, SHA_A)
+    draft = run_dir(tmp_path, event) / "draft.md"
+    posted = threading.Event()
+
+    def runner(_event, _cancel):
+        draft.parent.mkdir(parents=True)
+        draft.write_text("the review\n", encoding="utf-8")
+        return ReviewRun(True, REPORT)
+
+    def publish(_event, _report):
+        posted.set()
+        return False
+
+    worker = _worker(board, runner, publish, tmp_path)
+    board.enqueue(event)
+    worker.start()
+    assert posted.wait(5)
+    assert _becomes_true(lambda: not board.saves_ok())
+    worker.stop(5)
+    assert not worker.healthy()
+    assert board.states() == ((SHA_A, JobState.POSTING),)
+    assert draft.is_file()
+    rebooted = Board(tmp_path / "queue.json")
+    assert rebooted.states() == ((SHA_A, JobState.POST_PENDING),)
 
 
 def test_a_failed_save_rolls_back_enqueue_finish_and_begin_post(tmp_path, monkeypatch):

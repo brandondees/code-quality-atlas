@@ -510,8 +510,13 @@ flyp ssh console --app "$APP" -C "tail -n 200 /data/service.jsonl"
 ```
 
 If `flyp checks list` shows `/health` critical while the Machine is
-started, restart it and read the log. A 503 there means a worker died or
-the queue could not be saved, and GitHub will not redeliver the webhook:
+started, read the log. A 503 there means a worker died or the queue could
+not be saved, and GitHub will not redeliver the webhook. For a failed save
+(`queue save failed, trying again`), fix the store: free space on `/data`, or
+bring the database back. The worker tries the save every second and `/health`
+answers 200 again by itself, with no review lost. Restart for a dead worker,
+or for a save refused because another process changed the queue, which does
+not heal:
 
 ```sh
 flyp machine restart <id> --app "$APP"

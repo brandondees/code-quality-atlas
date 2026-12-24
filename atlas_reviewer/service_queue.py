@@ -143,9 +143,9 @@ class Job:
 # grows by one entry per pull request rather than with every delivery.
 MAX_REMEMBERED = 2_000
 MAX_SEEN = 20_000
-# After a failed queue save the worker waits this long before claiming
-# again. Without it a full disk turns the rollback into a tight loop.
-_SAVE_BACKOFF_S = 1.0
+# After a failed queue save the worker waits this long before claiming or
+# saving again. Without it a full disk turns the rollback into a tight loop.
+SAVE_BACKOFF_S = 1.0
 
 
 class Board:
@@ -1044,6 +1044,16 @@ class Board:
         ``/health`` uses this so a full disk is not reported as healthy."""
         return self._saves_ok
 
+    def retry_save(self) -> None:
+        """Save again once the backoff after a failed save is over. The
+        change that failed was rolled back, so its own caller retries it;
+        this only finds out that the store works again. Without it a queue
+        with nothing to claim never saves, and ``/health`` stays at 503
+        after the store has recovered (issue #1472)."""
+        with self._cv:
+            if not self._saves_ok and time.monotonic() >= self._save_retry_at:
+                self._save()
+
     def _delay(self, now: float, *, posts: bool = True) -> float | None:
         save_wait = self._save_retry_at - time.monotonic()
         if save_wait > 0:
@@ -1089,7 +1099,7 @@ class Board:
             )
         except Exception:
             self._saves_ok = False
-            self._save_retry_at = time.monotonic() + _SAVE_BACKOFF_S
+            self._save_retry_at = time.monotonic() + SAVE_BACKOFF_S
             raise
         self._saves_ok = True
         self._save_retry_at = 0.0
