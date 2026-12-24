@@ -2408,6 +2408,67 @@ def test_the_brief_post_drops_the_bookkeeping_and_keeps_the_protected():
     assert "`review_post_verbosity: brief`" in body
 
 
+def _secret_bullets(count):
+    return tuple(
+        f'possible committed secret (github-token) in `"config/k{n:03d}.py:1"`, '
+        "introduced; rotate if real"
+        for n in range(count)
+    )
+
+
+def test_the_secrets_section_survives_the_floor_the_brief_form_and_the_cut():
+    """Issue #1417: a committed secret is the controller's finding, so none
+    of the settings that lower the post removes it, and a tail that cuts
+    every finding out of the body does not reach it."""
+    from atlas_reviewer.lens_contract import Severity
+    from atlas_reviewer.repo_config import POST_VERBOSITY_BRIEF
+
+    report = dataclasses.replace(
+        REPORT,
+        limit_stops=tuple(f"stop-{i:04d}" for i in range(6000)),
+        findings=(FINDING, SECOND_FINDING),
+        secrets=_secret_bullets(1),
+    )
+    post = _floor(floor=Severity.BLOCKER, verbosity=POST_VERBOSITY_BRIEF)
+    body = render_comment(report, "k", lambda text: text, post=post)
+    assert "comment cut to fit the post limit" in body
+    assert FINDING not in body
+    assert "## Possible committed secrets" in body
+    assert "(github-token) in `config/k000.py:1`, introduced; rotate if real" in body
+
+
+def test_a_long_list_of_secrets_is_capped_and_the_rest_counted():
+    from atlas_reviewer.service_post import MAX_POSTED_SECRETS
+
+    report = dataclasses.replace(REPORT, secrets=_secret_bullets(MAX_POSTED_SECRETS))
+    body = render_comment(report, "k", lambda text: text)
+    assert body.count("rotate if real") == MAX_POSTED_SECRETS
+    assert "more in the draft" not in body
+    report = dataclasses.replace(
+        REPORT, secrets=_secret_bullets(MAX_POSTED_SECRETS + 3)
+    )
+    body = render_comment(report, "k", lambda text: text)
+    assert body.count("rotate if real") == MAX_POSTED_SECRETS
+    assert "[3 more in the draft]" in body
+
+
+def test_a_partial_post_names_a_committed_secret_and_an_error_post_does_not():
+    """Issue #1417: a review a refused key stopped part-way still posts what
+    the scan found. One that never ran posts only that it was not a review
+    (D92); its draft lists the secret, and a later review posts it."""
+    refused = ReviewReport(
+        (), (), "", (), (), (), "", review_error="model key out of credit",
+        coverage_complete=False, secrets=_secret_bullets(1),
+    )  # fmt: skip
+    body = render_comment(refused, "k", lambda text: text)
+    assert "not a review" in body
+    assert "committed secret" not in body
+    partial = dataclasses.replace(refused, lenses_run=("tracing",))
+    body = render_comment(partial, "k", lambda text: text)
+    assert "REVIEW PARTIAL" in body
+    assert "config/k000.py:1" in body
+
+
 def test_an_incomplete_brief_post_keeps_lenses_not_run():
     """The #757 composition's brief-aware pointer (the fix brief's
     call): an incomplete review's banner and its Findings note point the

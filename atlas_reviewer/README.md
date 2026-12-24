@@ -457,10 +457,10 @@ exception, from the #757 composition (r1 review of #770): on an
 **incomplete** review the brief post keeps `Lenses not run` too, because
 the REVIEW INCOMPLETE banner and the Findings section's incomplete note
 point the reader at that section by name — the pointer resolves, never
-dangles. The Findings section and the coverage note are never
-suppressible at any verbosity; there is no value above `full`, so no
-setting can make the post more verbose than the body the service already
-sends.
+dangles. The Findings section, the coverage note and the possible
+committed secrets are never suppressible at any verbosity; there is no
+value above `full`, so no setting can make the post more verbose than
+the body the service already sends.
 
 **An unusable line fails open to its key's default and is named.** A
 `review_severity_floor:` line that is not one of the four severity names
@@ -786,7 +786,9 @@ protocol review, then lists the draft's verified findings -- each finding
 line exactly as the controller rendered it in the draft (every
 model-authored field already an inert code span, the line uncapped so a
 long finding's `Fix:` and `Evidence:` survive), placed right after the
-recommendation; a comment cut to the post limit drops whole findings
+recommendation, after any possible committed secrets the scan found in
+the diff (path, line and pattern, never the value; at most 20, the rest
+counted; #1417); a comment cut to the post limit drops whole findings
 from the end (the draft lists them most severe first) and names the
 drops in the Findings section, rather than slicing a finding mid-span --
 then the lenses
@@ -3293,17 +3295,19 @@ a `Bridge` to the caller.
   output of its session, plus one whole read of the diff it is scoped to
   (#693, D1084): the coordinator starts that budget over
   for each attempt, so a retry begins whole, and a refusal names the
-  attempt that spent it. When three refusals have accumulated, the
-  turn's results go back and one finalize turn asks the model to
+  attempt that spent it. When three calls have been refused because that
+  budget is spent, the turn's results go back and one finalize turn asks the model to
   finalize with what it has; the tools stay on the request, because
   tool history next to an empty tools array is a shape the pinned
   Bedrock route is documented to reject, and the spent bridge refuses
   whatever the model still calls; the stop rides on what the attempt
   then delivers, naming the lens, the attempt and the cap. The two
   execution tools (D80) have caps of their own, per attempt: 8
-  `run_tests` calls and 8 `mutate` calls (provisional, below the call
-  cap, so executions cannot be the whole of an attempt's budget), each
-  refused like any other spent budget.
+  `run_tests` calls (`run_probe` counts as one) and 8 `mutate` calls
+  (provisional, below the call cap, so executions cannot be the whole of
+  an attempt's budget). The tools' descriptions state them. A call past
+  one is refused and leaves the lens partial, but the other tools still
+  run, so it does not count towards the finalize turn above (#1456).
 - **Exec.** Each read is a fixed git argv with every value shell-quoted,
   under `env -i`, `timeout` and `ulimit -f`. The `-c` options, environment
   and repository attributes disable config, hooks, pagers, transports,
@@ -3677,6 +3681,16 @@ D41 records the 2026-11-12 probe that did.
   contract-refused reply reaches the gate and is held like any other),
   and a finalize turn a stop or a limit injected never earns it -- those
   turns imply a placed tool call.
+  Both nudges show the lens its own reply, and what that reply carried is
+  kept (#1454): its verified findings merge into the next one through the
+  same merge a quote repair uses, a finding dropped for an unreadable
+  severity stays named, and a next reply that is refused leaves the
+  earlier findings standing, with one exception. When the refused reply
+  still has its one contract repair to come and the attempt stops before
+  the model answers that repair (a turn, call or time limit, or a failed
+  call), the attempt fails without the earlier findings. A finding whose
+  quote failed is named in the nudge instead, for the lens to give again
+  or drop.
 - **Checking the reply.** The reply must meet the finding contract
   (`lens_contract.py`) and name the lens and its body digest. Each quote is
   checked against the head file at the cited lines. The cited span is the
@@ -3953,8 +3967,12 @@ D41 records the 2026-11-12 probe that did.
     per-review merge/verify call reconciles what that exact key cannot
     (the plan's step 7). The verdict comes from verified, introduced
     defects only. Unverified findings are listed apart and never counted.
-    Possible committed secrets that the tools read are controller
-    findings.
+    Possible committed secrets are controller findings: every hit of the
+    pattern scan of the whole diff, whatever the lenses read (#1417), one
+    line per path and line, then any other the tools met. Only the scan's
+    hits are posted: a tool's may sit on a line the pull request never
+    shows, so it stays in the draft. A hit is a warning and does not
+    change the verdict.
   - **Synthesis merge.** A review with findings runs one bounded
     merge/verify call after the lenses (the plan's step 7), which reads
     the head tree through three read-only tools (`read_file`, a
@@ -3968,7 +3986,11 @@ D41 records the 2026-11-12 probe that did.
     and never verdict input. A `## Synthesis merge` section names what
     the call did; a call the review's limits refused, or a reply that
     does not reconcile, fails the review closed — REVIEW INCOMPLETE, the
-    findings stand unmerged, and the section names the cause.
+    findings stand unmerged, and the section names the cause. One entry
+    that is wrong on its own is ignored, or repaired when its meaning is
+    plain, and named in the section (D1287, #1376); only a reply that is
+    not one JSON object, or an entry that gives no reason, refuses the
+    rest.
   - **Prompt cache.** When the live adapters reported prompt-cache
     sessions (#695, D63), a `## Prompt cache` section follows the model
     calls line: one line per session — a conversation, bounded by its

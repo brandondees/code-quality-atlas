@@ -10,6 +10,7 @@ import pytest
 
 from atlas_reviewer.agentic_config import _apply, load_agentic_limits
 from atlas_reviewer.attestation import AttemptLedger, Cause, LensState
+from atlas_reviewer.bridge import SessionLimits
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.coordinator import status_line, synthesize
 from atlas_reviewer.lens_loop import (
@@ -44,6 +45,7 @@ class _NoSweepBridge:
     block, and whose grounding inventory is empty, so the pre-pass runs
     nothing."""
 
+    session_limits = SessionLimits()
     setup_failed = False
 
     def sweep_plan(self, diff):
