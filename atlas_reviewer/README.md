@@ -134,7 +134,8 @@ first connection. Each write is a compare-and-set on the row's version,
 so a second process writing the same queue is refused with a logged
 save failure instead of overwriting it. Each write also carries a
 `write_id`, so a write whose reply was lost is recognised as this
-process's own on the next save.
+process's own on the next save that reaches the database, however many
+fail in between.
 
 The connection opens at boot and stays open. A Postgres outage while
 running is a failed save, which the queue backs off and retries and
