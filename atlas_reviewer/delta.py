@@ -337,6 +337,10 @@ class DeltaScope:
     They are not the pull request's work, so they are named by count and not
     shown (`shown`), but `removed` and `resolution_paths` keep them: the
     evidence for a fixed finding may be there (issue #1479)."""
+    patchless: frozenset[str] = frozenset()
+    """The range's files GitHub showed no patch for: a binary file, one past
+    its diff limit, or a rename that changed nothing. `range_diff` cannot show
+    them, so the decision turn names those of the pull request."""
     identical_note: str = ""
     """Set only by `unchanged_diff_scope` (D1327): the sentence the draft
     carries when this empty delta was proved by comparing the pull
@@ -455,6 +459,19 @@ def delta_scope(
         removed=removed,
         range_diff=range_diff,
         base_diffs=base_diffs,
+        patchless=_patchless(compare),
+    )
+
+
+def _patchless(compare: Json) -> frozenset[str]:
+    """The comparison's files that carry no patch, by their new name."""
+    files = compare.get("files")
+    return frozenset(
+        item["filename"]
+        for item in (files if isinstance(files, list) else ())
+        if isinstance(item, dict)
+        and isinstance(item.get("filename"), str)
+        and not isinstance(item.get("patch"), str)
     )
 
 
@@ -811,6 +828,13 @@ each lens on its own concern -- the one-line concern summary under each
 name -- and say in the reason what in the incoming changes drove the
 call. A lens marked as citing the incremental diff is the highest-
 stakes reuse: its earlier findings sit on code the new commits touched.
+A block labeled files-without-a-patch, when there is one, names files the
+push changed that GitHub shows no patch for: you cannot see what changed
+in them.
+
+A file of the pull request that the push changed has to be read this
+round, so at least one lens re-runs then. When every lens would be
+reused, the controller re-runs the first one listed.
 
 When you are uncertain, re-run. A reuse the incoming changes would have
 contradicted silently shrinks this round's evaluation; an unnecessary
@@ -902,6 +926,9 @@ def decision_turn(
     parts.extend(fence(block, nonce) for block in context)
     return "\n\n".join(parts)
 
+
+NO_PATCH_LABEL = "files-without-a-patch"
+"""The decision turn's block naming the files `DeltaScope.patchless` holds."""
 
 DECISION_REASON_CHARS = 600
 """A decision reason's cap, matched to the draft's quoting default: a

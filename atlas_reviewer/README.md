@@ -694,11 +694,14 @@ after the carry-forward composes, the same `_reassess_call` the
 ledger-reuse path runs, recorded on the decision.
 When the delta could not be established there is no
 incremental diff to judge from, so no lens is reused and no decision
-call is made; an empty established delta (a merge-only push, or an
-established comparison whose files carry no readable patch) reuses
-every eligible lens without a call — the patchless case's touched paths
-still gate coverage, so a file they name that no ran lens read holds
-the review at COMMENT. A failed or refused decision call
+call is made; an empty established delta (a push that changed no file of
+the pull request, such as a merge of the base) reuses every eligible
+lens without a call. When the push did change a file of the pull
+request, at least one lens has to run, because a file no lens read this
+round holds the review at COMMENT. So when GitHub shows no patch for any
+of those files, every eligible lens re-runs, and when the judgment
+reuses every lens, the controller re-runs the first one and says so. A
+changed file with no patch is also named to the judgment. A failed or refused decision call
 falls back to re-running every lens, the safe direction — a reuse is
 never silently invented, and never silently kept on a broken reply.
 

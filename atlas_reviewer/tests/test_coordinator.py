@@ -4905,7 +4905,7 @@ def test_a_review_whose_lenses_are_all_reused_prepares_no_base(tmp_path):
             tmp_path, PLAN, ScriptedLensModel([], decisions=tuple(reuse)),
             models=[ScriptedLensModel([], decisions=tuple(reuse))] * len(PLAN),
             library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
-            round_log=log, delta=_delta_scope(),
+            round_log=log, delta=_delta_scope(resolution_paths=TAKEN_OUT),
         )  # fmt: skip
     finally:
         fleet.dispose()
@@ -6857,6 +6857,12 @@ def _round_log_with_prior(tmp_path, head: str = OLD, line: str = PRIOR_LINE):
     return log
 
 
+TAKEN_OUT = frozenset({"gone.py"})
+"""The touched paths of a push that only took a file out of the pull
+request: the decision call judges its patch, and no lens has to read a file,
+so the reply may reuse every lens (issue #1475)."""
+
+
 def _delta_scope(
     delta_from=OLD,
     resolution_paths=frozenset({"calc.py", "config/keys.py"}),
@@ -6874,8 +6880,9 @@ def _delta_scope(
     """The delta scope the CLI would thread in: an established delta
     with material (the review runs its lenses and the coordinator's
     decision call over it), the range's own removed-line pool, unless
-    the test narrows either. An empty `range_diff` is the merge-only
-    case, which reuses every eligible lens without a decision call."""
+    the test narrows either. An empty `range_diff` with no touched path of
+    the pull request is the merge-only case, which reuses every eligible
+    lens without a decision call."""
     from atlas_reviewer.delta import DeltaScope
 
     return DeltaScope(
@@ -7622,6 +7629,7 @@ def test_a_decision_call_crossing_the_deadline_mid_reservation_releases_the_room
             EVENT,
             [(LENS, "concern", False)],
             _delta_scope(),
+            frozenset(),
             model,
             spend,
             LIMITS.resolve(cross_limits=False),
@@ -7875,7 +7883,11 @@ def test_the_payload_carries_the_incremental_diff_not_the_full_diff(tmp_path):
         decisions=(_decided(lens=LENS, decision="reuse", reason="docs only"),),
     )
     result, _sprites = _lenses(
-        tmp_path, [LENS], model, round_log=log, delta=_delta_scope()
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
     )
     decision_text, carry_text = (request.messages[0].text for request in model.requests)
     for turn in (decision_text, carry_text):
@@ -8041,10 +8053,11 @@ def test_a_delta_touched_file_no_lens_read_is_unreviewed_and_blocks_coverage(tmp
     incomplete, and an otherwise-clean review cannot approve. This is an
     accounting rule, not a lens scope: no lens is narrowed. Mutant: the
     delta accounting dropped, which claims complete coverage over a file
-    no model saw this round."""
+    no model saw this round. The controller now re-runs a lens when all are
+    reused (issue #1475), so the case left is a run that dies unread."""
     log = _round_log_with_prior(tmp_path, line=f"L1-F1 nit calc.py:2 {PRIOR_TEXT}")
     model = ScriptedLensModel(
-        [_carry_reply(())],
+        [BoundaryError("the provider is down"), _carry_reply(())],
         decisions=(_decided(lens=LENS, decision="reuse", reason="docs only"),),
     )
     result, _sprites = _lenses(
@@ -8055,13 +8068,83 @@ def test_a_delta_touched_file_no_lens_read_is_unreviewed_and_blocks_coverage(tmp
         delta=_delta_scope(resolution_paths=frozenset({"newmod.py"})),
         diff=DELTA_ADDED_DIFF,
     )
-    assert result.lenses == ()
+    assert [d.reuse for d in result.lens_decisions] == [False]
     assert "newmod.py" in result.unreviewed_paths
     assert not result.coverage_complete
     # The approval the findings alone would allow is held at COMMENT.
     assert result.proposed_event is ReviewEvent.APPROVE
     assert result.event is ReviewEvent.COMMENT
     assert "a delta-touched file no lens read" in render_draft(result, Redactor())
+
+
+def test_a_push_with_no_readable_patch_re_runs_every_lens(tmp_path):
+    """Issue #1475: `calc.py` was touched and GitHub showed no patch, so the
+    plan reused every lens as if nothing had changed, and the review could
+    only end incomplete."""
+    log = _round_log_with_prior(tmp_path)
+    model = ScriptedLensModel([READ_ALL, final(), _carry_reply((_restated(),))])
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        delta=_delta_scope(range_diff="", resolution_paths=frozenset({"calc.py"})),
+    )
+    [decision] = result.lens_decisions
+    assert not decision.reuse and "no patch to judge from" in decision.reason
+    turns = [request.messages[0].text for request in model.requests]
+    assert not any(t.startswith("Lens decisions target") for t in turns)
+    assert result.coverage_complete
+
+
+def test_an_all_reuse_answer_re_runs_the_first_lens(tmp_path):
+    """The model may reuse every lens, but a file the push changed has to be
+    read this round, so the controller picks the first one and says so."""
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    both = (OTHER, LENS)
+    log.append(
+        RoundRecord(
+            EVENT.repo,
+            EVENT.pr_number,
+            OLD,
+            ",".join(both),
+            "COMMENT",
+            (),
+            False,
+            clean_lenses=both,
+        )
+    )
+    model = ScriptedLensModel(
+        [],
+        decisions=tuple(
+            _decided(lens=lens, decision="reuse", reason="docs only") for lens in both
+        ),
+    )
+    result, _sprites = _lenses(
+        tmp_path,
+        list(both),
+        model,
+        round_log=log,
+        delta=replace(_delta_scope(), patchless=frozenset({"config/keys.py", "x.py"})),
+        models=[
+            ScriptedLensModel(
+                [READ_ALL, final(lens=OTHER, digest=body_digest(OTHER_BODY))]
+            )
+        ],
+    )
+    assert [(d.lens, d.reuse) for d in result.lens_decisions] == [
+        (OTHER, False),
+        (LENS, True),
+    ]
+    assert "the controller chose to re-run it" in result.lens_decisions[0].reason
+    assert result.coverage_complete
+    # The touched file of the pull request that has no patch is named to the
+    # judgment; the one outside the pull request is not.
+    turn = model.requests[0].messages[0].text
+    assert "files-without-a-patch" in turn and "config/keys.py" in turn
+    assert "x.py" not in turn
 
 
 def test_a_delta_touched_file_a_re_run_lens_read_is_covered(tmp_path):
@@ -8147,7 +8230,7 @@ def test_a_reused_lens_reassesses_when_the_evidence_moved(tmp_path):
         [LENS],
         model,
         round_log=RoundLog(path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="b" * 64,
         telemetry=telemetry,
     )
@@ -8208,7 +8291,7 @@ def test_a_reused_lens_with_unchanged_evidence_makes_no_reassessment_call(tmp_pa
         [LENS],
         model,
         round_log=RoundLog(path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="c" * 64,
     )
     assert len(model.requests) == 2
@@ -8230,7 +8313,7 @@ def test_a_reused_lens_with_no_attributed_finding_makes_no_reassessment_call(tmp
         [LENS],
         model,
         round_log=log,
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="b" * 64,
     )
     assert len(model.requests) == 2
@@ -8539,7 +8622,7 @@ def test_chained_delta_rounds_persist_and_honor_the_evidence_digest(tmp_path):
         model_b,
         event=delta_event,
         round_log=RoundLog(log_path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest=unchanged,
     )
     turns_b = [request.messages[0].text for request in model_b.requests]
@@ -8567,7 +8650,7 @@ def test_chained_delta_rounds_persist_and_honor_the_evidence_digest(tmp_path):
         model_c,
         event=delta_event,
         round_log=RoundLog(log_path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest=moved,
     )
     reassess_turns = [
@@ -8605,7 +8688,7 @@ def test_a_reused_lens_reassessment_adding_a_blocker_flips_the_verdict(tmp_path)
         [LENS],
         model,
         round_log=log,
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="b" * 64,
     )
     assert any(
@@ -8770,7 +8853,7 @@ def test_the_post_synthesis_overruns_reach_the_drafts_tripwire_line(tmp_path):
         [LENS],
         model,
         round_log=RoundLog(path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="b" * 64,
     )
     assert len(model.requests) == 3

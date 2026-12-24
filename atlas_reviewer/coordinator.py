@@ -132,6 +132,7 @@ from atlas_reviewer.committed_secrets import NO_SECRETS, DiffSecrets, scan_diff
 from atlas_reviewer.dedupe import dedupe
 from atlas_reviewer.delta import (
     DELTA_DIFF_CHARS,
+    NO_PATCH_LABEL,
     CarryResult,
     DeltaScope,
     LensDecision,
@@ -2316,6 +2317,7 @@ def _review_lenses(
         event,
         planned,
         delta,
+        changed,
         round_log,
         model,
         spend,
@@ -4312,6 +4314,7 @@ def _delta_prelude(
     event: PrEvent,
     planned: Sequence[str],
     delta: DeltaScope | None,
+    changed: frozenset[str],
     round_log: RoundLog | None,
     model: LensModel,
     spend: Spend,
@@ -4338,6 +4341,7 @@ def _delta_prelude(
         planned,
         _reuse_eligible(records),
         delta,
+        changed,
         records,
         model,
         spend,
@@ -4414,6 +4418,7 @@ def _decide_lenses(
     planned: Sequence[str],
     eligible: frozenset[str],
     delta: DeltaScope,
+    changed: frozenset[str],
     records: Sequence[RoundRecord],
     model: LensModel,
     spend: Spend,
@@ -4442,10 +4447,19 @@ def _decide_lenses(
     is an ordinary full review. It is also skipped when the offer is
     empty (round-1 review of #760, Minor E): nothing is reusable, every
     lens re-runs structurally, and a billed call could not change the
-    outcome. An empty established delta -- a merge-only push, or an
-    established comparison with no readable patch -- is judged without a
-    call: no incoming change can affect any concern, so every eligible
-    lens's settled result stands and the carry-forward does the carrying.
+    outcome. An empty established delta -- a merge-only push, or a diff
+    proved identical -- touches no file of the pull request (`changed`) and
+    is judged without a call: no incoming change can affect any concern, so
+    every eligible lens's settled result stands and the carry-forward does
+    the carrying.
+
+    A push that touched a file of the pull request needs at least one lens to
+    run, because a reused result cannot have read the file as it is now
+    (`_delta_uncovered`), and the review would end incomplete (issue #1475).
+    With no readable patch there is nothing to judge from, so every eligible
+    lens re-runs. When the judgment reuses every lens, the controller re-runs
+    the first eligible one in plan order and its reason says so.
+
     A failed or refused judgment call falls back to re-running every
     eligible lens, with the failure named; a reuse is never silently
     invented, and never silently kept on a broken reply."""
@@ -4456,6 +4470,7 @@ def _decide_lenses(
         for lens in eligible_in_order
     )
     failure = ""
+    pushed = touched & changed
     if delta.note:
         decided = fallback_decisions(
             eligible_in_order,
@@ -4466,13 +4481,20 @@ def _decide_lenses(
         # Nothing is reusable: no billed judgment call, every planned
         # lens re-runs structurally below.
         decided = ()
+    elif pushed and not delta.range_diff:
+        decided = fallback_decisions(
+            eligible_in_order,
+            "the push changed files of the pull request, but GitHub gave no "
+            "patch to judge from",
+        )
     elif not delta.range_diff:
         decided = tuple(
             LensDecision(
                 lens,
                 True,
-                "the incremental diff is empty, so no incoming change "
-                "could affect any lens's concern",
+                "the incremental diff is empty: the push changed no file of "
+                "the pull request, so no incoming change could affect any "
+                "lens's concern",
             )
             for (lens, _concern, _flagged) in offered
         )
@@ -4484,6 +4506,7 @@ def _decide_lenses(
                 event,
                 offered,
                 delta,
+                pushed,
                 lens_trace.wrap_model(model),
                 spend,
                 resolved,
@@ -4499,6 +4522,8 @@ def _decide_lenses(
                 f"the coordinator's decision call failed ({failure}); every "
                 "lens re-runs on the whole pull request",
             )
+        if pushed and all(decision.reuse for decision in decided):
+            decided = _one_re_run(decided, planned)
     by_lens = {decision.lens: decision for decision in decided}
     for lens in planned:
         by_lens.setdefault(
@@ -4518,6 +4543,23 @@ def _decide_lenses(
         for lens in planned
     )
     return every, failure
+
+
+def _one_re_run(
+    decided: tuple[LensDecision, ...], planned: Sequence[str]
+) -> tuple[LensDecision, ...]:
+    """The judgment's all-reuse answer with its first lens re-run, unless a
+    planned lens it was not offered runs anyway."""
+    if len(decided) < len(planned):
+        return decided
+    first = decided[0]
+    chosen = replace(
+        first,
+        reuse=False,
+        reason="the controller chose to re-run it: the decision reused every "
+        "lens, and a file the push changed has to be read this round",
+    )
+    return (chosen, *decided[1:])
 
 
 def _cites_delta(
@@ -4603,6 +4645,7 @@ def _decision_call(
     event: PrEvent,
     offered: Sequence[tuple[str, str | None, bool]],
     delta: DeltaScope,
+    pushed: frozenset[str],
     traced_model: LensModel,
     spend: Spend,
     resolved: Limits,
@@ -4628,6 +4671,12 @@ def _decision_call(
     # The turn's own delta block is the guaranteed copy; a context block
     # the CLI built for the lenses would duplicate it.
     extra = tuple(block_ for block_ in blocks if block_.label != "delta-diff")
+    if unshown := sorted(delta.patchless & pushed):
+        names = "\n".join(unshown)
+        extra = (
+            UntrustedBlock(NO_PATCH_LABEL, RepoText(capped(names, DELTA_DIFF_CHARS))),
+            *extra,
+        )
     request = TurnRequest(
         decision_system(fence_nonce),
         (UserText(decision_turn(event, offered, block, extra, fence_nonce)),),

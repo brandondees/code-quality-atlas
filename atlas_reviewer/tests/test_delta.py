@@ -478,6 +478,7 @@ def test_the_delta_scope_is_the_ranges_touched_paths():
     # removal evidence lives. A gate path with no patch still refuses
     # on evidence, so the wider set cannot accept more.
     assert scope.resolution_paths == frozenset({"calc.py", "docs/from-main.md"})
+    assert scope.patchless == scope.resolution_paths
     assert scope.note == ""
     assert github.calls == [
         ("get_compare", "example-org/example-app", f"{OLD}...{NEW}"),
