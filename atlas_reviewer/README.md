@@ -600,6 +600,8 @@ exceptions that cancel it without one: going back to a commit whose own
 review failed, and an `/atlas review` comment on a commit that was already
 reviewed. An older or equally old delivery of a known commit is a replay
 and is refused: `duplicate` if that commit's review finished, else `stale`.
+The exception is a commit whose review failed: any redelivery of it is
+queued as a retry, an old one too.
 
 A kept head does not hold a queue slot while it waits: the queue records
 it as the pull request's pending follow-up, and queues it when the
