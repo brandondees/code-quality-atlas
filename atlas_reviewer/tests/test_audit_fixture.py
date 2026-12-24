@@ -336,3 +336,43 @@ def test_a_non_utf8_base_review_md_keeps_its_bytes(tmp_path):
     data = (base / "REVIEW.md").read_bytes()
     assert data.startswith(b"review_dependency_advisories: off\n\xff\n")
     assert data.endswith(b"review_ceiling_usd: 3.00\n")
+
+
+def test_an_over_bound_review_md_is_refused_before_anything_is_written(tmp_path):
+    from decimal import Decimal
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    (repo / "REVIEW.md").write_text("review_ceiling_usd: 25\n" + "x" * 65_520 + "\n")
+    with pytest.raises(ValueError, match="size bound"):
+        build_shard_fixture(
+            repo,
+            ["a.py", "REVIEW.md"],
+            "s",
+            ["a.py"],
+            tmp_path / "fx",
+            ceiling_usd=Decimal(6),
+        )
+    assert not (tmp_path / "fx").exists() or not any((tmp_path / "fx").iterdir())
+
+
+def test_crlf_in_the_base_review_md_is_kept(tmp_path):
+    from decimal import Decimal
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    (repo / "REVIEW.md").write_bytes(b"keep: me\r\nreview_ceiling_usd: 25\r\n")
+    out, _ = build_shard_fixture(
+        repo,
+        ["a.py", "REVIEW.md"],
+        "s",
+        ["a.py"],
+        tmp_path / "fx",
+        ceiling_usd=Decimal(6),
+    )
+    base = next(d for d in out.iterdir() if d.name.startswith("source-"))
+    assert (
+        base / "REVIEW.md"
+    ).read_bytes() == b"keep: me\r\nreview_ceiling_usd: 6.00\n"

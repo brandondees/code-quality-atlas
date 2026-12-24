@@ -143,6 +143,21 @@ def build_shard_fixture(
     not the repo's PR-review ceiling."""
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} is not empty")
+    in_shard = set(shard_paths)
+    base_paths = [p for p in tracked if p not in in_shard]
+    base_review_md = None
+    if ceiling_usd is not None:
+        # Built, and refused if unusable, before anything is written.
+        text = ""
+        if "REVIEW.md" in base_paths and is_inside_checkout(root, "REVIEW.md"):
+            try:
+                with (root / "REVIEW.md").open(
+                    encoding="utf-8", errors="surrogateescape", newline=""
+                ) as fh:
+                    text = fh.read()
+            except OSError:
+                text = ""
+        base_review_md = with_ceiling(text, ceiling_usd)
     out.mkdir(parents=True, exist_ok=True)
     head_sha = _sha(f"audit-head:{repo}:{shard_name}")
     base_sha = _sha(f"audit-base:{repo}:{shard_name}")
@@ -215,25 +230,13 @@ def build_shard_fixture(
         if is_inside_checkout(root, name):
             shutil.copyfile(root / name, out / target)
 
-    in_shard = set(shard_paths)
     _copy_tree(root, tracked, out / "source")
-    base_paths = [p for p in tracked if p not in in_shard]
     _copy_tree(root, base_paths, out / f"source-{base_sha[:7]}")
     base_dir = out / f"source-{base_sha[:7]}"
-    if ceiling_usd is not None:
-        text = ""
-        if "REVIEW.md" in base_paths and is_inside_checkout(root, "REVIEW.md"):
-            try:
-                text = (root / "REVIEW.md").read_text(
-                    encoding="utf-8", errors="surrogateescape"
-                )
-            except OSError:
-                text = ""
+    if base_review_md is not None:
         base_dir.mkdir(parents=True, exist_ok=True)
         (base_dir / "REVIEW.md").write_text(
-            with_ceiling(text, ceiling_usd),
-            encoding="utf-8",
-            errors="surrogateescape",
+            base_review_md, encoding="utf-8", errors="surrogateescape", newline=""
         )
     elif not base_paths:
         base_dir.mkdir(parents=True, exist_ok=True)
