@@ -5739,9 +5739,11 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
         raise UsageError(
             f"audit-fixture: {name!r} is not a planned shard; audit-plan lists them"
         )
+    excluded = [re.compile(x) for x in settings.exclude]
+    kept = [t for t in tracked if not any(rx.search(t) for rx in excluded)]
     try:
         out, unread = audit_fixture.build_shard_fixture(
-            root, tracked, shard.name, shard.paths, Path(args.out), repo=args.repo
+            root, kept, shard.name, shard.paths, Path(args.out), repo=args.repo
         )
     except FileExistsError as exc:
         raise UsageError(f"audit-fixture: {exc}") from None
@@ -5756,8 +5758,20 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
         f"estimate for this shard: ${cost:.4f} at {plan.lenses_per_shard} lenses (assumed rate)\n"
     )
     if unread:
-        run.out.write(f"not reviewed (unreadable as UTF-8 text): {', '.join(unread)}\n")
+        run.out.write(
+            "not reviewed (not UTF-8 text, a symlink, or outside the checkout): "
+            f"{', '.join(unread)}\n"
+        )
+    run.out.write(
+        "ceiling: eval-run applies the PR-review ceiling (the repo's REVIEW.md "
+        "review_ceiling_usd if the base tree has one, else its default), not the "
+        f"audit budget (${plan.budget_usd:.2f} for the run); the estimate above is not a cap\n"
+    )
     run.out.write(f"run: python -m atlas_reviewer eval-run --fixture {out}\n")
+    run.out.write(
+        "live (spends): add --allow-live-inference and --provider openrouter "
+        "(or tenant); the default provider is offline\n"
+    )
     return EXIT_OK
 
 

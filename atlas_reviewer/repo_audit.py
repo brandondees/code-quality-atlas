@@ -179,14 +179,35 @@ class AuditSettings:
         )
 
 
-_EXCLUDE_LINE = re.compile(
-    r"^audit_paths_exclude:[ \t]*([^#\n]*?)[ \t]*(?:#.*)?$", re.MULTILINE
-)
+_EXCLUDE_LINE = re.compile(r"^audit_paths_exclude:[ \t]*(.*?)[ \t]*$", re.MULTILINE)
+_COMMENT = re.compile(r"[ \t]#.*$")
+
+
+def _split_patterns(value: str) -> list[str]:
+    """Split on commas that are not inside `{}` or `[]`, so a quantifier
+    such as `gen{1,3}/` or a class such as `[a,b]` stays one pattern."""
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for ch in value:
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
 
 
 def repo_excludes(review_md: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The path regexes a repo's REVIEW.md `audit_paths_exclude:` line adds
-    (comma-separated; mirrors, generated copies), and the notes for any it
+    (comma-separated outside `{}`/`[]`, so a pattern cannot contain a bare
+    comma; a `#` starts a comment only after whitespace, so `^src/C#/` is
+    kept whole; mirrors, generated copies), and the notes for any it
     could not use. An unusable pattern is dropped with a note, never
     silently: what it would have excluded is then audited, not hidden.
     The caller passes a trusted copy of the file (the merge base's, not the
@@ -194,7 +215,8 @@ def repo_excludes(review_md: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     patterns: list[str] = []
     notes: list[str] = []
     for match in _EXCLUDE_LINE.finditer(review_md):
-        for raw in match.group(1).split(","):
+        value = _COMMENT.sub("", match.group(1))
+        for raw in _split_patterns(value):
             pattern = raw.strip()
             if not pattern:
                 continue

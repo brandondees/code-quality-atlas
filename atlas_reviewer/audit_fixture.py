@@ -11,7 +11,8 @@ shard with the product's own lens loop, picker, coverage accounting and
 budget limits, with no second review engine to keep in step.
 
 It writes files only: no model call, no network, nothing spent. Running
-the fixture with `--allow-live-inference` is what spends, and is the
+the fixture with `--allow-live-inference` (and `--provider openrouter` or
+`--provider tenant`; the default provider is offline) is what spends, and is the
 operator's to start after reading the estimate `audit-fixture` prints.
 """
 
@@ -59,12 +60,27 @@ def _write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
+def is_inside_checkout(root: Path, rel: str) -> bool:
+    """A tracked path that is a plain file within the checkout. A symlink,
+    or anything that resolves outside `root`, is refused: following it
+    would copy a file the repo does not hold (and a live run would send it
+    to the model provider)."""
+    src = root / rel
+    if src.is_symlink() or not src.is_file():
+        return False
+    try:
+        src.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _copy_tree(root: Path, paths: Sequence[str], dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for rel in paths:
-        src = root / rel
-        if not src.is_file():
+        if not is_inside_checkout(root, rel):
             continue
+        src = root / rel
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, target)
@@ -81,8 +97,8 @@ def build_shard_fixture(
 ) -> tuple[Path, tuple[str, ...]]:
     """Write the fixture for one shard under `out` (created; refused when
     it already holds files, so a rerun never mixes two shards). Returns the
-    directory and the shard paths that could not be read as UTF-8 text:
-    they are left out of the diff and the caller must report them as not
+    directory and the shard paths left out (not UTF-8 text, or a symlink or
+    a path outside the checkout): the caller must report them as not
     reviewed, never as clean."""
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} is not empty")
@@ -93,6 +109,9 @@ def build_shard_fixture(
     sections: list[str] = []
     unreadable: list[str] = []
     for rel in shard_paths:
+        if not is_inside_checkout(root, rel):
+            unreadable.append(rel)
+            continue
         try:
             text = (root / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):

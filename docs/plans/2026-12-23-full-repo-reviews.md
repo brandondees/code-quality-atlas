@@ -31,20 +31,21 @@ Also settings: `COVERAGE_<TIER>`, `LENSES_<TIER>` and `EXCLUDE` (comma-separated
 
 `DAILY_CAP_USD` is an audit-only number until the planner is wired to the service: the real per-repo cap (`ATLAS_REPO_DAILY_BUDGET_USD` or the installation's own) is passed in as `repo_cap_usd` (`--repo-cap` on the command) and the lower of the two is used. Before audits run for real, the service must pass that effective cap and the day's spend, or the "PR reviews first" rule does not hold.
 
-Repo-level: `REVIEW.md` `audit_paths_exclude:` (comma-separated path regexes, added to the exclusions) is read by `audit-plan` and `audit-fixture` from the checkout they are pointed at. A service audit must read the merge base's copy instead; that is not wired.
+Repo-level: `REVIEW.md` `audit_paths_exclude:` (path regexes separated by commas outside `{}`/`[]`, so a pattern cannot hold a bare comma; `#` starts a comment only after whitespace; added to the exclusions) is read by `audit-plan` and `audit-fixture` from the checkout they are pointed at. A service audit must read the merge base's copy instead; that is not wired.
 
 Not yet settings, planned: the other `REVIEW.md` keys (`audit_tier`, `audit_ceiling_usd`), the output target, and the list of scheduled repos.
 
 ## Step 2: a shard runs through the existing review path
 
-`audit-fixture --root DIR --out FIXTURE [--shard NAME]` writes one planned shard as a synthetic pull request: `pull.diff` adds every file of the shard, the head tree is the whole checkout and the base tree is the checkout without the shard's files. The output is an ordinary fixture (`github_fixture.FixtureGitHub`), so `eval-run --fixture FIXTURE` runs the product's own picker, lens loop, coverage accounting and limits over it, and `--allow-live-inference` is what spends. The command makes no model call and prints the assumed cost of that shard and the `eval-run` command. Files that are not UTF-8 text are left out of the diff and listed as not reviewed.
+`audit-fixture --root DIR --out FIXTURE [--shard NAME]` writes one planned shard as a synthetic pull request: `pull.diff` adds every file of the shard, the head tree is the whole checkout and the base tree is the checkout without the shard's files. The output is an ordinary fixture (`github_fixture.FixtureGitHub`), so `eval-run --fixture FIXTURE` runs the product's own picker, lens loop, coverage accounting and limits over it, and `--allow-live-inference` together with `--provider openrouter` (or `tenant`; the default provider is offline) is what spends. The command makes no model call and prints the assumed cost of that shard and the `eval-run` command. Files that are not UTF-8 text, symlinks and paths that resolve outside the checkout are left out of the diff and listed as not reviewed. Paths matching an exclude pattern are left out of both copied trees.
 
 Checked offline: a fixture for a 12-file shard runs through `eval-run` in 12 seconds with the offline model, which reads no files, so it reports `coverage_complete=false, unreviewed_files=12` as it should. No live run has been made.
 
 ## Known gaps
 
-- The estimate prices 2 lenses for smoke, but the picker chooses its own lens set per shard (the offline run used 6), so a live smoke run may cost more than `audit-plan` says. Calibrate on one real shard before trusting the number.
-- Both trees are copied in full. On this repo that is about 114 MB and the offline `eval-run` did not finish in 9 minutes, so mirror folders must be excluded with `audit_paths_exclude:` before a real run, and large repos may need a trimmed head tree.
+- The estimate prices 2 lenses for smoke, but the picker chooses its own lens set per shard (the offline model gives the picker no usable reply, so its 6 lenses are the fallback set, not a measured picker choice), so a live smoke run may cost more than `audit-plan` says. Calibrate on one real shard before trusting the number.
+- Both trees are copied in full. On this repo that is about 114 MB and the offline `eval-run` did not finish in 9 minutes, so mirror folders must be excluded with `audit_paths_exclude:` before a real run (excluded paths are not copied), and large repos may need a trimmed head tree.
+- `eval-run` is not bounded by the audit budget. It applies the PR-review ceiling (the repo's merge-base `REVIEW.md` `review_ceiling_usd`, 25 in this repo, else $10), and a shard that holds the root `REVIEW.md` leaves the base tree without it. `audit-fixture` prints the ceiling note beside the estimate; passing the audit's remaining budget to the run as its ceiling is not built.
 - One synthetic pull request per shard, run one at a time by the operator: there is no loop over shards, no resume, no combined report and no recorded spend yet.
 - The review that runs is the PR review, with its PR-shaped wording (it calls the shard a pull request). It is advisory and lists coverage, but audit-specific framing is not written.
 

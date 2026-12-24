@@ -79,12 +79,6 @@ def _run(*argv, env=None):
     return code, out.getvalue(), err.getvalue()
 
 
-def _mk(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    return repo
-
-
 def _git(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / "pkg").mkdir()
@@ -122,3 +116,37 @@ def test_audit_fixture_writes_the_top_shard_and_prints_the_estimate(tmp_path):
         "nope",
     )
     assert missing == cli.EXIT_USAGE and "not a planned shard" in err
+
+
+def test_symlinks_and_outside_paths_are_not_followed(tmp_path):
+    outside = tmp_path / "secret.txt"
+    outside.write_text("SECRET-OUTSIDE-CHECKOUT\n")
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "ok.py").write_text("x = 1\n")
+    (repo / "pkg" / "link.py").symlink_to(outside)
+    out, unread = build_shard_fixture(
+        repo,
+        ["pkg/ok.py", "pkg/link.py"],
+        "pkg",
+        ["pkg/ok.py", "pkg/link.py"],
+        tmp_path / "fx",
+    )
+    assert unread == ("pkg/link.py",)
+    assert "SECRET-OUTSIDE-CHECKOUT" not in (out / "pull.diff").read_text()
+    assert not (out / "source" / "pkg" / "link.py").exists()
+
+
+def test_exclude_patterns_survive_hash_and_braces():
+    pats, notes = repo_excludes("audit_paths_exclude: ^src/C#/, ^gen{1,3}/ # note\n")
+    assert pats == ("^src/C#/", "^gen{1,3}/") and notes == ()
+
+
+def test_excluded_paths_are_not_copied(tmp_path):
+    repo = _git(tmp_path / "r")
+    code, out, _ = _run(
+        "audit-fixture", "--root", str(repo), "--out", str(tmp_path / "fx")
+    )
+    assert code == 0
+    assert not (tmp_path / "fx" / "source" / "mirror").exists()
+    assert "ceiling:" in out and "--provider" in out
