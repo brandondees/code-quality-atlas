@@ -726,3 +726,202 @@ def test_vendor_credential_shapes_are_reported_in_a_diff(secret, label):
 def test_near_miss_vendor_shapes_are_not_reported(text):
     assert detect_secrets(f"see {text} here\n").hits == ()
     assert "REDACTED" not in redact(f"see {text} here").text
+
+
+# Issue #1483. The value is built at runtime, like every other one here.
+VALUE = fake_token("Zq", 24)
+_BASIC = base64.b64encode(f"app:{VALUE}".encode()).decode()
+_JWT = ".".join(("eyJ" + VALUE, VALUE, VALUE))
+_ESCAPED = '{\\"password\\": \\"' + VALUE + '\\"}'
+_TWICE = '{\\\\\\"password\\\\\\": \\\\\\"' + VALUE + '\\\\\\"}'
+
+
+@pytest.mark.parametrize(
+    ("template", "label"),
+    [
+        ('clientSecret = "{}"', "assignment"),
+        ('"accessToken": "{}"', "assignment"),
+        ("refreshToken: '{}'", "assignment"),
+        ("private refreshToken: string = '{}'", "assignment"),
+        ('config.dbPassword = "{}"', "assignment"),
+        ('myApiKey: "{}"', "assignment"),
+        ('secretKey = "{}"', "assignment"),
+        ('awsSecretAccessKey = "{}"', "assignment"),
+        ('JWTSecret = "{}"', "assignment"),
+        ('clientSecret := "{}"', "assignment"),
+        ('const clientSecret =\n  "{}"', "assignment"),
+        ("PGPASSWORD={}", "assignment"),
+        ("MYSQLPASSWORD={}", "assignment"),
+        ("REDISPASSWORD={}", "assignment"),
+        ("MONGOPASSWORD: {}", "assignment"),
+        ("export ELASTICSEARCHPASSWORD={}", "assignment"),
+        ('accessTokens = "{}"', "assignment"),
+        ("refreshTokens: {}", "assignment"),
+        ("postgres://app:{}@host/x", "url-password"),
+        ("DATABASE_URL=postgres://app:{}@host/x", "url-password"),
+        ("https://user:{}@host/x", "url-password"),
+        ("redis://:{}@host:6379/0", "url-password"),
+        ("--password {}", "secret-flag"),
+        ("--db-password '{}'", "secret-flag"),
+    ],
+)
+def test_everyday_shapes_are_redacted_and_reported(template, label):
+    """Issue #1483: only `_`, `.` and `-` joined a keyword to its name, and
+    nothing covered a password inside a URL or after a flag."""
+    text = template.format(VALUE)
+    out = redact(text)
+    assert out.text == template.format(f"[REDACTED:{label}]")
+    assert out.redaction_count == 1
+    scan = detect_secrets(text)
+    assert [h.label for h in scan.hits] == [label]
+    assert scan.values == (VALUE,)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Base64 may begin with a slash and hold more of them.
+        f"--token /9j/{VALUE}",
+        f"--token /{VALUE}/x",
+        # A plural name's value that looks like a credential.
+        f"{{accessTokens: {VALUE}, user: x}}",
+    ],
+)
+def test_a_value_like_a_path_or_a_counter_is_still_hidden(text):
+    assert VALUE not in redact(text).text
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        (f"Authorization: Basic {_BASIC}", "basic-auth"),
+        (f'{{"Authorization": "Basic {_BASIC}"}}', "basic-auth"),
+        (f"sent basic {_BASIC} to the proxy", "basic-auth"),
+        (_ESCAPED, "assignment"),
+        (_TWICE, "assignment"),
+        (f"ghs_1234567_{_JWT}", "github-token"),
+        (f"session_{_JWT}", "jwt"),
+    ],
+)
+def test_encoded_and_escaped_shapes_are_redacted_and_reported(text, label):
+    """Issue #1483. `ghs_<app id>_<jwt>` is GitHub's installation-token
+    format since 2026; the token is one value, prefix included."""
+    out = redact(text)
+    assert VALUE not in out.text and _BASIC not in out.text
+    assert f"[REDACTED:{label}]" in out.text
+    assert out.redaction_count == 1
+    assert [h.label for h in detect_secrets(text).hits] == [label]
+
+
+def test_an_escaped_value_ends_at_its_own_quote():
+    """The rest of the JSON survives; a quote inside the value, escaped one
+    level deeper, does not end it."""
+    tail_text = '\\", \\"user\\": \\"app\\"}'
+    inner = '{\\"password\\": \\"' + VALUE + '\\\\\\"rest'
+    assert redact(inner + tail_text).text == (
+        '{\\"password\\": \\"[REDACTED:assignment]' + tail_text
+    )
+    # A log cut before the closing quote.
+    assert VALUE not in redact('{\\"password\\": \\"' + VALUE).text
+
+
+def test_a_token_in_a_url_keeps_its_label_and_is_counted_once():
+    out = redact(f"https://x-access-token:{fake_token('ghs_')}@github.com/o/r")
+    assert out.text == "https://x-access-token:[REDACTED:github-token]@github.com/o/r"
+    assert out.redaction_count == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tokenCount = 12345678",
+        'secretary = "Alexandra"',
+        'clientSecretary = "Alexandra"',
+        "https://host/a:b@c",
+        "http://host:8080/path@v1",
+        "git@github.com:owner/repo.git",
+        "secretName: my-app-tls-1",
+        "passwordField = 'input-password-1'",
+        "this is basic functionality",
+        "Basic understanding of the API",
+        "usage: tool --token GITHUB_TOKEN",
+        "error: --password requires a value",
+        "tool --secret --verbose=1234567",
+        "class AppAccessToken:\n    abcdefgh-1234",
+        "maxTokens: options.maxTokens,",
+        "inputTokens = usage.inputTokens;",
+        "totalTokens := resp.TotalTokens",
+        '"completionTokens": 12345678,',
+        "maxTokensPerRequest = config.maxTokensPerRequest",
+        "tokensUsed: result.tokensUsed",
+        "RUN --mount=type=secret docker build --secret id=npmrc,src=/root/.npmrc .",
+        'docker build --secret "id=npmrc,src=/root/.npmrc" .',
+        "docker build --secret type=env,id=API_1 .",
+        "ansible --private-key ~/.ssh/id_ed25519",
+        "tool --private-key /etc/ssl/key-1.pem --token ./secrets/token-1",
+        "tool --access-key /Users/dev/key-1.json",
+    ],
+)
+def test_near_misses_of_the_new_shapes_stay_untouched(text):
+    assert redact(text).text == text
+    assert detect_secrets(text).hits == ()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'TOKEN_ENV = "APP_GITHUB_TOKEN"',
+        'CREDENTIALS_REFUSED = "credentials-refused"',
+        'accessToken: "access_token"',
+        "accessToken = readAccessToken()",
+        "clientSecret: process.env.CLIENT_SECRET",
+        "postgres://user:password@localhost/db",
+        "postgres://postgres:postgres@localhost/db",
+        "postgres://${DB_USER}:${DB_PASSWORD}@host/db",
+        "Authorization: Basic authentication",
+        '--password "please enter your password"',
+    ],
+)
+def test_identifiers_and_stand_ins_are_not_reported(code):
+    """A constant that holds a variable's name, or only repeats its own
+    name, is code; a finding is raised for each hit, so camelCase names
+    must not add more of these."""
+    assert detect_secrets(code).hits == ()
+
+
+def test_a_value_with_a_word_its_name_lacks_is_still_reported():
+    assert detect_secrets('client_secret = "client-secret-Zq9"').hits
+    assert detect_secrets('password = "password"').hits
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "-eyJ",
+        "eyJaaaaaaaa.",
+        "ghs_1_eyJ",
+        "a://b:",
+        "a-",
+        "basic ",
+        "--token ",
+        'password=\\"',
+        'password=\\"a\\\\\\"',
+        "tokenA",
+        "_aBToken",
+        "tokensA",
+        "aTokens=",
+        "A",
+        "AAAAAAAAAAAAAAAA_",
+        "--token /a",
+        "--secret id=",
+        "\\",
+    ],
+)
+def test_the_new_shapes_stay_linear_on_adversarial_input(unit):
+    import time
+
+    text = unit * (200_000 // len(unit))
+    start = time.monotonic()
+    redact(text)
+    detect_secrets(text)
+    assert time.monotonic() - start < 2.0

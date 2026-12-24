@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from http.client import HTTPConnection
+from http.client import BadStatusLine, HTTPConnection, IncompleteRead
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +25,9 @@ from cryptography.fernet import Fernet
 from atlas_reviewer.budget import DailySpend, no_installation_cap, spend_file
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ledger import FileLedger, carry_runner_ledger
-from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
+from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT, BoundaryError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import event_runner_name
 from atlas_reviewer.service import (
@@ -53,7 +54,7 @@ from atlas_reviewer.service import (
 )
 from atlas_reviewer.service_admit import signature_matches
 from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
-from atlas_reviewer.service_run import ReviewReport, ReviewRun, run_dir
+from atlas_reviewer.service_run import APP_KEY_ENV, ReviewReport, ReviewRun, run_dir
 from atlas_reviewer.telemetry import JsonlSink, Telemetry
 
 SECRET = "webhook-secret-value"
@@ -6513,7 +6514,7 @@ def _installation_store(tmp_path: Path):
     return InstallationStore.open(tmp_path, env)
 
 
-def _installation_body(action="installation.deleted", installation=_INSTALLATION):
+def _installation_body(action="deleted", installation=_INSTALLATION):
     return json.dumps({"action": action, "installation": {"id": installation}}).encode()
 
 
@@ -6535,11 +6536,38 @@ def test_an_installation_deleted_delivery_deletes_the_stored_state(tmp_path):
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         installations=store,
     )
     assert result.status == 200
     assert store.load(str(_INSTALLATION)) is None
+
+
+@pytest.mark.parametrize(
+    ("event", "action"),
+    [
+        ("installation", "created"),
+        ("installation", "suspend"),
+        ("installation", "unsuspend"),
+        ("installation", "new_permissions_accepted"),
+        ("installation", None),
+        ("installation_repositories", "deleted"),
+    ],
+)
+def test_only_an_uninstall_deletes_the_stored_state(tmp_path, event, action):
+    """Issue #1408: matching the `installation` event alone would delete a
+    live installation's key on every other action GitHub sends with it."""
+    store = _installation_store(tmp_path)
+    store.set_cap(str(_INSTALLATION), Decimal("8.00"))
+    result = _deliver(
+        _config(tmp_path),
+        Board(tmp_path / "queue.json"),
+        _installation_body(action=action),
+        event=event,
+        installations=store,
+    )
+    assert result.status == 202
+    assert store.load(str(_INSTALLATION)) is not None
 
 
 def test_an_installation_deleted_delivery_without_an_id_is_ignored_and_named(
@@ -6553,7 +6581,7 @@ def test_an_installation_deleted_delivery_without_an_id_is_ignored_and_named(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(installation=None),
-        event="installation.deleted",
+        event="installation",
         telemetry=telemetry,
         installations=store,
     )
@@ -6567,8 +6595,8 @@ def test_an_installation_deleted_delivery_on_a_broken_store_answers_500(
     tmp_path,
 ):
     """A store the service cannot read right now must not swallow the
-    deletion: the 500 makes GitHub re-deliver, so the deletion is
-    retried instead of lost, and the gap is on the telemetry."""
+    deletion: the 500 is what the intake inbox retries, and the gap is on
+    the telemetry."""
     # A record on disk with no key configured: the broken store.
     from atlas_reviewer.installation_store import InstallationStore, store_root
     from atlas_reviewer.ledger import make_private_dirs
@@ -6583,7 +6611,7 @@ def test_an_installation_deleted_delivery_on_a_broken_store_answers_500(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         telemetry=telemetry,
         installations=store,
     )
@@ -6604,7 +6632,7 @@ def test_an_installation_deleted_delivery_on_an_unconfigured_store_answers_ok(
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
         _installation_body(),
-        event="installation.deleted",
+        event="installation",
         installations=store,
     )
     assert result.status == 200
@@ -6863,10 +6891,229 @@ def test_the_sweep_boot_log_names_the_skipped_strays(tmp_path):
     )
     config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
     lines: list[str] = []
-    _retention_sweep(store, config, lines.append)
+    _retention_sweep(
+        store, config, lines.append, _uninstall_check(_AppApi({"/app": 200}))
+    )
     assert any("deleted 1 record(s)" in line for line in lines)
     assert any("skipped 1 non-record file(s)" in line for line in lines)
     assert store.load(str(_INSTALLATION)) is None
+
+
+class _AppApi:
+    """GitHub's `/app` routes: a status per path, 404 for any other
+    installation, or an exception to raise."""
+
+    def __init__(self, answers, app_id=77):
+        self.answers = answers
+        self.app_id = app_id
+        self.asked: list[str] = []
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        assert method == "GET" and headers["Authorization"] == "Bearer app-jwt"
+        path = url.removeprefix("https://api.github.com")
+        self.asked.append(path)
+        answer = self.answers.get(path, 404)
+        if isinstance(answer, Exception):
+            raise answer
+        return HttpResponse(answer, {}, json.dumps({"id": self.app_id}).encode())
+
+
+def _uninstall_check(api):
+    from atlas_reviewer.uninstall_check import UninstallCheck
+
+    return UninstallCheck(api, lambda: "app-jwt", "77")
+
+
+def _month_old_store(tmp_path):
+    """A tenant's record last saved 31 days ago."""
+    store = _installation_store(tmp_path)
+    clock = store.clock
+    store.clock = lambda: clock() - timedelta(days=31)
+    store.record_consent(str(_INSTALLATION))
+    store.store_credentials(
+        str(_INSTALLATION),
+        "https://models.example.invalid/api/v1",
+        _TENANT_KEY,
+        "openai/gpt-4o",
+    )
+    store.clock = clock
+    return store
+
+
+_INSTALLATION_PATH = f"/app/installations/{_INSTALLATION}"
+
+
+def test_the_sweep_asks_github_before_it_deletes_a_record(tmp_path):
+    """Issue #1407: 404 for the installation, from the App GitHub
+    confirmed, is what deletes; a live installation keeps its record."""
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+    installed = _AppApi({"/app": 200, _INSTALLATION_PATH: 200})
+    _retention_sweep(store, config, lines.append, _uninstall_check(installed))
+    assert installed.asked == ["/app", _INSTALLATION_PATH]
+    assert store.load(str(_INSTALLATION)) is not None
+    assert lines == []
+
+    gone = _AppApi({"/app": 200, _INSTALLATION_PATH: 404})
+    _retention_sweep(store, config, lines.append, _uninstall_check(gone))
+    assert store.load(str(_INSTALLATION)) is None
+    assert len(lines) == 1 and "deleted 1 record(s)" in lines[0]
+
+
+@pytest.mark.parametrize(
+    ("api", "reason"),
+    [
+        (_AppApi({"/app": 200, _INSTALLATION_PATH: 500}), "HTTP 500"),
+        (
+            _AppApi({"/app": 200, _INSTALLATION_PATH: BoundaryError("timed out")}),
+            "could not be asked",
+        ),
+        (
+            _AppApi({"/app": 200, _INSTALLATION_PATH: BadStatusLine("garbage")}),
+            "could not be asked (BadStatusLine)",
+        ),
+        (_AppApi({"/app": IncompleteRead(b"")}), "could not be asked"),
+        (_AppApi({"/app": 401}), "HTTP 401 for the App itself"),
+        (_AppApi({"/app": BoundaryError("timed out")}), "could not be asked"),
+        # The credentials work, for some other App: its 404 says nothing.
+        (_AppApi({"/app": 200}, app_id=78), "did not confirm the configured App"),
+        (None, "no usable App credentials"),
+    ],
+    ids=[
+        "500",
+        "timeout",
+        "garbled",
+        "app cut",
+        "app 401",
+        "app timeout",
+        "another app",
+        "no credentials",
+    ],
+)
+def test_the_sweep_keeps_a_record_when_github_cannot_tell(tmp_path, api, reason):
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+    check = None if api is None else _uninstall_check(api)
+    _retention_sweep(store, config, lines.append, check)
+    record = store.load(str(_INSTALLATION))
+    assert record is not None and record.key == _TENANT_KEY
+    assert len(lines) == 1
+    assert "kept 1 record(s)" in lines[0] and reason in lines[0]
+    for value in (_TENANT_KEY, "models.example.invalid", str(_INSTALLATION)):
+        assert value not in lines[0]
+
+
+def test_one_unanswered_question_ends_the_asking():
+    """A GitHub that does not answer costs one timeout, not one per
+    record."""
+    api = _AppApi({"/app": 200, "/app/installations/1": BoundaryError("timed out")})
+    check = _uninstall_check(api)
+    assert check("1") is None
+    assert check("2") is None
+    assert api.asked == ["/app", "/app/installations/1"]
+
+
+def test_the_uninstall_check_needs_the_app_credentials():
+    from atlas_reviewer.service import _uninstall_check as from_env
+
+    assert from_env({}) is None
+    assert from_env({"ATLAS_GITHUB_APP_ID": "77"}) is None
+    assert (
+        from_env({"ATLAS_GITHUB_APP_ID": "77", APP_KEY_ENV: "not-a-real-key"})
+        is not None
+    )
+
+
+def test_the_boot_sweep_is_given_the_uninstall_check(tmp_path, monkeypatch):
+    """The wiring from `main` to the sweep: with it dropped, the boot
+    would keep every record and never catch a missed uninstall."""
+    import atlas_reviewer.service as service_mod
+
+    env = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        "ATLAS_GITHUB_APP_ID": "77",
+        "ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION),
+        "ATLAS_GITHUB_APP_SLUG": "atlas-test",
+        APP_KEY_ENV: "not-a-real-key",
+        "ATLAS_INSTALLATION_STORE_KEY": Fernet.generate_key().decode("ascii"),
+    }
+    check = _uninstall_check(_AppApi({}))
+    served: dict[str, object] = {}
+    with monkeypatch.context() as patched:
+        patched.setattr(service_mod, "_uninstall_check", lambda given: check)
+        patched.setattr(
+            service_mod, "serve", lambda config, env, **kwargs: served.update(kwargs)
+        )
+        main(env=env)
+    assert served["uninstall_check"] is check
+
+    # The sweep must not hold up the start: GitHub can take seconds for each
+    # record, so this one ends only once the service is serving.
+    serving, swept = threading.Event(), threading.Event()
+    given: list[object] = []
+
+    def slow_sweep(store, config, log, check=None):
+        given.append((check, serving.wait(5)))
+        swept.set()
+
+    def serve_forever(self):
+        serving.set()
+        assert swept.wait(5)
+
+    monkeypatch.setattr(service_mod, "_retention_sweep", slow_sweep)
+    monkeypatch.setattr(ReviewServer, "serve_forever", serve_forever)
+    config = dataclass_replace(config_from_env(env), host="127.0.0.1", port=0)
+    assert serve(config, env, log=lambda line: None, uninstall_check=check) == 0
+    assert given == [(check, True)]
+
+
+def test_a_sweep_that_breaks_is_named_without_a_stored_value(tmp_path):
+    """It runs on its own thread, where an error would only reach stderr."""
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+
+    def broken(_ident):
+        raise ValueError(_TENANT_KEY)
+
+    _retention_sweep(store, config, lines.append, broken)
+    assert lines == [
+        "atlas-reviewer: the installation retention sweep failed: ValueError"
+    ]
+    assert store.load(str(_INSTALLATION)) is not None
+
+
+def test_the_service_names_its_installation_on_the_ledger(tmp_path, monkeypatch):
+    """Issue #1380: the cap adds up the lines of one installation, so the
+    service's own ledger must name the one it reviews for."""
+    given: list[DailySpend] = []
+    real_init = Worker.__init__
+
+    def init(self, *args, **kwargs):
+        given.append(kwargs["spend"])
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Worker, "__init__", init)
+    monkeypatch.setattr(ReviewServer, "serve_forever", lambda self: None)
+    env = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        "ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION),
+    }
+    config = dataclass_replace(config_from_env(env), host="127.0.0.1", port=0)
+    assert serve(config, env, log=lambda line: None) == 0
+    assert [spend.installation for spend in given] == [str(_INSTALLATION)]
 
 
 def test_the_worker_runs_on_the_source_chosen_at_claim_time(tmp_path):

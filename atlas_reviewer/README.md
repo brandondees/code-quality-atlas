@@ -851,7 +851,12 @@ per installation:
   is posted for it.
 - **The per-installation daily cap** — set by the installation admin on
   S10's settings page, enforced alongside the per-repo budget with the
-  stricter of the two governing each admission. When no cap is set, none
+  stricter of the two governing each admission. It is held against the
+  day's committed spend of all the installation's repositories together:
+  each ledger line names the installation it was spent for, and a line
+  from before lines did counts as this one's. A spend file of any of its
+  repositories that cannot be read holds the cap (the gap names the
+  file), but not another repository's daily budget. When no cap is set, none
   applies and the per-repo budgets remain the bound. Its value is S10's
   installation store (see the next section); the store-backed provider
   replaces S9's always-none one wherever the store is configured, and a
@@ -960,13 +965,23 @@ refusal, unknown price, or store failure fails the review with the
 failure named plainly in fixed phrases — never a clean-looking
 "Findings: None" — and the key is never echoed in any of them.
 
-**Retention.** The `installation.deleted` webhook deletes the
-installation's stored state — credentials, cap and consent. A delivery
-the service cannot honor right now (a store it cannot read) is answered
-500, which GitHub re-delivers, so the deletion is retried rather than
-lost, with the gap named on the telemetry. A retention-window sweep at
-boot deletes records unrefreshed past `ATLAS_INSTALLATION_RETENTION_DAYS`
-(default 30), catching a missed webhook.
+**Retention.** The uninstall webhook (`X-GitHub-Event: installation`
+with `"action": "deleted"`) deletes the installation's stored state —
+credentials, cap and consent — and any temp file a crashed write of it
+left behind. No other `installation` action deletes anything. A delivery
+the service cannot honor right now (a store it cannot read) is a 500,
+with the gap named on the telemetry. GitHub does not send it again by
+itself: with the intake inbox on (the default), the intake thread retries
+it for about 34 minutes; with the inbox off, the next boot's redelivery
+pass asks GitHub for it again. A retention sweep catches a missed
+webhook. It runs once per boot, on its own thread after the service starts
+listening, so a slow GitHub delays no webhook. For each record unrefreshed
+past `ATLAS_INSTALLATION_RETENTION_DAYS` (default 30) it asks GitHub, as the App, whether the installation still exists
+(`GET /app/installations/{id}`, after `GET /app` has confirmed the App's
+own id), and deletes the record only on a 404. An installation that is
+still there keeps its key, cap and limits however long ago they were
+saved. When GitHub cannot tell — any other status, a timeout, no App
+credentials — the record is kept and the service log says how many.
 
 **Not yet set in any deployment.** `ATLAS_INSTALLATION_STORE_KEY`,
 `ATLAS_INSTALLATION_RETENTION_DAYS`, and the three `ATLAS_TENANT_*`
@@ -2356,6 +2371,15 @@ the result. Otherwise the stop ends the review right then, before any
 further GitHub or model work. The cleanup budget bounds the delete, and
 SIGKILL still ends the process.
 
+In an agentic review the stop also ends the lenses, which run on other
+threads: no further model call is made, no queued lens starts, and every
+runner is destroyed at once, a background sweep's and grounding pass's
+included. A model call already in flight cannot be recalled. The review
+waits for it within the same budget and then ends without it, but the
+process may stay until that call returns or SIGKILL ends it. A lens attempt
+the stop cut short is left open, so the next review of that head may retry
+it.
+
 `--state-dir DIR` is a top-level option, so it goes before the subcommand.
 Every file the controller creates (the `--out` draft, telemetry and an
 `--events` file's lock, the runner ledger and the review lock) is created
@@ -2424,7 +2448,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_HEAD_CHANGE_CANCEL_FRACTION` | webhook service | The "early" threshold the cancel branch compares the lenses-settled and budget-spent fractions against, 0.0 to 1.0 (default 0.5). A code push under it on both measures cancels the running review |
 | `ATLAS_REPO_DAILY_BUDGET_USD` | webhook service | The per-repo daily budget (config slice S9, D81; default $100 per repo per UTC day). Once a repo's day has spent this much committed model spend, further reviews are refused at admission and re-checked at preflight, and the record says plainly "skipped: daily budget reached" -- never a clean-looking review. The total is one append-only `<state dir>/spend/<owner>-<repo>-<UTC date>.jsonl` file per repo per day; see the spend-bounds section below |
 | `ATLAS_INSTALLATION_STORE_KEY` | webhook service | The Fernet key the installation store's records are encrypted at rest under (config slice S10, part A; **not yet set in any deployment**). Unset with no records on disk is the unconfigured store: no tenant path, no caps. Unset with records on disk, or set to a value that is not a valid Fernet key, is the broken store: every read raises, reviews refuse, and the cap check refuses with "skipped: installation store unavailable". The key is a service secret and never reaches a child, a Sprite, or the log |
-| `ATLAS_INSTALLATION_RETENTION_DAYS` | webhook service | The retention sweep's window in days (config slice S10, part A; default 30; **not yet set in any deployment**). At boot, stored installation state unrefreshed past the window is deleted, catching a missed `installation.deleted` webhook |
+| `ATLAS_INSTALLATION_RETENTION_DAYS` | webhook service | The retention sweep's window in days (config slice S10, part A; default 30; **not yet set in any deployment**). At boot, stored installation state unrefreshed past the window is deleted when GitHub confirms the App is no longer installed, catching a missed uninstall webhook |
 | `ATLAS_TENANT_MODEL_KEY` | tenant review child | The installation's own model API key (config slice S10, part A; **not yet set in any deployment**). The one credential variable the child env allowlist gains; it travels only on a tenant-path run, is scrubbed like the other secrets, and never reaches a Sprite |
 | `ATLAS_TENANT_BASE_URL` | tenant review child | The installation's own endpoint base URL (config slice S10, part A; **not yet set in any deployment**). HTTPS only; every connection's resolved addresses are checked against the egress blocklist and pinned (see the installation-store section) |
 | `ATLAS_TENANT_MODEL` | tenant review child | The model the installation chose, within what its own endpoint serves (config slice S10, part A; **not yet set in any deployment**). Priced from the operator's price table; a model with no entry there is refused, a zero-priced model is allowed |
@@ -4072,6 +4096,7 @@ D41 records the 2026-11-12 probe that did.
 | `head_change.py` | the keep-or-cancel decision for a push that lands mid-review (#702, D79): the range's classification, the progress read back from the run's events file, the pure decision, and the live classification reads | GitHub (classification reads) |
 | `delta.py` | the delta review a kept head's follow-up runs (#702, D83): the delta scope — what is new and the resolution gate, not a lens scope — the coordinator's per-lens re-run/reuse decision, the incremental-diff highlight block, the prior findings parsed from the round record, the carry-forward turn's pieces and the composition | GitHub (the range comparison) |
 | `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
+| `uninstall_check.py` | ask GitHub, as the App, whether an installation is gone, before the retention sweep deletes its record | GitHub (`/app`, `/app/installations/{id}`) |
 | `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
 | `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
 | `service_dispatch.py` | review runs handed to worker processes through Postgres behind `ATLAS_REVIEW_DISPATCH=postgres` (D1230): the coordinator's `RemoteRunner`, the worker loop, and the run files streamed back as chunks | the `atlas_runs` and `atlas_run_chunks` tables |
