@@ -7053,6 +7053,29 @@ def test_the_boot_sweep_is_given_the_uninstall_check(tmp_path, monkeypatch):
     assert swept == [check]
 
 
+def test_the_service_names_its_installation_on_the_ledger(tmp_path, monkeypatch):
+    """Issue #1380: the cap adds up the lines of one installation, so the
+    service's own ledger must name the one it reviews for."""
+    given: list[DailySpend] = []
+    real_init = Worker.__init__
+
+    def init(self, *args, **kwargs):
+        given.append(kwargs["spend"])
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Worker, "__init__", init)
+    monkeypatch.setattr(ReviewServer, "serve_forever", lambda self: None)
+    env = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        "ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION),
+    }
+    config = dataclass_replace(config_from_env(env), host="127.0.0.1", port=0)
+    assert serve(config, env, log=lambda line: None) == 0
+    assert [spend.installation for spend in given] == [str(_INSTALLATION)]
+
+
 def test_the_worker_runs_on_the_source_chosen_at_claim_time(tmp_path):
     """The runner sees the chosen source, and the context is clear again
     after the review. Kills a worker that probes and then forgets to hand

@@ -849,7 +849,12 @@ per installation:
   is posted for it.
 - **The per-installation daily cap** — set by the installation admin on
   S10's settings page, enforced alongside the per-repo budget with the
-  stricter of the two governing each admission. When no cap is set, none
+  stricter of the two governing each admission. It is held against the
+  day's committed spend of all the installation's repositories together:
+  each ledger line names the installation it was spent for, and a line
+  from before lines did counts as this one's. A spend file of any of its
+  repositories that cannot be read holds the cap (the gap names the
+  file), but not another repository's daily budget. When no cap is set, none
   applies and the per-repo budgets remain the bound. Its value is S10's
   installation store (see the next section); the store-backed provider
   replaces S9's always-none one wherever the store is configured, and a

@@ -648,7 +648,10 @@ class DailySpend:
     must never open the budget. `refusal` applies the two bounds -- the
     per-repo daily budget and, when one is set, the installation's daily
     cap; the stricter of the two wins each check, and an unset cap means
-    none applies. The check-then-act race between `refusal` and the next
+    none applies. The budget is held against the one repo's total, the cap
+    against the installation's across every repo (`installation_committed`),
+    so each new line names `installation`, the App installation this
+    deployment reviews for. The check-then-act race between `refusal` and the next
     `record` is named and bounded (D81): two concurrent deliveries for
     one repo can both pass before either commits, so the overshoot past
     the day's budget is at most the in-flight reviews times each one's
@@ -660,6 +663,7 @@ class DailySpend:
     daily_budget_usd: Decimal = DEFAULT_REPO_DAILY_BUDGET_USD
     cap_for: InstallationCap = no_installation_cap
     today: Callable[[], date] = field(default_factory=lambda: _utc_today)
+    installation: str = ""
 
     def __post_init__(self) -> None:
         if self.daily_budget_usd <= 0:
@@ -674,23 +678,31 @@ class DailySpend:
         the day's total (D81's stated degradation). A file this module
         cannot parse returns `(None, gap)`: the caller refuses, so a
         ledger this service cannot read never opens the budget."""
+        return _file_total(self.file(repo))
+
+    def installation_committed(self, installation: str) -> tuple[Decimal | None, str]:
+        """The day's committed spend for one installation across every
+        repository, as `(total, gap)`: the figure its daily cap bounds.
+
+        A line that names another installation is left out. A line that
+        names none (written before lines did) counts, and so does every
+        line when `installation` is unknown (empty): that can only make
+        the cap refuse earlier. A file that cannot be read returns
+        `(None, gap)` with the gap naming it, whichever repository it
+        belongs to, because the installation's total is then unknown."""
+        directory = self.state_root / "spend"
+        suffix = f"-{self.today().isoformat()}.jsonl"
         try:
-            text = self.file(repo).read_text(encoding="utf-8")
+            names = sorted(n for n in os.listdir(directory) if n.endswith(suffix))
         except FileNotFoundError:
             return Decimal(0), ""
-        except (OSError, UnicodeDecodeError) as exc:
-            return None, f"the day's spend file could not be read: {exc}"
+        except OSError as exc:
+            return None, f"the day's spend files could not be listed: {exc}"
         total = Decimal(0)
-        for number, line in enumerate(text.splitlines(), 1):
-            if not line.strip():
-                continue
-            amount = _record_amount(line)
+        for name in names:
+            amount, gap = _file_total(directory / name, installation)
             if amount is None:
-                return None, (
-                    "the day's spend file has an unreadable record (line "
-                    f"{number}), so the day's total is unknown and the "
-                    "budget holds until the file is repaired"
-                )
+                return None, f"{name}: {gap}"
             total += amount
         return total, ""
 
@@ -726,6 +738,7 @@ class DailySpend:
                 ).isoformat(),
                 "calls": calls,
                 "committed_usd": str(amount_usd),
+                **self._installation_fields(),
                 **_source_fields(source),
             },
         )
@@ -776,10 +789,14 @@ class DailySpend:
                 "calls": calls,
                 "committed_usd": str(amount_usd),
                 "key": key,
+                **self._installation_fields(),
                 **_source_fields(source),
             },
         )
         return True, ""
+
+    def _installation_fields(self) -> dict[str, str]:
+        return {"installation": self.installation} if self.installation else {}
 
     def _has_key(self, repo: str, key: str) -> bool:
         """True when some record in the day's file already carries
@@ -825,11 +842,12 @@ class DailySpend:
         the plain refusal text -- `BUDGET_REACHED` or `CAP_REACHED` --
         never payload or config text; the gap, non-empty when the day's
         total was unreadable, names the ledger failure behind a
-        fail-closed refusal. The per-repo daily budget and the
-        installation's daily cap are each spent when the day's committed
-        total has reached them, and the stricter of the two governs: a
-        refusal on either refuses, and an unset cap (`cap_for` returns
-        None) means none applies."""
+        fail-closed refusal. The per-repo daily budget is spent when the
+        repo's day has reached it, the installation's daily cap when the
+        installation's day over all its repos has, and the stricter of
+        the two governs: a refusal on either refuses, and an unset cap
+        (`cap_for` returns None) means none applies. Another repo's
+        unreadable file holds the cap check only."""
         total, gap = self.committed(repo)
         if total is None:
             return BUDGET_REACHED, gap
@@ -841,9 +859,12 @@ class DailySpend:
             return STORE_UNAVAILABLE, (
                 f"the installation store could not be read: {exc}"
             )
-        if cap is not None and total >= cap:
-            return CAP_REACHED, ""
-        return "", ""
+        if cap is None:
+            return "", ""
+        spent, gap = self.installation_committed(installation)
+        if spent is None:
+            return CAP_REACHED, gap
+        return (CAP_REACHED, "") if spent >= cap else ("", "")
 
     def by_source(
         self, repo: str, *, day: date | None = None
@@ -926,14 +947,34 @@ def _record_source(line: str) -> tuple[Decimal, str] | None:
     return amount, source
 
 
-def _record_amount(line: str) -> Decimal | None:
-    """The `committed_usd` figure of one ledger line, or None when the
-    line is not a record this module wrote: not JSON, not an object, the
-    field missing or not a non-negative decimal string."""
-    data = _record_object(line)
-    if data is None:
-        return None
-    return _amount_of(data)
+def _file_total(path: Path, installation: str = "") -> tuple[Decimal | None, str]:
+    """One spend file's total, as `(total, gap)`; with `installation`,
+    without the lines that name another one. A line is unreadable when it
+    is not a record this module wrote: not JSON, not an object, its
+    `committed_usd` missing or not a non-negative decimal string."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return Decimal(0), ""
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"the day's spend file could not be read: {exc}"
+    total = Decimal(0)
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        data = _record_object(line)
+        amount = None if data is None else _amount_of(data)
+        if data is None or amount is None:
+            return None, (
+                "the day's spend file has an unreadable record (line "
+                f"{number}), so the day's total is unknown and the "
+                "budget holds until the file is repaired"
+            )
+        named = data.get("installation")
+        if installation and isinstance(named, str) and named not in ("", installation):
+            continue
+        total += amount
+    return total, ""
 
 
 def _record_object(line: str) -> dict[str, object] | None:

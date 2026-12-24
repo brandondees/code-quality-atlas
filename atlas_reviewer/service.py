@@ -4276,6 +4276,7 @@ def serve(
             config.state_dir,
             config.repo_daily_budget_usd,
             cap_for=store.installation_cap(),
+            installation=env.get("ATLAS_GITHUB_INSTALLATION_ID", ""),
         )
     tenant_source = _tenant_credentials_source(store, env)
     if run_secrets is None:
