@@ -238,3 +238,43 @@ def test_ceiling_is_written_into_the_base_review_md(tmp_path):
     )
     base2 = next(d for d in out2.iterdir() if d.name.startswith("source-"))
     assert (base2 / "REVIEW.md").read_text() == "review_ceiling_usd: 2.50\n"
+
+
+def test_default_operator_ceiling_caps_a_large_audit_budget(tmp_path):
+    repo = _git(tmp_path / "r")
+    code, _, _ = _run(
+        "audit-fixture",
+        "--root",
+        str(repo),
+        "--out",
+        str(tmp_path / "fx"),
+        env={"ATLAS_AUDIT_RUN_CEILING_USD": "20", "ATLAS_AUDIT_DAILY_CAP_USD": "100"},
+    )
+    assert code == 0
+    base = next(d for d in (tmp_path / "fx").iterdir() if d.name.startswith("source-"))
+    assert "review_ceiling_usd: 10.00\n" in (base / "REVIEW.md").read_text()
+
+
+def test_the_flag_sets_the_ceiling_and_a_sub_cent_one_writes_nothing(tmp_path):
+    repo = _git(tmp_path / "r")
+    code, out, _ = _run(
+        "audit-fixture",
+        "--root",
+        str(repo),
+        "--out",
+        str(tmp_path / "fx"),
+        "--review-ceiling-usd",
+        "1.5",
+    )
+    assert code == 0 and "$1.50" in out
+    code, _, err = _run(
+        "audit-fixture",
+        "--root",
+        str(repo),
+        "--out",
+        str(tmp_path / "fx2"),
+        "--review-ceiling-usd",
+        "0.005",
+    )
+    assert code == 2 and "one cent" in err
+    assert not (tmp_path / "fx2").exists()

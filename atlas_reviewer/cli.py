@@ -4256,6 +4256,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     afix.add_argument("--tier", choices=repo_audit.TIERS, help="audit tier")
     afix.add_argument("--repo", default=audit_fixture.DEFAULT_REPO, help="owner/name")
+    afix.add_argument(
+        "--review-ceiling-usd",
+        help="the operator's per-review ceiling for the run (default: "
+        "ATLAS_REVIEW_CEILING_USD, else $10); the fixture's ceiling is the "
+        "lower of this and the audit run budget and is fixed when the fixture "
+        "is written, so a lower value given to eval-run later does not apply",
+    )
     afix.set_defaults(handler=_cmd_audit_fixture)
     snap = sub.add_parser(
         "snapshot-build",
@@ -5741,18 +5748,25 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
             f"audit-fixture: {name!r} is not a planned shard; audit-plan lists them"
         )
     ceiling = plan.budget_usd
-    raw_ceiling = run.env.get("ATLAS_REVIEW_CEILING_USD")
+    raw_ceiling = args.review_ceiling_usd or run.env.get("ATLAS_REVIEW_CEILING_USD")
     if raw_ceiling:
         try:
             operator = Decimal(raw_ceiling)
         except ArithmeticError:
             raise UsageError(
-                "audit-fixture: ATLAS_REVIEW_CEILING_USD is not a number"
+                "audit-fixture: the per-review ceiling is not a number"
             ) from None
-        if operator.is_finite() and operator > 0:
-            ceiling = min(ceiling, operator)
+        if not operator.is_finite() or operator <= 0:
+            raise UsageError(
+                "audit-fixture: the per-review ceiling must be a positive number"
+            )
+        ceiling = min(ceiling, operator)
     else:
         ceiling = min(ceiling, DEFAULT_REVIEW_CEILING_USD)
+    try:
+        audit_fixture.with_ceiling("", ceiling)  # refuse before anything is written
+    except ValueError as exc:
+        raise UsageError(f"audit-fixture: {exc}") from None
     excluded = [re.compile(x) for x in settings.exclude]
     kept = [t for t in tracked if not any(rx.search(t) for rx in excluded)]
     try:
@@ -5785,7 +5799,7 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
     run.out.write(
         f"ceiling: ${ceiling:.2f} for this shard's run (the lower of the audit run budget "
         f"${plan.budget_usd:.2f} and the operator's per-review ceiling), written into the "
-        "fixture's base REVIEW.md as review_ceiling_usd. Each shard gets this whole amount: "
+        "fixture's base REVIEW.md as review_ceiling_usd and fixed there (a lower --review-ceiling-usd given to eval-run does not apply; rerun audit-fixture with it). Each shard gets this whole amount: "
         "the run budget is not enforced across shards, and the estimate above is not a cap\n"
     )
     run.out.write(f"run: python -m atlas_reviewer eval-run --fixture {out}\n")
