@@ -55,7 +55,9 @@ _KNOWN_EXTERNAL_READS = (
     "LICENSE",  # test_license_paths_exhaustive.py
     "LICENSE-CC-BY-4.0",  # test_vendor_skills.py, test_package_account_zips.py
     ".pre-commit-config.yaml",  # test_precommit_ci_version_sync.py
-    ".github/workflows/ci.yml",
+    ".github/workflows/**",  # test_ci_*.py: the runner and SHA-pin guards read
+    # every workflow file
+    ".github/workflows/deploy-reviewer.yml",  # test_reviewer_deploy.py
     "hooks/hooks.json",  # test_hooks.py
     "hooks/log-skill-invocation.sh",
     "hooks/queue-session-retro.sh",
@@ -64,6 +66,8 @@ _KNOWN_EXTERNAL_READS = (
     ".claude/skills/**",  # test_self_vendored_skills_sync.py, test_map_twins_sync.py
     "Dockerfile",  # atlas_reviewer/tests/test_fly_deploy.py
     "fly.toml",
+    "fly.service.toml",  # test_service_deploy.py, and a release input that
+    "fly.workers.toml",  # test_reviewer_deploy.py names; test_service_pool.py
     ".dockerignore",
     ".gitignore",
     ".gitattributes",  # test_repo_tarball_archive_under_cap.py's export-ignore rules

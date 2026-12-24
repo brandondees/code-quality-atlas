@@ -9,7 +9,8 @@ a named task? This repo's active roadmap lives in `docs/`, not just in GitHub
 issues/PRs — check these before reporting nothing's queued:
 
 - [`docs/open-questions.md`](docs/open-questions.md) — the decisions log
-  (`D1`-`D20`+) and the live "Genuinely still open (undecided)" list. Start here.
+  (`D1`-`D20`+) and the live "Genuinely still open (undecided)" list. Start
+  with that list, not with the whole file.
   New decisions (from 2026-12-04) are one file each under
   [`docs/decisions/`](docs/decisions/), named by the PR that lands them (a
   branch reopened under a new PR keeps the first PR's number; the Decisions
@@ -37,19 +38,32 @@ issues/PRs — check these before reporting nothing's queued:
   and what a change hits, cited against source rather than re-derived from
   scratch each session.
 
-**Read fully vs. read partially (#426).** Not every doc above is meant to be
-read the same way. `docs/open-questions.md`, `docs/map-gaps.md`, and
-`docs/map/CLAUDE.md` are reference-shaped and short enough to walk in full —
-that's the point of consulting them. `docs/session-log.md` (and its rotated-
-out archives, e.g. `docs/session-log-2026-06-to-08.md`) and
-`docs/eval-hardening-campaign-log.md` are narrative logs, not reference docs:
-read them **partially**, filtered by date or topic to what the task actually
-needs, the way `docs/open-questions.md`'s own `### Q<N>` sections point into
-`session-log.md` for "the full breakdown" of one specific event rather than
-expecting the whole multi-thousand-line file read start to finish. Treating a
-narrative log as required full-context reading is exactly the mistake that
-made `open-questions.md` balloon to ~700 lines of half-relevant history in the
-first place.
+**Open first, by task:**
+
+| Task | File |
+|---|---|
+| Change the review service | [`atlas_reviewer/README.md`](atlas_reviewer/README.md), one section of it |
+| Deploy the review service | [`atlas_reviewer/deploy-service.md`](atlas_reviewer/deploy-service.md), "Automatic deploys" |
+| Change the settings page | [`atlas_settings/__init__.py`](atlas_settings/__init__.py), then "The BYOK settings page" in [`atlas_reviewer/README.md`](atlas_reviewer/README.md) |
+| Add or change a lens | [`docs/runbooks/regenerating-skills.md`](docs/runbooks/regenerating-skills.md) |
+| Change CI | [`.github/workflows/ci.yml`](.github/workflows/ci.yml); the `tests/test_ci_*.py` files pin its rules |
+| Look up a decision | the title search below |
+
+**Read fully vs. read partially (#426, #1506).** The one doc above to read in
+full is [`docs/map/CLAUDE.md`](docs/map/CLAUDE.md). The others are too large:
+`docs/open-questions.md` alone is over 1 MB, more than a 200,000-token context
+holds, and some of its lines run to several KB. Read the part the task needs:
+
+- A decision: search the titles, then open the one record (`docs/decisions/`)
+  or line (`docs/open-questions.md`) that the hit names:
+  `grep -rnoiE '^- \*\*D[0-9]+[^—*]* — [^*]*WORD[^*]*' docs/decisions docs/open-questions.md`
+- What is still open: the lines under **Genuinely still open (undecided)** in
+  `docs/open-questions.md`; each item names its `### Q<N>` section.
+- `docs/map-gaps.md` and `atlas_reviewer/README.md`: list the headings with
+  `grep -n '^##' FILE` and read one section.
+- `docs/session-log.md`, its archives and
+  `docs/eval-hardening-campaign-log.md`: narrative logs, filtered by date or
+  topic.
 
 Before authoring anything here, read the **standing authoring rules** in
 [`docs/research/README.md`](docs/research/README.md) — behavioral claims,
