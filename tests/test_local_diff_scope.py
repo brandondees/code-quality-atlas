@@ -111,6 +111,26 @@ def test_a_tree_with_only_a_new_file_is_not_nothing_to_review(repo, doc):
 
 
 @_each_doc
+def test_an_edit_that_undoes_a_commit_or_the_index_hides_neither(repo, doc):
+    """The one diff shows a file as it stands now, so it is empty here; the
+    commands the text adds for a file `git status` lists show the rest."""
+    _git(repo, "switch", "-c", "topic")
+    (repo / "tracked.txt").write_text("committed\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "change")
+    (repo / "tracked.txt").write_text("staged\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    (repo / "tracked.txt").write_text("tracked.txt\n", encoding="utf-8")
+    assert _run(repo, _blocks(doc)[0]) == ""
+    text = " ".join(_DOCS[doc].read_text(encoding="utf-8").split())
+    assert "and `git status --short` lists nothing" in text
+    assert _run(repo, "git status --short") == "MM tracked.txt\n"
+    extra = [c for c in re.findall(r"`(git diff [^`]*)`", text) if "<file>" in c]
+    assert len(extra) == 2
+    shown = _added(repo, "\n".join(c.replace("<file>", "tracked.txt") for c in extra))
+    assert shown == ["+committed", "+staged"]
+
+
+@_each_doc
 def test_what_i_pushed_is_the_pushed_commits_alone(repo, doc):
     _change_everything(repo)
     _, pushed = _blocks(doc)

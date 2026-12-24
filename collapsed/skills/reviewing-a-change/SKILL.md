@@ -23,6 +23,8 @@ git diff -M "$(git merge-base <default-branch> HEAD)"
 git ls-files --others --exclude-standard
 ```
 
+That diff shows each file as it stands now, so an uncommitted edit can hide what a commit or the index holds. For each tracked file that `git status --short` lists, also read `git diff -M "$(git merge-base <default-branch> HEAD)" HEAD -- <file>`, and `git diff --cached -- <file>` when it has both staged and unstaged edits.
+
 "What I pushed" means the pushed commits, and nothing that is only local:
 
 ```sh
@@ -35,7 +37,7 @@ git diff -M <default-branch>..."${pushed:?no remote branch has this name}"
 
 That is the upstream when it has this branch's name, else the remote branch that does. An upstream with another name is not used: it may be the branch this one was cut from. When the last command says that no remote branch has this name, ask whether the branch was pushed under another one, and otherwise say that nothing was pushed and review "my changes". When it fails on more than one ref, ask which remote. On the default branch itself it is empty: ask for the range that was pushed.
 
-`<default-branch>` is its remote-tracking ref (`origin/main`) where there is one. An untracked file is an added file: read it in full, and name any binary or very large file you skip. Stop with "nothing to review" only when the diff and the untracked list are both empty. Say in the coverage line which parts were included (committed, uncommitted, untracked) and which were left out.
+`<default-branch>` is its remote-tracking ref (`origin/main`) where there is one. An untracked file is an added file: read it in full, and name any binary or very large file you skip. Stop with "nothing to review" only when the diff and the untracked list are both empty and `git status --short` lists nothing. Say in the coverage line which parts were included (committed, uncommitted, untracked) and which were left out.
 
 ## How this works
 

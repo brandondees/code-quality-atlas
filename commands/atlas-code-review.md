@@ -44,6 +44,12 @@ consumers against:
   git ls-files --others --exclude-standard
   ```
 
+  That diff shows each file as it stands now, so an uncommitted edit can hide
+  what a commit or the index holds. For each tracked file that
+  `git status --short` lists, also read
+  `git diff -M "$(git merge-base <default-branch> HEAD)" HEAD -- <file>`, and
+  `git diff --cached -- <file>` when it has both staged and unstaged edits.
+
 - **"What I pushed"** → the pushed commits, and nothing that is only local:
 
   ```sh
@@ -74,7 +80,7 @@ full and hand it to the lenses as new code. Skip a binary or a very large file, 
 name each one skipped.
 
 Stop with "nothing to review" only when the diff **and** the untracked list are
-both empty; do not invent a diff.
+both empty and `git status --short` lists nothing; do not invent a diff.
 
 **Say what was covered.** The report's coverage line names the base it compared
 with and which parts it included: committed (pushed, unpushed), uncommitted, and
