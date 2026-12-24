@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -142,13 +143,16 @@ def test_exclude_patterns_survive_hash_and_braces():
     assert pats == ("^src/C#/", "^gen{1,3}/") and notes == ()
 
 
-def test_excluded_paths_are_not_copied(tmp_path):
+def test_excluded_paths_stay_in_the_trees_but_out_of_the_diff(tmp_path):
     repo = _git(tmp_path / "r")
     code, out, _ = _run(
         "audit-fixture", "--root", str(repo), "--out", str(tmp_path / "fx")
     )
     assert code == 0
-    assert not (tmp_path / "fx" / "source" / "mirror").exists()
+    # Mirrors are not audited, but tests read them: 48 tests of this repo
+    # fail in a tree without them.
+    assert (tmp_path / "fx" / "source" / "mirror" / "copy.py").is_file()
+    assert "mirror/" not in (tmp_path / "fx" / "pull.diff").read_text()
     assert "ceiling:" in out and "--provider" in out
     base = next(d for d in (tmp_path / "fx").iterdir() if d.name.startswith("source-"))
     line = [
@@ -376,3 +380,20 @@ def test_crlf_in_the_base_review_md_is_kept(tmp_path):
     assert (
         base / "REVIEW.md"
     ).read_bytes() == b"keep: me\r\nreview_ceiling_usd: 6.00\n"
+
+
+def test_executable_bits_survive_in_both_trees(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    tracked = _checkout(root)
+    script = root / "run.sh"
+    script.write_text("#!/bin/sh\n")
+    script.chmod(0o755)
+    (root / "REVIEW.md").chmod(0o444)
+    out, _ = build_shard_fixture(
+        root, [*tracked, "run.sh"], "pkg", ["pkg/a.py"], tmp_path / "fx", repo="o/r"
+    )
+    trees = [d for d in out.iterdir() if d.name.startswith("source")]
+    assert len(trees) == 2
+    assert all(os.access(d / "run.sh", os.X_OK) for d in trees)
+    assert all(os.access(d / "REVIEW.md", os.W_OK) for d in trees if d.name != "source")
