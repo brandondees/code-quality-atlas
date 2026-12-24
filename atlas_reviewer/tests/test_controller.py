@@ -39,6 +39,7 @@ from .helpers import (
     fake_token,
     source_tarball,
 )
+from .test_tarball_filter import git_archive_tarball
 
 EVENT = PrEvent("example-org/example-app", 42, HEAD)
 RUNNER = "cqa-rev-20261106-230000-abcdef"
@@ -395,6 +396,25 @@ def test_binary_members_are_stripped_before_upload():
     assert len(written) == 1
     assert written[0] == strip_unreviewable_binaries(padded)
     assert len(written[0]) < len(padded)
+
+
+def test_a_repository_with_an_image_still_gets_its_tool_runs(tmp_path):
+    """The archive GitHub serves, from a tree with one PNG, reaches the
+    runner and its tools run (#1466)."""
+    archive = git_archive_tarball(
+        tmp_path, {b"app.py": b"print(1)\n", b"logo.png": b"\x89PNG" * 100}
+    )
+
+    class Archived(FixtureGitHub):
+        def get_tarball(self, repo, sha, max_bytes):
+            return archive
+
+    script = json.loads((FIXTURE / "runner-script.json").read_text())
+    s = Setup(github=Archived(FIXTURE), sprites=FakeSprites.from_script(script))
+    draft = s.run(tools=FULL_TOOLS)
+    assert "no runner was created" not in draft
+    assert "Runner did not complete" not in draft
+    assert any("compileall" in call[2] for call in s.sprites.calls if call[0] == "exec")
 
 
 def test_runner_failure_marks_every_unrun_tool_unknown():

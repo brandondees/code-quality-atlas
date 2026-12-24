@@ -21,6 +21,9 @@ import gzip
 import io
 import tarfile
 
+from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
+
 # Extensions a reviewer cannot read as source text: image, video, audio,
 # font, archive and compiled-binary formats. Kept to formats that are
 # unambiguously non-source -- a lockfile, a database, or a text format
@@ -41,18 +44,23 @@ _EXCLUDED_SUFFIXES = frozenset(
 )  # fmt: skip
 
 
-def strip_unreviewable_binaries(data: bytes) -> bytes:
+def strip_unreviewable_binaries(
+    data: bytes, limits: UnpackLimits = DEFAULT_UNPACK
+) -> bytes:
     """Repacks `data` (a gzip tar, as `github_api.get_tarball` returns)
     with every regular-file member whose name ends in an excluded suffix
     dropped. Directories, symlinks and every other member are kept
     as-is, in their original order, so the result still unpacks to the
     same tree minus the stripped files.
 
-    Returns `data` unchanged if nothing was excluded, or if it is not
-    readable as a tar -- the caller's own refusal checks read the
+    Returns `data` unchanged if nothing was excluded, if it is not
+    readable as a tar, or if `source_archive.measure` refuses the repacked
+    bytes within `limits` -- the caller's own refusal checks read the
     original bytes next and report why."""
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as src:
+        with tarfile.open(
+            fileobj=io.BytesIO(data), mode="r:gz", encoding="utf-8"
+        ) as src:
             members = src.getmembers()
             kept = [m for m in members if not _is_excluded(m)]
             if len(kept) == len(members):
@@ -60,16 +68,25 @@ def strip_unreviewable_binaries(data: bytes) -> bytes:
             out = io.BytesIO()
             # mtime=0: the gzip header otherwise stamps the current second,
             # so the same input repacked twice gave different bytes.
+            # GNU format: a name goes out as the bytes it came in as, and a
+            # long one as a GNU long name. The pax default would write
+            # `git archive`'s global `comment` on every member, and mark a
+            # name that is not UTF-8 with `hdrcharset`; `measure` refuses
+            # both keys (#1466).
             with (
                 gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz,
-                tarfile.open(fileobj=gz, mode="w") as dst,
+                tarfile.open(
+                    fileobj=gz, mode="w", format=tarfile.GNU_FORMAT, encoding="utf-8"
+                ) as dst,
             ):
                 for member in kept:
                     extracted = src.extractfile(member) if member.isfile() else None
                     dst.addfile(member, extracted)
-            return out.getvalue()
-    except (tarfile.TarError, OSError, EOFError):
+        stripped = out.getvalue()
+        measure(stripped, limits)
+    except (tarfile.TarError, OSError, EOFError, BoundaryError):
         return data
+    return stripped
 
 
 def _is_excluded(member: tarfile.TarInfo) -> bool:
