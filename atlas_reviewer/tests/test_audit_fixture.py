@@ -452,7 +452,8 @@ def test_history_is_real_ancestry_plus_one_audit_commit(tmp_path):
     out.mkdir()
     result = write_history(repo, out, "pkg")
     assert not isinstance(result, str)
-    head, base = result
+    head, base, kept = result
+    assert kept is None
     real_head = _rev(repo, "rev-parse", "HEAD")
     assert base == real_head and head != real_head
     assert (out / "history-base.txt").read_text().strip() == base
@@ -530,7 +531,7 @@ def test_no_usable_history_leaves_the_synthetic_commits_and_says_why(
     out = tmp_path / "fx-capped"
     out.mkdir()
     result = write_history(capped, out, "s")
-    assert isinstance(result, str) and "cap" in result
+    assert isinstance(result, str) and "cap" in result  # two commits: nothing to trim
     assert list(out.iterdir()) == []
     note: list[str] = []
     build_shard_fixture(
@@ -647,3 +648,51 @@ def test_setup_status_line_reports_a_dropped_or_oversized_spec(tmp_path):
     assert "will drop" in line
     (root / "REVIEW.md").write_text(cmd + "# pad\n" * (MAX_CHECKED_BYTES // 6 + 1))
     assert "over the reader's size bound" in write_setup_files(root, out, ["REVIEW.md"])
+
+
+def test_a_history_over_the_cap_is_trimmed_to_the_last_commits_and_says_so(
+    tmp_path, monkeypatch
+):
+    repo = _repo_with_commits(tmp_path / "r", 30)
+    full = tmp_path / "full"
+    full.mkdir()
+    assert write_history(repo, full, "s").kept is None
+    size = (full / "history.bundle").stat().st_size
+    # Only a trimmed bundle fits under a cap just below the full one.
+    monkeypatch.setattr(
+        "atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", size - 1
+    )
+    monkeypatch.setattr("atlas_reviewer.audit_fixture._TRIM_STEPS", (20, 5))
+    out = tmp_path / "fx"
+    out.mkdir()
+    result = write_history(repo, out, "s")
+    assert not isinstance(result, str) and result.kept == 20
+    side = tmp_path / "side"
+    subprocess.run(["git", "init", "--bare", "-q", str(side)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(side),
+            "fetch",
+            "-q",
+            str(out / "history.bundle"),
+            "refs/heads/atlas-history:refs/heads/h",
+        ],
+        check=True,
+    )
+    log = _rev(side, "log", "--format=%s", "h").splitlines()
+    # audit commit, 20 real commits (newest first), one synthetic root.
+    assert log[0] == "Audit s" and log[1:21] == [f"c{i}" for i in range(29, 9, -1)]
+    assert log[-1].startswith("History before") and len(log) == 22
+    assert _rev(side, "rev-parse", "h~1") == result.base
+    assert (out / "history-base.txt").read_text().strip() == result.base
+    # The kept commits' trees are the real ones.
+    assert _rev(side, "show", "h~1:a.py") == "x = 29"
+    assert _rev(side, "show", "h~21:a.py") == "x = 9"
+    note: list[str] = []
+    fx, _ = build_shard_fixture(
+        repo, ["a.py"], "s", ["a.py"], tmp_path / "fx2", history_note=note
+    )
+    assert note[0].startswith("history: trimmed to the last 20 commits")
+    assert "last 20 commits" in json.loads((fx / "pull.json").read_text())["body"]
