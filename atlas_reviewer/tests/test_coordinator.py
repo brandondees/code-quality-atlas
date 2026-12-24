@@ -66,6 +66,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.limit_stop import LimitHit, LimitRefused, hit
 from atlas_reviewer.ports import (
+    KEY_OUT_OF_CREDIT,
     WAKEFULNESS_LEASE,
     BoundaryError,
     ByokRefusedError,
@@ -89,10 +90,12 @@ from atlas_reviewer.sprites_api import parse_retry_after
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
 from atlas_reviewer.tool_model import OpenRouterLensModel
 from atlas_reviewer.verdict import ReviewEvent, parse_status
+from atlas_reviewer.verify_tools import HeadTree
 
 from .agentic import (
     BODY,
     CHANGED,
+    COST,
     DIFF,
     DIGEST,
     LENS,
@@ -10214,12 +10217,14 @@ def test_sweep_telemetry_counts_outcomes_and_names_the_ones_not_killed():
 class ToolMergeModel(ScriptedLensModel):
     """A scripted model whose merge turns first ask for tools: each entry
     of `asks` is one tool turn's calls, then the reply is the `merge`
-    object. `fail_after` raises on that merge-turn number (1-based)."""
+    object. `fail_after` raises `failure` on that merge-turn number
+    (1-based)."""
 
-    def __init__(self, *args, asks=(), fail_after=0, **kwargs):
+    def __init__(self, *args, asks=(), fail_after=0, failure=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.asks = list(asks)
         self.fail_after = fail_after
+        self.failure = failure or BoundaryError("the route failed")
         self.merge_turns = 0
 
     def turn(self, request):
@@ -10228,7 +10233,7 @@ class ToolMergeModel(ScriptedLensModel):
             self.requests.append(request)
             self.merge_turns += 1
             if self.merge_turns == self.fail_after:
-                raise BoundaryError("the route failed")
+                raise self.failure
             if request.tools and self.asks:
                 calls = tuple(ToolRequest(t, a) for t, a in self.asks.pop(0))
                 return ToolCalls(calls, self.worst_usd)
@@ -10283,6 +10288,74 @@ def test_a_merge_tool_turn_that_fails_falls_back_to_the_tool_less_call(tmp_path)
     )
     result, _sprites = _lenses(tmp_path, [LENS], model)
     assert result.merge is not None and result.merge.applied
+    assert _merge_requests(model)[-1].tools == ()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "review_error", "held_as_bill"),
+    [
+        (
+            KeyRefusedError("the key is spent", review_error=KEY_OUT_OF_CREDIT),
+            KEY_OUT_OF_CREDIT,
+            Decimal(0),
+        ),
+        # A served call whose BYOK use cannot be ruled out stays billed at
+        # its reservation.
+        (ByokRefusedError("refusing the review: byok"), "", Decimal("0.10")),
+    ],
+    ids=["key refused", "byok refused"],
+)
+@pytest.mark.parametrize("asks", [[], [[("grep", {"pattern": "x"})]]])
+def test_a_refusal_on_a_merge_tool_turn_keeps_the_finished_review(
+    tmp_path, refusal, review_error, held_as_bill, asks
+):
+    """Issue #1453: the refusal left `_with_merge`, so the finding, the
+    lenses' bill and the round record were all lost. The spend has halted,
+    so no other merge call is sent either."""
+    from atlas_reviewer.rounds import RoundLog
+
+    model = ToolMergeModel(
+        [READ_ALL, final(finding(severity="blocker"))],
+        asks=asks,
+        fail_after=len(asks) + 1,
+        failure=refusal,
+    )
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    result, _sprites = _lenses(tmp_path, [LENS], model, round_log=log)
+    assert [f.finding.severity for f in result.verified] == [Severity.BLOCKER]
+    assert result.event is ReviewEvent.REQUEST_CHANGES
+    assert result.review_error == review_error
+    assert not result.coverage_complete
+    assert result.merge is not None and not result.merge.applied
+    # The lens's two calls and any merge turn before the refusal.
+    lenses_bill = 2 * COST + Decimal("0.10") * len(asks)
+    assert Decimal(result.billed_usd) == lenses_bill + held_as_bill
+    assert len(log.read().records) == 1
+    assert model.merge_turns == len(asks) + 1
+    draft = render_draft(result, Redactor())
+    assert "REVIEW ERROR" not in draft
+    assert ("REVIEW PARTIAL" in draft) is bool(review_error)
+
+
+@pytest.mark.parametrize("broken", ["execute", "available"])
+def test_a_merge_tool_that_breaks_falls_back_to_the_tool_less_call(
+    tmp_path, monkeypatch, broken
+):
+    """Issue #1453: the head tree ran outside any `try`, so a fault in it
+    failed the finished review instead of dropping the tools."""
+
+    def boom(*_args):
+        raise RuntimeError("the head tree broke")
+
+    monkeypatch.setattr(
+        HeadTree, broken, property(boom) if broken == "available" else boom
+    )
+    model = ToolMergeModel(
+        [READ_ALL, final(finding())], merge={}, asks=[[("grep", {"pattern": "x"})]]
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert result.coverage_complete
     assert _merge_requests(model)[-1].tools == ()
 
 

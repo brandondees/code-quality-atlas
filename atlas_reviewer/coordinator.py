@@ -5154,18 +5154,32 @@ def _with_merge(
     reply: FinalReply | None = None
     tree = HeadTree(head_tree, unpack) if head_tree and tool_turns > 0 else None
     fallback = TurnRequest(merge_system(fence_nonce), (first_turn,), (), None)
-    if tree is not None and tree.available:
-        reply = _merge_tool_loop(
-            first_turn,
-            fallback,
-            tree,
-            tool_turns,
-            lens_trace.wrap_model(model),
-            spend,
-            clock,
-            deadline,
-            fence_nonce,
+
+    def failed(exc: Exception) -> AgenticReview:
+        return _merge_not_applied(
+            review, spend, f"{type(exc).__name__}: {scrubber(str(exc)).text}"
         )
+
+    try:
+        if tree is not None and tree.available:
+            reply = _merge_tool_loop(
+                first_turn,
+                fallback,
+                tree,
+                tool_turns,
+                lens_trace.wrap_model(model),
+                spend,
+                clock,
+                deadline,
+                fence_nonce,
+            )
+    except (KeyRefusedError, ByokRefusedError) as exc:
+        # The lenses ran before the refusal, so their findings stand and
+        # the review is partial, not absent (D92, issue #1453). The spend
+        # has halted: the tool-less call would only be refused again.
+        return failed(exc)
+    except Exception:  # noqa: BLE001 -- the tool-less call is the fallback
+        reply = None
     if reply is None:
         # The tool-less call: the merge as it was before the tools, and
         # the fallback when the tool loop could not produce a reply.
@@ -5183,9 +5197,7 @@ def _with_merge(
         except BoundedCallRefused as exc:
             return _merge_not_applied(review, spend, str(exc))
         except Exception as exc:  # noqa: BLE001 -- a failed merge leaves the findings standing
-            return _merge_not_applied(
-                review, spend, f"{type(exc).__name__}: {scrubber(str(exc)).text}"
-            )
+            return failed(exc)
     try:
         kept, result = reconcile(parse_merge_reply(reply.text), findings)
     except ContractError as exc:
@@ -5226,16 +5238,16 @@ def _merge_tool_loop(
     like the tool-less call (`_reserved_model_turn`).
 
     Returns the final reply, or None when the loop could not produce one
-    -- a refused or failed call, a tool call past the budget, or a
-    deadline -- and the caller falls back to the tool-less call, so the
-    tools can only add checks, never fail a review that would have
-    merged without them. The loop starts or continues a turn only while
-    the review's budgets still hold that turn AND the fallback call: a
-    call and its worst-case dollars beyond the turn's own, and
+    -- a tool call past the budget, or no room for another turn. A call or
+    a tool that fails raises. `_with_merge` answers both with the
+    tool-less call, so the tools can only add checks, never fail a review
+    that would have merged without them. The loop starts or continues a
+    turn only while the review's budgets still hold that turn AND the
+    fallback call: a call and its worst-case dollars beyond the turn's own, and
     `MERGE_FALLBACK_SECONDS` of wall (`_merge_room`), so the fallback is
-    never starved by the loop it falls back from. A key refusal still
-    propagates: the review's spend has halted, and the fallback would
-    only be refused again."""
+    never starved by the loop it falls back from. A key refusal raises
+    too, and `_with_merge` ends the merge there: the review's spend has
+    halted, and the fallback would only be refused again."""
     messages: list[Message] = [first_turn]
     schemas = verify_schemas()
     for used in range(tool_turns + 1):
@@ -5251,21 +5263,16 @@ def _merge_tool_loop(
         )
         if not _merge_room(model, request, fallback, spend, clock, deadline):
             return None
-        try:
-            reply = _reserved_model_turn(
-                model,
-                request,
-                spend,
-                clock,
-                deadline,
-                fit=False,
-                what="the merge call",
-                usage_lens="merge",
-            )
-        except (KeyRefusedError, ByokRefusedError):
-            raise
-        except Exception:  # noqa: BLE001 -- the tool-less call is the fallback
-            return None
+        reply = _reserved_model_turn(
+            model,
+            request,
+            spend,
+            clock,
+            deadline,
+            fit=False,
+            what="the merge call",
+            usage_lens="merge",
+        )
         if isinstance(reply, FinalReply):
             return reply
         if used == tool_turns or not isinstance(reply, ToolCalls) or not reply.calls:
