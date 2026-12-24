@@ -5153,7 +5153,11 @@ def _refused_reply_hold(
     stays the attempt's held evidence, with the contract refusal folded
     in, so a stop before the contract repair is sent returns its
     findings, not an empty unparsed hold. Otherwise the refused reply's
-    own judgment is held, and its causes are not this attempt's."""
+    own judgment is held, and its causes are not this attempt's. That
+    includes a refused answer to the unread list or the zero-call nudge:
+    a stop before its contract repair is answered fails the attempt with
+    no findings (review round 4, probe D), and `nudge_hold` counts only
+    once a later reply is judged."""
     earned = p.quote_hold or p.second_look_hold
     if earned is not None:
         return _held_with(earned, p, (Cause.UNPARSED,), _unparsed_detail(text))
@@ -5185,8 +5189,9 @@ def _accept_or_repair(
     judges a newer reply (review round 3, M-b; round 4, probes E and H).
     The reply to a quote repair, the unread list or the zero-call nudge
     folds into what the reply that earned the turn carried
-    (`_after_follow_up`), so its verified findings survive however the
-    follow-up ends (D64, issue #1454)."""
+    (`_after_follow_up`), so its verified findings survive whatever that
+    reply says (D64, issue #1454); `_refused_reply_hold` has the one case
+    where a stop ends a nudged attempt without them."""
     repaired = _repair(text, p)
     if repaired is not None:
         p.held_outcome = _refused_reply_hold(job, text, p, limits)

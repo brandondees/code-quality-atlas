@@ -3685,8 +3685,12 @@ D41 records the 2026-11-12 probe that did.
   kept (#1454): its verified findings merge into the next one through the
   same merge a quote repair uses, a finding dropped for an unreadable
   severity stays named, and a next reply that is refused leaves the
-  earlier findings standing. A finding whose quote failed is named in the
-  nudge instead, for the lens to give again or drop.
+  earlier findings standing, with one exception. When the refused reply
+  still has its one contract repair to come and the attempt stops before
+  the model answers that repair (a turn, call or time limit, or a failed
+  call), the attempt fails without the earlier findings. A finding whose
+  quote failed is named in the nudge instead, for the lens to give again
+  or drop.
 - **Checking the reply.** The reply must meet the finding contract
   (`lens_contract.py`) and name the lens and its body digest. Each quote is
   checked against the head file at the cited lines. The cited span is the
