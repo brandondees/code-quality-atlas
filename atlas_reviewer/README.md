@@ -575,6 +575,16 @@ a crafted merge commit can present a code push as a merge of the base —
 and every consequence of that lands on the keep side, since the
 follow-up reviews the new head regardless (round-1 F18).
 
+A push can also go **back** to a commit the queue already knows, as when
+a bad commit is dropped by force-push (#1469). A delivery that names such
+a commit and is newer than the current head's, or an `/atlas review`
+comment on it, makes it the head again. A commit whose review never
+finished is queued like any new head; if its cancelled run has not ended
+yet, it waits for that run. A commit that was already reviewed is not run
+again, and `/atlas review` then asks for a re-review as on any head. The
+running review of the dropped commit gets the decision above. An older or
+equally old delivery of a known commit is a replay and stays `stale`.
+
 A kept head does not hold a queue slot while it waits: the queue records
 it as the pull request's pending follow-up, and queues it when the
 running review settles — as a delta review building on the settled head
