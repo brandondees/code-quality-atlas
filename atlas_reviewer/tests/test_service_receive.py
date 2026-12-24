@@ -2850,7 +2850,9 @@ def _until(condition) -> None:
 @contextmanager
 def _listening(tmp_path):
     board = Board(tmp_path / "queue.json")
-    server = ReviewServer(_config(tmp_path), board, lambda line: None)
+    lines: list[str] = []
+    server = ReviewServer(_config(tmp_path), board, lines.append)
+    server.lines = lines
     listener = threading.Thread(target=server.serve_forever, daemon=True)
     listener.start()
     socks: list[socket.socket] = []
@@ -2903,6 +2905,7 @@ def test_unfinished_bodies_leave_room_for_other_requests(tmp_path):
     with _listening(tmp_path) as (server, send):
         for _ in range(16):
             send(_post_head("203.0.113.7"))
+        _until(lambda: server.body_reads.total() == _MAX_CLIENT_BODY_READS)
         assert _post_delivery(server, "192.0.2.1") == 202
         assert _get_health(server) == 200
 
@@ -2948,7 +2951,7 @@ def test_headers_that_keep_trickling_are_cut_off(tmp_path, monkeypatch):
     import atlas_reviewer.service as service_mod
 
     monkeypatch.setattr(service_mod, "_HEADER_BUDGET_S", 0.4)
-    with _listening(tmp_path) as (_server, send):
+    with _listening(tmp_path) as (server, send):
         sock = send(b"GET /health HTTP/1.1\r\nX-Slow: ")
         sock.settimeout(0.05)
         started = time.monotonic()
@@ -2963,6 +2966,7 @@ def test_headers_that_keep_trickling_are_cut_off(tmp_path, monkeypatch):
                 closed = True
         assert closed
         assert time.monotonic() - started < 2
+        _until(lambda: server.lines == ["atlas-reviewer: http timeout slow headers"])
 
 
 def test_a_body_after_slow_headers_still_gets_its_own_time(tmp_path, monkeypatch):
@@ -2980,6 +2984,25 @@ def test_a_body_after_slow_headers_still_gets_its_own_time(tmp_path, monkeypatch
         time.sleep(0.7)
         sock.sendall(body)
         assert b" 202 " in _status_line(sock)
+
+
+def test_a_signature_is_checked_before_the_body_gives_up_its_place(
+    tmp_path, monkeypatch
+):
+    import atlas_reviewer.service as service_mod
+
+    held: list[int] = []
+    with _listening(tmp_path) as (server, send):
+
+        def matches(*args) -> bool:
+            held.append(server.body_reads.total())
+            return signature_matches(*args)
+
+        monkeypatch.setattr(service_mod, "signature_matches", matches)
+        sock = send(_post_head("192.0.2.1") + b"x" * 100)
+        assert b" 401 " in _status_line(sock)
+        assert held == [1]
+        _until(lambda: server.body_reads.total() == 0)
 
 
 def test_a_request_is_given_less_time_than_github_waits():

@@ -301,8 +301,9 @@ _BODY_BUDGET_S = 5.0
 # Open connections, one thread each. More than the body reads below, so a
 # GET is still answered while every body read is taken.
 _MAX_HTTP_HANDLERS = 128
-# Bodies being read at once, each held in memory up to `max_body_bytes`,
-# and how many of those one client may have.
+# Bodies being read or checked at once, and how many of those one client
+# may have. Each is held in memory, so at `MAX_BODY_BYTES` the total is
+# 320 MB.
 _MAX_BODY_READS = 64
 _MAX_CLIENT_BODY_READS = 8
 # Fly's proxy sets this to the client's address, replacing any value the
@@ -3341,6 +3342,12 @@ class _Handler(BaseHTTPRequestHandler):
         self._reads = _DeadlineReads(self.connection, _monotonic() + _HEADER_BUDGET_S)
         self.rfile = io.BufferedReader(self._reads)
 
+    def handle_one_request(self) -> None:
+        super().handle_one_request()
+        if self._reads.expired:
+            # The base class swallows the timeout, and no response goes out.
+            self.server.log("atlas-reviewer: http timeout slow headers")
+
     def parse_request(self) -> bool:
         parsed = super().parse_request()
         # The headers are in. The body has its own deadline.
@@ -3369,13 +3376,20 @@ class _Handler(BaseHTTPRequestHandler):
             return
         with self.server.body_reads.hold(self._client()) as held:
             body = self._read_post() if held else None
+            # Checked while the place is held, so only a verified body
+            # stays in memory past it.
+            verified = body is not None and signature_matches(
+                body, self.headers.get(SIGNATURE_HEADER), self.server.config.secret
+            )
         if not held:
             self._refuse(429, b"busy\n", "busy")
+        elif body is not None and not verified:
+            self._refuse(401, b"bad signature\n", "bad signature")
         elif body is not None:
             self._respond(body)
 
     def _refuse(self, status: int, body: bytes, detail: str = "") -> None:
-        """Answer a POST from its headers alone, its body unread."""
+        """Answer a POST that is not handed on, and log the answer."""
         self._send(status, body)
         self.server.log(
             f"atlas-reviewer: http {status} POST {self._route()} {detail}".rstrip()
@@ -3520,17 +3534,23 @@ class _DeadlineReads(io.RawIOBase):
         super().__init__()
         self._sock = sock
         self.deadline = deadline
+        self.expired = False
 
     def readable(self) -> bool:
         return True
 
     def readinto(self, buffer: Any) -> int:
-        if self.deadline is not None:
-            left = self.deadline - _monotonic()
+        if self.deadline is None:
+            return self._sock.recv_into(buffer)
+        left = self.deadline - _monotonic()
+        try:
             if left <= 0:
                 raise TimeoutError("request headers took too long")
             self._sock.settimeout(left)
-        return self._sock.recv_into(buffer)
+            return self._sock.recv_into(buffer)
+        except TimeoutError:
+            self.expired = True
+            raise
 
 
 class _BodyReads:
