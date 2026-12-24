@@ -227,6 +227,21 @@ def _copy_tree(root: Path, paths: Sequence[str], dest: Path) -> None:
         target.chmod(target.stat().st_mode | 0o200)
 
 
+def _write_review_md(out: Path, base_dir: Path, text: str, in_shard: bool) -> None:
+    """The base tree's REVIEW.md carries the audit's ceiling. The head tree
+    gets the same file unless the shard itself holds REVIEW.md: otherwise the
+    two trees differ in REVIEW.md and a lens reads that as the audited change
+    raising the repo's spend ceiling (seen twice, rated Major, in the first
+    15-shard run)."""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    targets = [base_dir] if in_shard else [base_dir, out / "source"]
+    for tree in targets:
+        tree.mkdir(parents=True, exist_ok=True)
+        (tree / "REVIEW.md").write_text(
+            text, encoding="utf-8", errors="surrogateescape", newline=""
+        )
+
+
 def build_shard_fixture(
     root: Path,
     tracked: Sequence[str],
@@ -349,10 +364,7 @@ def build_shard_fixture(
     _copy_tree(root, base_paths, out / f"source-{base_sha[:7]}")
     base_dir = out / f"source-{base_sha[:7]}"
     if base_review_md is not None:
-        base_dir.mkdir(parents=True, exist_ok=True)
-        (base_dir / "REVIEW.md").write_text(
-            base_review_md, encoding="utf-8", errors="surrogateescape", newline=""
-        )
+        _write_review_md(out, base_dir, base_review_md, "REVIEW.md" in in_shard)
     elif not base_paths:
         base_dir.mkdir(parents=True, exist_ok=True)
         (base_dir / _EMPTY_BASE_PLACEHOLDER).write_text("", encoding="utf-8")

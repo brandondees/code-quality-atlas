@@ -56,3 +56,7 @@ Checked offline: a fixture for a 12-file shard runs through `eval-run` in 12 sec
 - The risk ranking is path-only. Churn and complexity (the hotspots lens's method) are not used yet.
 - Mirrors and generated copies in this repo (`.claude/skills/`, `collapsed/`) are excluded only through `ATLAS_AUDIT_EXCLUDE` or the checkout's `audit_paths_exclude:` line; this repo's own REVIEW.md does not set it yet.
 - The cost estimate is still a flat rate times tokens times lenses, now set from one measured shard rather than assumed; the planner should read the rate from recorded spend once runs are recorded.
+
+## First 15-shard smoke pass (2026-12-24)
+
+Measured on main `b1e48c0`, Haiku 5.5, Anthropic BYOK, three shards at a time, each with a $0.60 fixture ceiling. Total cost $2.378 against the estimate of $2.267, with the key's credit usage unchanged. 5 of 15 shards came back complete; 10 did not. Forty lens partials stopped on the review's dollar reservation (actual spend per shard was $0.07 to $0.41, under the $0.60 ceiling, so reserved amounts hit it, not spend), so a per-shard ceiling must be set well above the shard's expected cost for 15 lenses (the single shard at a $2.00 ceiling had 14 of 15 lenses clean). Eight lens partials were `run_tests` or `run_probe` unavailable; cause not determined. 118 findings (94 minor, 21 nit, 3 major); two of the three Majors came from the base and head trees differing in REVIEW.md (the audit ceiling line), fixed by writing the same REVIEW.md to both trees. Full report: `/mnt/project-files/repo-audit/smoke-pass-2026-12-24.md`.

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -574,3 +575,35 @@ def test_a_relative_output_path_still_gets_history(tmp_path, monkeypatch):
     monkeypatch.chdir(work)
     assert not isinstance(write_history(repo, Path("fx"), "s"), str)
     assert (work / "fx" / "history.bundle").is_file()
+
+
+def test_both_trees_carry_the_same_review_md_when_a_ceiling_is_written(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    tracked = _checkout(root)
+    (root / "REVIEW.md").write_text("review_ceiling_usd: 25\n")
+    out, _ = build_shard_fixture(
+        root,
+        tracked,
+        "pkg",
+        ["pkg/a.py"],
+        tmp_path / "fx",
+        repo="o/r",
+        ceiling_usd=Decimal("0.60"),
+    )
+    texts = {
+        (d / "REVIEW.md").read_text()
+        for d in out.iterdir()
+        if d.name.startswith("source")
+    }
+    assert len(texts) == 1 and "review_ceiling_usd: 0.60" in texts.pop()
+    # A shard that itself holds REVIEW.md keeps the real file in the head tree.
+    out2, _ = build_shard_fixture(
+        root,
+        tracked,
+        "rv",
+        ["REVIEW.md"],
+        tmp_path / "fx2",
+        ceiling_usd=Decimal("0.60"),
+    )
+    assert (out2 / "source" / "REVIEW.md").read_text() == "review_ceiling_usd: 25\n"
