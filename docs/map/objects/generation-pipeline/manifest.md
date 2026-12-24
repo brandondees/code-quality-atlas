@@ -28,15 +28,15 @@ a source doc changes but the generated skill doesn't.
 - `skills:` (`skills/manifest.yaml:2`) — the list of `Lens` entries; each
   item's shape (`built_from`, `eval_min`, `wave`, `tier`, `cross_ref`,
   `design`) is documented on the `Lens` card, not repeated here.
-- `router:` (`skills/manifest.yaml:1776`) — drives the generated
+- `router:` (`skills/manifest.yaml:1921`) — drives the generated
   `choosing-review-lenses` skill (picker text per lens).
-- `prepass:` (`skills/manifest.yaml:2104`) — drives
+- `prepass:` (`skills/manifest.yaml:2297`) — drives
   `grounding-review-in-tool-output`.
-- `synthesizer:` (`skills/manifest.yaml:2264`) — drives
+- `synthesizer:` (`skills/manifest.yaml:2538`) — drives
   `synthesizing-review-findings` (dedup/tension/ranking rules).
-- `modes:` (`skills/manifest.yaml:2451`) — the three depth modes (triage /
+- `modes:` (`skills/manifest.yaml:2757`) — the three depth modes (triage /
   review / comprehensive), each with a `breadth` and a severity `floor`.
-- `entrypoints:` (`skills/manifest.yaml:2477`) — the list of
+- `entrypoints:` (`skills/manifest.yaml:2796`) — the list of
   `CollapsedEntrypoint` entries.
 
 `router:`, `prepass:`, `synthesizer:`, and `modes:` each generate their own

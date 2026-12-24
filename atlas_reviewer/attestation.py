@@ -298,20 +298,37 @@ class AttemptOutcome:
         return LensState.CLEAN
 
     @property
+    def length_stopped(self) -> bool:
+        """A served turn that ended at the output cap (`finish_reason=length`),
+        not a configured cap the model cannot honour. With the reasoning
+        counted against the cap, one turn can spend all of it thinking and
+        reply with nothing (seen on Haiku: 16,000 of 16,000 tokens
+        reasoning, 0 turns, in the second 15-section audit pass)."""
+        found = self.limit_hit
+        return (
+            Cause.OUTPUT_CAP in self.causes
+            and found is not None
+            and found.limit == "max_output_tokens"
+            and found.observed == "finish_reason=length"
+        )
+
+    @property
     def retryable(self) -> bool:
-        if Cause.FILES_UNREAD in self.causes and not self.causes & {
-            Cause.UNPARSED,
-            Cause.CONTENT_FILTER,
-        }:
+        if Cause.FILES_UNREAD in self.causes and not (
+            self.causes & {Cause.UNPARSED, Cause.CONTENT_FILTER} or self.length_stopped
+        ):
             # D42, narrowed by D58: an unread file vetoes a retry, but a
             # reply that also broke the finding contract is retried, since
             # the parse refusal is what threw the reply away. A turn the
             # provider's content filter killed is retried too: the filter
             # is why the files went unread, so the veto's reason (a retry
-            # would read nothing more) does not hold.
+            # would read nothing more) does not hold. A turn that spent its
+            # whole output cap is the same: the cap is why nothing was read.
             return False
         return bool(
-            self.attestation in _RETRYABLE_ATTESTATIONS or self.causes & _RETRYABLE
+            self.attestation in _RETRYABLE_ATTESTATIONS
+            or self.causes & _RETRYABLE
+            or self.length_stopped
         )
 
     @property

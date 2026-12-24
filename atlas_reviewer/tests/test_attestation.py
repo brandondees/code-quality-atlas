@@ -1042,3 +1042,28 @@ def test_a_ledger_line_with_bad_resume_offsets_is_abandoned(tmp_path, bad):
     (attempt,) = again.attempts(KEY)
     assert attempt.outcome is ABANDONED
     assert again.damaged == 1
+
+
+def test_a_turn_that_spent_its_whole_output_cap_is_retried_once_even_with_files_unread():
+    from atlas_reviewer.limit_stop import hit
+
+    length = AttemptOutcome(
+        Attestation.UNACKNOWLEDGED,
+        frozenset({Cause.OUTPUT_CAP, Cause.FILES_UNREAD}),
+        limit_hit=hit("max_output_tokens", 16000, "finish_reason=length"),
+    )
+    assert length.length_stopped and length.retryable
+    # A configured cap the model cannot honour is not a served length stop,
+    # so a retry would fail the same way and is not offered.
+    misconfigured = AttemptOutcome(
+        Attestation.UNACKNOWLEDGED,
+        frozenset({Cause.OUTPUT_CAP, Cause.FILES_UNREAD}),
+        limit_hit=hit("max_output_tokens", 128_000, 64_000),
+    )
+    assert not misconfigured.length_stopped and not misconfigured.retryable
+    # The retry is made once and the second length stop escalates.
+    step = next_step(
+        (Attempt(1, length), Attempt(2, length)),
+    )
+    assert isinstance(step, Settled) and step.escalated
+    assert isinstance(next_step((Attempt(1, length),)), RunAttempt)

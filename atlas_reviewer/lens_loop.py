@@ -1509,10 +1509,17 @@ def lens_system(
 
 def _retry_preamble(retry_of: AttemptOutcome) -> str:
     reasons = "; ".join(retry_reasons(retry_of))
-    return (
+    text = (
         "A previous attempt of this lens was not accepted "
         f"({reasons}). Apply the lens body below again, whole."
     )
+    if retry_of.length_stopped:
+        text += (
+            " That attempt used its whole output allowance before it replied, and"
+            " your reasoning counts against that allowance: keep your reasoning"
+            " short, read the files with the tools, and reply."
+        )
+    return text
 
 
 def lens_skill(lens: str, body: str, retry_of: AttemptOutcome | None = None) -> str:
