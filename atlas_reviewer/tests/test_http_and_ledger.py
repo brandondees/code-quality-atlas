@@ -20,6 +20,8 @@ from atlas_reviewer.ports import (
     TransportTimeoutError,
 )
 
+from .helpers import CUT_REPLIES, raw_server
+
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -70,6 +72,60 @@ def test_a_read_timeout_is_a_transport_timeout(server):
     once and what makes the attempt-level error retryable."""
     with pytest.raises(TransportTimeoutError, match="timed out"):
         _transport().request("GET", f"{server}/stall", {}, None, 0.3)
+
+
+@pytest.mark.parametrize("reply", CUT_REPLIES.values(), ids=CUT_REPLIES)
+def test_a_cut_or_garbled_reply_is_a_boundary_error(reply):
+    """Issue #1398: a reply that ends early, whatever its status and
+    framing, fails as the boundary error every caller handles. It never
+    escapes raw and never passes for a complete body."""
+    with (
+        raw_server(reply) as port,
+        pytest.raises(
+            BoundaryError, match=r"GET http://127.0.0.1:\d+/x failed"
+        ) as failed,
+    ):
+        _transport().request("GET", f"http://127.0.0.1:{port}/x?q=1", {}, None, 5)
+    # The server's own text never reaches the message.
+    assert "not http at all" not in str(failed.value)
+
+
+def test_an_error_body_that_stalls_is_a_transport_timeout():
+    head = b"HTTP/1.1 503 Busy\r\nContent-Length: 100\r\n\r\nhel"
+    with (
+        raw_server(head, stall=True) as port,
+        pytest.raises(TransportTimeoutError) as failed,
+    ):
+        _transport().request("GET", f"http://127.0.0.1:{port}/", {}, None, 0.3)
+    assert failed.value.cut_answer is not None
+    assert failed.value.cut_answer.status == 503
+
+
+@pytest.mark.parametrize(
+    "framing", [b"Content-Length: 100", b"Transfer-Encoding: chunked"]
+)
+def test_a_cut_error_body_keeps_the_status_and_headers_that_arrived(framing):
+    """The server's answer to the request is known even though its words
+    about it are lost; a cut 200 has no such answer."""
+    head = b" X\r\nRetry-After: 9\r\n" + framing + b"\r\n\r\n64\r\nhel"
+    with raw_server(b"HTTP/1.1 429" + head) as port, pytest.raises(BoundaryError) as e:
+        _transport().request("GET", f"http://127.0.0.1:{port}/", {}, None, 5)
+    answer = e.value.cut_answer
+    assert answer is not None and e.value.http_status == 429
+    assert (answer.status, answer.header("retry-after"), answer.body) == (429, "9", b"")
+    with raw_server(b"HTTP/1.1 200" + head) as port, pytest.raises(BoundaryError) as e:
+        _transport().request("GET", f"http://127.0.0.1:{port}/", {}, None, 5)
+    assert (e.value.cut_answer, e.value.http_status) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("method", "status"), [("HEAD", b"200 OK"), ("GET", b"304 Not Modified")]
+)
+def test_a_declared_length_with_no_body_by_rule_is_not_a_cut_reply(method, status):
+    head = b"HTTP/1.1 " + status + b"\r\nContent-Length: 100\r\n\r\n"
+    with raw_server(head) as port:
+        resp = _transport().request(method, f"http://127.0.0.1:{port}/", {}, None, 5)
+    assert (resp.status, resp.body) == (int(status[:3]), b"")
 
 
 def test_transport_never_follows_redirects(server):
@@ -424,6 +480,15 @@ def test_a_close_length_response_ends_at_its_last_byte(close_length_server):
 def test_stream_reads_a_body_written_in_pieces(stream_server):
     resp = _stream(f"{stream_server}/stream", StreamWindow(5.0, 1.0))
     assert (resp.status, resp.body) == (200, b"\x01one\n\x01two\n")
+
+
+@pytest.mark.parametrize("reply", CUT_REPLIES.values(), ids=CUT_REPLIES)
+def test_a_cut_or_garbled_reply_to_a_stream_is_a_boundary_error(reply):
+    with (
+        raw_server(reply) as port,
+        pytest.raises(BoundaryError, match=r"POST http://127.0.0.1:\d+/x failed"),
+    ):
+        _stream(f"http://127.0.0.1:{port}/x", StreamWindow(5.0))
 
 
 def test_stream_sends_the_body_with_its_length(stream_server):

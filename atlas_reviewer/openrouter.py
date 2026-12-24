@@ -189,7 +189,7 @@ from atlas_reviewer.completions import (
 from atlas_reviewer.completions import (
     retry_wait as _retry_wait,
 )
-from atlas_reviewer.http import HttpResponse, Transport, safe_url
+from atlas_reviewer.http import HttpResponse, Transport, answered, safe_url
 from atlas_reviewer.lens_loop import ReasoningSetting
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
@@ -281,7 +281,7 @@ def limit_source(body: bytes | None) -> str:
         return ""
     try:
         data = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return ""
     error = data.get("error") if isinstance(data, dict) else None
     metadata = error.get("metadata") if isinstance(error, dict) else None
@@ -1277,12 +1277,14 @@ class OpenRouterProvider:
     ) -> str | tuple[BoundaryError, str | None]:
         url = f"{self._api_url}/chat/completions"
         try:
-            resp = self._transport.request(
-                "POST",
-                url,
-                self._headers(authed=True, json_body=True),
-                body,
-                self._timeout_s,
+            resp = answered(
+                lambda: self._transport.request(
+                    "POST",
+                    url,
+                    self._headers(authed=True, json_body=True),
+                    body,
+                    self._timeout_s,
+                )
             )
         except ResponseTooLargeError as exc:
             # The body arrived and then exceeded the read cap. The
@@ -1380,8 +1382,10 @@ class OpenRouterProvider:
 
     def _get_json(self, path: str, *, authed: bool = False) -> Json:
         url = f"{self._api_url}{path}"
-        resp = self._transport.request(
-            "GET", url, self._headers(authed=authed), None, self._timeout_s
+        resp = answered(
+            lambda: self._transport.request(
+                "GET", url, self._headers(authed=authed), None, self._timeout_s
+            )
         )
         if resp.status >= 500:
             # A server error, not a refusal (#689): the completion POST
@@ -1451,7 +1455,9 @@ class OpenRouterProvider:
 def _json_object(raw: bytes, where: str, error: type[BoundaryError]) -> Json:
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
+        # Not only `JSONDecodeError`: an integer of over 4,300 digits is a
+        # plain `ValueError`, and deep nesting a `RecursionError` (#1377).
         raise error(f"non-JSON response from {where}") from None
     if not isinstance(data, dict):
         raise error(f"non-object response from {where}")

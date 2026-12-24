@@ -90,7 +90,6 @@ from __future__ import annotations
 import hashlib
 import itertools
 import os
-import random
 import re
 import secrets
 import shlex
@@ -98,6 +97,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -152,6 +152,7 @@ from atlas_reviewer.ports import (
     TransportTimeoutError,
     context_target,
 )
+from atlas_reviewer.retry import Backoff
 from atlas_reviewer.source_archive import (
     DEFAULT_UNPACK,
     UnpackLimits,
@@ -1015,7 +1016,10 @@ def _last_int(text: str) -> int | None:
     return int(found[-1]) if found else None
 
 
-Trigger = Literal["watchdog", "final", "sweep"]
+Trigger = Literal["watchdog", "stop", "final", "sweep"]
+# The triggers that destroy a runner from outside its own thread, while
+# its create may still be in flight: its deadline, and a stopped review.
+_OUTSIDE: frozenset[Trigger] = frozenset({"watchdog", "stop"})
 
 
 class _Destroyer:
@@ -1036,7 +1040,13 @@ class _Destroyer:
         self._lock = threading.Lock()
         self._status: CleanupStatus | None = None
         self.deleted = False
+        # Set once the runner's own thread is past its last destroy.
+        self.ended = threading.Event()
         self._budget_start: float | None = None
+
+    @property
+    def gone(self) -> bool:
+        return self._status is CleanupStatus.DESTROYED_VERIFIED
 
     def rename(self, name: str) -> None:
         """The create retry's fresh name: after a rotation, every delete
@@ -1050,10 +1060,10 @@ class _Destroyer:
         return CLEANUP_BUDGET_S - (self._clock.monotonic() - self._budget_start)
 
     def destroy(self, trigger: Trigger) -> CleanupStatus:
-        """Only the watchdog can run while `create` is still in flight.
-        Any other trigger destroys again even after the watchdog did,
-        because a create in flight when the watchdog fired can settle
-        after it; for the same reason the watchdog never clears the ledger
+        """Only the watchdog and a stopped review (`_OUTSIDE`) can run
+        while `create` is still in flight. Any other trigger destroys
+        again even after one of them did, because a create in flight then
+        can settle after it; for the same reason neither clears the ledger
         entry. No trigger deletes unless this process's create settled or
         was cleaned: with the create refused or never started nothing was
         made here, so the result is NOT_CREATED; with its outcome unknown
@@ -1068,9 +1078,11 @@ class _Destroyer:
         is spent. Cut short, it reports DESTROY_UNVERIFIED and leaves the
         ledger entry for `sweep --force-live`."""
         if not self._lock.acquire(timeout=max(self._budget_left(), 0.0)):
+            if trigger not in _OUTSIDE:
+                self.ended.set()
             return self._budget_spent(self._telemetry, trigger, "waiting for a destroy")
         try:
-            if self._status is None or trigger != "watchdog":
+            if self._status is None or trigger not in _OUTSIDE:
                 try:
                     self._status = self._destroy(self._telemetry, trigger)
                 except OSError as exc:
@@ -1082,6 +1094,8 @@ class _Destroyer:
                     raise
             return self._status
         finally:
+            if trigger not in _OUTSIDE:
+                self.ended.set()
             self._lock.release()
 
     def _budget_spent(
@@ -1143,14 +1157,14 @@ class _Destroyer:
         )  # fmt: skip
         if create == "unknown":
             return self._outcome(telemetry, trigger, CleanupStatus.DESTROY_UNVERIFIED)
-        if trigger != "watchdog":
+        if trigger not in _OUTSIDE:
             self._ledger.clear(self._name)
         return self._outcome(telemetry, trigger, CleanupStatus.NOT_CREATED)
 
     def _verified_status(self, telemetry: Telemetry, trigger: Trigger) -> CleanupStatus:
         if not self._verified_absent(telemetry, trigger):
             return CleanupStatus.DESTROY_UNVERIFIED
-        if trigger != "watchdog":
+        if trigger not in _OUTSIDE:
             self._ledger.clear(self._name)
         return CleanupStatus.DESTROYED_VERIFIED
 
@@ -1277,6 +1291,91 @@ def _quiet() -> Telemetry:
     return Telemetry(SystemClock())
 
 
+class ReviewRunners:
+    """The runners one review has started, so a stopped review can end them.
+
+    Runners live on pool and background threads, and a stop signal reaches
+    only the main thread. `stop` ends each runner the way its own deadline
+    does: the deadline expires, so its next step is refused, and the Sprite
+    is destroyed, which ends an exec in flight. A runner framed after the
+    stop starts expired and creates nothing."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._framed: list[tuple[Deadline, _Destroyer]] = []
+        self._until = 0.0
+        self.stopped = False
+
+    def add(self, deadline: Deadline, destroyer: _Destroyer) -> None:
+        with self._lock:
+            self._framed.append((deadline, destroyer))
+            if self.stopped:
+                deadline.expired.set()
+
+    def stop(self, until: float) -> None:
+        """End every runner, side by side, and wait for that until `until`
+        on `time.monotonic`. A runner whose create was in flight has
+        nothing to delete yet: its own thread deletes it once the create
+        settles, and that is waited for too. Safe to call again: the first
+        call's `until` stands, so two never wait for two budgets."""
+        with self._lock:
+            if self.stopped:
+                until = min(until, self._until)
+            self.stopped, self._until = True, until
+            framed = tuple(self._framed)
+        threads: list[threading.Thread] = []
+        for deadline, destroyer in framed:
+            expire = context_target(_expire, deadline, destroyer, "stop")
+            thread = threading.Thread(
+                target=expire, name="atlas-stop-runner", daemon=True
+            )
+            try:
+                thread.start()
+            except RuntimeError:  # thread exhaustion: one after another then
+                expire()
+            else:
+                threads.append(thread)
+        for thread in threads:
+            thread.join(max(until - time.monotonic(), 0.0))
+        for _, destroyer in framed:
+            if not destroyer.gone:
+                destroyer.ended.wait(max(until - time.monotonic(), 0.0))
+
+
+_review_runners: ContextVar[ReviewRunners | None] = ContextVar(
+    "atlas_review_runners", default=None
+)
+
+
+@contextmanager
+def review_runners() -> Iterator[ReviewRunners]:
+    """Collect the runners started in this context and in the threads that
+    inherit it, and end them when the block is left by an exception, a stop
+    signal's `KeyboardInterrupt` included."""
+    runners = ReviewRunners()
+    token = _review_runners.set(runners)
+    try:
+        yield runners
+    except BaseException:
+        runners.stop(time.monotonic() + CLEANUP_BUDGET_S)
+        raise
+    finally:
+        _review_runners.reset(token)
+
+
+def stop_review_runners(until: float) -> None:
+    """End the runners of the review this thread works for, if any."""
+    runners = _review_runners.get()
+    if runners is not None:
+        runners.stop(until)
+
+
+def review_stopped() -> bool:
+    """Whether the review this thread works for was stopped."""
+    runners = _review_runners.get()
+    return runners is not None and runners.stopped
+
+
 Body = Callable[[_Run], str]
 
 
@@ -1319,7 +1418,16 @@ def _frame(
     )  # fmt: skip
     ledger.record(run.name)
     telemetry.record("ledger", "record runner name", {"runner": run.name})
+    runners = _review_runners.get()
+    if runners is not None:
+        runners.add(deadline, destroyer)
     return run, destroyer
+
+
+def _expire(deadline: Deadline, destroyer: _Destroyer, trigger: Trigger) -> None:
+    """End a runner from outside its own thread."""
+    deadline.expired.set()
+    destroyer.destroy(trigger)
 
 
 def _watchdog_for(
@@ -1328,12 +1436,9 @@ def _watchdog_for(
     """The deadline's own destroy: armed for the run's whole life, so a
     runner the caller never ends -- a prepared base the review lost track
     of included -- still dies at the wall."""
-
-    def on_deadline() -> None:
-        deadline.expired.set()
-        destroyer.destroy("watchdog")
-
-    watchdog = threading.Timer(max(deadline_s, 0.0), context_target(on_deadline))
+    watchdog = threading.Timer(
+        max(deadline_s, 0.0), context_target(_expire, deadline, destroyer, "watchdog")
+    )
     watchdog.daemon = True
     watchdog.start()
     return watchdog
@@ -1490,6 +1595,8 @@ def prepare_sprite(
         watchdog.cancel()
         with held():
             destroyer.destroy("final")
+    # From here the caller's `dispose` ends the base, not this thread.
+    destroyer.ended.set()
     # The handle names the Sprite the attempt actually made: the per-
     # attempt nonce is part of the run's name, and the forks fork from
     # the Sprite that exists, not the base they were aimed at.
@@ -2078,49 +2185,6 @@ def _upload_check(run: _Run) -> str:
     names = [str(size) for size in UPLOAD_CHECK_BYTES]
     sizes = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     return f"ok: uploaded {sizes} bytes"
-
-
-@dataclass(frozen=True)
-class Backoff:
-    """One retry contract's shape -- the parameters every retry loop
-    shares instead of each carrying its own schedule (#943): `retries`
-    waits after the first attempt, each doubling from `base_s` and capped
-    at `cap_s`; a scheduled wait is drawn under jitter so pooled callers
-    do not retry in step, half-jitter (half to the whole of the wait) by
-    default and full jitter (uniform from zero up to the wait) when
-    `full_jitter` is set; and a Retry-After the server named is honored
-    over the schedule, never earlier than it says (at most a tenth more,
-    so pooled callers still do not retry in step), clamped to
-    `retry_after_cap_s` when the contract sets one and to `cap_s`
-    otherwise."""
-
-    retries: int
-    base_s: float
-    cap_s: float
-    full_jitter: bool = False
-    retry_after_cap_s: float | None = None
-
-    def waits(self) -> tuple[float, ...]:
-        """The scheduled wait ceilings, one per retry."""
-        return tuple(
-            min(self.base_s * 2**i, self.cap_s) for i in range(max(self.retries, 0))
-        )
-
-    def wait(self, attempt: int, retry_after: float | None = None) -> float:
-        """The wait before retry number `attempt` (0-based): the server's
-        Retry-After when it named one, else the scheduled wait, jittered."""
-        if retry_after is not None:
-            cap = (
-                self.retry_after_cap_s
-                if self.retry_after_cap_s is not None
-                else self.cap_s
-            )
-            base = min(max(retry_after, 0.0), cap)
-            return base * random.uniform(1.0, 1.1)
-        scheduled = min(self.base_s * 2 ** max(attempt, 0), self.cap_s)
-        if self.full_jitter:
-            return random.uniform(0.0, scheduled)
-        return scheduled * random.uniform(0.5, 1.0)
 
 
 CREATE_BACKOFF = Backoff(

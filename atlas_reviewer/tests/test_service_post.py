@@ -6,6 +6,7 @@ import contextvars
 import dataclasses
 import inspect
 import json
+import shutil
 import threading
 import time
 from dataclasses import replace
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from atlas_reviewer import coordinator
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
@@ -20,7 +22,16 @@ from atlas_reviewer.github_auth import (
     POST_WRITABLE,
     AppInstallationTokens,
 )
+from atlas_reviewer.grounding import (
+    OUT_OF_TIME_NOTE,
+    GroundingCommand,
+    GroundingOutcome,
+    GroundingPlan,
+    GroundingResult,
+)
 from atlas_reviewer.http import HttpResponse
+from atlas_reviewer.lens_contract import Severity
+from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.post_markdown import render_quoted
 from atlas_reviewer.repo_config import PostConfigRead
@@ -47,14 +58,24 @@ from atlas_reviewer.service_post import (
     comment_only,
     comment_payload,
     error_marker_for,
+    inline_body,
     marker_for,
     post_key,
     render_comment,
     repository_names,
 )
 from atlas_reviewer.service_queue import Board, JobState
-from atlas_reviewer.service_run import ReviewReport, ReviewRun, run_dir, summarize_draft
+from atlas_reviewer.service_run import (
+    MAX_SETTINGS_NOTES,
+    ParsedFinding,
+    ReviewReport,
+    ReviewRun,
+    run_dir,
+    summarize_draft,
+)
 from atlas_reviewer.telemetry import Telemetry
+from atlas_reviewer.threads import finding_marker
+from atlas_reviewer.verdict import STATUS_PREFIX
 
 SECRET = "webhook-secret-value"
 SHA = "d" * 40
@@ -899,7 +920,6 @@ def test_the_hard_cut_fallback_lands_on_a_line_boundary():
     assert cut.count("`") % 2 == 0
     content = cut.split("\n\n[comment cut", 1)[0]
     last = content.rstrip("\n").splitlines()[-1]
-    from atlas_reviewer.notes import quote_untrusted
 
     expected = {
         f"- {render_quoted(quote_untrusted(_SPAN_ITEM.format(i=i), scrub=identity))}"
@@ -2387,6 +2407,118 @@ def test_a_fail_open_post_line_is_named_and_never_echoes_the_value():
     assert _MINOR in body
 
 
+def _settings_draft(tmp_path, monkeypatch) -> str:
+    """A real offline review's draft, of a repo whose merge-base REVIEW.md
+    names a tier, a mode above the operator's cap and an unknown key, and
+    whose default-branch copy holds a test-commands line it cannot use. One
+    of its declared commands did not fit the grounding pass's budget."""
+    from .helpers import FIXTURE
+    from .test_cli import run_cli
+
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_model_tier: fast\nreview_mode: deep\nreview_wibble: on\n",
+        encoding="utf-8",
+    )
+    (fixtures / "REVIEW.md").write_text(
+        "review_test_commands: rm -rf / && true\n", encoding="utf-8"
+    )
+    command = GroundingCommand("lint", "npm run lint", "npm", "ci.yml")
+    late = GroundingResult(command, note=f"{OUT_OF_TIME_NOTE} (3s left)")
+    lost = GroundingResult(command, note="the exec failed: https://internal.example")
+    monkeypatch.setattr(
+        coordinator,
+        "synthesize",
+        lambda *args, _real=coordinator.synthesize, **kwargs: _real(
+            *args,
+            **{
+                **kwargs,
+                "grounding": GroundingOutcome(GroundingPlan((command,)), (late, lost)),
+            },
+        ),
+    )
+    code, draft, err = run_cli(
+        "--state-dir", str(tmp_path / "state"), "agentic-review", "--dry-run",
+        "--event", str(FIXTURE / "event.json"), "--fixtures", str(fixtures),
+        "--pool-size", "1", "--depth", "review",
+        "--lens-script", str(FIXTURE / "scenarios" / "approve.json"),
+    )  # fmt: skip
+    assert code == 0, err
+    return draft
+
+
+def test_the_post_says_how_the_repos_settings_were_read(tmp_path, monkeypatch):
+    """#1415: the notes were in the draft alone, which the service deletes.
+    The severity floor and the brief dial hide none of them. Mutants: the
+    status line without its notes, the report without them, and a brief
+    post that drops the section."""
+    report = summarize_draft(_settings_draft(tmp_path, monkeypatch))
+    for config in (None, _floor(floor=Severity.BLOCKER), _floor(verbosity="brief")):
+        body = render_comment(report, "k", identity, post=config)
+        notes = body.split("## Review settings\n\n", 1)[1].replace("\\", "")
+        for said in (
+            "review_test_commands:",
+            "review_wibble:",
+            "is ignored",
+            "review_model_tier:",
+            "the deep review mode was asked for",
+            "caps reviews at quick",
+            "the review's risk level was",
+            "the declared command npm run lint was not run",
+        ):
+            assert said in notes, said
+        # The picker's reply is model text, and a lost command's note quotes
+        # an error: both stay in the draft. So does the rejected value.
+        assert "Lens selection" not in body
+        assert "internal.example" not in body
+        assert "rm -rf" not in body
+
+
+def test_a_draft_without_settings_notes_posts_no_section():
+    """An older draft, and a field no coordinator writes."""
+    status = {"mode": "agentic", "review_event": "COMMENT", "coverage_complete": True}
+    for extra in (
+        {},
+        {"settings_notes": []},
+        {"settings_notes": "x"},
+        {"settings_notes": [1, None, ""]},
+    ):
+        line = f"{STATUS_PREFIX}{json.dumps({**status, **extra})} -->"
+        report = summarize_draft(f"{line}\n\nhead\n")
+        assert report.notes == ()
+        assert "Review settings" not in render_comment(report, "k", identity)
+
+
+def test_the_settings_notes_are_bounded_and_inert():
+    status = {
+        "mode": "agentic",
+        "review_event": "COMMENT",
+        "settings_notes": ["<b>@owner</b> " + "x" * 5000, *["note"] * 30],
+    }
+    report = summarize_draft(f"{STATUS_PREFIX}{json.dumps(status)} -->\n\nhead\n")
+    assert len(report.notes) == MAX_SETTINGS_NOTES + 1
+    assert report.notes[-1] == "11 more note(s) are not shown"
+    body = render_comment(report, "k", identity)
+    assert "\\<b\\>`@owner`" in body
+    assert len(max(body.splitlines(), key=len)) < 1_100
+
+
+def test_a_post_over_the_limit_gives_up_the_settings_before_a_finding():
+    finding = inline_finding("L1-F1", "calc.py:2", "y" * 500, fix="z" * 90)
+    body = ""
+    count = 0
+    while "Left out to fit" not in body:
+        count += 1
+        report = dataclasses.replace(
+            _inline_report(*[finding] * count), notes=("a note " * 100,) * 20
+        )
+        body = render_comment(report, "k", identity)
+        assert body.count("y" * 500) == count
+    assert "a note" not in body.split("## Review settings", 1)[1]
+    assert len(body) <= 65_000
+
+
 def test_the_brief_post_drops_the_bookkeeping_and_keeps_the_protected():
     """The verbosity dial's one lower position: the lens bookkeeping and
     the cost lines go; the Findings section, the coverage note, the
@@ -2406,6 +2538,67 @@ def test_the_brief_post_drops_the_bookkeeping_and_keeps_the_protected():
         assert kept in body, kept
     assert REPORT.files_note in body
     assert "`review_post_verbosity: brief`" in body
+
+
+def _secret_bullets(count):
+    return tuple(
+        f'possible committed secret (github-token) in `"config/k{n:03d}.py:1"`, '
+        "introduced; rotate if real"
+        for n in range(count)
+    )
+
+
+def test_the_secrets_section_survives_the_floor_the_brief_form_and_the_cut():
+    """Issue #1417: a committed secret is the controller's finding, so none
+    of the settings that lower the post removes it, and a tail that cuts
+    every finding out of the body does not reach it."""
+    from atlas_reviewer.lens_contract import Severity
+    from atlas_reviewer.repo_config import POST_VERBOSITY_BRIEF
+
+    report = dataclasses.replace(
+        REPORT,
+        limit_stops=tuple(f"stop-{i:04d}" for i in range(6000)),
+        findings=(FINDING, SECOND_FINDING),
+        secrets=_secret_bullets(1),
+    )
+    post = _floor(floor=Severity.BLOCKER, verbosity=POST_VERBOSITY_BRIEF)
+    body = render_comment(report, "k", lambda text: text, post=post)
+    assert "comment cut to fit the post limit" in body
+    assert FINDING not in body
+    assert "## Possible committed secrets" in body
+    assert "(github-token) in `config/k000.py:1`, introduced; rotate if real" in body
+
+
+def test_a_long_list_of_secrets_is_capped_and_the_rest_counted():
+    from atlas_reviewer.service_post import MAX_POSTED_SECRETS
+
+    report = dataclasses.replace(REPORT, secrets=_secret_bullets(MAX_POSTED_SECRETS))
+    body = render_comment(report, "k", lambda text: text)
+    assert body.count("rotate if real") == MAX_POSTED_SECRETS
+    assert "more in the draft" not in body
+    report = dataclasses.replace(
+        REPORT, secrets=_secret_bullets(MAX_POSTED_SECRETS + 3)
+    )
+    body = render_comment(report, "k", lambda text: text)
+    assert body.count("rotate if real") == MAX_POSTED_SECRETS
+    assert "[3 more in the draft]" in body
+
+
+def test_a_partial_post_names_a_committed_secret_and_an_error_post_does_not():
+    """Issue #1417: a review a refused key stopped part-way still posts what
+    the scan found. One that never ran posts only that it was not a review
+    (D92); its draft lists the secret, and a later review posts it."""
+    refused = ReviewReport(
+        (), (), "", (), (), (), "", review_error="model key out of credit",
+        coverage_complete=False, secrets=_secret_bullets(1),
+    )  # fmt: skip
+    body = render_comment(refused, "k", lambda text: text)
+    assert "not a review" in body
+    assert "committed secret" not in body
+    partial = dataclasses.replace(refused, lenses_run=("tracing",))
+    body = render_comment(partial, "k", lambda text: text)
+    assert "REVIEW PARTIAL" in body
+    assert "config/k000.py:1" in body
 
 
 def test_an_incomplete_brief_post_keeps_lenses_not_run():
@@ -2712,6 +2905,15 @@ CARRIED = inline_finding(
 )
 
 
+def identity(text: str) -> str:
+    return text
+
+
+def _key(finding: str) -> str:
+    """The hidden last line an inline comment on `finding` ends with."""
+    return f"\n\n{finding_marker(finding, identity)}"
+
+
 def _inline_report(*findings: str) -> ReviewReport:
     return ReviewReport(
         (),
@@ -2744,7 +2946,7 @@ def test_the_payload_gains_the_comments_array(tmp_path):
             "side": "RIGHT",
             "line": 2,
             "body": "**L1-F1** (minor): the sum rounds before it accumulates "
-            "Fix: sum first, round last",
+            "Fix: sum first, round last" + _key("the sum rounds before it accumulates"),
         }
     ]
     body = payload["body"]
@@ -2777,7 +2979,8 @@ def test_a_multiline_quote_spans_its_range_in_the_payload(tmp_path):
             "start_line": 2,
             "start_side": "RIGHT",
             "line": 3,
-            "body": "**L1-F1** (minor): spans both added lines",
+            "body": "**L1-F1** (minor): spans both added lines"
+            + _key("spans both added lines"),
         }
     ]
 
@@ -3057,8 +3260,16 @@ def rest_comment(**overrides: object) -> dict[str, object]:
         "line": 2,
         "start_line": None,
         "in_reply_to_id": None,
-        "body": '**L1-F0** (minor): `"the sum rounds before it '
-        'accumulates"` Fix: `"sum first, round last"`',
+        "body": inline_body(
+            ParsedFinding(
+                "L1-F0",
+                Severity.MINOR,
+                "calc.py:2",
+                "the sum rounds before it accumulates",
+                "sum first, round last",
+            ),
+            identity,
+        ),
     }
     shape.update(overrides)
     return shape
@@ -3111,6 +3322,49 @@ def test_the_bots_own_prior_comment_suppresses_the_repeat(tmp_path):
     assert (
         "(kept in this list: already raised by an earlier comment on "
         "`calc.py:2`)" in payload["body"]
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the sum rounds before it accumulates",
+        "`compute` returns None when `a` is empty",
+        "a_b < c * d is never true for __init__",
+        "compute",
+    ],
+)
+@pytest.mark.parametrize("carried", [False, True])
+def test_a_second_review_does_not_repeat_its_own_comment(tmp_path, text, carried):
+    """The comment the poster itself writes, served back as the pull
+    request's existing comment: the next head's review keeps the finding in
+    its body and posts no second thread, whether it found the defect again
+    or carried it. Mutant: `inline_body` without its key line, or a reader
+    that parses the prose."""
+
+    def finding(identifier: str, **kwargs: object) -> str:
+        line = inline_finding(
+            identifier,
+            "calc.py:2",
+            "",
+            evidence="cleaned = [round(x, 2) for x in xs]",
+            **kwargs,
+        )
+        return line.replace("): ``", f"): {quote_untrusted(text, scrub=identity)}")
+
+    first = GitHub(diff=SERVICE_DIFF)
+    _poster(tmp_path / "one", first)[0].post(
+        EVENT, _inline_report(finding("L1-F1", severity="major", fix="do it"))
+    )
+    (comment,) = _posted_body(first)["comments"]
+    second = GitHub(diff=SERVICE_DIFF, review_comments=[rest_comment(**comment)])
+    again = finding("P1", severity="major", carried=carried)
+    _poster(tmp_path / "two", second)[0].post(EVENT, _inline_report(again))
+    payload = _posted_body(second)
+    assert "comments" not in payload
+    assert (
+        "(kept in this list: already raised by an earlier comment on `calc.py:2`)"
+        in payload["body"]
     )
 
 
@@ -3368,6 +3622,7 @@ def test_a_merged_findings_inline_comment_names_its_kept_citations(tmp_path):
         (
             "**L1-F1** (minor): the sum rounds before it accumulates "
             "Fix: sum first, round last Also cited at: `calc.py:9`"
+            + _key("the sum rounds before it accumulates")
         )
     ]
 
@@ -3681,6 +3936,7 @@ def test_a_checked_suggestion_posts_as_a_suggestion_block(tmp_path):
     (comment,) = _posted_body(github)["comments"]
     assert comment["body"].endswith(
         "\n\n```suggestion\n    cleaned = [round(x, 4) for x in xs]\n```"
+        + _key("the sum rounds before it accumulates")
     )
 
 

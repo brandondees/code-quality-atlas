@@ -181,7 +181,14 @@ from atlas_reviewer.service_pg import (
     PgStore,
     backend_from_env,
 )
-from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
+from atlas_reviewer.service_queue import (
+    SAVE_BACKOFF_S,
+    Board,
+    Enqueue,
+    Job,
+    JobState,
+    QueueError,
+)
 from atlas_reviewer.service_redeliver import Redeliverer, app_jwt
 from atlas_reviewer.service_redeliver import start_after as start_redelivery
 from atlas_reviewer.service_run import (
@@ -212,6 +219,7 @@ from atlas_reviewer.stops import install_interrupts
 from atlas_reviewer.telemetry import ERROR, OK, Event, EventSink, JsonlSink, Telemetry
 from atlas_reviewer.tier_check import check_tier_routes
 from atlas_reviewer.tracing import header_values
+from atlas_reviewer.uninstall_check import UninstallCheck
 from atlas_reviewer.verdict import STATUS_PREFIX
 
 if TYPE_CHECKING:
@@ -395,8 +403,8 @@ class ServiceConfig:
     repo_daily_budget_usd: Decimal = DEFAULT_REPO_DAILY_BUDGET_USD
     # The retention sweep's window (config slice S10): how long an
     # installation's stored state may sit unrefreshed before the boot
-    # sweep deletes it, catching a missed `installation.deleted`
-    # webhook.
+    # sweep asks GitHub whether the App is still installed, and deletes
+    # it when it is not: this catches a missed uninstall webhook.
     installation_retention_days: int = DEFAULT_RETENTION_DAYS
     # The comment trigger's identity (D105): the one login whose
     # `/atlas review` comment queues a review, compared without case.
@@ -779,12 +787,12 @@ def _verified_delivery(
     """The dispatch of a delivery whose signature already matched."""
     if event_name == "ping":
         return HttpResult(200, b"pong\n", "ping")
-    if event_name == "installation.deleted":
+    if event_name == INSTALLATION_EVENT:
         # The uninstall webhook (config slice S10, D81 §7 decision 8):
         # the installation's stored state -- credentials, cap and
         # consent -- is deleted here. The delivery was already
         # signature-verified above.
-        return _uninstall_delivery(body, installations, telemetry)
+        return _installation_delivery(body, installations, telemetry)
     if event_name == COMMENT_EVENT:
         return _comment_delivery(
             body,
@@ -1491,16 +1499,27 @@ def _delivery_installation(payload: Mapping[str, Any]) -> str:
     return ""
 
 
-def _uninstall_delivery(
+# The `X-GitHub-Event` value of every App installation event. The header
+# names only the event: GitHub's documentation writes an uninstall as
+# `installation.deleted`, but the `deleted` arrives as the body's `action`.
+INSTALLATION_EVENT = "installation"
+
+
+def _installation_delivery(
     body: bytes,
     installations: InstallationStore | None,
     telemetry: Telemetry | None,
 ) -> HttpResult:
-    """The `installation.deleted` delivery's parse and dispatch: an
-    unparseable body is acknowledged and ignored, like any other."""
+    """The `installation` event's parse and dispatch: an unparseable body
+    is acknowledged and ignored, like any other, and only the `deleted`
+    action deletes anything. Every other one (`created`, `suspend`,
+    `unsuspend`, `new_permissions_accepted`) is an installation that is
+    still there."""
     payload = parse_delivery(body)
     if payload is None:
         return HttpResult(202, b"ignored\n", "ignored:body")
+    if payload.get("action") != "deleted":
+        return HttpResult(202, b"ignored\n", "ignored:action")
     return _installation_deleted(payload, installations, telemetry)
 
 
@@ -1509,8 +1528,8 @@ def _installation_deleted(
     installations: InstallationStore | None,
     telemetry: Telemetry | None,
 ) -> HttpResult:
-    """The `installation.deleted` webhook (config slice S10, D81 §7
-    decision 8): the installation's stored state -- credentials, daily
+    """The uninstall webhook, `installation` with the action `deleted`
+    (config slice S10, D81 §7 decision 8): the installation's stored state -- credentials, daily
     cap and consent -- is deleted now, and the retention sweep
     (`ATLAS_INSTALLATION_RETENTION_DAYS`) catches a delivery this
     handler never saw.
@@ -1518,10 +1537,13 @@ def _installation_deleted(
     A delivery whose payload does not identify an installation is
     acknowledged and ignored, with the gap recorded: nothing can be
     deleted for an installation the delivery does not name. A store the
-    service cannot read right now is answered **500**, not 202 -- GitHub
-    re-delivers a webhook it did not receive an acceptance for, so the
-    deletion is retried instead of lost -- with the store's failure
-    named on the telemetry."""
+    service cannot read right now is answered **500**, not 202, with the
+    store's failure named on the telemetry. GitHub does not send a failed
+    delivery again by itself (D1223). With the intake inbox on, the 500 is
+    the inbox entry's outcome and the intake thread retries it for about
+    34 minutes (`service_inbox.RETRY_DELAYS_S`); with it off, GitHub
+    records the failed delivery and the next boot's redelivery pass asks
+    for it again."""
     ident = _delivery_installation(payload)
     if not ident:
         _record(
@@ -1588,7 +1610,9 @@ def _admit_to_queue(
     already-reviewed head again on that explicit request (#1112)."""
     settled: list[Job] = []
     candidate = (
-        board.head_change_candidate(decision.event, at=decision.updated_at)
+        board.head_change_candidate(
+            decision.event, at=decision.updated_at, request_id=request_id
+        )
         if config.head_change_policy == POLICY_KEEP
         else None
     )
@@ -1623,6 +1647,7 @@ def _admit_to_queue(
                 at=decision.updated_at,
                 superseded=settled,
                 requested_reviewer=requested_reviewer,
+                request_id=request_id,
             )
     if worker is not None:
         for job in settled:
@@ -1938,6 +1963,10 @@ def _posted_phase(report: ReviewReport) -> str:
 MAX_REVIEW_INTERRUPTIONS = 3
 
 
+class _StoppedUnsaved(Exception):
+    """The service is stopping and a job's change could not be saved."""
+
+
 class Worker:
     """Claims queued jobs and runs them. A publisher, when set, is called
     only after a review that was not superseded and did not fail."""
@@ -2109,6 +2138,8 @@ class Worker:
                 self._give_up_crashing(job)
             else:
                 self._execute(job)
+        except _StoppedUnsaved as exc:
+            self._left_unsaved(job, exc)
         except Exception as exc:  # noqa: BLE001 -- one job must not kill the worker
             self._fail_closed(job, exc)
         return True
@@ -2156,6 +2187,7 @@ class Worker:
                 if self._stop.is_set():
                     return
                 self._retry_post()
+                self._board.retry_save()
             except Exception as exc:  # noqa: BLE001 -- the thread has to outlive one failure
                 event = getattr(exc, "event", None)
                 try:
@@ -2179,6 +2211,8 @@ class Worker:
             return
         try:
             self._publish_saved(job)
+        except _StoppedUnsaved as exc:
+            self._left_unsaved(job, exc)
         except Exception as exc:  # noqa: BLE001 -- a post retry must not kill the worker
             self._fail_closed(job, exc)
 
@@ -2213,10 +2247,57 @@ class Worker:
                 error=f"pending-head recovery failed: {type(exc).__name__}: {exc}",
             )
 
+    def _saved[T](self, job: Job, transition: Callable[[], T]) -> T:
+        """The Board's ``transition`` of a claimed job, tried until its save
+        works (issue #1472).
+
+        A failed save says nothing about the review: the Board has rolled
+        the change back, so the job, its run directory and the state it was
+        headed for all stand (a job that a newer head replaced meanwhile
+        settles as superseded, its directory gone). The worker waits here rather than going on:
+        with the store down it could claim nothing else, and ``/health``
+        reports the store meanwhile. A stop ends the wait after one last
+        try, and the job then stays as it was, for the next boot."""
+        failed = False
+        while True:
+            stopping = self._stop.is_set()
+            try:
+                result = transition()
+            except (OSError, QueueError) as exc:
+                if stopping:
+                    raise _StoppedUnsaved(f"{type(exc).__name__}: {exc}") from exc
+                if not failed:
+                    _record(
+                        self._telemetry,
+                        "queue save failed, trying again",
+                        _fields(job.event),
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                failed = True
+                self._stop.wait(SAVE_BACKOFF_S)
+                continue
+            if failed:
+                _record(self._telemetry, "queue save recovered", _fields(job.event))
+            return result
+
+    def _left_unsaved(self, job: Job, exc: _StoppedUnsaved) -> None:
+        """The service stopped with a job's last change unsaved. The job
+        and its run directory are left alone, except that a job a newer head
+        replaced may have lost its directory: a restart queues a running
+        job again, and posts a posting one from its draft, unless the
+        review is already on the pull request."""
+        _record(
+            self._telemetry,
+            "worker error",
+            _fields(job.event),
+            error=f"stopped with the queue unsaved: {exc}",
+        )
+
     def _fail_closed(self, job: Job, exc: BaseException) -> None:
-        """The job stays FAILED when the save works. When the save itself
-        raises, the in-memory state is left as it was so a restart can
-        queue a ``running`` job again, and the thread keeps going."""
+        """The job stays FAILED when the save works. A failed queue save is
+        not what brought it here: `_saved` retries those. When the service
+        stops before this save works, the in-memory state is left as it was
+        so a restart can queue a ``running`` job again."""
         note = f"{type(exc).__name__}: {exc}"
         if job.state in {
             JobState.DONE,
@@ -2357,7 +2438,9 @@ class Worker:
             },
         )
         self._drop_run_dir(job)
-        self._stored_supersede(job, self._board.release_claim(job))
+        self._stored_supersede(
+            job, self._saved(job, lambda: self._board.release_claim(job))
+        )
         return True
 
     def _budget_stops(self, job: Job, fields: dict[str, str | int]) -> bool:
@@ -2494,11 +2577,12 @@ class Worker:
             pass
         self._relay_stderr(run, fields)
         source_name = choice.name if choice is not None else ""
-        if job.superseded:
+        superseded, cancelled = self._board.marks(job)
+        if superseded:
             self._cost_event(job, None, source=source_name)
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
-        if job.cancel.is_set():
+        if cancelled:
             # Stop is not a supersede. The same commit can be reviewed
             # again after the process starts. A newer head that landed
             # after the check above is SUPERSEDED, and that directory
@@ -2719,11 +2803,10 @@ class Worker:
             # Keep the draft. This process publishes nothing, and the
             # draft is the record of the review. The child's stderr is
             # not: it can hold a secret the log scrubber would remove.
-            committed, follow_up = self._board.settle(
+            committed, follow_up, _ = self._saved_settle(
                 job, JobState.DONE, covered=report.coverage_complete is True
             )
             if committed is JobState.SUPERSEDED:
-                self._drop_run_dir(job)
                 self._telemetry.record("service", "review superseded", fields)
                 return
             if follow_up is not None:
@@ -2753,7 +2836,7 @@ class Worker:
     def _send(self, job: Job, report: ReviewReport) -> None:
         assert self._publisher is not None
         fields = _fields(job.event)
-        if not self._board.begin_post(job):
+        if not self._saved(job, lambda: self._board.begin_post(job)):
             self._stopped_or_superseded(job, fields)
             return
         # stop() can land after the claim moved the job to POSTING and
@@ -3134,7 +3217,7 @@ class Worker:
         that the review stays unpublished and the job is failed, so a
         dead endpoint cannot spin the worker. A rate-limit wait replaces
         the schedule when it is longer."""
-        if job.superseded or job.cancel.is_set():
+        if any(self._board.marks(job)):
             self._stopped_or_superseded(job, _fields(job.event))
             return
         job.attempts += 1
@@ -3177,7 +3260,7 @@ class Worker:
         commit is reviewed or posted after the process starts again. When
         the save behind that put-back fails, the job and its run
         directory are left as they were and the failure is logged."""
-        if job.superseded:
+        if self._board.marks(job)[0]:
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
         try:
@@ -3204,7 +3287,7 @@ class Worker:
         posting job as post-pending and a running one as queued. A job
         superseded since the caller's check is the exception: it settles
         SUPERSEDED."""
-        if job.superseded:
+        if self._board.marks(job)[0]:
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
         self._telemetry.record(
@@ -3247,13 +3330,39 @@ class Worker:
         that did not read every changed file queues its follow-up as an
         ordinary full review, not as a delta on top of it (round-5
         review of #748)."""
-        committed, follow_up = self._board.settle(job, state, covered=covered)
+        committed, follow_up, dropped = self._saved_settle(job, state, covered=covered)
         if committed in {JobState.DONE, JobState.FAILED, JobState.SUPERSEDED}:
             self._forget_head_cause(job)
-            self._drop_run_dir(job)
+            if not dropped:
+                self._drop_run_dir(job)
         if follow_up is not None:
             self._telemetry.record("service", "follow-up queued", _fields(follow_up))
         return committed
+
+    def _saved_settle(
+        self, job: Job, state: JobState, *, covered: bool
+    ) -> tuple[JobState, PrEvent | None, bool]:
+        """`Board.settle` through `_saved`, a superseded job's run directory
+        removed first; the last value says the directory is already gone.
+
+        Its head can be the pull request's again (#1469), and once the
+        settle is stored another worker may start it in that directory. A
+        newer head can also land while a failed save is waited out, so each
+        try looks again."""
+        dropped = False
+
+        def settle() -> tuple[JobState, PrEvent | None]:
+            nonlocal dropped
+            if not dropped and self._board.marks(job)[0]:
+                self._drop_run_dir(job)
+                dropped = True
+            return self._board.settle(job, state, covered=covered)
+
+        committed, follow_up = self._saved(job, settle)
+        if committed is JobState.SUPERSEDED and not dropped:
+            self._drop_run_dir(job)
+            dropped = True
+        return committed, follow_up, dropped
 
     def _stored_supersede(self, job: Job, stored: JobState | None) -> None:
         """The Board settled a supersede the worker had not seen yet.
@@ -3280,29 +3389,29 @@ class Worker:
             # The run's ledger is the only record of a runner its review
             # could not verify gone; a directory whose ledger could not be
             # carried is kept, so the name still has a sweepable record.
-            self._telemetry.record(
-                "service",
+            _record(
+                self._telemetry,
                 "runner ledger not carried",
                 _fields(job.event),
-                status=ERROR,
                 error=f"{type(exc).__name__}: {exc}",
             )
             return
         if left:
-            self._telemetry.record(
-                "service",
-                "runners left",
-                {**_fields(job.event), "runners": " ".join(left)},
-                status=ERROR,
-            )
+            # A log that can't be written must not pass for a failed save.
+            with contextlib.suppress(Exception):
+                self._telemetry.record(
+                    "service",
+                    "runners left",
+                    {**_fields(job.event), "runners": " ".join(left)},
+                    status=ERROR,
+                )
         try:
             shutil.rmtree(path)
         except OSError as exc:
-            self._telemetry.record(
-                "service",
+            _record(
+                self._telemetry,
                 "run dir not removed",
                 _fields(job.event),
-                status=ERROR,
                 error=f"{type(exc).__name__}: {exc}",
             )
 
@@ -3870,7 +3979,9 @@ def _remote_runner(
         registry=registry,
         # The installation token is minted again when the worker asks,
         # so its hour starts with the child, not at submit.
-        token_source=lambda event: _read_token(env, event)[0],
+        # Not retried: the worker's request waits a few seconds, and a
+        # refresh that fails keeps the token minted at submit.
+        token_source=lambda event: _read_token(env, event, retry=False)[0],
         wake=None if scaler is None else scaler.nudge,
     )
     try:
@@ -3951,33 +4062,82 @@ def _service_secrets(config: ServiceConfig, env: Mapping[str, str]) -> tuple[str
 
 
 def _retention_sweep(
-    store: InstallationStore, config: ServiceConfig, log: Callable[[str], None]
+    store: InstallationStore,
+    config: ServiceConfig,
+    log: Callable[[str], None],
+    check: UninstallCheck | None = None,
 ) -> None:
     """The boot-time retention sweep (config slice S10, D81 §7 decision
     8): stored state unrefreshed past `ATLAS_INSTALLATION_RETENTION_DAYS`
-    is deleted, catching an `installation.deleted` webhook the service
-    never saw. The sweep runs at boot -- the deployed service restarts
+    is deleted when `check` confirms the App is no longer installed,
+    catching an `installation.deleted` webhook the service never saw.
+    When it cannot be told -- GitHub does not answer, or there are no App
+    credentials to ask with -- the record is kept and the count logged,
+    without the installation's values. The sweep runs at boot -- the deployed service restarts
     on every deploy -- and a record it cannot read is left where it is:
     its age cannot be established, and it is already unusable. A sweep
-    that fails names the failure and leaves the service running; skipped
+    that fails names the failure and leaves the service running, whatever
+    the failure is; skipped
     directory entries -- a crash's leftover `<id>.json.writing` temp, a
     stray file -- are named with their count, not allowed to halt the
     sweep (r1 review of #776, Minor 2)."""
+    unknown = 0
+
+    def uninstalled(ident: str) -> bool | None:
+        nonlocal unknown
+        answer = None if check is None else check(ident)
+        if answer is None:
+            unknown += 1
+        return answer
+
     try:
         removed, skipped = store.sweep(
-            SystemClock().now(), config.installation_retention_days
+            SystemClock().now(),
+            config.installation_retention_days,
+            uninstalled=uninstalled,
         )
-    except InstallationStoreError as exc:
-        log(f"atlas-reviewer: the installation retention sweep failed: {exc}")
+    except Exception as exc:  # noqa: BLE001 -- it runs alone on its thread
+        # Only the store's own errors are known to hold no stored value.
+        why = (
+            str(exc) if isinstance(exc, InstallationStoreError) else type(exc).__name__
+        )
+        log(f"atlas-reviewer: the installation retention sweep failed: {why}")
         return
+    if unknown:
+        reason = "no usable App credentials" if check is None else check.reason
+        log(
+            "atlas-reviewer: the installation retention sweep kept "
+            f"{unknown} record(s) past the {config.installation_retention_days}-day "
+            "window: whether the App is still installed could not be checked "
+            f"({reason})"
+        )
     if removed or skipped:
         log(
             "atlas-reviewer: the installation retention sweep deleted "
-            f"{removed} record(s) unrefreshed past the "
+            f"{removed} record(s) of uninstalled installations past the "
             f"{config.installation_retention_days}-day window "
             f"({ENV_RETENTION_DAYS})"
             + (f" and skipped {skipped} non-record file(s)" if skipped else "")
         )
+
+
+def _start_retention_sweep(
+    store: InstallationStore,
+    config: ServiceConfig,
+    log: Callable[[str], None],
+    check: UninstallCheck | None,
+) -> None:
+    """Run the sweep on a daemon thread once the listener is up. It asks
+    GitHub about every record past the window, one after another, and an
+    answer can take seconds: before the listener, webhooks would be refused
+    meanwhile. A stop may end it half way; the next boot sweeps again."""
+    if store.configured:
+        threading.Thread(
+            target=_retention_sweep,
+            args=(store, config, log, check),
+            name="retention-sweep",
+            daemon=True,
+        ).start()
 
 
 def _tenant_credentials_source(
@@ -4228,6 +4388,7 @@ def serve(
     secret_sources: tuple[Callable[[], Sequence[str]], ...] = (),
     run_secrets: RunSecrets | None = None,
     redeliverer: Redeliverer | None = None,
+    uninstall_check: UninstallCheck | None = None,
 ) -> int:
     install_interrupts()
     if not _state_is_writable(config.state_dir):
@@ -4240,8 +4401,6 @@ def serve(
     store = InstallationStore.open(config.state_dir, env)
     if store.broken_reason:
         log(f"atlas-reviewer: the installation store is broken: {store.broken_reason}")
-    if store.configured:
-        _retention_sweep(store, config, log)
     if spend is None:
         # The per-tenant daily bounds (config slice S9/S10): production
         # wires the decided default budget and the store-backed cap
@@ -4254,6 +4413,7 @@ def serve(
             config.state_dir,
             config.repo_daily_budget_usd,
             cap_for=store.installation_cap(),
+            installation=env.get("ATLAS_GITHUB_INSTALLATION_ID", ""),
         )
     tenant_source = _tenant_credentials_source(store, env)
     if run_secrets is None:
@@ -4397,6 +4557,7 @@ def serve(
         # After the listener is built, so the redeliveries GitHub sends
         # land on it (slice 2 of the scale-out plan, D1223).
         start_redelivery(redeliverer, log)
+        _start_retention_sweep(store, config, log, uninstall_check)
         _start_self_test(self_test, log)
         log(
             "atlas-reviewer: service listening"
@@ -5038,21 +5199,39 @@ def _redeliverer(config: ServiceConfig, env: Mapping[str, str]) -> Redeliverer |
     """The boot pass that asks GitHub to redeliver what a restart missed
     (service_redeliver), signed with the App's own JWT. None without the
     App credentials, or with ``ATLAS_SERVICE_REDELIVER=off``."""
-    from atlas_reviewer.github_auth import normalize_pem_key
     from atlas_reviewer.http import UrllibTransport
 
     if env.get(REDELIVER_ENV, "").strip().lower() == "off":
         return None
+    signer = _app_signer(env)
+    if signer is None:
+        return None
+    return Redeliverer(UrllibTransport(), signer[1], config.state_dir)
+
+
+def _app_signer(env: Mapping[str, str]) -> tuple[str, Callable[[], str]] | None:
+    """The App's id and a source of its JWTs, or None without the App
+    credentials."""
+    from atlas_reviewer.github_auth import normalize_pem_key
+
     app_id = env.get("ATLAS_GITHUB_APP_ID", "")
     private_key = env.get(APP_KEY_ENV, "")
     if not (app_id.isascii() and app_id.isdigit()) or not private_key:
         return None
     key = normalize_pem_key(private_key)
-    return Redeliverer(
-        UrllibTransport(),
-        lambda: app_jwt(app_id, key, time.time()),
-        config.state_dir,
-    )
+    return app_id, lambda: app_jwt(app_id, key, time.time())
+
+
+def _uninstall_check(env: Mapping[str, str]) -> UninstallCheck | None:
+    """What the retention sweep asks before it deletes a tenant's record.
+    None without the App credentials: the sweep then deletes nothing."""
+    from atlas_reviewer.http import UrllibTransport
+
+    signer = _app_signer(env)
+    if signer is None:
+        return None
+    app_id, jwt = signer
+    return UninstallCheck(UrllibTransport(), jwt, app_id)
 
 
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
@@ -5126,6 +5305,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             request_cleaner=publisher.remove_requested_reviewer,
             post_fallback=publisher.publish_fallback,
             redeliverer=redeliverer,
+            uninstall_check=_uninstall_check(env),
         )
     except KeyboardInterrupt:
         return 0

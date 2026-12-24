@@ -132,6 +132,7 @@ class _NoSweepBridge:
     block, and whose grounding inventory is empty, so the pre-pass runs
     nothing."""
 
+    session_limits = SessionLimits()
     setup_failed = False
 
     def sweep_plan(self, diff):
@@ -139,6 +140,9 @@ class _NoSweepBridge:
 
     def grounding_plan(self):
         return GroundingPlan((), ())
+
+
+KEYS_PAGE = ("diff_file", {"path": "config/keys.py"})
 
 
 def job(body=BODY, digest=DIGEST):
@@ -1037,6 +1041,147 @@ def test_a_finding_bearing_zero_call_reply_survives_a_stop_before_the_nudged_tur
     assert outcome.nudges == ("unread-files", "zero-call")
     assert outcome.causes == {Cause.FILES_UNREAD, Cause.TURN_CAP}
     assert outcome.limit_hit is not None
+
+
+def _claims(outcome):
+    return [(c.finding.finding, c.verified) for c in outcome.findings]
+
+
+ROUNDING = ("rounds each item before summing, so totals drift", True)
+
+
+def test_a_finding_survives_an_unread_nudge_answered_without_it(tmp_path):
+    """Issue #1454: the lens reports a finding, is sent back to read
+    another file, and answers for that file alone. The verified finding
+    is still the lens's result, and the request after the nudge shows the
+    lens the reply the nudge is about."""
+    first = final(finding())
+    outcome, model, _ = attempt(tmp_path, [READ_DIFF, first, tools(KEYS_PAGE), final()])
+    assert outcome.nudges == ("unread-files",)
+    assert outcome.state is LensState.CLEAN
+    assert _claims(outcome) == [ROUNDING]
+    assert model.requests[2].messages[-2] == AssistantText(first.text)
+    nudge = model.requests[2].messages[-1]
+    assert isinstance(nudge, UserText)
+    assert "whose quotes verified are kept" in nudge.text
+
+
+def test_a_finding_survives_a_zero_call_nudge_answered_without_it(tmp_path):
+    """Issue #1454, on the shared-prefix path: a lens that answers before
+    any tool call is asked to trace, does, and finds nothing more."""
+    first = final(finding())
+    outcome, model, _ = attempt(
+        tmp_path,
+        [],
+        the_job=prefixed_job(),
+        model=RoomModel([first, READ_DIFF, final()]),
+    )
+    assert outcome.nudges == ("zero-call",)
+    assert outcome.state is LensState.CLEAN
+    assert _claims(outcome) == [ROUNDING]
+    assert model.requests[1].messages[-2] == AssistantText(first.text)
+    nudge = model.requests[1].messages[-1]
+    assert isinstance(nudge, UserText)
+    assert "whose quotes verified are kept" in nudge.text
+
+
+def test_a_nudge_after_an_empty_reply_says_nothing_of_kept_findings(tmp_path):
+    _, model, _ = attempt(tmp_path, [READ_DIFF, final(), READ_ALL, final()])
+    assert "kept" not in model.requests[2].messages[-1].text
+
+
+def test_a_finding_survives_repeated_unread_nudges(tmp_path):
+    """Issue #1454: the finding of the first reply is still there after a
+    second and a third nudge, each answered with an empty reply."""
+    changed = CHANGED | {"m1.py", "m2.py"}
+    script = [READ_DIFF, final(finding())]
+    for path in sorted(changed - {"calc.py"}):
+        script += [_read(path), final()]
+    outcome, _, _ = attempt(
+        tmp_path, script, limits=replace(LIMITS, max_turns=30, max_calls=40),
+        the_job=replace(job(), changed=changed), changed=changed,
+    )  # fmt: skip
+    assert outcome.nudges == ("unread-files",) * 3
+    assert outcome.unread == ()
+    assert _claims(outcome) == [ROUNDING]
+
+
+def test_a_finding_survives_a_nudge_answered_outside_the_contract_twice(tmp_path):
+    """Issue #1454: the nudged lens breaks the finding contract, and does
+    it again on its one repair turn. The attempt failed and is retried,
+    but the finding it had already verified is still its evidence. The
+    files the nudge named were read, so no file is reported unread."""
+    outcome, _, _ = attempt(
+        tmp_path,
+        [
+            READ_DIFF,
+            final(finding()),
+            tools(KEYS_PAGE),
+            final(text="no schema here"),
+            final(text="still no schema"),
+        ],
+    )
+    assert _claims(outcome) == [ROUNDING]
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.causes == {Cause.UNPARSED}
+    assert outcome.state is LensState.FAILED
+    assert outcome.retryable
+    assert outcome.unread == ()
+
+
+def test_a_nudge_answered_for_another_lens_keeps_the_finding_and_is_not_clean(
+    tmp_path,
+):
+    """Issue #1454: a reply that names another lens body has no cause of
+    its own, so the fold gives it one -- the finding stands, and the
+    attempt does not read as clean."""
+    outcome, _, _ = attempt(
+        tmp_path,
+        [],
+        the_job=prefixed_job(),
+        model=RoomModel([final(finding()), READ_DIFF, final(digest="0" * 64)]),
+    )
+    assert _claims(outcome) == [ROUNDING]
+    assert outcome.state is LensState.FAILED
+    assert outcome.retryable
+    assert "the reply named another lens or body" in outcome.detail
+
+
+def test_a_nudge_names_the_findings_it_does_not_keep(tmp_path):
+    """Issue #1454: only a verified finding is kept, so a nudge that goes
+    before the quote repair could says which one is not, fenced as the
+    quote repair fences it."""
+    bad = finding(finding="unverifiable", evidence="never said in the file")
+    outcome, model, _ = attempt(
+        tmp_path, [READ_DIFF, final(finding(), bad), tools(KEYS_PAGE), final()]
+    )
+    nudge = model.requests[2].messages[-1].text
+    assert "The findings below are not kept" in nudge
+    assert f'<untrusted-data id="{NONCE}" label="failed-quotes">' in nudge
+    assert "never said in the file" in nudge
+    assert _claims(outcome) == [ROUNDING]
+
+
+def test_a_dropped_finding_survives_a_quote_repair_that_omits_it(tmp_path):
+    """Issue #1454: a finding dropped for a severity nobody can read could
+    have been a Blocker, so the corrected reply that leaves it out does
+    not clear it; one that repeats it names it once."""
+    unreadable = finding(finding="unreadable", severity="catastrophic")
+    bad = finding(finding="unverifiable", evidence="never said in the file")
+    for name, reply in (("omits", final()), ("repeats", final(unreadable))):
+        outcome, _, _ = attempt(
+            tmp_path / name, [READ_ALL, final(unreadable, bad), reply]
+        )
+        assert outcome.nudges == ("quote-repair",)
+        assert len(outcome.dropped) == 1, name
+
+
+def test_a_dropped_finding_survives_a_nudge_that_omits_it(tmp_path):
+    outcome, _, _ = attempt(
+        tmp_path,
+        [READ_DIFF, final(finding(severity="catastrophic")), READ_ALL, final()],
+    )
+    assert len(outcome.dropped) == 1
 
 
 def test_a_valid_reply_survives_a_follow_up_that_never_runs(tmp_path):
@@ -2373,6 +2518,7 @@ def test_a_runner_deadline_inside_a_tool_call_ends_the_lens_partial(tmp_path):
     clock = FakeClock()
 
     class DeadBridge:
+        session_limits = SessionLimits()
         setup_failed = False
 
         def sweep_plan(self, diff):
@@ -2946,6 +3092,83 @@ def test_a_finalize_turn_that_still_calls_tools_earns_no_second_stop(tmp_path):
     # refusals are named by the duplicate detector, not by a second stop.
     assert outcome.nudges == ("session-limit", "duplicate-calls")
     assert len(model.requests) == 4
+
+
+def test_three_different_rejected_calls_earn_no_nudge(tmp_path):
+    """Issue #1456: the bridge records no arguments for a refused call, so
+    three of them to one tool read as one call made three times, whatever
+    they asked for and whatever ran beside them."""
+    outcome, model, _ = attempt(
+        tmp_path,
+        [
+            READ_ALL,
+            tools(("read_file", {"path": "../a"}), ("read_file", {"path": "calc.py"})),
+            tools(("read_file", {"path": "../b"}), ("grep", {"pattern": "total"})),
+            tools(("read_file", {"path": "../c"}), ("diff_stat", {})),
+            final(),
+        ],
+        limits=replace(LIMITS, max_turns=10),
+    )
+    assert [t.status for t in outcome.tools].count("REJECTED") == 3
+    assert outcome.nudges == ()
+    assert outcome.state is LensState.CLEAN
+    assert len(model.requests) == 5
+
+
+def test_one_rejected_call_made_three_times_is_still_a_repeat(tmp_path):
+    same = tools(("read_file", {"path": "../a"}))
+    outcome, model, _ = attempt(
+        tmp_path, [READ_ALL, same, same, same, final()], limits=LIMITS
+    )
+    assert outcome.nudges == ("duplicate-calls",)
+    assert "has now been made 3 times" in model.requests[-1].messages[-1].text
+
+
+def test_a_spent_test_run_cap_does_not_end_the_lens(tmp_path):
+    """Issue #1456: three test runs over their own cap (D80) told the lens
+    that its whole budget was spent and that any call would be refused,
+    with nearly all of it left. The refusal now says what is spent, no
+    nudge follows, a later read runs, and the operator's record names no
+    session limit. The refused run still leaves the lens partial."""
+    source, the_job = exec_source(CALC_ROUND)
+    run = ("run_tests", {})
+    outcome, model, _ = attempt(
+        tmp_path,
+        [
+            tools(("diff_file", {"path": "calc.py"}), KEYS_PAGE, run),
+            tools(run, run, ("run_probe", {"content": "def test_x():\n    pass\n"})),
+            tools(("read_file", {"path": "calc.py"})),
+            final(),
+        ],
+        the_job=the_job, source=source, pytest_candidates=(sys.executable,),
+        session_limits=SessionLimits(max_test_runs=1),
+    )  # fmt: skip
+    statuses = [(t.tool, t.status) for t in outcome.tools][2:]
+    assert statuses == [
+        ("run_tests", "OK"),
+        ("run_tests", "OVER_SESSION_LIMIT"),
+        ("run_tests", "OVER_SESSION_LIMIT"),
+        ("run_probe", "OVER_SESSION_LIMIT"),
+        ("read_file", "OK"),
+    ]
+    assert outcome.nudges == ()
+    assert outcome.limit_hit is None
+    assert outcome.causes == {Cause.TOOL_GAP}
+    refused = model.requests[2].messages[-1]
+    assert isinstance(refused, ToolResults)
+    assert "all 1 run_tests calls of this attempt made" in refused.results[0]
+    assert "the other tools still run" in refused.results[0]
+
+
+def test_the_execution_tools_descriptions_state_their_caps():
+    """Issue #1456: a lens is told each cap before it meets it, from the
+    limits the bridge enforces."""
+    limits = SessionLimits(max_test_runs=3, max_mutants=5)
+    text = {s.name: s.description for s in tool_schemas(limits)}
+    assert "an attempt has 3 of these" in text["run_tests"]
+    assert "an attempt has 3 of these" in text["run_probe"]
+    assert "an attempt has 5 of these" in text["mutate"]
+    assert "an attempt has" not in text["bash"]
 
 
 def test_a_later_stop_keeps_the_session_stop_in_its_detail(tmp_path):
@@ -4826,6 +5049,7 @@ def test_a_failed_sweep_degrades_to_no_evidence(monkeypatch):
     from atlas_reviewer.ports import BoundaryError
 
     class ExplodingBridge:
+        session_limits = SessionLimits()
         setup_failed = False
 
         def sweep_plan(self, diff):
@@ -4851,6 +5075,7 @@ def _sweep_bridge(runs: list[int], *, block: threading.Event | None = None):
         grounding inventory is empty, so these tests exercise the sweep's
         sharing alone."""
 
+        session_limits = SessionLimits()
         setup_failed = False
 
         def sweep_plan(self, diff):
@@ -4984,6 +5209,8 @@ def _grounding_bridge(runs: list[int], *, fail: bool = False):
         one declared lint command, and a pass that counts its runs. The
         head tree carries only `calc.py`, so a changed path the head does
         not hold is visible to the scoping rewrite."""
+
+        session_limits = SessionLimits()
 
         def grounding_plan(self):
             return GroundingPlan(
@@ -5326,6 +5553,8 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
     )
 
     class GroundingThenSweepBridge:
+        session_limits = SessionLimits()
+
         def grounding_plan(self):
             return GroundingPlan(
                 (
@@ -5519,6 +5748,8 @@ def test_the_grounding_pass_runs_only_what_ci_has_no_result_for():
     from atlas_reviewer.tracing import memory_trace
 
     class GroundingBridge:
+        session_limits = SessionLimits()
+
         def __init__(self, runs: list[list[str]]):
             self.runs = runs
 
@@ -5587,6 +5818,8 @@ def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
     )
 
     class Bridge:
+        session_limits = SessionLimits()
+
         def __init__(self, runs: list[list[str]]):
             self.runs = runs
 
@@ -5649,6 +5882,8 @@ def test_the_grounding_pass_skips_a_command_that_keeps_timing_out():
     lint = GroundingCommand("lint", "ruff check .", "ruff", ".github/workflows/ci.yml")
 
     class Bridge:
+        session_limits = SessionLimits()
+
         def __init__(self) -> None:
             self.runs: list[list[str]] = []
 
@@ -5701,6 +5936,8 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
     from atlas_reviewer.tracing import memory_trace
 
     class GroundingBridge:
+        session_limits = SessionLimits()
+
         def __init__(self, runs: list[list[str]]):
             self.runs = runs
 
@@ -5789,6 +6026,8 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
     from atlas_reviewer.tracing import memory_trace
 
     class GroundingBridge:
+        session_limits = SessionLimits()
+
         def __init__(self, runs: list[list[str]]):
             self.runs = runs
 
@@ -6030,6 +6269,7 @@ def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
     )
 
     class LongSweepBridge:
+        session_limits = SessionLimits()
         setup_failed = False
 
         def sweep_plan(self, diff):

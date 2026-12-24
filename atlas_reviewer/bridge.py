@@ -99,6 +99,7 @@ from atlas_reviewer.env_paths import (
     toolchain_path_preamble,
 )
 from atlas_reviewer.grounding import (
+    OUT_OF_TIME_NOTE,
     TIMED_OUT_NOTE,
     GroundingCommand,
     GroundingPlan,
@@ -733,12 +734,18 @@ def _rename_pairs(reply: _Reply) -> Mapping[str, tuple[str, str]]:
 class BridgeSecret:
     """A possible committed secret in a result: its pattern label and,
     where the result locates it, the path and line (in the revision read,
-    or the head side of a diff). Never the value."""
+    or the head side of a diff). Never the value. `in_diff` marks one the
+    controller's own scan of the pull request's diff located (#1417), and
+    `removed` one of those on a line the diff takes out, which `line`
+    numbers on the old side. A tool's hit is `preexisting` by its file, not
+    by its line: False says only that the pull request changes the file."""
 
     label: str
     path: str | None
     line: int | None
     preexisting: bool
+    in_diff: bool = False
+    removed: bool = False
 
 
 class MutantOutcome(StrEnum):
@@ -850,6 +857,10 @@ class BridgeResult:
     # name may be shown because it is schema-validated config (the
     # parse's own grammar), not model text.
     approved: str = ""
+    # An `OVER_SESSION_LIMIT` refusal from one execution tool's own cap
+    # (D80): the attempt's calls and output are not spent, so other tools
+    # still run (issue #1456).
+    kind_spent: bool = False
 
 
 @dataclass(frozen=True)
@@ -3065,8 +3076,7 @@ class Bridge:
                     GroundingResult(
                         command,
                         note=(
-                            "the grounding pass's remaining wall could "
-                            f"not fit this command ({max(remaining, 0.0):.0f}s "
+                            f"{OUT_OF_TIME_NOTE} ({max(remaining, 0.0):.0f}s "
                             f"left of a {budget_s:.0f}s budget, "
                             f"{per_command:.0f}s needed per command); the "
                             "budget (the repo's merge-base REVIEW.md "
@@ -3163,9 +3173,13 @@ class Bridge:
         return tuple(self._flagged)
 
     def call(self, tool: Any, args: Any) -> BridgeResult:
-        spent = self._spent() or self._execution_spent(tool)
+        spent = self._spent()
         if spent is not None:
             return self._logged(self._refused(tool, Status.OVER_SESSION_LIMIT, spent))
+        spent = self._execution_spent(tool)
+        if spent is not None:
+            refused = self._refused(tool, Status.OVER_SESSION_LIMIT, spent)
+            return self._logged(replace(refused, kind_spent=True))
         try:
             checked = validate(tool, args, frozenset(self.commits))
         except RejectedError as exc:
@@ -3239,9 +3253,9 @@ class Bridge:
         return None
 
     def _execution_spent(self, tool: Any) -> str | None:
-        """The per-attempt cap on the two execution tools (D80), refused
-        like any other spent budget: a hard cap below the call cap, so a
-        lens cannot spend its whole session on executions."""
+        """The per-attempt cap on the two kinds of execution (D80): a hard
+        cap below the call cap, so a lens cannot spend its whole session on
+        executions. Only that kind is refused, and the text says so."""
         limits = self.session_limits
         if not (isinstance(tool, str) and tool in RUN_TOOLS):
             return None
@@ -3252,7 +3266,11 @@ class Bridge:
         )
         if made >= cap:
             scope = f" ({self._attempt})" if self._attempt else ""
-            return f"session-limit: all {cap} {kind} calls of this attempt made{scope}"
+            also = " (run_probe counts as one)" if kind == "run_tests" else ""
+            return (
+                f"session-limit: all {cap} {kind} calls of this attempt made"
+                f"{scope}{also}; the other tools still run"
+            )
         return None
 
     def _output_left(self) -> int:

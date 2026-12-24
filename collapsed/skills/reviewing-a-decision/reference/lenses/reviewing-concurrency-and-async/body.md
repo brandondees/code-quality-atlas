@@ -117,9 +117,16 @@ def handle(request):            # served by a thread pool
 
 1. **Unsynchronized read-modify-write:** `request_count += 1` from multiple threads
    loses updates — use a lock, an atomic counter, or your metrics library's counter.
-2. **Dropped task:** the `create_task` result is discarded — its exceptions vanish
-   silently and the task can be garbage-collected mid-flight; keep a reference and
-   handle failures (done-callback), or await it.
+2. **No running loop:** `asyncio.create_task` needs a running event loop in the *calling*
+   thread. `handle` is a plain function called on a pool thread, which has none unless
+   that thread started one, so the call raises `RuntimeError: no running event loop` and
+   `push_metrics` never runs. Hand the
+   coroutine to the application's loop with
+   `asyncio.run_coroutine_threadsafe(push_metrics(), loop)`, or push synchronously.
+3. **Dropped task:** once it is scheduled, the discarded result is still a defect — a
+   failure in it reaches no caller, and a task nobody references can be
+   garbage-collected mid-flight; keep a reference and handle failures
+   (done-callback), or await it.
 
 ## Bad → finding
 

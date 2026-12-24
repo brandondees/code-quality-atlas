@@ -51,7 +51,7 @@ from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
 from atlas_reviewer.tool_model import OpenRouterLensModel, _payload
 
 from .agentic import BODY, DIFF, LIMITS, final, finding
-from .helpers import FakeClock
+from .helpers import UNREADABLE_JSON, FakeClock, cut_answer
 from .test_lens_loop import CONTRACT, LENS, NONCE, attempt, job
 from .test_openrouter import (
     KEY,
@@ -537,11 +537,16 @@ def test_a_refused_key_from_the_agentic_adapter_is_a_key_refusal(status, cause):
     no response body. Kills the generic-boundary mutant, which would route
     the refusal into the lens loop's D49 retry and book it at its full
     worst case."""
-    lens, fake = model(reply(completion(), status=status))
-    with pytest.raises(KeyRefusedError) as caught:
-        lens.turn(request())
-    assert caught.value.review_error == cause
-    assert len(fake.chat_requests()) == 1
+    # A refusal whose body was cut is as much a refusal (PR #1578's review),
+    # and so is one whose body stalled.
+    stalled = TransportTimeoutError("POST failed: timed out")
+    stalled.cut_answer = cut_answer(status).cut_answer
+    for answer in (reply(completion(), status=status), cut_answer(status), stalled):
+        lens, fake = model(answer)
+        with pytest.raises(KeyRefusedError) as caught:
+            lens.turn(request())
+        assert caught.value.review_error == cause
+        assert len(fake.chat_requests()) == 1
 
 
 def test_a_priced_response_the_turn_rejects_carries_its_cost():
@@ -1270,6 +1275,18 @@ def test_an_unparseable_reply_on_a_no_byok_key_is_refused():
     assert len(fake.chat) == 0
 
 
+@pytest.mark.parametrize("raw", UNREADABLE_JSON.values(), ids=UNREADABLE_JSON)
+def test_a_200_python_cannot_load_is_served_and_unpriced(raw):
+    """Issue #1377: it raised a `RecursionError` or a `ValueError`, which no
+    caller settles, so the call's reservation was left in flight."""
+    from atlas_reviewer.tool_model import UNPRICED
+
+    lens, _fake = model(reply(raw.encode()))
+    with pytest.raises(BoundaryError, match="non-JSON") as caught:
+        lens.turn(request())
+    assert caught.value.reported_cost is UNPRICED
+
+
 def test_non_finite_and_deeply_nested_arguments_are_refused():
     """Through `turn`, so a parser that bypasses the strict check is caught."""
 
@@ -1493,9 +1510,11 @@ def test_the_loop_refuses_an_unknown_tool_and_sends_the_fence_back(tmp_path):
     )
     assert outcome.tools == (ToolUse(UNKNOWN_TOOL, "", Status.REJECTED.name),)
     messages = json.loads(fake.chat_requests()[-1][3])["messages"]
-    # The last request also carries the unread-files nudge (D58) after the
-    # tool result; the fenced refusal is the message before it.
-    tool = messages[-2]
+    # The last request also carries the lens's own reply and the
+    # unread-files nudge about it (D58, #1454) after the tool result; the
+    # fenced refusal is the message before them.
+    assert messages[-2] == {"role": "assistant", "content": done.text}
+    tool = messages[-3]
     assert tool["role"] == "tool"
     assert tool["content"].startswith(f'<untrusted-data id="{NONCE}"')
     assert tool["content"].endswith(f'</untrusted-data id="{NONCE}">')

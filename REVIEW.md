@@ -258,6 +258,12 @@ from the **merge base** — the tree a pull request branched from, not the
 base-ref tip and never the PR head — so a PR cannot raise its own ceiling,
 and a change to the line takes effect for pull requests branched after it.
 
+A setting that stands commented out inside a code fence in this file is an
+example, and is off. To turn it on, copy its line below the block, without the
+`#` and the space at its start, and set your own value. Leave no setting inside
+a fence: the admission settings (see *When the reviewer service runs*) are
+ignored there, so that an example cannot change who may ask for a review.
+
 A repo copying this file should set its own value on a `review_ceiling_usd:`
 line, or carry none and take the deployment's default; the value in
 code-quality-atlas's own copy of this file is that repo's own setting, not
@@ -358,7 +364,7 @@ verdict like any other. `off` does not run the check. Read from the same
 merge base.
 
 ```text
-# review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
+# review_strong_paths: src/payments/**, migrations/**   # example — to turn this on, copy this line below the block, without the leading `# `, and name your sensitive paths; or delete to leave the tier to the first line
 ```
 
 review_ceiling_usd: 25   # this repo's own setting; not a default for copies

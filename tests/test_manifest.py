@@ -1910,6 +1910,20 @@ def test_validate_rejects_mode_without_triggers():
         validate(Manifest("v0", [_skill()], synthesizer=_syn(), modes=bad))
 
 
+def test_validate_rejects_a_mode_that_names_an_unknown_lens():
+    bad = [
+        Mode(
+            name="triage",
+            breadth="b",
+            floor="Major",
+            triggers=["triage"],
+            lenses=["no-such-lens"],
+        )
+    ]
+    with pytest.raises(ValidationError, match="mode triage: unknown lens.*no-such"):
+        validate(Manifest("v0", [_skill()], synthesizer=_syn(), modes=bad))
+
+
 def test_real_manifest_declares_three_modes():
     m = load_manifest(str(ROOT / "skills" / "manifest.yaml"))
     names = [mode.name for mode in m.modes]

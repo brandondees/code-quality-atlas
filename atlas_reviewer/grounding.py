@@ -444,6 +444,9 @@ def ci_backed_results(
 TIMED_OUT_NOTE = "timed out"
 """The not-run note of a command the per-command bound killed."""
 
+OUT_OF_TIME_NOTE = "the grounding pass's remaining wall could not fit this command"
+"""How the note of a command the pass's time budget never reached starts."""
+
 
 def command_key(command: GroundingCommand) -> str:
     """The opaque key a round record stores for a declared command
@@ -1802,6 +1805,23 @@ def grounding_coverage_lines(
             + "."
         )
     return tuple(lines)
+
+
+def out_of_time_notes(
+    outcome: GroundingOutcome | None, quote: Callable[[str], str]
+) -> tuple[str, ...]:
+    """One line for the posted review per declared command the pass's time
+    budget never reached, as REVIEW.md promises. A command that did not run
+    for another reason stays in the draft: that note can quote an error."""
+    if outcome is None:
+        return ()
+    return tuple(
+        f"the declared command {quote(result.command.command)} was not run: the "
+        "grounding pass had too little of its time budget left "
+        "(review_grounding_budget_seconds: in REVIEW.md sets it)"
+        for result in outcome.results
+        if not result.ran and result.note.startswith(OUT_OF_TIME_NOTE)
+    )
 
 
 def _uncovered_types(

@@ -39,6 +39,9 @@ class DiffSecrets:
     values: tuple[str, ...] = field(default=(), repr=False)
 
 
+NO_SECRETS = DiffSecrets()
+
+
 def scan_diff(diff: str) -> DiffSecrets:
     findings: list[CommittedSecret] = []
     values: list[str] = []

@@ -16,6 +16,7 @@ import pytest
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.service import ServiceError, _queue_backend, open_board
 from atlas_reviewer.service_pg import (
+    MAX_UNSURE,
     MIGRATIONS,
     PgStore,
     QueueConflict,
@@ -46,6 +47,11 @@ class _FakeCursor:
             raise OSError("connection reset")
         sql = " ".join(query.split())
         rows = self.conn.rows
+        writes = sql.startswith(("UPDATE", "INSERT INTO atlas_q"))
+        if writes and self.conn.refuse_writes:
+            raise OSError("cannot execute UPDATE in a read-only transaction")
+        if writes and self.conn.lands_late is not None:
+            rows["queue"], self.conn.lands_late = self.conn.lands_late, None
         if sql.startswith("SELECT coalesce"):
             self._row = (self.conn.schema,)
         elif sql.startswith("INSERT INTO atlas_schema"):
@@ -68,9 +74,7 @@ class _FakeCursor:
                 self.rowcount = 1
             else:
                 self.rowcount = 0
-        if self.conn.lose_reply_once and sql.startswith(
-            ("UPDATE", "INSERT INTO atlas_q")
-        ):
+        if self.conn.lose_reply_once and writes:
             self.conn.lose_reply_once = False
             raise OSError("reply lost after commit")
 
@@ -85,6 +89,8 @@ class _FakeConn:
         self.closed = False
         self.fail_next = False
         self.lose_reply_once = False
+        self.refuse_writes = False
+        self.lands_late: tuple[object, int, str] | None = None
         self.opened = 0
         self.commits = 0
         self.rollbacks = 0
@@ -187,13 +193,61 @@ def test_a_landed_write_followed_by_a_failure_before_sending_still_recovers():
     assert conn.rows["queue"][:2] == ({"jobs": [], "n": 3}, 3)
 
 
-def test_the_unconfirmed_writes_are_bounded(monkeypatch):
-    monkeypatch.setattr("atlas_reviewer.service_pg.MAX_UNSURE", 2)
+@pytest.mark.parametrize("outage", ["unreachable", "read-only"])
+def test_an_outage_of_any_length_after_a_landed_write_still_recovers(outage):
+    """Issue #1472's retries save every second for as long as the store is
+    down. Each failure was remembered as a write that may have landed, so
+    `MAX_UNSURE` of them pushed out the one that had: the store then took its
+    own row for another writer's, and refused every save until a restart."""
+    conn = _FakeConn()
+    store = PgStore("postgresql://x", connector=_connector(conn))
+    store.read()
+    store.write({"jobs": []})
+    conn.lose_reply_once = True
+    with pytest.raises(QueueError):
+        store.write({"jobs": [], "n": 1})
+    healthy = store._connector
 
     def refuse(dsn):
-        raise OSError("down")
+        raise OSError("still down")
 
-    store = PgStore("postgresql://x", connector=refuse)
+    if outage == "unreachable":
+        store._connector = refuse
+    else:
+        conn.refuse_writes = True
+    for _ in range(MAX_UNSURE + 1):
+        with pytest.raises(QueueError, match="cannot save"):
+            store.write({"jobs": [], "n": 2})
+    store._connector = healthy
+    conn.refuse_writes = False
+    store.write({"jobs": [], "n": 3})
+    assert conn.rows["queue"][:2] == ({"jobs": [], "n": 3}, 3)
+
+
+def test_a_lost_write_that_lands_under_the_next_one_is_refused_once_only():
+    """The server can still be committing the lost write when the next one
+    has checked the row. That one is refused, and the one after it finds the
+    landed write."""
+    conn = _FakeConn()
+    store = PgStore("postgresql://x", connector=_connector(conn))
+    store.read()
+    store.write({"jobs": []})
+    before = conn.rows["queue"]
+    conn.lose_reply_once = True
+    with pytest.raises(QueueError):
+        store.write({"jobs": [], "n": 1})
+    conn.lands_late, conn.rows["queue"] = conn.rows["queue"], before
+    with pytest.raises(QueueConflict):
+        store.write({"jobs": [], "n": 2})
+    store.write({"jobs": [], "n": 3})
+    assert conn.rows["queue"][:2] == ({"jobs": [], "n": 3}, 3)
+
+
+def test_the_unconfirmed_writes_are_bounded(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.service_pg.MAX_UNSURE", 2)
+    conn = _FakeConn()
+    conn.refuse_writes = True
+    store = PgStore("postgresql://x", connector=_connector(conn))
     for _ in range(5):
         with pytest.raises(QueueError):
             store.write({"jobs": []})

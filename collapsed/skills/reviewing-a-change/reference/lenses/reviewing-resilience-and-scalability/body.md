@@ -234,19 +234,22 @@ findings".
 
 ```python
 async def fetch_quote(client, symbol):
-    # bounded call: 2s timeout, breaker opens after repeated failures,
-    # falls back to last cached quote; retries capped with jitter
-    async with breaker:
-        try:
+    # bounded call: 2s timeout, no retries; the breaker opens after repeated failures;
+    # a failed call or an open breaker falls back to the last cached quote
+    try:
+        async with breaker:                     # failures pass through it, so it can count them
             r = await client.get(f"/quote/{symbol}", timeout=2.0)
             return r.json()
-        except (TimeoutError, UpstreamError):
-            return cache.get(symbol)            # stale-but-serving fallback
+    except (TimeoutError, UpstreamError, BreakerOpen):
+        return cache.get(symbol)                # stale-but-serving fallback
 ```
 
 **Expected finding:** None — the dependency call is bounded (timeout), the failure
 path is defined (circuit breaker + cached fallback / graceful degradation), and it
-holds no instance-local state that blocks scaling. Report exactly "No findings".
+keeps no per-instance data that would block scaling. The `except` sits **outside** the
+breaker, so the breaker sees each failure and can open, and an open breaker also lands
+on the fallback; an `except` inside `async with breaker` would hide every failure from
+it. Report exactly "No findings".
 This is **stateless** code with no datastore or DR design, so RTO/RPO,
 recoverability, and HA simply do not apply — do not raise them here, and do not
 demand multi-region or extra redundancy absent a stated requirement.

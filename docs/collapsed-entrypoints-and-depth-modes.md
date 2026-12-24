@@ -153,6 +153,14 @@ The router (`built_from: []`) and the 4 entrypoints share generated routing logi
   | **review** *(default)* | top 3-8 by relevance, widened from 2-4 by the 2026-07-06 addendum (escalating floor as today) | round-based | "review this PR" |
   | **comprehensive** | **all** relevant lenses, uncapped (full audit set at repo scope) | pinned at Nit | "thorough review", "use all relevant lenses", "comprehensive" |
 
+- **What an entrypoint leaves to another one, it names.** A route keeps every lens it
+  lists: a lens the entrypoint doesn't bundle is shown with the entrypoint that does,
+  to be read from there or disclosed as not run. The picking rules come from the same
+  text as the router's, limited to the ones that fit the entrypoint's shape.
+- **An entrypoint offers only modes that select something.** The critical tier is the
+  `triage` mode's `lenses:` in the manifest. `auditing-a-repository` and
+  `reviewing-an-artifact` bundle none of it, so they don't offer triage, and the
+  repository audit's `review` default is every applicable audit, not the per-change 3-8.
 - **Severity-floor policy** lives in the synthesizer / `synthesis.md`: the floor is
   a function of mode. This is the actual fix for the long-tail-never-surfaces
   effect — comprehensive must both *run* the soft lenses and *not trim* their

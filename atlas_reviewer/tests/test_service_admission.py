@@ -4,8 +4,15 @@ lines, the narrowing of an already-admitted delivery, and the retarget
 (``edited`` with ``changes.base``) re-admission."""
 
 import json
+import re
+from decimal import Decimal
 from pathlib import Path
 
+from atlas_reviewer.repo_config import (
+    parse_setup_commands,
+    parse_verify_commands,
+    read_repo_config,
+)
 from atlas_reviewer.service_admit import (
     BASE_BRANCH_REASON,
     NO_NARROWING,
@@ -17,6 +24,8 @@ from atlas_reviewer.service_admit import (
     narrow,
     parse_repo_admission,
 )
+
+from .helpers import source_tarball
 
 
 def _payload(
@@ -45,6 +54,64 @@ def test_no_text_and_no_lines_read_as_no_narrowing():
     for text in (None, "", "\n", "# only a comment\n", "prose, not config\n"):
         assert parse_repo_admission(text) == NO_NARROWING
         assert parse_repo_admission(text).notes == ()
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_a_key_set_only_inside_a_code_fence_is_not_applied_and_is_named():
+    """An owner who removed the `# ` where the example stands has not turned
+    the setting on, and the notes say so (#1436)."""
+    template = (ROOT / "templates" / "REVIEW.md").read_text(encoding="utf-8")
+    assert parse_repo_admission(template) == NO_NARROWING
+    in_place = template.replace("# review_skip_events:", "review_skip_events:")
+    admission = parse_repo_admission(in_place + "```\nreview_requesters: user:x\n```\n")
+    assert admission.skip_events == frozenset()
+    assert admission.requesters == ()
+    skipped, requesters = admission.notes
+    assert "review_skip_events: line only inside a code fence" in skipped
+    assert "review_requesters: line only inside a code fence" in requesters
+
+
+def test_a_fenced_example_beside_the_live_line_is_not_named():
+    fenced = "```\nreview_skip_events: edited\n```\n"
+    for text in (
+        f"{fenced}review_skip_events: opened\n",
+        f"review_skip_events: opened\n{fenced}{fenced}",
+    ):
+        admission = parse_repo_admission(text)
+        assert admission.skip_events == frozenset({"opened"})
+        assert admission.notes == ()
+    assert len(parse_repo_admission(fenced + fenced).notes) == 1
+
+
+def test_following_the_templates_instruction_turns_each_example_on():
+    """Every commented example, copied below its block without the `# `,
+    is read by the parser that owns it, with nothing to note."""
+    template = (ROOT / "templates" / "REVIEW.md").read_text(encoding="utf-8")
+    text = re.sub(
+        r"^```text\n((?:# review_[^\n]*\n)+)```\n",
+        lambda block: block[0] + re.sub("^# ", "", block[1], flags=re.MULTILINE),
+        template,
+        flags=re.MULTILINE,
+    )
+    examples = re.findall(r"^# (review_\w+):.*to turn this on", template, re.MULTILINE)
+    assert len(examples) == 7
+    assert all(re.search(f"^{key}:", text, re.MULTILINE) for key in examples)
+
+    admission = parse_repo_admission(text)
+    assert admission.skip_events == SKIPPABLE_EVENTS
+    assert admission.notes == ()
+    config = read_repo_config(source_tarball({"REVIEW.md": text.encode()}, top="r"))
+    assert config.ceiling.value == Decimal(25)
+    assert config.model_tier.strong_paths == ("src/payments/**", "migrations/**")
+    assert config.unsupported_notes == ()
+    setup, verify = parse_setup_commands(text), parse_verify_commands(text)
+    assert len(setup.commands) == len(verify.commands) == 1
+    assert setup.files == ("requirements.txt",)
+    assert setup.outputs == ("node_modules",)
+    assert (config.ceiling.note, config.model_tier.note) == ("", "")
+    assert setup.notes == verify.notes == ()
 
 
 def test_every_key_parses_its_comma_separated_entries():
