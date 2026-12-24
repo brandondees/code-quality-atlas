@@ -140,7 +140,7 @@ The connection opens at boot and stays open. A Postgres outage while
 running is a failed save, which the queue backs off and retries and
 `/health` reports. A job whose change could not be saved keeps its state and
 its run directory while the worker tries again every second, so a store that
-comes back loses no review. A stop in that time leaves the job for the next
+comes back loses none of these reviews. A stop in that time leaves the job for the next
 boot, which reviews it again unless its post had begun. This holds for either
 backend. A database that cannot be read at boot
 stops the boot with exit 2, as an unreadable queue file does. The connect

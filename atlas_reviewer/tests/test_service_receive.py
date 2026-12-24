@@ -2055,6 +2055,37 @@ def test_health_recovers_after_a_refused_delivery_leaves_the_queue_empty(
     assert board.states() == ()
 
 
+def test_an_idle_worker_does_not_log_every_retry_of_a_failed_save(
+    tmp_path, monkeypatch
+):
+    """The log is on the volume that may be full, and `/health` already
+    reports the store. The next save that works still turns it healthy."""
+    board = Board(tmp_path / "queue.json")
+    monkeypatch.setattr("atlas_reviewer.service_queue.SAVE_BACKOFF_S", 0.05)
+    tries: list[int] = []
+    down = threading.Event()
+    real = board._store.write
+
+    def write(doc):
+        if down.is_set():
+            tries.append(1)
+            raise OSError(28, "No space left on device")
+        real(doc)
+
+    monkeypatch.setattr(board._store, "write", write)
+    down.set()
+    with pytest.raises(OSError, match="No space"):
+        board.enqueue(PrEvent(REPO, 7, SHA_A))
+    worker = _worker(board, lambda _e, _c: ReviewRun(True, REPORT), root=tmp_path)
+    with _serving(tmp_path, board, worker) as server:
+        assert _becomes_true(lambda: len(tries) >= 4)
+        assert _health(server) == 503
+        down.clear()
+        assert _becomes_true(board.saves_ok)
+    steps = [event.step for event in worker._telemetry.events]
+    assert "worker error" not in steps
+
+
 def test_a_stop_while_a_settle_waits_keeps_the_posted_reviews_job_and_draft(
     tmp_path, monkeypatch
 ):

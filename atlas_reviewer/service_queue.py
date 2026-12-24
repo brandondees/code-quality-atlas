@@ -13,6 +13,7 @@ is tried again. A job left ``posting`` is loaded as ``post_pending``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -1049,10 +1050,13 @@ class Board:
         change that failed was rolled back, so its own caller retries it;
         this only finds out that the store works again. Without it a queue
         with nothing to claim never saves, and ``/health`` stays at 503
-        after the store has recovered (issue #1472)."""
+        after the store has recovered (issue #1472). A save that fails
+        again raises nothing: ``/health`` says it already, and one log line
+        a second would go to a volume that may be the full one."""
         with self._cv:
             if not self._saves_ok and time.monotonic() >= self._save_retry_at:
-                self._save()
+                with contextlib.suppress(OSError, QueueError):
+                    self._save()
 
     def _delay(self, now: float, *, posts: bool = True) -> float | None:
         save_wait = self._save_retry_at - time.monotonic()
