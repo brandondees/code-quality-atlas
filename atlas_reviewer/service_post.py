@@ -315,16 +315,23 @@ def inline_body(
         text += " Also cited at: " + quote_untrusted(
             parsed.also_cited_at, INLINE_FINDING_CHARS, scrub=scrub
         )
-    return render_quoted(text) + _suggestion_tail(parsed, position, files)
+    return render_quoted(text) + _suggestion_tail(parsed, scrub, position, files)
 
 
 def _suggestion_tail(
-    parsed: ParsedFinding, position: InlinePosition | None, files: Sequence[DiffFile]
+    parsed: ParsedFinding,
+    scrub: Callable[[str], str],
+    position: InlinePosition | None,
+    files: Sequence[DiffFile],
 ) -> str:
     """The one-click suggestion block after an inline comment's text
     (D1328), or "" when the finding has none or it fails a check against
     the head's lines. A failed or unreadable check never touches the
-    comment: the prose fix above already says the same thing."""
+    comment: the prose fix above already says the same thing. A
+    replacement the poster's scrub would change is left out too, as
+    `notes.quote_code` leaves out a redacted span: a redacted suggestion
+    is a different edit, and the block is the one place the value could
+    otherwise reach the reader."""
     if not parsed.suggestion or parsed.relocated or position is None:
         return ""
     try:
@@ -333,6 +340,9 @@ def _suggestion_tail(
         return ""
     replacement = checked_replacement(parsed.suggestion, cited, position, files)
     if replacement is None:
+        return ""
+    text = "\n".join(replacement)
+    if scrub(text) != text:
         return ""
     return "\n\n" + suggestion_block(replacement)
 
