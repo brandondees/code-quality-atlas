@@ -198,7 +198,13 @@ worker reads the run's random submit token from its claim, asks
 `http://atlas-reviewer-service.internal:8081`) once, and runs the child
 on the answer. The listener answers a token only while its run is
 claimed under a live lease and not cancelled, and mints the read token
-again at that moment, so its hour starts with the child. The submit
+again at that moment, so its hour starts with the child. Both a local
+run and a worker's give a long review a new read token 45 minutes in: the
+child's parent mints one, or asks the coordinator for one, and writes it to
+a private file in the run directory that the child's GitHub reads look at
+(`service_run._renewed_token`). A renewal that fails is logged and tried
+again; until one works, reads after the hour are refused, and the merge
+verdict they feed is `needs_review`. The submit
 token sits in the run's row, so read access to `atlas_runs` is part of
 the credential boundary. A worker without `ATLAS_COORDINATOR_URL` does not start,
 and a run whose inputs cannot be had is a failed review. Any other value

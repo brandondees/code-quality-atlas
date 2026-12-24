@@ -1121,11 +1121,24 @@ def worker_runner(
             # The coordinator's own key for an operator run with no named
             # source, as a local child would inherit it.
             run_env = {**env, MODEL_KEY_ENV: got.operator_key}
+
+        def renewed(_env: Mapping[str, str], _event: PrEvent) -> tuple[str, str]:
+            """The coordinator mints a new token at each ask. When it could
+            not, it answers with the one it held at submit."""
+            try:
+                again = fetch(coordinator, token)
+            except JobInputsError as exc:
+                return "", str(exc)
+            if not again.token_is_new:
+                return "", "the coordinator could not mint a new one"
+            return again.token, ""
+
         child = make_runner(
             config,
             run_env,
             deadline_s=deadline_s,
             read_token=lambda _env, _event: (got.token, ""),
+            refresh_token=renewed,
             tenant_source=lambda: got.tenant,
             tenant_secrets=secrets,
             limits_source=lambda: got.installation,

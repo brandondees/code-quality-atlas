@@ -55,7 +55,8 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -132,6 +133,11 @@ from atlas_reviewer.verdict import parse_status
 WEBHOOK_SECRET_ENV = "ATLAS_GITHUB_WEBHOOK_SECRET"
 APP_KEY_ENV = "ATLAS_GITHUB_APP_PRIVATE_KEY"
 READ_TOKEN_ENV = "ATLAS_GITHUB_INSTALLATION_TOKEN"
+# The file a child reads a renewed read-only token from. Set by `child_env`.
+READ_TOKEN_FILE_ENV = "ATLAS_GITHUB_INSTALLATION_TOKEN_FILE"
+# GitHub's installation tokens last an hour, and a review may run longer.
+TOKEN_REFRESH_S = 45 * 60.0
+TOKEN_REFRESH_RETRY_S = 60.0
 # The operator's model key. The child receives it on the operator path;
 # a tenant-path child does not (`child_env` drops it), because the
 # operator's key must never be available to a tenant review.
@@ -284,6 +290,7 @@ CHILD_WITHHELD: dict[str, str] = {
     "ATLAS_TENANT": "prefix check in funding, not a setting",
     "ATLAS_AUDIT_": "prefix of the repo-audit planner settings; the planner runs in the parent or the audit-plan command, not a review child",
     "ATLAS_SELF_TEST_MODEL_KEYS": "the service sets it on the self-test child only",
+    "ATLAS_GITHUB_INSTALLATION_TOKEN_FILE": "set by child_env",
     # Set by `child_env` from the installation store, never passed raw.
     "ATLAS_INSTALLATION_REVIEW_CEILING_USD": "set by child_env",
     "ATLAS_INSTALLATION_REVIEW_WALL_S": "set by child_env",
@@ -780,12 +787,14 @@ def child_env(
     env: Mapping[str, str],
     *,
     token: str = "",
+    token_file: Path | None = None,
     tenant: TenantCredentials | None = None,
     funding: FundingChoice | None = None,
     installation: InstallationLimits | None = None,
 ) -> dict[str, str]:
     """The review process gets only ``_CHILD_ALLOWED``. ``token`` is a
-    read-only installation token, when the parent minted one. A
+    read-only installation token, when the parent minted one, and
+    ``token_file`` the path its renewals are written to. A
     tenant-path run (config slice S10) adds the installation's own
     endpoint credentials and **drops the operator's key**: the tenant
     child has no use for it, and the two paths never share a child
@@ -816,6 +825,8 @@ def child_env(
         cleaned["HOME"] = "/home/atlas"
     if token:
         cleaned[READ_TOKEN_ENV] = token
+        if token_file is not None:
+            cleaned[READ_TOKEN_FILE_ENV] = str(token_file)
     if tenant is not None:
         cleaned[ENV_TENANT_MODEL_KEY] = tenant.key
         cleaned[ENV_TENANT_BASE_URL] = tenant.base_url
@@ -853,6 +864,9 @@ def make_runner(
     tenant_source: Callable[[], TenantCredentials | None] | None = None,
     tenant_secrets: RunSecrets | None = None,
     limits_source: Callable[[], InstallationLimits] | None = None,
+    refresh_token: Callable[[Mapping[str, str], PrEvent], tuple[str, str]]
+    | None = None,
+    token_refresh_s: float = TOKEN_REFRESH_S,
 ) -> Callable[[PrEvent, threading.Event], ReviewRun]:
     """``tenant_source`` (config slice S10) resolves the installation's
     own endpoint credentials at run time -- fresh, so a rotation between
@@ -866,8 +880,12 @@ def make_runner(
     ``limits_source`` (D1169) resolves the installation's review-limit
     defaults the same way, fresh at run time. A store it cannot read
     fails the review with the failure named: an unreadable store is not
-    evidence that the installation set no limit."""
+    evidence that the installation set no limit.
+
+    ``refresh_token`` mints the read-only token a long review goes on with
+    (issue #1391); without one, ``read_token`` is asked again."""
     mint = read_token or _read_token
+    remint = refresh_token or mint
 
     def run(event: PrEvent, cancel: threading.Event) -> ReviewRun:
         if tenant_source is not None:
@@ -912,22 +930,29 @@ def make_runner(
         token, mint_error = mint(env, event)
         if mint_error:
             return ReviewRun(False, error=mint_error)
-        code = run_process(
-            argv,
-            child_env(
-                env,
-                token=token,
-                tenant=tenant,
-                funding=None if tenant is not None else active_choice.get(),
-                installation=installation,
-            ),
-            cancel,
-            stderr_path,
-            popen=popen,
-            sleeper=sleeper,
-            deadline_s=deadline_s,
-            clock=clock,
-        )
+        token_file = directory / "read-token"
+        with _renewed_token(
+            token_file,
+            (lambda: remint(env, event)) if token else None,
+            refresh_s=token_refresh_s,
+        ):
+            code = run_process(
+                argv,
+                child_env(
+                    env,
+                    token=token,
+                    token_file=token_file,
+                    tenant=tenant,
+                    funding=None if tenant is not None else active_choice.get(),
+                    installation=installation,
+                ),
+                cancel,
+                stderr_path,
+                popen=popen,
+                sleeper=sleeper,
+                deadline_s=deadline_s,
+                clock=clock,
+            )
         failures = sprites_failures(*event_files, start_offsets=offsets)
         if code == _DEADLINE_EXIT:
             return ReviewRun(False, error="review deadline", sprites_failures=failures)
@@ -979,6 +1004,73 @@ def make_runner(
         )
 
     return run
+
+
+@contextmanager
+def _renewed_token(
+    path: Path,
+    remint: Callable[[], tuple[str, str]] | None,
+    *,
+    refresh_s: float = TOKEN_REFRESH_S,
+    retry_s: float = TOKEN_REFRESH_RETRY_S,
+) -> Iterator[None]:
+    """While the child runs, write a new read-only token to ``path`` before
+    the one it holds expires (issue #1391). The App key stays here. A renewal
+    that fails is logged and tried again; the child then keeps the token it
+    has, and its late reads are refused as before. The file is private,
+    replaced whole, and removed when the child has ended; one an earlier
+    attempt left behind holds an old token, so it goes first."""
+    path.unlink(missing_ok=True)
+    if remint is None:
+        yield
+        return
+    ended = threading.Event()
+    writing = threading.Lock()
+
+    def renew() -> None:
+        wait, said = refresh_s, ""
+        while not ended.wait(wait):
+            try:
+                token, error = remint()
+                error = error or ("" if token else "no token was minted")
+                if not error:
+                    with writing:
+                        if ended.is_set():
+                            return
+                        _write_private(path, token)
+            except Exception as exc:  # noqa: BLE001 -- the review goes on without it
+                error = type(exc).__name__
+            wait = min(retry_s, refresh_s) if error else refresh_s
+            if error and error != said:
+                print(
+                    "atlas-reviewer: a running review's read token was not "
+                    f"renewed, so its reads fail once it expires: {error}",
+                    file=sys.stderr,
+                )
+            said = error
+
+    threading.Thread(target=renew, name="read-token", daemon=True).start()
+    try:
+        yield
+    finally:
+        with writing:
+            ended.set()
+            for left in (path, _unfinished(path)):
+                with suppress(OSError):
+                    left.unlink()
+
+
+def _unfinished(path: Path) -> Path:
+    return path.with_name(path.name + ".new")
+
+
+def _write_private(path: Path, text: str) -> None:
+    fresh = _unfinished(path)
+    fresh.unlink(missing_ok=True)
+    fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(fresh, path)
 
 
 def run_process(

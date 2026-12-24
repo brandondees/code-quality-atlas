@@ -438,6 +438,7 @@ ENV_INSTALLATION_ID = "ATLAS_GITHUB_INSTALLATION_ID"
 # A read-only installation token minted by the webhook parent. When it is
 # set, the review does not read the App private key.
 ENV_INSTALLATION_TOKEN = "ATLAS_GITHUB_INSTALLATION_TOKEN"
+ENV_INSTALLATION_TOKEN_FILE = "ATLAS_GITHUB_INSTALLATION_TOKEN_FILE"
 ENV_SPRITES_TOKEN = "ATLAS_SPRITES_TOKEN"
 ENV_SPRITES2_TOKEN = "ATLAS_SPRITES2_TOKEN"
 ENV_SPRITES_BACKEND = "ATLAS_SPRITES_BACKEND"
@@ -897,17 +898,24 @@ class _FixedToken:
 
     GitHub installation tokens last one hour. The parent mints this one
     as the child starts (a postgres-dispatched run's coordinator mints it
-    again when the worker asks for the run's inputs, D1232), so a child
-    whose wall stays inside that hour never needs another; one whose
-    wall runs past it is not refreshed, and its late reads are refused.
-    If that second mint fails, the worker gets the token minted at
+    again when the worker asks for the run's inputs, D1232). Before the
+    hour ends it writes a new one to ``renewed``, which every read looks at
+    first (issue #1391). When a renewal fails, the token in hand stays, and
+    the reads after its hour are refused.
+    If the worker's first mint fails, it gets the token minted at
     submit, whose hour has already lost the run's wait for a worker (at
     most ten minutes): a shorter token rather than no review."""
 
-    def __init__(self, token: str) -> None:
+    def __init__(self, token: str, renewed: Path | None = None) -> None:
         self._token = token
+        self._renewed = renewed
 
     def token(self) -> str:
+        if self._renewed is not None:
+            try:
+                self._token = self._renewed.read_text("utf-8").strip() or self._token
+            except (OSError, UnicodeError):
+                pass  # Not renewed yet, or not readable: the one in hand stands.
         return self._token
 
     def secrets(self) -> tuple[str, ...]:
@@ -949,7 +957,8 @@ def _review_tokens(
     recorded gap, never an up-front refusal here."""
     fixed = env.get(ENV_INSTALLATION_TOKEN, "")
     if fixed:
-        return _FixedToken(fixed)
+        renewed = env.get(ENV_INSTALLATION_TOKEN_FILE, "")
+        return _FixedToken(fixed, Path(renewed) if renewed else None)
     return _app_tokens(env, event, include_issues, transport)
 
 
