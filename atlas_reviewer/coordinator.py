@@ -5152,6 +5152,7 @@ def _with_merge(
         )
     )
     reply: FinalReply | None = None
+    tools_lost = ""
     tree = HeadTree(head_tree, unpack) if head_tree and tool_turns > 0 else None
     fallback = TurnRequest(merge_system(fence_nonce), (first_turn,), (), None)
 
@@ -5178,8 +5179,11 @@ def _with_merge(
         # the review is partial, not absent (D92, issue #1453). The spend
         # has halted: the tool-less call would only be refused again.
         return failed(exc)
-    except Exception:  # noqa: BLE001 -- the tool-less call is the fallback
-        reply = None
+    except Exception as exc:  # noqa: BLE001 -- the tool-less call is the fallback
+        tools_lost = (
+            f" -- without its tools, which failed: {type(exc).__name__}: "
+            f"{scrubber(str(exc)).text}"
+        )
     if reply is None:
         # The tool-less call: the merge as it was before the tools, and
         # the fallback when the tool loop could not produce a reply.
@@ -5207,7 +5211,7 @@ def _with_merge(
             f"the merge reply did not reconcile ({scrubber(str(exc)).text}); "
             "the findings stand unmerged",
         )
-    note = _merge_section_note(result)
+    note = _merge_section_note(result) + tools_lost
     return replace(
         review,
         findings=rank(kept),

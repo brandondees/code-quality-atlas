@@ -10357,6 +10357,8 @@ def test_a_merge_tool_that_breaks_falls_back_to_the_tool_less_call(
     assert result.merge is not None and result.merge.applied
     assert result.coverage_complete
     assert _merge_requests(model)[-1].tools == ()
+    # A fault in the tools is said, or every merge could quietly lose them.
+    assert "RuntimeError: the head tree broke" in result.merge.note
 
 
 def test_a_model_that_keeps_asking_for_tools_is_cut_off_at_the_turn_budget(
