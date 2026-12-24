@@ -1385,6 +1385,11 @@ class ReviewRunners:
         self._until = 0.0
         self.stopped = False
 
+    @property
+    def until(self) -> float | None:
+        """When the wait of a stop that was made ends, else None."""
+        return self._until if self.stopped else None
+
     def add(self, deadline: Deadline, destroyer: _Destroyer) -> None:
         with self._lock:
             self._framed.append((deadline, destroyer))

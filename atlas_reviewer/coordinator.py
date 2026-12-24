@@ -310,6 +310,7 @@ from atlas_reviewer.runner import (
     TOOLCHAIN_ROOT,
     CreateRefusedError,
     DeadlineExceededError,
+    ReviewRunners,
     RunnerStop,
     Session,
     SetupSpec,
@@ -1636,8 +1637,15 @@ def review_lenses(
     background = _BackgroundPasses()
 
     def run(active: ReviewTrace) -> AgenticReview:
-        with review_runners():
-            return run_lenses(active)
+        runners: ReviewRunners | None = None
+        try:
+            with review_runners() as runners:
+                return run_lenses(active)
+        finally:
+            # A stop already waited for these runners too: no second
+            # budget for them below.
+            if runners is not None and runners.until is not None:
+                background.stop(runners.until)
 
     def run_lenses(active: ReviewTrace) -> AgenticReview:
         review = _review_lenses(
@@ -1813,9 +1821,11 @@ class _BackgroundPasses:
         if started is not None:
             self._passes.append(started)
 
-    def stop(self) -> float:
+    def stop(self, until: float | None = None) -> float:
         if self._until is None:
-            self._until = time.monotonic() + CLEANUP_BUDGET_S
+            self._until = (
+                time.monotonic() + CLEANUP_BUDGET_S if until is None else until
+            )
             for each in self._passes:
                 each.stop()
         return self._until

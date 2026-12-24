@@ -19,6 +19,7 @@ from atlas_reviewer.ports import BoundaryError, KeyRefusedError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import (
     CreateRefusedError,
+    ReviewRunners,
     RunnerStop,
     lens_runner_name,
     run_session,
@@ -182,6 +183,46 @@ def test_a_review_that_raises_deletes_both_runners_too(tmp_path):
             tmp_path, [LENS], _RefusedKey(sprites, RuntimeError("a defect")),
             diff=diff, the_trees=trees, sprites=sprites,
         )  # fmt: skip
+    assert sprites.live_names() == ()
+
+
+@pytest.mark.parametrize("where", ["a lens", "between the phases"])
+def test_a_stopped_review_waits_for_its_runners_and_passes_within_one_budget(
+    tmp_path, monkeypatch, where
+):
+    """The stop already waited for every runner, the passes' included, so
+    their reports are not waited for on a budget that starts after it."""
+    stops: list[float] = []
+    waits: list[float] = []
+    real_stop = ReviewRunners.stop
+    real_report = coordinator._BackgroundPass.report
+    real_review = coordinator._review_lenses
+
+    def stop(self, until):
+        stops.append(until)
+        real_stop(self, until)
+
+    def report(self, until):
+        waits.append(until)
+        return real_report(self, until)
+
+    def review(*args, **kwargs):
+        if where == "a lens":
+            return real_review(*args, **kwargs)
+        kwargs["background"].add(coordinator._BackgroundPass("grounding", None))
+        raise RuntimeError("a defect")
+
+    monkeypatch.setattr(ReviewRunners, "stop", stop)
+    monkeypatch.setattr(coordinator._BackgroundPass, "report", report)
+    monkeypatch.setattr(coordinator, "_review_lenses", review)
+    diff, trees = _both_passes()
+    sprites = _SlowPasses()
+    with pytest.raises(RuntimeError, match="a defect"):
+        _lenses(
+            tmp_path, [LENS], _RefusedKey(sprites, RuntimeError("a defect")),
+            diff=diff, the_trees=trees, sprites=sprites,
+        )  # fmt: skip
+    assert waits and max(waits) <= stops[0]
     assert sprites.live_names() == ()
 
 
