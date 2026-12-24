@@ -154,7 +154,7 @@ def _commit_tree(
 
 def _trimmed_tip(side: Path, real: str, keep: int) -> str | None:
     """The tip of a rewritten copy of the last `keep` commits reachable from
-    `real` (newest first by topology), with every real parent link kept inside
+    `real` (`--date-order`: newest by commit date, never a parent before its child), with every real parent link kept inside
     the range, so a merged branch still blames to its own author and date.
     Each parent just outside the range becomes a synthetic root "History
     before <sha> left out of this audit fixture", dated like the commit it
@@ -164,7 +164,7 @@ def _trimmed_tip(side: Path, real: str, keep: int) -> str | None:
     signatures are dropped and every kept commit has a new SHA. Returns None
     when the repo has no more than `keep` commits. Raises `_TrimFailed` when
     git fails."""
-    listed = _git(side, "rev-list", "--topo-order", "--reverse", "-n", str(keep), real)
+    listed = _git(side, "rev-list", "--date-order", "--reverse", "-n", str(keep), real)
     total = _git(side, "rev-list", "--count", real)
     if listed is None or total is None:
         raise _TrimFailed
@@ -188,7 +188,7 @@ def _trimmed_tip(side: Path, real: str, keep: int) -> str | None:
                 )
             mapped.append(new[parent])
         # A kept parent is always rewritten before its child (`--reverse` on
-        # `--topo-order` lists parents first).
+        # `--date-order` lists parents first).
         new[sha] = _commit_tree(side, sha, mapped, message, env)
     return new[real]
 
@@ -201,12 +201,14 @@ def _build_bundle(
     base = real
     kept: int | None = None
     tried: list[int] = []
+    failed = False
     for attempt in (None, *_TRIM_STEPS):
         if attempt is not None:
             try:
                 trimmed = _trimmed_tip(side, real, attempt)
             except _TrimFailed:
-                return "git failed"
+                failed = True  # a commit that cannot be rewritten may be
+                continue  # older than a smaller range, so try the next step
             if trimmed is None:
                 continue  # the repo has no more commits than this step
             base, kept = trimmed, attempt
@@ -232,6 +234,8 @@ def _build_bundle(
             return History(head, base, kept)
         bundle.unlink()
     cap = f"the runner's {HISTORY_BUNDLE_MAX_BYTES // 1_000_000} MB cap"
+    if not tried and failed:
+        return "git failed"
     if not tried:
         return (
             f"the history bundle is over {cap} and the repo has too few commits to trim"
@@ -250,9 +254,9 @@ def write_history(root: Path, out: Path, shard_name: str) -> History | str:
     it with the same tree, so `git_log` over the tools' `base..head` range
     shows exactly the one commit `pull-commits.json` describes and not the
     repo's whole history as the change's own. When the whole history is over
-    the runner's bundle cap, the last N commits (the largest N from
-    `_TRIM_STEPS` that fits) are rewritten onto one synthetic "History before
-    ... left out" root, `kept` is N, and the caller says so in the status line
+    the runner's bundle cap, the last N commits by date (the largest N from
+    `_TRIM_STEPS` that fits) are rewritten, each parent outside the range
+    replaced by a synthetic "History before ... left out" root, `kept` is N, and the caller says so in the status line
     and the synthetic PR body. Returns a short reason string, with nothing
     written, when there is no usable history: a shallow clone (its bundle could
     not be fetched), uncommitted changes to tracked files (blame would
