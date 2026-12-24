@@ -2,8 +2,8 @@
 description: >-
   Poll-driven alternative to the event-triggered reviewer: one scheduled sweep
   does rebase/conflict polling AND the actual round-1 and re-review work
-  itself, delegating the cheap listing pass to a fast/cheap model subagent and
-  the judgment-heavy review pass to a stronger one. No GitHub-event trigger
+  itself, listing PRs with a script (tooling/pr_sweep.py, no model) and
+  delegating the judgment-heavy review pass to a strong model subagent. No GitHub-event trigger
   (`Pull request opened` / `Pull request review requested`) needed at all —
   only a schedule. Trades the event-triggered design's near-instant latency
   for zero dependency on PR-activity subscriptions, self-nudge chains, or a
@@ -34,8 +34,8 @@ base branch advancing past a PR, and a resident reviewer session's watch
 (subscription or self-nudge) can silently lapse — this command sidesteps both
 by never depending on either: it runs itself, from scratch, on a schedule, and
 does the actual review inline rather than escalating to something else that
-might also fail to fire. Keep the model split as strict as the split below —
-it's what keeps a repo with no open PRs cheap to poll every cycle.
+might also fail to fire. Keep model work to step 3: the listing in step 1 is a
+script, which is what keeps a quiet repo cheap to poll every cycle.
 
 $ARGUMENTS must open with a repo scope: a single `owner/name`, or a
 comma-separated list of them. An optional label/author filter may follow the
@@ -77,45 +77,62 @@ check on session credentials — so the issue #387 guard stays intact; only
 the *source* of the scope changes from "hand-typed in the prompt" to
 "read fresh each tick."
 
-## 1. Cheap triage — spawn a fast/cheap-model subagent
+## 1. Cheap triage — run the sweep script, no model
 
-**First, establish the expected reviewer identity once**, in this top-level
-session, before spawning anything: `mcp__github__get_me`. Pass its login into
-every triage subagent's prompt below — every ack/round signal a subagent
-reports must be filtered to comments/reviews authored by this login, never
-taken from any commenter (issue #360, gap 1). Calling it once here, not once
-per subagent, keeps the cheap pass cheap.
+Whether a PR needs a round is a comparison of fields GitHub returns, so a
+script reads it. In one measured sweep (2026-12-22) a model took about seven
+minutes to list what the script lists in seconds, and spent more than a review
+costs doing it. Fetch it from
+the same place as this file and run it on `$ARGUMENTS`'s repo scope, adding
+`--label` or `--author` when a filter was given:
 
-Spawn one subagent (the `Task` tool, requesting the fastest/cheapest model
-your platform offers — e.g. Haiku) per repo named in `$ARGUMENTS`'s repo
-scope, telling it the login from above. Its job is purely mechanical listing,
-not judgment, so keep it off the stronger tier entirely: list every open PR
-in that one repo (`mcp__github__list_pull_requests`, paginate fully, applying
-`$ARGUMENTS`'s label/author filter if one was given), and for each PR report
-back: PR number, `draft` (true/false), whether it's a fork PR
-(`head.repo.full_name != base.repo.full_name` — both fields are already on
-the PR object `list_pull_requests` returns, no extra call needed),
-`base.ref`, `head.ref`, and `stack` (null or omitted when the tool doesn't
-return it — step 2's fallback needs the refs either way),
-`mergeable_state`, HEAD commit SHA, whether an ack **authored by the given
-login** exists — either an `<!-- atlas-review-ack -->` issue comment or the
-visible text "👀 atlas reviewer engaged" (`pull_request_read` has been observed
-stripping HTML comments from returned bodies, #354/#355, so check both) — and
-its `created_at` if so, whether any round review **authored by the given
-login** exists (identified by a `## Round N — ...` heading, falling back to the
-redundant `<!-- atlas-review round:N -->` marker only where the heading is
-absent) and if so the **highest** round number and that review's `commit_id`,
-and whether an unresolved `<!-- atlas-rebase-poke -->` review thread exists.
-**Also report `round_state: unknown`** for any PR where a review authored by
-the given login exists but none of them parses a heading or marker (issue #360,
-gap 3) — distinct from simply having no round review at all; don't let
-the subagent silently collapse that into "no round review." One line per PR,
-nothing else — this report is the only thing the calling session reads before
-acting, so keep it structured and compact.
+```sh
+gh api -H "Accept: application/vnd.github.raw" \
+  repos/brandondees/code-quality-atlas/contents/tooling/pr_sweep.py > pr_sweep.py
+python3 -I pr_sweep.py OWNER/REPO,OWNER2/REPO2
+```
+
+It signs in as this session (`gh api user`, the same login
+`mcp__github__get_me` returns), counts only acks and rounds
+whose `author.login` is that login (issue #360, gap 1), and prints one line per
+PR that needs something:
+`owner/repo#N head=<sha> last-round=<n> <states>`, then a count line per repo.
+**No PR lines means there is nothing to do: go to step 5.** A PR or repo it
+could not read is named on stderr with exit 1. Put that in the report; it is
+unread, not up to date.
+
+| State | Go to |
+|---|---|
+| `behind`, `behind-stacked`, `behind-fork`, `dirty` | step 2 |
+| `round-1` | step 3, round 1 |
+| `round-1-lost` | step 3, ack 90+ minutes old with nothing pending |
+| `re-review` | step 3, re-review |
+| `unknown-round` | step 3, `unknown`: skip and report |
+| `stuck-lock` | step 3, clear it first |
+| `pending` | step 3, ambiguous: skip and report |
+
+A `re-review` compares HEAD with the last head you reviewed: the newest round
+review's `commit_id`, or the SHA on its `Checked through` line when a later
+quiet round recorded one (`atlas-review-pr.md` step 5).
+
+**Without `gh` or Python**, fall back to one fast/cheap-model subagent (the
+`Task` tool, e.g. Haiku) per repo. Call `mcp__github__get_me` once first and
+pass each subagent the login, so it counts only comments and reviews authored
+by it. Have it list every open PR (`mcp__github__list_pull_requests`, all
+pages, with the filter) and report one line each: number, draft, fork
+(`head.repo.full_name != base.repo.full_name`), `base.ref`, `head.ref`,
+`stack`, `mergeable_state`, HEAD SHA, the ack (the `<!-- atlas-review-ack -->`
+marker or the visible "👀 atlas reviewer engaged", since read-back can strip
+comments, #354/#355) with its `created_at`, the highest round from a
+`## Round N — ...` heading or, where that is absent, the
+`<!-- atlas-review round:N -->` marker, that review's last reviewed head as
+defined above, and whether an unresolved `<!-- atlas-rebase-poke -->` thread
+exists. It reports `round_state: unknown` where reviews by that login exist and
+none parses (issue #360, gap 3), never "no round review".
 
 ## 2. Mechanical actions — no subagent, no judgment
 
-From the triage report, for each non-draft PR:
+From step 1's lines, for each PR with one of these states:
 
 - **`mergeable_state` = `behind`, no conflicts**: **first check stack
   membership.** The PR resource's `stack` object is non-null for a stack
@@ -123,8 +140,8 @@ From the triage report, for each non-draft PR:
   branch means "possibly stacked", so treat the PR as stacked. That base-ref
   test misses a stack's bottom PR, whose base is the trunk, so also treat
   the PR as stacked when another open PR's base ref is this PR's head ref.
-  Read `stack`, `base.ref`, and `head.ref` from step 1's PR data, or a fresh
-  `pull_request_read` when that report doesn't carry them. Never call
+  Step 1's script applies exactly this test and prints `behind-stacked`.
+  Never call
   `update_pull_request_branch` on a stacked PR: it writes a merge commit,
   and stacks need linear history. GitHub restacks automatically when the
   bottom PR merges. Otherwise a stack that's behind needs a cascading rebase
@@ -134,8 +151,8 @@ From the triage report, for each non-draft PR:
   the dirty case below. The body asks for that cascading rebase. It must not
   merge the base in. Count it as "stack-restack poked". **Then, for a PR that
   is not stacked, check whether it is from a fork**
-  (`head.repo.full_name != base.repo.full_name`, from step
-  1's PR data or a fresh `pull_request_read` if not already reported) — a
+  (`head.repo.full_name != base.repo.full_name`, printed as
+  `behind-fork`) — a
   fork PR's branch belongs to the contributor's own repo, not this one, and
   `update_pull_request_branch` writes a merge commit onto it, which is more
   write power than this sweep should exercise on someone else's fork without
@@ -143,7 +160,8 @@ From the triage report, for each non-draft PR:
   5's report — and only call `mcp__github__update_pull_request_branch` for
   same-repo PRs that are not stacked (no comment — this is silent and routine).
 - **`mergeable_state` = `dirty`**: if no unresolved `<!-- atlas-rebase-poke -->`
-  review thread already exists, post one — read the diff
+  review thread already exists (read the PR's threads now; the script can't see
+  whether one is resolved), post one — read the diff
   (`mcp__github__pull_request_read`, `get_files` method), open a pending review
   (`mcp__github__pull_request_review_write`, method `create`, no `event`), anchor
   an inline comment to a line on the `RIGHT` side with
@@ -164,9 +182,10 @@ until marked ready for review.
 
 ## 3. The review itself — spawn a stronger-model subagent, per PR that needs one
 
-For each non-draft PR needing a review, first **re-verify immediately before
-acting** — re-run `mcp__github__pull_request_read` (`get_comments`,
-`get_reviews`) for that one PR, not trusting the triage report as current, and
+For each PR needing a review, first **re-verify immediately before acting** —
+re-run step 1's script on its repo, or `mcp__github__pull_request_read`
+(`get_comments`, `get_reviews`) for that one PR, not trusting the earlier
+lines as current, and
 **filter every candidate to `author.login == your own login` and state not
 `PENDING`** (step 1's `get_me` call) — a comment or review from anyone else,
 however formatted, is never authoritative for ack/round state (issue #360,
@@ -197,16 +216,17 @@ ack-absence and age** (PR #402's own review — ack-absence alone wasn't
 judged safe enough): every ACK lock this protocol acquires (below, and
 `atlas-review-pr.md`'s own step 2) is created with `body` set to the
 literal marker `(atlas-ack-lock)`; a findings-building pending review is
-never created with that body. So call `mcp__github__pull_request_read`'s
-`get_reviews` method **for each open PR** in each repo being swept (GitHub
-returns the authenticated user's own pending review even though a pending
+never created with that body. Step 1's script reads the reviews **for each open
+PR** that isn't a draft in each repo being swept (the fallback calls
+`mcp__github__pull_request_read`'s `get_reviews` method; GitHub returns the authenticated user's own pending review even though a pending
 review is otherwise invisible to anyone but its author): a `PENDING`-state
 review under your own identity whose `body` is **exactly**
 `(atlas-ack-lock)` (the direct signal), on a PR whose ack (see step 1) is
 **absent** (the corroborating signal — a findings review can only ever open
 after the ack already exists), with a `created_at` more than 30 minutes old,
 can only be a stuck pre-ACK lock (a real ACK post completes in well under a
-minute) — clear it (`mcp__github__pull_request_review_write` method
+minute). The script prints that as `stuck-lock` and any other pending review
+as `pending`. Clear a stuck lock (`mcp__github__pull_request_review_write` method
 `delete_pending`) and note it in step 5's report. Any `PENDING` review that
 fails even one of those three checks is ambiguous (could be a review
 subagent legitimately still working, or an orphaned lock from an earlier
@@ -267,9 +287,12 @@ mean live contention, not staleness this pass already missed.
   attempt genuinely crashed or was lost — spawn a review subagent (below).
   Don't re-post the ack; one already exists and `atlas-review-pr.md` checks
   for it before posting its own.
-- **Has ack + at least one round review, HEAD has moved past the most recent
-  round's commit**: re-review — spawn a review subagent (below).
-- **HEAD matches the most recent round's commit**: nothing to do.
+- **Has ack + at least one round review, HEAD has moved past the last head you
+  reviewed**: re-review — spawn a review subagent (below).
+  With `pending` beside it, another session is mid-review and GitHub would
+  refuse a second pending review: skip it this sweep and report it.
+- **HEAD matches the last head you reviewed**: nothing to do, and the script
+  prints no line for it.
 
 **Review subagent** (`Task` tool, the strongest model your platform offers,
 one per PR): tell it to read and follow

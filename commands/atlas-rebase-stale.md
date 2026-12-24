@@ -186,7 +186,9 @@ them.
 
 For each open PR that has **at least one** posted round review from the
 expected identity, compare the HEAD commit SHA (`mcp__github__pull_request_read`)
-against the commit the **most recent** such round review was posted against
+against the last head the **most recent** such round review covers: the SHA on
+its `Checked through` line if it has one (a later quiet round recorded it there,
+`atlas-review-pr.md` step 5), else the commit it was posted against
 (`mcp__github__get_commit` / the review's `commit_id`).
 
 **What counts as "already addressed" — defined precisely, because a plain issue
