@@ -751,6 +751,12 @@ _TWICE = '{\\\\\\"password\\\\\\": \\\\\\"' + VALUE + '\\\\\\"}'
         ('clientSecret := "{}"', "assignment"),
         ('const clientSecret =\n  "{}"', "assignment"),
         ("PGPASSWORD={}", "assignment"),
+        ("MYSQLPASSWORD={}", "assignment"),
+        ("REDISPASSWORD={}", "assignment"),
+        ("MONGOPASSWORD: {}", "assignment"),
+        ("export ELASTICSEARCHPASSWORD={}", "assignment"),
+        ('accessTokens = "{}"', "assignment"),
+        ("refreshTokens: {}", "assignment"),
         ("postgres://app:{}@host/x", "url-password"),
         ("DATABASE_URL=postgres://app:{}@host/x", "url-password"),
         ("https://user:{}@host/x", "url-password"),
@@ -769,6 +775,20 @@ def test_everyday_shapes_are_redacted_and_reported(template, label):
     scan = detect_secrets(text)
     assert [h.label for h in scan.hits] == [label]
     assert scan.values == (VALUE,)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Base64 may begin with a slash and hold more of them.
+        f"--token /9j/{VALUE}",
+        f"--token /{VALUE}/x",
+        # A plural name's value that looks like a credential.
+        f"{{accessTokens: {VALUE}, user: x}}",
+    ],
+)
+def test_a_value_like_a_path_or_a_counter_is_still_hidden(text):
+    assert VALUE not in redact(text).text
 
 
 @pytest.mark.parametrize(
@@ -828,6 +848,18 @@ def test_a_token_in_a_url_keeps_its_label_and_is_counted_once():
         "error: --password requires a value",
         "tool --secret --verbose=1234567",
         "class AppAccessToken:\n    abcdefgh-1234",
+        "maxTokens: options.maxTokens,",
+        "inputTokens = usage.inputTokens;",
+        "totalTokens := resp.TotalTokens",
+        '"completionTokens": 12345678,',
+        "maxTokensPerRequest = config.maxTokensPerRequest",
+        "tokensUsed: result.tokensUsed",
+        "RUN --mount=type=secret docker build --secret id=npmrc,src=/root/.npmrc .",
+        'docker build --secret "id=npmrc,src=/root/.npmrc" .',
+        "docker build --secret type=env,id=API_1 .",
+        "ansible --private-key ~/.ssh/id_ed25519",
+        "tool --private-key /etc/ssl/key-1.pem --token ./secrets/token-1",
+        "tool --access-key /Users/dev/key-1.json",
     ],
 )
 def test_near_misses_of_the_new_shapes_stay_untouched(text):
@@ -876,6 +908,12 @@ def test_a_value_with_a_word_its_name_lacks_is_still_reported():
         'password=\\"a\\\\\\"',
         "tokenA",
         "_aBToken",
+        "tokensA",
+        "aTokens=",
+        "A",
+        "AAAAAAAAAAAAAAAA_",
+        "--token /a",
+        "--secret id=",
         "\\",
     ],
 )

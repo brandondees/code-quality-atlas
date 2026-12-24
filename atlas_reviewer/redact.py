@@ -142,12 +142,21 @@ _BASIC_AUTH = re.compile(
     r"(?:\\{0,7}[\"'])?)?"
     r"\bbasic\s{1,8}(?P<value>[A-Za-z0-9+/_-]{8,4096}={0,2})"
 )
+# What follows a flag without being the secret: Docker BuildKit's mount spec
+# (`--secret id=npmrc,src=/root/.npmrc`), or a path to the file that holds it
+# (`--private-key ~/.ssh/id_ed25519`). Base64 may begin with `/`, so an
+# absolute path counts only when its first directory reads as a word.
+_FLAG_REFERENCE = (
+    r"(?!(?:id|type|src|source|env)=|"
+    r"(?-i:~/|\.{1,2}/|/[A-Z]?[a-z][a-z._-]{1,30}/))"
+)
 _SECRET_FLAG = re.compile(
     r"(?i)(?<![\w-])--(?:[a-z0-9]{1,40}-){0,6}"
     r"(?:password|passwd|pwd|secret|token|api-?key|access-?key|private-?key)"
     r"(?:-key|-value)?[ \t]{1,8}"
     r"(?:(?P<quote>[\"'])(?=[^\"'\n]{8})|(?=[^\s\"']{0,256}[0-9+/=~!@#%^&*-])"
     r"(?=[^\s\"']{0,256}[a-z]))"
+    rf"{_FLAG_REFERENCE}"
     r"(?P<value>(?(quote)[^\"'\n]{8,1024}|[^\s\"'`<$\[-][^\s\"'`]{7,1024}))"
 )
 # In documentation and local setups the password is a stand-in.
@@ -158,8 +167,9 @@ _STAND_IN_PASSWORDS = frozenset(
 # The name may carry `_`/`-`/`.`-joined prefixes and suffixes
 # (`DB_PASSWORD`, `client_secret`, `AWS_SECRET_ACCESS_KEY`, `tokens`), a
 # camelCase one on either side (`clientSecret`, `secretKey`, `JWTSecret`),
-# or up to four capitals before an all-capitals keyword (`PGPASSWORD`), and
-# may be a quoted JSON/YAML key, escaped when the JSON is inside a string.
+# or up to 16 capitals before an all-capitals keyword (`PGPASSWORD`,
+# `ELASTICSEARCHPASSWORD`), and may be a quoted JSON/YAML key, escaped when
+# the JSON is inside a string.
 # `\b` alone cannot anchor it: `_` is a word character, so `OPENAI_API_KEY`
 # has no boundary before `API`. The camelCase joints are matched
 # case-sensitively, so `mytoken` and `secretary` stay ordinary words. The
@@ -170,7 +180,7 @@ _KEYWORD = (
 )
 _CAMEL_PREFIX = (
     r"(?-i:[A-Za-z0-9]{0,40}[a-z0-9](?=[A-Z])|[A-Z]{1,40}(?=[A-Z][a-z])|"
-    r"[A-Z]{1,4}(?=PASSWORD|PASSWD|PWD|SECRET|TOKEN|API_?KEY))"
+    r"[A-Z]{1,16}(?=PASSWORD|PASSWD|PWD|SECRET|TOKEN|API_?KEY))"
 )
 # A camelCase name ending in one of these describes a secret, it does not
 # hold one: `tokenCount`, `secretName`, `passwordField`.
@@ -186,7 +196,8 @@ _CAMEL_SUFFIX = (
 _ASSIGNMENT = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"(?P<name>(?:[A-Za-z0-9]{1,40}+[_.-]){0,6}"
-    rf"(?P<before>(?=[A-Za-z0-9]{{2}}){_CAMEL_PREFIX})?{_KEYWORD}s?(?P<after>{_CAMEL_SUFFIX})?"
+    rf"(?P<before>(?=[A-Za-z0-9]{{2}}){_CAMEL_PREFIX})?{_KEYWORD}(?:(?P<tokens>(?<=token)s)|s)?"
+    rf"(?P<after>{_CAMEL_SUFFIX})?"
     r"(?:[_.-][A-Za-z0-9]{1,40}){0,6}(?:\\{0,7}[\"'])?)"
     r"(?P<sep>\s*(?::\s*[A-Za-z_][\w.\[\]|, ]{0,200}?(?==))?(?::=|[:=])"
     # `class AccessToken:` opens a block: past a line end, a camelCase name
@@ -518,9 +529,22 @@ def _assignment(m: re.Match[str]) -> str:
     name, sep, quote, open_quote, value = _assignment_parts(m)
     if value is None or value.startswith("[REDACTED:"):
         return m.group(0)
+    if (
+        not quote
+        and _counts_tokens(m)
+        and not _LOOSE_VALUE.fullmatch(value.rstrip(",;)]}"))
+    ):
+        return m.group(0)
     if quote:
         return f"{name}{sep}{quote}[REDACTED:assignment]{quote}"
     return f"{name}{sep}{open_quote}[REDACTED:assignment]"
+
+
+def _counts_tokens(m: re.Match[str]) -> bool:
+    """Whether a camelCase name says `tokens`, as a model call's counters do
+    (`maxTokens`, `inputTokens`, `tokensUsed`). Its unquoted value is then
+    code unless it looks like a credential."""
+    return m["tokens"] is not None and bool(m["before"] or m["after"])
 
 
 def _assignment_parts(m: re.Match[str]) -> tuple[str, str, str, str, str | None]:
