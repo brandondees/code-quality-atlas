@@ -389,9 +389,11 @@ def test_executable_bits_survive_in_both_trees(tmp_path):
     script = root / "run.sh"
     script.write_text("#!/bin/sh\n")
     script.chmod(0o755)
+    (root / "REVIEW.md").chmod(0o444)
     out, _ = build_shard_fixture(
         root, [*tracked, "run.sh"], "pkg", ["pkg/a.py"], tmp_path / "fx", repo="o/r"
     )
     trees = [d for d in out.iterdir() if d.name.startswith("source")]
     assert len(trees) == 2
     assert all(os.access(d / "run.sh", os.X_OK) for d in trees)
+    assert all(os.access(d / "REVIEW.md", os.W_OK) for d in trees if d.name != "source")

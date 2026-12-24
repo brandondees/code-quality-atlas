@@ -122,6 +122,8 @@ def _copy_tree(root: Path, paths: Sequence[str], dest: Path) -> None:
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(src, target)
+        # Keep the exec bits, but never a read-only copy the fixture must rewrite.
+        target.chmod(target.stat().st_mode | 0o200)
 
 
 def build_shard_fixture(
