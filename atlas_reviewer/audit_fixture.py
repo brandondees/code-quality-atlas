@@ -57,21 +57,30 @@ _GIT_LOCATION_VARS = (
 )
 
 
-def _git(root: Path, *args: str, extra_env: dict[str, str] | None = None) -> str | None:
+def _git(
+    root: Path,
+    *args: str,
+    extra_env: dict[str, str] | None = None,
+    stdin: bytes | None = None,
+) -> str | None:
+    """Run git and return its stdout, decoded with surrogateescape so a commit
+    message in another encoding survives the round trip, or None on any failure."""
     env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
     env.update(extra_env or {})
     try:
         done = subprocess.run(
             ["git", "-C", str(root), *args],
             capture_output=True,
-            text=True,
             timeout=120,
             check=False,
             env=env,
+            input=stdin,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return done.stdout.strip() if done.returncode == 0 else None
+    if done.returncode != 0:
+        return None
+    return done.stdout.decode("utf-8", "surrogateescape").strip()
 
 
 class History(NamedTuple):
@@ -87,68 +96,149 @@ _TRIM_STEPS = (2000, 1000, 500, 250, 100, 50, 25, 10)
 _IDENT = re.compile(r"^(?P<name>.*) <(?P<email>[^>]*)> (?P<date>\d+ [+-]\d{4})$")
 
 
-def _trimmed_tip(side: Path, real: str, keep: int) -> str | None:
-    """The tip of a rewritten copy of the last `keep` commits on the first-parent
-    chain of `real`, built on one synthetic root, "History before <sha> left out",
-    that carries the tree the oldest kept commit started from. Trees, authors,
-    dates and messages are the real ones, so `git_show` and `git_blame` over the
-    kept range answer truthfully; a line older than the range blames to the
-    synthetic root and says so. Returns None when git fails or the range is the
-    whole history."""
-    chain = _git(side, "rev-list", "--first-parent", "-n", str(keep + 1), real)
-    if chain is None:
-        return None
-    shas = chain.split()
-    if len(shas) <= keep:
-        return None  # the repo has no more history than the range
-    shas.reverse()  # oldest first; shas[0] is the commit just before the range
-    oldest = shas[0]
-    root_identity = {
-        "GIT_AUTHOR_NAME": "atlas-audit",
-        "GIT_AUTHOR_EMAIL": "atlas-audit@invalid",
-        "GIT_COMMITTER_NAME": "atlas-audit",
-        "GIT_COMMITTER_EMAIL": "atlas-audit@invalid",
-    }
-    tip = _git(
+class _TrimFailed(Exception):
+    """Git failed, or a commit's header could not be read, while trimming."""
+
+
+def _commit_parts(side: Path, sha: str) -> tuple[dict[str, str], list[str], str]:
+    """(identity env, parents, message) of one commit. The message is kept as
+    the bytes git stored, decoded with surrogateescape."""
+    raw = _git(side, "cat-file", "commit", sha)
+    if raw is None:
+        raise _TrimFailed
+    header, _, message = raw.partition("\n\n")
+    env: dict[str, str] = {}
+    parents: list[str] = []
+    encoding = ""
+    for line in header.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "parent":
+            parents.append(value)
+        elif key == "encoding":
+            encoding = value
+        elif key in ("author", "committer"):
+            matched = _IDENT.match(value)
+            if matched is None:
+                raise _TrimFailed
+            upper = key.upper()
+            env[f"GIT_{upper}_NAME"] = matched["name"]
+            env[f"GIT_{upper}_EMAIL"] = matched["email"]
+            env[f"GIT_{upper}_DATE"] = matched["date"]
+    if "GIT_AUTHOR_NAME" not in env or "GIT_COMMITTER_NAME" not in env:
+        raise _TrimFailed
+    if encoding:
+        env["_ATLAS_ENCODING"] = encoding  # consumed by `_commit_tree`
+    return env, parents, message
+
+
+def _commit_tree(
+    side: Path, tree_of: str, parents: Sequence[str], message: str, env: dict[str, str]
+) -> str:
+    env = dict(env)
+    encoding = env.pop("_ATLAS_ENCODING", "")
+    args = ["commit-tree", f"{tree_of}^{{tree}}"]
+    for parent in parents:
+        args += ["-p", parent]
+    if encoding:
+        args = ["-c", f"i18n.commitEncoding={encoding}", *args]
+    made = _git(
         side,
-        "commit-tree",
-        f"{oldest}^{{tree}}",
-        "-m",
-        f"History before {oldest[:7]} left out of this audit fixture "
-        f"(the last {keep} commits are kept)",
-        extra_env=root_identity,
+        *args,
+        extra_env=env,
+        stdin=message.encode("utf-8", "surrogateescape"),
     )
-    for sha in shas[1:]:
-        raw = _git(side, "cat-file", "commit", sha)
-        if not tip or raw is None:
-            return None
-        header, _, message = raw.partition("\n\n")
-        idents: dict[str, re.Match[str]] = {}
-        for line in header.splitlines():
-            key, _, value = line.partition(" ")
-            if key in ("author", "committer"):
-                matched = _IDENT.match(value)
-                if matched is None:
-                    return None
-                idents[key] = matched
-        if len(idents) != 2:
-            return None
-        env = {}
-        for key, upper in (("author", "AUTHOR"), ("committer", "COMMITTER")):
-            env[f"GIT_{upper}_NAME"] = idents[key]["name"]
-            env[f"GIT_{upper}_EMAIL"] = idents[key]["email"]
-            env[f"GIT_{upper}_DATE"] = idents[key]["date"]
-        tip = _git(
+    if not made:
+        raise _TrimFailed
+    return made
+
+
+def _trimmed_tip(side: Path, real: str, keep: int) -> str | None:
+    """The tip of a rewritten copy of the last `keep` commits reachable from
+    `real` (newest first by topology), with every real parent link kept inside
+    the range, so a merged branch still blames to its own author and date.
+    Each parent just outside the range becomes a synthetic root "History
+    before <sha> left out of this audit fixture", dated like the commit it
+    stands for and carrying its tree, so every kept commit's diff is the real
+    one and a line older than the range blames to that root and says so.
+    Trees, authors, dates, messages and message encodings are the real ones;
+    signatures are dropped and every kept commit has a new SHA. Returns None
+    when the repo has no more than `keep` commits. Raises `_TrimFailed` when
+    git fails."""
+    listed = _git(side, "rev-list", "--topo-order", "--reverse", "-n", str(keep), real)
+    total = _git(side, "rev-list", "--count", real)
+    if listed is None or total is None:
+        raise _TrimFailed
+    if int(total) <= keep:
+        return None
+    new: dict[str, str] = {}
+    kept = set(listed.split())
+    for sha in listed.split():
+        env, parents, message = _commit_parts(side, sha)
+        mapped = []
+        for parent in parents:
+            if parent not in kept and parent not in new:
+                p_env, _, _ = _commit_parts(side, parent)
+                new[parent] = _commit_tree(
+                    side,
+                    parent,
+                    [],
+                    f"History before {parent[:7]} left out of this audit fixture "
+                    f"(the last {keep} commits are kept)",
+                    p_env,
+                )
+            mapped.append(new[parent])
+        # A kept parent is always rewritten before its child (`--reverse` on
+        # `--topo-order` lists parents first).
+        new[sha] = _commit_tree(side, sha, mapped, message, env)
+    return new[real]
+
+
+def _build_bundle(
+    side: Path, real: str, shard_name: str, bundle: Path
+) -> History | str:
+    """Bundle the whole history, or the largest trimmed range that fits the
+    cap. Returns the History, or the reason none fits."""
+    base = real
+    kept: int | None = None
+    tried: list[int] = []
+    for attempt in (None, *_TRIM_STEPS):
+        if attempt is not None:
+            try:
+                trimmed = _trimmed_tip(side, real, attempt)
+            except _TrimFailed:
+                return "git failed"
+            if trimmed is None:
+                continue  # the repo has no more commits than this step
+            base, kept = trimmed, attempt
+            tried.append(attempt)
+        head = _git(
             side,
+            "-c",
+            "user.name=atlas-audit",
+            "-c",
+            "user.email=atlas-audit@invalid",
             "commit-tree",
-            f"{sha}^{{tree}}",
+            f"{real}^{{tree}}",
             "-p",
-            tip,
+            base,
             "-m",
-            message,
-            extra_env=env,
+            f"Audit {shard_name}",
         )
-    return tip
+        if not head or _git(side, "update-ref", HISTORY_REF, head) is None:
+            return "git failed"
+        if _git(side, "bundle", "create", str(bundle), HISTORY_REF) is None:
+            return "git failed"
+        if bundle.stat().st_size <= HISTORY_BUNDLE_MAX_BYTES:
+            return History(head, base, kept)
+        bundle.unlink()
+    cap = f"the runner's {HISTORY_BUNDLE_MAX_BYTES // 1_000_000} MB cap"
+    if not tried:
+        return (
+            f"the history bundle is over {cap} and the repo has too few commits to trim"
+        )
+    return (
+        f"the history bundle is over {cap} even trimmed to the last {tried[-1]} commits"
+    )
 
 
 def write_history(root: Path, out: Path, shard_name: str) -> History | str:
@@ -193,39 +283,10 @@ def write_history(root: Path, out: Path, shard_name: str) -> History | str:
             is None
         ):
             return "git failed"
-        base = real
-        kept: int | None = None
-        for attempt in (None, *_TRIM_STEPS):
-            if attempt is not None:
-                trimmed = _trimmed_tip(side, real, attempt)
-                if trimmed is None:
-                    continue
-                base, kept = trimmed, attempt
-            head = _git(
-                side,
-                "-c",
-                "user.name=atlas-audit",
-                "-c",
-                "user.email=atlas-audit@invalid",
-                "commit-tree",
-                f"{real}^{{tree}}",
-                "-p",
-                base,
-                "-m",
-                f"Audit {shard_name}",
-            )
-            if not head or _git(side, "update-ref", HISTORY_REF, head) is None:
-                return "git failed"
-            if _git(side, "bundle", "create", str(bundle), HISTORY_REF) is None:
-                return "git failed"
-            if bundle.stat().st_size <= HISTORY_BUNDLE_MAX_BYTES:
-                break
-            bundle.unlink()
-        else:
-            return (
-                "the history bundle is over the runner's "
-                f"{HISTORY_BUNDLE_MAX_BYTES // 1_000_000} MB cap even trimmed"
-            )
+        built = _build_bundle(side, real, shard_name, bundle)
+        if isinstance(built, str):
+            return built
+        head, base, kept = built
         shutil.move(str(bundle), str(out / "history.bundle"))
     (out / "history-base.txt").write_text(base + "\n", encoding="utf-8")
     return History(head, base, kept)
@@ -437,8 +498,8 @@ def build_shard_fixture(
             "history: included (real history, one synthetic audit commit on top)"
             if kept is None
             else f"history: trimmed to the last {kept} commits (the full bundle is "
-            "over the runner's cap); older history is left out and blame shows one "
-            "'History before ... left out' commit for it"
+            "over the runner's cap); older history is left out, blame on it shows a "
+            "'History before ... left out' commit, and the kept commits have new SHAs"
         )
     setup_line = write_setup_files(root, out, tracked)
     if history_note is not None:
@@ -481,8 +542,9 @@ def build_shard_fixture(
                 )
                 + (
                     f" Git history was trimmed to the last {trimmed_to} commits to fit "
-                    "the bundle cap: older history is left out, and blame on an "
-                    "older line shows a single 'History before ... left out' commit."
+                    "the bundle cap: older history is left out, blame on an older "
+                    "line shows a 'History before ... left out' commit, and the kept "
+                    "commits have new SHAs, so SHAs quoted elsewhere will not resolve."
                     if trimmed_to is not None
                     else ""
                 )

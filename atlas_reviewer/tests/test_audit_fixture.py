@@ -660,7 +660,7 @@ def test_a_history_over_the_cap_is_trimmed_to_the_last_commits_and_says_so(
     size = (full / "history.bundle").stat().st_size
     # Only a trimmed bundle fits under a cap just below the full one.
     monkeypatch.setattr(
-        "atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", size - 1
+        "atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", size - 300
     )
     monkeypatch.setattr("atlas_reviewer.audit_fixture._TRIM_STEPS", (20, 5))
     out = tmp_path / "fx"
@@ -696,3 +696,136 @@ def test_a_history_over_the_cap_is_trimmed_to_the_last_commits_and_says_so(
     )
     assert note[0].startswith("history: trimmed to the last 20 commits")
     assert "last 20 commits" in json.loads((fx / "pull.json").read_text())["body"]
+
+
+def _commit_as(repo, who, date, message, filename, text, encoding=None):
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": who,
+        "GIT_AUTHOR_EMAIL": f"{who}@x",
+        "GIT_COMMITTER_NAME": who,
+        "GIT_COMMITTER_EMAIL": f"{who}@x",
+        "GIT_AUTHOR_DATE": date,
+        "GIT_COMMITTER_DATE": date,
+    }
+    (repo / filename).write_text(text)
+    subprocess.run(["git", "-C", str(repo), "add", filename], check=True)
+    cmd = ["git", "-C", str(repo)]
+    if encoding:
+        cmd += ["-c", f"i18n.commitEncoding={encoding}"]
+    subprocess.run(
+        [*cmd, "commit", "-q", "-F", "-"], input=message, check=True, env=env
+    )
+
+
+def test_a_trimmed_history_keeps_real_authors_dates_messages_and_merges(
+    tmp_path, monkeypatch
+):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    d = "2020-01-0{}T10:00:00+0000"
+    for i in range(60):
+        _commit_as(
+            repo,
+            "old",
+            d.format(1),
+            f"filler {i}\n".encode(),
+            "f.txt",
+            f"{i}\n" * 50 + os.urandom(40).hex() + "\n",
+        )
+    _commit_as(repo, "old", d.format(1), b"old one\n", "a.txt", "1\n")
+    _commit_as(repo, "ann", d.format(2), b"two\n\nbody line\n", "a.txt", "2\n")
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "side"], check=True)
+    _commit_as(repo, "sid", d.format(3), b"side work\n", "side.txt", "s\n")
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True)
+    _commit_as(repo, "bob", d.format(4), b"main work\n", "a.txt", "4\n")
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "mer",
+        "GIT_AUTHOR_EMAIL": "m@x",
+        "GIT_COMMITTER_NAME": "mer",
+        "GIT_COMMITTER_EMAIL": "m@x",
+        "GIT_AUTHOR_DATE": d.format(5),
+        "GIT_COMMITTER_DATE": d.format(5),
+    }
+    subprocess.run(
+        ["git", "-C", str(repo), "merge", "-q", "--no-ff", "side", "-m", "merge side"],
+        check=True,
+        env=env,
+    )
+    _commit_as(
+        repo,
+        "lat",
+        d.format(6),
+        "caf\xe9\n".encode("latin-1"),
+        "a.txt",
+        "6\n",
+        encoding="ISO-8859-1",
+    )
+    full = tmp_path / "full"
+    full.mkdir()
+    size = write_history(repo, full, "s") and (full / "history.bundle").stat().st_size
+    monkeypatch.setattr(
+        "atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", size - 1
+    )
+    monkeypatch.setattr("atlas_reviewer.audit_fixture._TRIM_STEPS", (4,))
+    out = tmp_path / "fx"
+    out.mkdir()
+    result = write_history(repo, out, "s")
+    assert not isinstance(result, str) and result.kept == 4
+    side = tmp_path / "side-bare"
+    subprocess.run(["git", "init", "--bare", "-q", str(side)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(side),
+            "fetch",
+            "-q",
+            str(out / "history.bundle"),
+            "refs/heads/atlas-history:refs/heads/h",
+        ],
+        check=True,
+    )
+    fmt = "--format=%an|%ae|%ad|%cd|%P"
+    # Kept commits: bob, sid, merge, lat (4 newest). Authors, dates, parents shape.
+    rows = _rev(side, "log", "--date=iso-strict", fmt, "h~1", "-n", "4").splitlines()
+    names = [r.split("|")[0] for r in rows]
+    assert sorted(names) == ["bob", "lat", "mer", "sid"]
+    merge_row = next(r for r in rows if r.startswith("mer|"))
+    assert len(merge_row.split("|")[4].split()) == 2  # still a two-parent merge
+    assert "2020-01-05T10:00:00+00:00" in merge_row
+    # The side commit blames to its own author, not the merger.
+    assert (
+        _rev(side, "blame", "-e", "--porcelain", "h~1", "--", "side.txt").count(
+            "author sid"
+        )
+        == 1
+    )
+    # Roots are dated like the commit they stand for, not now.
+    roots = _rev(
+        side, "log", "--date=iso-strict", "--format=%ad|%s", "--max-parents=0", "h"
+    ).splitlines()
+    assert roots and all(r.startswith("2020-") and "History before" in r for r in roots)
+    # A Latin-1 message survives with its encoding header.
+    raw = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(side),
+            "cat-file",
+            "commit",
+            _rev(side, "log", "--format=%H", "--author=lat", "h~1", "-n", "1"),
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert b"encoding ISO-8859-1" in raw and "caf\xe9".encode("latin-1") in raw
+    # A repo with no more commits than the smallest step reports why nothing was trimmed.
+    short = _repo_with_commits(tmp_path / "short", 3)
+    monkeypatch.setattr("atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", 1)
+    out2 = tmp_path / "fx3"
+    out2.mkdir()
+    reason = write_history(short, out2, "s")
+    assert isinstance(reason, str) and "too few commits to trim" in reason
