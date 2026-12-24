@@ -7010,8 +7010,8 @@ def test_the_sweep_keeps_a_record_when_github_cannot_tell(tmp_path, api, reason)
 
 
 def test_one_unanswered_question_ends_the_asking():
-    """The sweep runs before the listener is up: a GitHub that does not
-    answer costs the boot one timeout, not one per record."""
+    """A GitHub that does not answer costs one timeout, not one per
+    record."""
     api = _AppApi({"/app": 200, "/app/installations/1": BoundaryError("timed out")})
     check = _uninstall_check(api)
     assert check("1") is None
@@ -7055,16 +7055,42 @@ def test_the_boot_sweep_is_given_the_uninstall_check(tmp_path, monkeypatch):
         main(env=env)
     assert served["uninstall_check"] is check
 
-    swept: list[object] = []
-    monkeypatch.setattr(
-        service_mod,
-        "_retention_sweep",
-        lambda store, config, log, given=None: swept.append(given),
-    )
-    monkeypatch.setattr(ReviewServer, "serve_forever", lambda self: None)
+    # The sweep must not hold up the start: GitHub can take seconds for each
+    # record, so this one ends only once the service is serving.
+    serving, swept = threading.Event(), threading.Event()
+    given: list[object] = []
+
+    def slow_sweep(store, config, log, check=None):
+        given.append((check, serving.wait(5)))
+        swept.set()
+
+    def serve_forever(self):
+        serving.set()
+        assert swept.wait(5)
+
+    monkeypatch.setattr(service_mod, "_retention_sweep", slow_sweep)
+    monkeypatch.setattr(ReviewServer, "serve_forever", serve_forever)
     config = dataclass_replace(config_from_env(env), host="127.0.0.1", port=0)
     assert serve(config, env, log=lambda line: None, uninstall_check=check) == 0
-    assert swept == [check]
+    assert given == [(check, True)]
+
+
+def test_a_sweep_that_breaks_is_named_without_a_stored_value(tmp_path):
+    """It runs on its own thread, where an error would only reach stderr."""
+    from atlas_reviewer.service import _retention_sweep
+
+    store = _month_old_store(tmp_path)
+    config = dataclass_replace(_config(tmp_path), installation_retention_days=30)
+    lines: list[str] = []
+
+    def broken(_ident):
+        raise ValueError(_TENANT_KEY)
+
+    _retention_sweep(store, config, lines.append, broken)
+    assert lines == [
+        "atlas-reviewer: the installation retention sweep failed: ValueError"
+    ]
+    assert store.load(str(_INSTALLATION)) is not None
 
 
 def test_the_service_names_its_installation_on_the_ledger(tmp_path, monkeypatch):

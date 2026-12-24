@@ -56,8 +56,8 @@ class UninstallCheck:
             return None
         answer = self._get(f"/app/installations/{installation}")
         if answer is None:
-            # GitHub did not answer at all: the boot waits for one
-            # timeout, not for one per record.
+            # GitHub did not answer at all: an outage costs one timeout,
+            # not one per record.
             self._app_confirmed = False
             return None
         status, _body = answer

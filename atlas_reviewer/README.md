@@ -971,9 +971,10 @@ the service cannot honor right now (a store it cannot read) is a 500,
 with the gap named on the telemetry. GitHub does not send it again by
 itself: with the intake inbox on (the default), the intake thread retries
 it for about 34 minutes; with the inbox off, the next boot's redelivery
-pass asks GitHub for it again. A retention sweep at boot catches a missed webhook. For each
-record unrefreshed past `ATLAS_INSTALLATION_RETENTION_DAYS` (default 30)
-it asks GitHub, as the App, whether the installation still exists
+pass asks GitHub for it again. A retention sweep catches a missed
+webhook. It runs once per boot, on its own thread after the service starts
+listening, so a slow GitHub delays no webhook. For each record unrefreshed
+past `ATLAS_INSTALLATION_RETENTION_DAYS` (default 30) it asks GitHub, as the App, whether the installation still exists
 (`GET /app/installations/{id}`, after `GET /app` has confirmed the App's
 own id), and deletes the record only on a 404. An installation that is
 still there keeps its key, cap and limits however long ago they were

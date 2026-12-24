@@ -3972,7 +3972,8 @@ def _retention_sweep(
     without the installation's values. The sweep runs at boot -- the deployed service restarts
     on every deploy -- and a record it cannot read is left where it is:
     its age cannot be established, and it is already unusable. A sweep
-    that fails names the failure and leaves the service running; skipped
+    that fails names the failure and leaves the service running, whatever
+    the failure is; skipped
     directory entries -- a crash's leftover `<id>.json.writing` temp, a
     stray file -- are named with their count, not allowed to halt the
     sweep (r1 review of #776, Minor 2)."""
@@ -3991,8 +3992,12 @@ def _retention_sweep(
             config.installation_retention_days,
             uninstalled=uninstalled,
         )
-    except InstallationStoreError as exc:
-        log(f"atlas-reviewer: the installation retention sweep failed: {exc}")
+    except Exception as exc:  # noqa: BLE001 -- it runs alone on its thread
+        # Only the store's own errors are known to hold no stored value.
+        why = (
+            str(exc) if isinstance(exc, InstallationStoreError) else type(exc).__name__
+        )
+        log(f"atlas-reviewer: the installation retention sweep failed: {why}")
         return
     if unknown:
         reason = "no usable App credentials" if check is None else check.reason
@@ -4010,6 +4015,25 @@ def _retention_sweep(
             f"({ENV_RETENTION_DAYS})"
             + (f" and skipped {skipped} non-record file(s)" if skipped else "")
         )
+
+
+def _start_retention_sweep(
+    store: InstallationStore,
+    config: ServiceConfig,
+    log: Callable[[str], None],
+    check: UninstallCheck | None,
+) -> None:
+    """Run the sweep on a daemon thread once the listener is up. It asks
+    GitHub about every record past the window, one after another, and an
+    answer can take seconds: before the listener, webhooks would be refused
+    meanwhile. A stop may end it half way; the next boot sweeps again."""
+    if store.configured:
+        threading.Thread(
+            target=_retention_sweep,
+            args=(store, config, log, check),
+            name="retention-sweep",
+            daemon=True,
+        ).start()
 
 
 def _tenant_credentials_source(
@@ -4262,8 +4286,6 @@ def serve(
     store = InstallationStore.open(config.state_dir, env)
     if store.broken_reason:
         log(f"atlas-reviewer: the installation store is broken: {store.broken_reason}")
-    if store.configured:
-        _retention_sweep(store, config, log, uninstall_check)
     if spend is None:
         # The per-tenant daily bounds (config slice S9/S10): production
         # wires the decided default budget and the store-backed cap
@@ -4420,6 +4442,7 @@ def serve(
         # After the listener is built, so the redeliveries GitHub sends
         # land on it (slice 2 of the scale-out plan, D1223).
         start_redelivery(redeliverer, log)
+        _start_retention_sweep(store, config, log, uninstall_check)
         _start_self_test(self_test, log)
         log(
             "atlas-reviewer: service listening"
