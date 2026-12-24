@@ -36,6 +36,7 @@ ROOT_INVENTORY = (
     "Dockerfile",  # test_fly_deploy.py
     "fly.toml",  # test_fly_deploy.py, test_service_deploy.py
     "fly.service.toml",  # test_service_deploy.py
+    "fly.workers.toml",  # test_service_pool.py
     ".dockerignore",  # test_fly_deploy.py
     ".gitignore",  # test_fly_deploy.py
     # The environment the suite runs under.

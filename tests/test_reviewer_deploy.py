@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -59,6 +59,7 @@ class World:
         self.fail_deploy_after_change: set[tuple[str, str]] = set()
         self.after_deploy_state: dict[str, str] = {}  # app -> machine state
         self.start_fixes = True
+        self.start_error = ""
         self.configs_at = {OLD, NEW, NEWER}
         self.config_save_fails = False
         self.deploy_configs: list[tuple[str, str, str]] = []  # app, ref, config text
@@ -134,6 +135,8 @@ class World:
             Path(args[args.index("-c") + 1]).write_text(f"# live {app} config\n")
             return ""
         if args[:2] == ["machine", "start"]:
+            if self.start_error:
+                raise rd.DeployError(self.start_error)
             if self.start_fixes:
                 for m in self.machines[app]:
                     if m["id"] == args[2]:
@@ -191,7 +194,7 @@ class Clock:
 
 def make(world: World, **waits: float) -> tuple[rd.Fly, rd.Git, rd.Waits, rd.Report]:
     clock = Clock()
-    fly = rd.Fly(world, "flyctl", {SVC: "tok-svc", WRK: "tok-wrk"})
+    fly = rd.Fly(world, "flyctl", {SVC: "tok-svc", WRK: "tok-wrk"}, clock.sleep)
     w = rd.Waits(clock=clock, sleep=clock.sleep, **waits)
     return fly, rd.Git(world), w, rd.Report()
 
@@ -316,16 +319,118 @@ def test_force_keeps_the_live_and_newer_guards() -> None:
     assert world.deploys() == []
 
 
-def test_mixed_worker_images_defer_even_when_forced() -> None:
-    for force in (False, True):
-        world = World()
-        world.machines[WRK][1]["image"] = image(WRK, NEWER)
-        code, report = go(world, force=force)
-        assert (code, report.outcome) == (
-            0,
-            "deferred: no single image to roll back to",
+@pytest.mark.parametrize("force", [False, True])
+def test_mixed_worker_images_block_even_when_forced(force: bool) -> None:
+    world = World()
+    world.machines[WRK][1]["image"] = image(WRK, NEWER)
+    code, report = go(world, force=force)
+    assert (code, report.outcome) == (1, "blocked: no single image to roll back to")
+    assert world.deploys() == []
+
+
+@pytest.mark.parametrize("app", [WRK, SVC])
+def test_an_app_with_no_machines_blocks(app: str) -> None:
+    world = World()
+    world.machines[app] = []
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "blocked: no single image to roll back to")
+    assert world.deploys() == []
+
+
+def test_mixed_images_beside_a_newer_live_commit_block_too() -> None:
+    world = World(live=NEWER)
+    world.machines[WRK][1]["image"] = image(WRK, OLD)
+    code, report = go(world, NEW)
+    assert (code, report.outcome) == (1, "blocked: no single image to roll back to")
+
+
+# Both ways a run ends with nothing to deploy over a commit that is not
+# the target: main is ahead by docs only, or the target is behind.
+NOTHING_TO_DEPLOY = pytest.mark.parametrize(
+    ("live", "outcome"),
+    [
+        (OLD, "skipped: no image changes"),
+        (NEWER, "skipped: a newer commit is live"),
+    ],
+)
+
+
+def docs_only(live: str) -> World:
+    world = World(live=live)
+    world.changed = ["docs/open-questions.md"]
+    return world
+
+
+@NOTHING_TO_DEPLOY
+def test_a_skip_over_an_unhealthy_live_release_fails(live: str, outcome: str) -> None:
+    world = docs_only(live)
+    code, report = go(world, health=lambda url: False)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    world = docs_only(live)
+    world.machines[WRK][0]["state"] = "failed"
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    assert world.deploys() == []
+
+
+@NOTHING_TO_DEPLOY
+def test_a_skip_starts_a_stopped_service(live: str, outcome: str) -> None:
+    world = docs_only(live)
+    world.machines[SVC][0]["state"] = "stopped"
+    code, report = go(world)
+    assert (code, report.outcome) == (0, outcome)
+    assert world.machines[SVC][0]["state"] == "started"
+    assert world.deploys() == []
+
+
+@NOTHING_TO_DEPLOY
+def test_a_service_that_will_not_start_is_unhealthy_not_unreadable(
+    live: str, outcome: str
+) -> None:
+    world = docs_only(live)
+    world.machines[SVC][0]["state"] = "stopped"
+    world.start_error = "insufficient capacity"
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    assert any("insufficient capacity" in line for line in report.lines)
+
+
+@NOTHING_TO_DEPLOY
+def test_a_bad_worker_does_not_cost_a_stopped_service_its_start(
+    live: str, outcome: str
+) -> None:
+    world = docs_only(live)
+    world.machines[WRK][0]["state"] = "failed"
+    world.machines[SVC][0]["state"] = "stopped"
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    assert world.machines[SVC][0]["state"] == "started"
+
+
+def test_a_skip_that_cannot_read_the_state_does_not_call_it_unhealthy() -> None:
+    world = docs_only(OLD)
+    seen = {"n": 0}
+
+    def after_the_first_look(args: list[str]) -> bool:
+        seen["n"] += lists(SVC)(args)
+        return lists(SVC)(args) and seen["n"] > 2
+
+    fail_reads(world, after_the_first_look, times=None)
+    fly, git, w, report = make(world)
+    with pytest.raises(rd.UnreadableError):
+        rd.deploy_target(
+            NEW, fly, git, PATTERNS, w, report, status=IDLE, health=HEALTHY
         )
-        assert world.deploys() == []
+
+
+def test_a_newer_service_beside_workers_on_another_image_is_checked_as_it_runs() -> (
+    None
+):
+    world = World(live=NEWER)
+    for m in world.machines[WRK]:
+        m["image"] = f"registry.fly.io/{WRK}@sha256:{'0' * 64}"
+    code, report = go(world, NEW)
+    assert (code, report.outcome) == (0, "skipped: a newer commit is live")
 
 
 def test_never_rolls_back_to_an_older_commit() -> None:
@@ -587,13 +692,13 @@ def test_rollback_config_falls_back_to_the_live_commits_file() -> None:
     }
 
 
-def test_no_rollback_config_defers_even_when_forced() -> None:
+def test_no_rollback_config_blocks_even_when_forced() -> None:
     for force in (False, True):
         world = World()
         world.config_save_fails = True
         world.configs_at = set()
         code, report = go(world, force=force)
-        assert (code, report.outcome) == (0, "deferred: no fly config to roll back to")
+        assert (code, report.outcome) == (1, "blocked: no fly config to roll back to")
         assert world.deploys() == []
 
 
@@ -639,6 +744,185 @@ def test_rollback_that_cannot_read_state() -> None:
     fly.state = boom  # type: ignore[method-assign]
     configs = {WRK: rd.WORKERS_CONFIG, SVC: rd.SERVICE_CONFIG}
     assert rd.rollback(fly, before, configs, w, report, HEALTHY) is False
+
+
+# --- reads that fail --------------------------------------------------------------
+
+
+def fail_reads(
+    world: World,
+    when: Callable[[list[str]], bool],
+    times: int | None = 1,
+    message: str = "`flyctl machine list ...` exited 1:\nError: 502 bad gateway",
+) -> list[list[str]]:
+    """Make the next `times` fly calls that `when` picks fail (every one
+    for None); the calls that failed, as they happen."""
+    real = world._fly
+    failed: list[list[str]] = []
+
+    def flaky(args: list[str]) -> str:
+        if (times is None or len(failed) < times) and when(args):
+            failed.append(args)
+            raise rd.DeployError(message)
+        return real(args)
+
+    world._fly = flaky  # type: ignore[method-assign]
+    return failed
+
+
+def lists(app: str) -> Callable[[list[str]], bool]:
+    return lambda args: args[:2] == ["machine", "list"] and app in args
+
+
+@pytest.mark.parametrize("command", ["machine", "releases"])
+@pytest.mark.parametrize("app", [WRK, SVC])
+def test_one_failed_read_while_verifying_does_not_roll_back(
+    app: str, command: str
+) -> None:
+    world = World()
+    failed = fail_reads(
+        world,
+        lambda args: (
+            args[0] == command
+            and app in args
+            and (app, "main-bbbbbbbb") in world.deploys()
+        ),
+    )
+    code, report = go(world)
+    assert len(failed) == 1
+    assert (code, report.outcome) == (0, "deployed main-bbbbbbbb")
+    assert world.deploys() == [(WRK, "main-bbbbbbbb"), (SVC, "main-bbbbbbbb")]
+
+
+@pytest.mark.parametrize("app", [SVC, WRK])
+def test_one_failed_read_does_not_stop_a_rollback(app: str) -> None:
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    failed = fail_reads(
+        world,
+        lambda args: lists(app)(args) and (SVC, "main-bbbbbbbb") in world.deploys(),
+    )
+    code, report = go(world)
+    assert len(failed) == 1
+    assert (code, report.outcome) == (1, "failed: rolled back")
+    for each in (SVC, WRK):
+        assert {m["image"] for m in world.machines[each]} == {image(each, OLD)}
+
+
+@pytest.mark.parametrize("app", [SVC, WRK])
+def test_a_rollback_goes_ahead_when_the_state_stays_unreadable(app: str) -> None:
+    """Reads of one app fail from the failed deploy until the rollback has
+    deployed: leaving the bad release up beside the other app's old one is
+    the worse state."""
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    failed = fail_reads(
+        world,
+        lambda args: (
+            lists(app)(args)
+            and (SVC, "main-bbbbbbbb") in world.deploys()
+            and (app, image(app, OLD)) not in world.deploys()
+        ),
+        times=None,
+    )
+    code, report = go(world)
+    assert failed
+    assert (code, report.outcome) == (1, "failed: rolled back")
+    assert any(f"{app}: its state cannot be read" in line for line in report.lines)
+    for each in (SVC, WRK):
+        assert {m["image"] for m in world.machines[each]} == {image(each, OLD)}
+
+
+def test_one_failed_read_in_each_wait_keeps_waiting() -> None:
+    world = World()
+    world.in_progress[SVC] = True
+    real = world._fly
+    failed = 0
+
+    def every_other_read_fails(args: list[str]) -> str:
+        nonlocal failed
+        if args[0] == "releases" and len(world.calls) > 12:
+            world.in_progress[SVC] = False
+        if args[0] in ("machine", "releases") and len(world.calls) % 2:
+            failed += 1
+            raise rd.DeployError("Error: i/o timeout")
+        return real(args)
+
+    world._fly = every_other_read_fails  # type: ignore[method-assign]
+    answers = iter([{"idle": False, "running": 1}] * 3 + [{"idle": True}])
+    code, report = go(world, status=lambda url: next(answers))
+    assert failed > 5
+    assert (code, report.outcome) == (0, "deployed main-bbbbbbbb")
+    assert any("waiting for the release" in line for line in report.lines)
+    assert any("busy (running 1" in line for line in report.lines)
+
+
+def test_a_failed_config_read_is_tried_again() -> None:
+    world = World()
+    fail_reads(world, lambda args: args[:2] == ["config", "save"])
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    go(world)
+    # Fly's own copy, not the file at the live image's commit.
+    assert _rollback_configs(world)[WRK] == f"# live {WRK} config\n"
+
+
+def test_reads_that_keep_failing_after_a_deploy_fail_the_run() -> None:
+    world = World()
+    fail_reads(
+        world,
+        lambda args: lists(SVC)(args) and (SVC, "main-bbbbbbbb") in world.deploys(),
+        times=None,
+    )
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: rollback incomplete")
+    assert any("502 bad gateway" in line for line in report.lines)
+    # Both old images are back all the same.
+    for each in (SVC, WRK):
+        assert {m["image"] for m in world.machines[each]} == {image(each, OLD)}
+
+
+def test_a_read_gives_up_after_its_last_try() -> None:
+    world = World()
+    failed = fail_reads(world, lists(SVC), times=None)
+    fly, _git, w, _report = make(world)
+    with pytest.raises(rd.UnreadableError, match="502 bad gateway"):
+        fly.state(SVC)
+    assert len(failed) == len(rd.READ_RETRY_DELAYS_S) + 1
+    assert w.clock() == sum(rd.READ_RETRY_DELAYS_S)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Error: You must be authenticated to view this",
+        "Error: no access token available. Please login with 'flyctl auth login'",
+        "Error: failed to list machines: unauthorized",
+        "Error: Not authorized to access this app",
+        "Error: token validation error: expired",
+    ],
+)
+def test_a_refused_token_fails_at_once(message: str) -> None:
+    world = World()
+    failed = fail_reads(world, lists(SVC), times=None, message=message)
+    fly, _git, w, _report = make(world)
+    with pytest.raises(rd.DeployError, match="Error: ") as caught:
+        fly.state(SVC)
+    assert not isinstance(caught.value, rd.UnreadableError)
+    assert len(failed) == 1
+    assert w.clock() == 0
+
+
+def test_deploy_and_start_are_never_tried_twice() -> None:
+    world = World()
+    fly, _git, _w, _report = make(world)
+    failed = fail_reads(
+        world, lambda args: args[0] == "deploy" or args[1] == "start", times=None
+    )
+    with pytest.raises(rd.DeployError):
+        fly.deploy(SVC, rd.SERVICE_CONFIG, label="main-bbbbbbbb")
+    with pytest.raises(rd.DeployError):
+        fly.start(SVC, "s1")
+    assert [args[0] for args in failed] == ["deploy", "machine"]
 
 
 def test_service_machine_on_another_image_fails_fast() -> None:
@@ -708,6 +992,8 @@ def _deploy_target_with(real):
 def test_main_reports_an_unreadable_live_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FLY_DEPLOY_TOKEN_SERVICE", "a")
     monkeypatch.setenv("FLY_DEPLOY_TOKEN_WORKERS", "b")
+
+    monkeypatch.setattr(rd, "READ_RETRY_DELAYS_S", (0.0,))
 
     def runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
         if argv[0] == "git":

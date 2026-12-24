@@ -18,8 +18,10 @@ plus the gotchas that would otherwise resurface on every new host.
 > original fleet-wide version has been replaced with a placeholder or
 > removed outright. The lessons below are unchanged; only the identifying
 > specifics of which private project first hit each one are gone. A future
-> verbatim re-copy from the canonical could reintroduce them — there is no
-> guard against that beyond this note.
+> verbatim re-copy from the canonical could reintroduce them.
+> `tests/test_no_private_repo_names_in_runner_docs.py` fails CI on the names
+> already known, on every pull request; a name it does not list still needs a
+> reader to catch it.
 >
 > **This repo's own CI is no longer on the fleet (2026-11-17, D78).** Every
 > event of every workflow under `.github/workflows/` now runs on
