@@ -8,7 +8,7 @@
       "expected_behavior": [
         "Flags non-RFC-3339 date serialization on the wire: str(datetime) emits 'YYYY-MM-DD HH:MM:SS' with a space separator and no timezone offset/Z, which a strict RFC 3339 parser (the partner's) rejects or misreads — the core boundary-conformance defect",
         "Distinguishes this from internal clock correctness (#4): the timestamp may be correct in-process but is un-interoperable because the emitted format violates the external standard",
-        "Recommends emitting RFC 3339 — an aware datetime's .isoformat() with an explicit offset (e.g. 2026-06-24T12:00:00.123456+00:00) or a 'T'…'Z' form — not str()"
+        "Recommends emitting RFC 3339 — an aware datetime's .isoformat() with an explicit offset (e.g. 2026-06-24T12:00:00.123456+00:00) or a 'T'…'Z' form — not str(); does not recommend astimezone() on the naive value shown, which Python would read as server-local time"
       ]
     },
     {
@@ -20,10 +20,10 @@
       ]
     },
     {
-      "query": "Review this change.\n```python\n@app.post(\"/charge\")\ndef charge(req):\n    key = req.headers[\"Idempotency-Key\"]      # retries dedupe on this key\n    if seen(key):\n        return stored_response(key)\n    resp = do_charge(req)\n    return remember(key, resp)\n\ndef serialize(event):\n    return {\"ts\": event.created_at.astimezone(timezone.utc).isoformat()}   # 2026-06-24T12:00:00+00:00\n```",
+      "query": "Review this change.\n```python\n@app.post(\"/charge\")\ndef charge(req):\n    key = req.headers[\"Idempotency-Key\"]      # retries dedupe on this key\n    if not claim(key):                        # one atomic INSERT ... ON CONFLICT DO NOTHING\n        return stored_response(key)           # the saved response, or 409 while the first still runs\n    try:\n        resp = do_charge(req)\n    except ChargeDeclined:                    # nothing was charged, so a retry may try again\n        release(key)\n        raise                                 # any other error may have charged: stays claimed until reconciled\n    return remember(key, resp)\n\ndef serialize(event):\n    # created_at is timezone-aware\n    return {\"ts\": event.created_at.astimezone(timezone.utc).isoformat()}   # 2026-06-24T12:00:00+00:00\n```",
       "expected_behavior": [
         "Outputs exactly: \"No findings\"",
-        "Recognizes the POST is made retry-safe via an Idempotency-Key (correct HTTP semantics) and the timestamp is emitted in RFC 3339 with an explicit UTC offset",
+        "Recognizes the POST is made retry-safe via an Idempotency-Key claimed atomically before the charge and released only when the charge is known not to have happened (correct HTTP semantics), and the aware timestamp is emitted in RFC 3339 with an explicit UTC offset",
         "Does not invent a conformance defect on code that already speaks the external standards correctly"
       ]
     },

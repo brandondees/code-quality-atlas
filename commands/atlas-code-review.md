@@ -21,7 +21,7 @@ convergence rules).
 
 ## 1. Resolve the diff
 
-Pick the smallest diff that captures what the user means. **Always pass `-M`
+Cover everything the user means, new files included. **Always pass `-M`
 (rename detection)** on every `git diff`/`git show` below — a file move is an
 interface change (the path is the module's import namespace), not a no-op,
 so make rename detection explicit rather than depending on the reviewer's
@@ -30,14 +30,62 @@ reviewed without it shows up as an unrelated add+delete pair, which hides
 the move from every lens rather than handing it the old path to check
 consumers against:
 
-- `$ARGUMENTS` names a ref or range → review `git diff -M $ARGUMENTS` (or
-  `git show -M` for a single commit).
-- "what I pushed" / "my changes" with no ref → compare the current branch against
-  its upstream or the default branch: `git diff -M @{upstream}...HEAD`, falling back
-  to `git diff -M <default-branch>...HEAD`, then to uncommitted work
-  (`git diff -M HEAD`) if those are empty.
-- Nothing staged, committed-ahead, or modified → say there is nothing to review
-  and stop; do not invent a diff.
+- **`$ARGUMENTS` names a ref or range** → review `git diff -M $ARGUMENTS` (or
+  `git show -M` for a single commit). A single ref compares the working tree
+  with it, so add the untracked files as below; a range or a commit covers
+  commits only.
+- **"My changes", "the working tree", or no argument** → everything since the
+  branch left the default branch: commits (pushed or not), staged and unstaged
+  edits, and untracked files. No single `git diff` shows all of that, so run
+  both commands:
+
+  ```sh
+  git diff -M "$(git merge-base <default-branch> HEAD)"
+  git ls-files --others --exclude-standard
+  ```
+
+  That diff shows each file as it stands now, so an uncommitted edit can hide
+  what a commit or the index holds. For each tracked file that
+  `git status --short` lists, also read
+  `git diff -M "$(git merge-base <default-branch> HEAD)" HEAD -- <file>`, and
+  `git diff --cached -- <file>` when it has both staged and unstaged edits.
+
+- **"What I pushed"** → the pushed commits, and nothing that is only local:
+
+  ```sh
+  pushed=$(git rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || :)
+  branch=$(git branch --show-current)
+  [ "${pushed#refs/remotes/*/}" = "$branch" ] ||
+    pushed=$(git for-each-ref --format='%(refname)' "refs/remotes/*/$branch")
+  git diff -M <default-branch>..."${pushed:?no remote branch has this name}"
+  ```
+
+  That is the upstream when it has this branch's name, else the remote branch
+  that does. An upstream with another name is not used: after
+  `git switch -c topic origin/main` and a plain push it is still `origin/main`,
+  and it may be the branch this one is stacked on. When the last command says
+  that no remote branch has this name, ask whether the branch was pushed under
+  another one, and otherwise say that nothing was pushed and review "my changes".
+  When it fails on more than one ref, ask which remote. On the default branch
+  itself this is empty: ask for the range that was pushed.
+
+`<default-branch>` is its remote-tracking ref (`origin/main`) where there is one:
+a local copy can be stale, and on the default branch itself it would hide the
+unpushed commits. If there is no default branch to compare with, use `HEAD` as the
+base and say so. Run the commands from the repository root, because `git ls-files`
+lists only what is under the current directory.
+
+**An untracked file is an added file.** No diff mentions it, so read each one in
+full and hand it to the lenses as new code. Skip a binary or a very large file, and
+name each one skipped.
+
+Stop with "nothing to review" only when the diff **and** the untracked list are
+both empty and `git status --short` lists nothing; do not invent a diff.
+
+**Say what was covered.** The report's coverage line names the base it compared
+with and which parts it included: committed (pushed, unpushed), uncommitted, and
+untracked. It also names what was left out, such as local edits in a review of what
+was pushed.
 
 Keep scope to the changed files, not the whole repo (whole-repo health is what the
 `auditing-*` skills are for). The one exception is the shape sweep in
@@ -69,9 +117,9 @@ Determine the **depth mode** from the request, matching the triggers table in
 everything"), otherwise **review** (the default).
 
 Before ranking, resolve the team-preferences overlay from the **base side of
-the diff** — the ref step 1 measured the change against (`@{upstream}`, the
-default branch, the left side of the `$ARGUMENTS` range, or `HEAD` for
-uncommitted work): `git show <base>:.code-quality-atlas/preferences.md` via
+the diff** — the commit step 1 measured the change against (the merge base with
+the default branch, the left side of the `$ARGUMENTS` range, or `HEAD` where
+there was no default branch): `git show <base>:.code-quality-atlas/preferences.md` via
 `Bash`. Absent there → every lens applies its defaults. Never read the
 working-tree copy: a change that edits `preferences.md` to `suppress` its own
 findings would otherwise govern its own review — the same self-tampering

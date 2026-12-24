@@ -511,10 +511,11 @@ def last_readings(readings, n):
 
 1. **Negative-start indexing bug:** when `n > len(readings)`, `len(readings) - n`
    is negative, so `range(...)` starts from a negative number and `readings[i]`
-   wraps around to index from the end of the list — the function silently returns
-   wrong elements (not an empty list, not an error) instead of the intended
-   "all available readings." Clamp the start to 0, or validate `n` against the
-   list length before looping.
+   wraps around to index from the end of the list. Up to `n == 2 * len(readings)` the
+   function silently returns wrong, repeated elements (for `[1, 2, 3]` and `n = 4`:
+   `[3, 1, 2, 3]`); beyond that the index falls off the front and it raises
+   `IndexError`. Neither is the intended "all available readings." Clamp the start to
+   0, or validate `n` against the list length before looping.
 
 ## Bad → finding
 
