@@ -2765,6 +2765,11 @@ modes:
     triggers: [triage, quick review, fast check, pre-merge gate]
     note: >
       A pre-merge gate: run only the critical-tier lenses and report Major and above.
+    # The critical tier, as docs/review-depth-modes.md records it. Rendered into
+    # the collapsed entrypoints, which offer triage only where they bundle one of
+    # these; the reviewer service's picker keeps the same four (CRITICAL_TIER).
+    lenses: [tracing-correctness-and-invariants, sweeping-for-security,
+             reviewing-migration-and-data-safety, reviewing-concurrency-and-async]
   - name: review
     breadth: >
       the top 3-8 lenses by relevance, plus any additional relevant lenses the
@@ -2775,6 +2780,14 @@ modes:
       Default per-PR depth: relevance-ranked top-N (3-8) with the round-based
       escalating floor; extend past N when the change's scope genuinely calls
       for another lens.
+    # The per-change figure is not a cap on the audit set (see the router's
+    # How to pick), so the audit entrypoint states its own default.
+    repo_breadth: >
+      every applicable audit (the default) — skip only an audit whose subject the
+      repository does not have, as Routes says
+    repo_note: >
+      Default audit depth: every applicable audit, run independently, with the
+      round-based escalating floor.
   - name: comprehensive
     breadth: >
       every relevant lens, uncapped — the full audit set at repo scope

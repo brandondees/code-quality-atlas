@@ -224,6 +224,10 @@ class Mode:
     (pin the floor at that level) or the literal "escalating" (the
     round-based default). `triggers` are natural-language phrases that
     select this mode in the entrypoint/router body (D7-portable).
+    `lenses` names the fixed set a mode runs (triage's critical tier); empty
+    means the mode takes its lenses from the ranking. `repo_breadth` and
+    `repo_note` replace `breadth` and `note` in an entrypoint that audits a
+    whole repository, where a per-change figure is wrong.
     """
 
     name: str
@@ -231,6 +235,9 @@ class Mode:
     floor: str
     triggers: list[str]
     note: str = ""
+    lenses: list[str] = field(default_factory=list)
+    repo_breadth: str = ""
+    repo_note: str = ""
 
 
 @dataclass
@@ -585,6 +592,7 @@ def _validate_modes(manifest: Manifest) -> None:
     if manifest.synthesizer:
         allowed_floors = set(manifest.synthesizer.severity_order)
     allowed_floors.add("escalating")
+    lens_names = {s.name for s in manifest.skills}
     seen_modes: set[str] = set()
     for mode in manifest.modes:
         if not mode.name or not _NAME_RE.match(mode.name):
@@ -603,6 +611,9 @@ def _validate_modes(manifest: Manifest) -> None:
                 f"mode {mode.name}: floor {mode.floor!r} is not a severity level "
                 f"in severity_order nor 'escalating' ({sorted(allowed_floors)})"
             )
+        unknown = [lens for lens in mode.lenses if lens not in lens_names]
+        if unknown:
+            raise ValidationError(f"mode {mode.name}: unknown lens(es) {unknown}")
 
 
 def _entrypoint_reserved_names(manifest: Manifest, skill_names: set[str]) -> set[str]:
@@ -1123,6 +1134,16 @@ def _load_modes(data: dict, path: str) -> list[Mode]:
                     triggers=_str_list(raw_mode, "triggers", f"modes[{i}] in {path}"),
                     note=_prose(
                         raw_mode, "note", f"modes[{i}] in {path}", required=False
+                    ),
+                    lenses=_str_list(raw_mode, "lenses", f"modes[{i}] in {path}"),
+                    repo_breadth=_prose(
+                        raw_mode,
+                        "repo_breadth",
+                        f"modes[{i}] in {path}",
+                        required=False,
+                    ),
+                    repo_note=_prose(
+                        raw_mode, "repo_note", f"modes[{i}] in {path}", required=False
                     ),
                 )
             )
