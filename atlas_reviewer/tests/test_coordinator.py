@@ -10,6 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,6 +45,7 @@ from atlas_reviewer.coordinator import (
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
 from atlas_reviewer.fakes import FakeSprites, MemoryLedger, ScriptedLensModel
 from atlas_reviewer.history_source import HistoryBundle
+from atlas_reviewer.http import UrllibTransport
 from atlas_reviewer.lens_contract import (
     Attribution,
     Finding,
@@ -64,6 +66,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.limit_stop import LimitHit, LimitRefused, hit
 from atlas_reviewer.ports import (
+    KEY_OUT_OF_CREDIT,
     WAKEFULNESS_LEASE,
     BoundaryError,
     ByokRefusedError,
@@ -82,14 +85,18 @@ from atlas_reviewer.runner import (
     event_runner_name,
     lens_runner_name,
 )
+from atlas_reviewer.service_run import section
 from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.sprites_api import parse_retry_after
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
+from atlas_reviewer.tool_model import OpenRouterLensModel
 from atlas_reviewer.verdict import ReviewEvent, parse_status
+from atlas_reviewer.verify_tools import HeadTree
 
 from .agentic import (
     BODY,
     CHANGED,
+    COST,
     DIFF,
     DIGEST,
     LENS,
@@ -103,7 +110,17 @@ from .agentic import (
     tools,
     trees,
 )
-from .helpers import HEAD, OLD, FakeClock, LocalSprites, StubLibrary, source_tarball
+from .helpers import (
+    CUT_REPLIES,
+    HEAD,
+    OLD,
+    UNREADABLE_JSON,
+    FakeClock,
+    LocalSprites,
+    StubLibrary,
+    raw_server,
+    source_tarball,
+)
 
 EVENT = PrEvent("example-org/example-app", 7, HEAD)
 # The ledger key a run over the standard DIFF computes (round-5 review
@@ -2942,6 +2959,26 @@ def test_the_merge_call_merges_two_lenses_paraphrased_findings(tmp_path):
     assert """Merge: `"merged: L2-F1"`""" in draft
     assert "## Synthesis merge" in draft
     assert "the merge call: 1 cluster merged" in draft
+
+
+@pytest.mark.parametrize("key", ["clusters", "dispositions"])
+def test_a_null_list_in_the_merge_reply_keeps_the_review(tmp_path, key):
+    """Issue #1377: `null` is a natural "none" for an optional key. It
+    raised a `TypeError` after every lens had finished, and no draft was
+    written."""
+    model = merge_model([READ_ALL, final(finding())], merge={key: None})
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert [f.id for f in result.verified] == ["L1-F1"]
+    assert result.coverage_complete
+
+
+@pytest.mark.parametrize("raw", UNREADABLE_JSON.values(), ids=UNREADABLE_JSON)
+def test_a_lens_reply_python_cannot_load_earns_its_repair_turn(tmp_path, raw):
+    replies = [READ_ALL, FinalReply(raw, Decimal("0.02")), final(finding())]
+    result, _sprites = _lenses(tmp_path, [LENS], ScriptedLensModel(replies))
+    assert result.lenses[0].state is LensState.CLEAN
+    assert [f.id for f in result.verified] == ["L1-F1"]
 
 
 def test_the_merge_call_downgrades_by_annotation_and_never_lowers_the_verdict(
@@ -5842,6 +5879,42 @@ def test_a_fatal_error_in_one_lens_stops_the_lenses_that_have_not_started(tmp_pa
     deleted = [call[1] for call in sprites.calls if call[0] == "delete"]
     assert len(created) == 1
     assert set(created) <= set(deleted)
+
+
+@pytest.mark.parametrize("cut_reply", ["200, chunked, cut", "200, length 100, 5 sent"])
+def test_a_cut_model_reply_costs_one_lens_and_keeps_the_others_findings(
+    tmp_path, cut_reply
+):
+    """Issue #1398: one dropped connection used to raise a raw
+    `IncompleteRead` through the review, which posted nothing. The lens
+    whose reply was cut fails with its cause, its reservation is held
+    (the provider may have billed it), and the other lens's finding
+    stands."""
+    adapter = OpenRouterLensModel(
+        SimpleNamespace(_transport=UrllibTransport(allowed_schemes=frozenset({"http"})))
+    )
+    with raw_server(CUT_REPLIES[cut_reply]) as port:
+        url = f"http://127.0.0.1:{port}/chat/completions"
+
+        def cut(request):
+            return adapter._send(url, {}, b"{}", 5)
+
+        models = [
+            ScriptedLensModel([READ_ALL, final(finding())]),
+            ScriptedLensModel([cut]),
+            ScriptedLensModel([cut]),  # the cut lens's continuation
+        ]
+        result, _ = _lenses(
+            tmp_path, [LENS, OTHER], models[0], models=models,
+            limits=replace(LIMITS, retries=0, call_retries=0),
+        )  # fmt: skip
+    kept, lost = result.lenses[0], result.lenses[1]
+    assert kept.state is LensState.CLEAN
+    assert [f.finding.severity for f in result.verified] == [Severity.MAJOR]
+    assert lost.state is LensState.FAILED
+    assert Cause.TRANSPORT_ERROR in lost.outcome.causes
+    assert not result.coverage_complete
+    assert Decimal(result.held_usd) > 0
 
 
 def test_a_sibling_lens_failure_still_deletes_every_runner(tmp_path):
@@ -10425,12 +10498,14 @@ def test_sweep_telemetry_counts_outcomes_and_names_the_ones_not_killed():
 class ToolMergeModel(ScriptedLensModel):
     """A scripted model whose merge turns first ask for tools: each entry
     of `asks` is one tool turn's calls, then the reply is the `merge`
-    object. `fail_after` raises on that merge-turn number (1-based)."""
+    object. `fail_after` raises `failure` on that merge-turn number
+    (1-based)."""
 
-    def __init__(self, *args, asks=(), fail_after=0, **kwargs):
+    def __init__(self, *args, asks=(), fail_after=0, failure=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.asks = list(asks)
         self.fail_after = fail_after
+        self.failure = failure or BoundaryError("the route failed")
         self.merge_turns = 0
 
     def turn(self, request):
@@ -10439,7 +10514,7 @@ class ToolMergeModel(ScriptedLensModel):
             self.requests.append(request)
             self.merge_turns += 1
             if self.merge_turns == self.fail_after:
-                raise BoundaryError("the route failed")
+                raise self.failure
             if request.tools and self.asks:
                 calls = tuple(ToolRequest(t, a) for t, a in self.asks.pop(0))
                 return ToolCalls(calls, self.worst_usd)
@@ -10495,6 +10570,147 @@ def test_a_merge_tool_turn_that_fails_falls_back_to_the_tool_less_call(tmp_path)
     result, _sprites = _lenses(tmp_path, [LENS], model)
     assert result.merge is not None and result.merge.applied
     assert _merge_requests(model)[-1].tools == ()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "review_error", "held_as_bill"),
+    [
+        (
+            KeyRefusedError("the key is spent", review_error=KEY_OUT_OF_CREDIT),
+            KEY_OUT_OF_CREDIT,
+            Decimal(0),
+        ),
+        # A served call whose BYOK use cannot be ruled out stays billed at
+        # its reservation.
+        (ByokRefusedError("refusing the review: byok"), "", Decimal("0.10")),
+    ],
+    ids=["key refused", "byok refused"],
+)
+@pytest.mark.parametrize("asks", [[], [[("grep", {"pattern": "x"})]]])
+def test_a_refusal_on_a_merge_tool_turn_keeps_the_finished_review(
+    tmp_path, refusal, review_error, held_as_bill, asks
+):
+    """Issue #1453: the refusal left `_with_merge`, so the finding, the
+    lenses' bill and the round record were all lost. The spend has halted,
+    so no other merge call is sent either."""
+    from atlas_reviewer.rounds import RoundLog
+
+    model = ToolMergeModel(
+        [READ_ALL, final(finding(severity="blocker"))],
+        asks=asks,
+        fail_after=len(asks) + 1,
+        failure=refusal,
+    )
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    result, _sprites = _lenses(tmp_path, [LENS], model, round_log=log)
+    assert [f.finding.severity for f in result.verified] == [Severity.BLOCKER]
+    assert result.event is ReviewEvent.REQUEST_CHANGES
+    assert result.review_error == review_error
+    assert not result.coverage_complete
+    assert result.merge is not None and not result.merge.applied
+    # The lens's two calls and any merge turn before the refusal.
+    lenses_bill = 2 * COST + Decimal("0.10") * len(asks)
+    assert Decimal(result.billed_usd) == lenses_bill + held_as_bill
+    assert len(log.read().records) == 1
+    assert model.merge_turns == len(asks) + 1
+    draft = render_draft(result, Redactor())
+    assert "REVIEW ERROR" not in draft
+    assert ("REVIEW PARTIAL" in draft) is bool(review_error)
+
+
+@pytest.mark.parametrize("broken", ["execute", "available"])
+def test_a_merge_tool_that_breaks_falls_back_to_the_tool_less_call(
+    tmp_path, monkeypatch, broken
+):
+    """Issue #1453: the head tree ran outside any `try`, so a fault in it
+    failed the finished review instead of dropping the tools."""
+
+    def boom(*_args):
+        raise RuntimeError("the head tree broke")
+
+    monkeypatch.setattr(
+        HeadTree, broken, property(boom) if broken == "available" else boom
+    )
+    model = ToolMergeModel(
+        [READ_ALL, final(finding())], merge={}, asks=[[("grep", {"pattern": "x"})]]
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert result.coverage_complete
+    assert _merge_requests(model)[-1].tools == ()
+    # A fault in the tools is said, or every merge could quietly lose them.
+    assert "RuntimeError: the head tree broke" in result.merge.note
+
+
+FAKE_FINDINGS = "x\n## Findings (verified quotes only)\n\n- **L9-F9** [blocker] made up"
+
+
+def test_a_tool_faults_text_cannot_replace_the_findings_in_the_post(tmp_path):
+    """The model adapter puts the provider's `finish_reason` in its error.
+    Unquoted in the applied merge's note, a heading in it was the last
+    `## Findings` of the draft, which is the one the post reads."""
+    model = ToolMergeModel(
+        [READ_ALL, final(finding())],
+        merge={},
+        fail_after=1,
+        failure=BoundaryError(FAKE_FINDINGS + "y" * 5000),
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert "BoundaryError: x" in result.merge.note
+    draft = render_draft(result, Redactor())
+    assert "- **L1-F1**" in section(draft, "Findings (verified quotes only)")
+    assert draft.count("\n## Findings (verified quotes only)\n") == 1
+    assert len(section(draft, "Synthesis merge")) < 1000
+
+
+@pytest.mark.parametrize("ends", ["raises", "does not reconcile"])
+def test_a_merge_that_fails_twice_names_the_tools_fault_too(tmp_path, ends):
+    class Twice(ToolMergeModel):
+        def turn(self, request):
+            if self.merge_turns == 1 and ends == "raises":
+                raise BoundaryError("the fallback failed")
+            return super().turn(request)
+
+    model = Twice(
+        [READ_ALL, final(finding())],
+        merge={"unknown": []},
+        fail_after=1,
+        failure=BoundaryError(FAKE_FINDINGS),
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and not result.merge.applied
+    why = "the fallback failed" if ends == "raises" else "did not reconcile"
+    note = section(render_draft(result, Redactor()), "Synthesis merge")
+    assert why in note and "its tools had failed first: BoundaryError: x" in note
+
+
+@pytest.mark.parametrize(
+    ("tools", "fallback"), [(5000, 5000), (5000, 0), (0, 5000), (0, 0)]
+)
+def test_a_merge_that_fails_twice_names_both_faults_however_long(
+    tmp_path, tools, fallback
+):
+    """The draft cuts the whole note to one quoted span, and the tools' fault
+    comes last: a long second fault used to hide it."""
+
+    class Twice(ToolMergeModel):
+        def turn(self, request):
+            if self.merge_turns == 1:
+                raise BoundaryError("the fallback failed" + "f" * fallback)
+            return super().turn(request)
+
+    failure = BoundaryError("the route failed" + "t" * tools)
+    model = Twice([READ_ALL, final(finding())], merge={}, fail_after=1, failure=failure)
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and not result.merge.applied
+    note = section(render_draft(result, Redactor()), "Synthesis merge")
+    assert "not applied: BoundaryError: the fallback failed" in note
+    assert "its tools had failed first: BoundaryError: the route failed" in note
+    # A short fault leaves its room to the other one.
+    assert (max(note.count("t" * 400), note.count("f" * 400)) == 1) is (
+        bool(tools) != bool(fallback)
+    )
 
 
 def test_a_model_that_keeps_asking_for_tools_is_cut_off_at_the_turn_budget(

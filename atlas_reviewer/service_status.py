@@ -138,6 +138,9 @@ BUDGET = "budget"
 KEY_REFUSED = "key-refused"
 TENANT_REFUSED = "tenant-refused"
 CREDENTIALS_REFUSED = "credentials-refused"
+# GitHub did not serve the token request (an outage, a rate limit), which
+# says nothing about the App's grant.
+GITHUB_UNAVAILABLE = "github-unavailable"
 FUNDING_UNAVAILABLE = "funding-unavailable"
 POST_FAILED = "post-failed"
 # The review finished and the App may not post it: the posting token was
@@ -159,6 +162,7 @@ _REFUSAL_CLASSES = frozenset(
         KEY_REFUSED,
         TENANT_REFUSED,
         CREDENTIALS_REFUSED,
+        GITHUB_UNAVAILABLE,
         FUNDING_UNAVAILABLE,
     }
 )
@@ -246,6 +250,8 @@ def reason_class(error: str) -> str:
         return TENANT_REFUSED
     if error.startswith("could not mint a read token"):
         return CREDENTIALS_REFUSED
+    if error.startswith("GitHub did not answer the read token request"):
+        return GITHUB_UNAVAILABLE
     if error.startswith("no funding source is available"):
         return FUNDING_UNAVAILABLE
     return INTERNAL_ERROR
@@ -353,6 +359,12 @@ _REASON_SENTENCES = {
         "The review of head `{sha12}` was refused: a read-only token for "
         "the pull request could not be minted, so no review ran. Nothing "
         "here is a judgment of this pull request."
+    ),
+    GITHUB_UNAVAILABLE: (
+        "The review of head `{sha12}` could not start: GitHub did not "
+        "answer the service's request for a read-only token (an outage or "
+        "a rate limit), so no review ran. Comment `/atlas review` to start "
+        "it again. Nothing here is a judgment of this pull request."
     ),
     FUNDING_UNAVAILABLE: (
         "The review of head `{sha12}` was refused: no funding source "

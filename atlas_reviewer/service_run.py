@@ -100,7 +100,8 @@ from atlas_reviewer.openrouter import (
     ENV_REQUIRE_ZDR,
 )
 from atlas_reviewer.picker import FLOOR_TIER
-from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
+from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT, TransportError
+from atlas_reviewer.retry import RetryingTransport, rate_limited
 from atlas_reviewer.review_mode import ENV_MODE_MAX
 from atlas_reviewer.review_wide import (
     DEFAULT_REVIEW_WALL_MAX_S,
@@ -1744,10 +1745,22 @@ def _quoted_strings(text: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
+# After how many seconds no further mint retry starts, and the statuses with
+# which GitHub refuses the App's credentials or grant rather than failing.
+MINT_RETRY_TOTAL_S = 60.0
+_MINT_REFUSALS = frozenset({401, 403, 404, 422})
+# `service_status.reason_class` reads this prefix.
+MINT_UNAVAILABLE = "GitHub did not answer the read token request"
+
+
+def _read_token(
+    env: Mapping[str, str], event: PrEvent, *, retry: bool = True
+) -> tuple[str, str]:
     """A read-only installation token for the child, or ``("", "")`` when
     the parent has no App key (offline). The second value is an error
-    label when a live mint fails. The key itself is never returned."""
+    label when a live mint fails. The key itself is never returned. A mint
+    lost in passing is sent again unless ``retry`` is off: the job was
+    claimed already, so nothing else tries it again (issue #1392)."""
     key = env.get(APP_KEY_ENV, "")
     if not key:
         return "", ""
@@ -1766,6 +1779,7 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
         OPTIONAL_READS,
         READ_PERMISSIONS,
         AppInstallationTokens,
+        MintError,
     )
     from atlas_reviewer.http import UrllibTransport
 
@@ -1781,7 +1795,12 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
     )
     try:
         tokens = AppInstallationTokens(
-            UrllibTransport(),
+            RetryingTransport(
+                UrllibTransport(),
+                # A second mint only makes a second short-lived token.
+                methods=frozenset({"POST"} if retry else ()),
+                total_s=MINT_RETRY_TOTAL_S,
+            ),
             SystemClock(),
             app_id=app_id,
             private_key=key.replace("\\n", "\n") if "\n" not in key else key,
@@ -1792,6 +1811,14 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
         )
         return tokens.token(), ""
     except (OSError, ValueError, RuntimeError) as exc:
+        why = type(exc).__name__
+        passing = isinstance(exc, TransportError)
+        if isinstance(exc, MintError):
+            limited = rate_limited(exc.response)
+            why = f"HTTP {exc.response.status}{', rate limited' if limited else ''}"
+            passing = limited or exc.response.status not in _MINT_REFUSALS
+        if passing:
+            return "", f"{MINT_UNAVAILABLE} ({why})"
         return "", (
             f"could not mint a read token ({type(exc).__name__}): the "
             f"installation must grant {wanted}; is a permission missing?"

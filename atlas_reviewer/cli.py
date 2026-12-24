@@ -317,6 +317,7 @@ from atlas_reviewer.repo_config import (
     parse_setup_commands,
     read_repo_config,
 )
+from atlas_reviewer.retry import RetryingTransport
 from atlas_reviewer.review_mode import DEEP, choose_mode, operator_mode_cap
 from atlas_reviewer.review_wide import (
     DEFAULT_REVIEW_CEILING_USD,
@@ -975,7 +976,7 @@ def _live_wiring(
     sprites = args.sprites_factory(env)
     _require_runner_absent(sprites, runner)
     deps = Deps(
-        github=GitHubClient(transport, tokens),
+        github=GitHubClient(RetryingTransport(transport), tokens),
         sprites=sprites,
         ledger=FileLedger(
             _state_dir(args, env) / "runners.ledger",
@@ -1317,6 +1318,16 @@ def _picker_spend(picker_provider: ModelProvider) -> PickerSpend:
     return (len(budget.calls), budget.committed_usd(), budget.held_usd())
 
 
+def _picker_refusal(refusal: KeyRefusedError, lenses_started: bool) -> str:
+    """The cause of a refusal the lens picker's call met. The coordinator
+    handles one that its own calls meet, so a refusal that got out of it
+    once the lenses had started is raised again: it lost billed work, and
+    must not render as a review that never ran (issue #1453)."""
+    if lenses_started:
+        raise refusal
+    return refusal.review_error
+
+
 def _key_refusal_review(
     cause: str,
     limits: AgenticLimits,
@@ -1458,6 +1469,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         task_socket = SOCKET_PATH
         bridge_root = BRIDGE_ROOT
         scratch: str | None = None
+        lenses_started = False
         # Every live adapter the review creates, so the draft's
         # prompt-cache section covers each lens's own (#695). Dry-run and
         # scripted models record none.
@@ -1911,6 +1923,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     for use in plan.uses
                     if use.status is LensStatus.NOT_RUN
                 )
+                lenses_started = True
                 review = review_lenses(
                     event,
                     names,
@@ -2000,8 +2013,8 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             # before any lens fans out, and the error review the fixed
             # cause names is what renders and posts.
             review = _key_refusal_review(
-                exc.review_error, limits, _picker_spend(picker_provider),
-                lens_model, diff,
+                _picker_refusal(exc, lenses_started), limits,
+                _picker_spend(picker_provider), lens_model, diff,
             )  # fmt: skip
         finally:
             release_shared()
@@ -2488,7 +2501,7 @@ def _live_github(
     )
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
-    return GitHubClient(transport, tokens)
+    return GitHubClient(RetryingTransport(transport), tokens)
 
 
 def _wall_max(env: Mapping[str, str]) -> float:
@@ -3219,7 +3232,9 @@ def _probe_source(
     transport = UrllibTransport(max_bytes=limits.max_archive_bytes)
     tokens = _review_tokens(env, event, False, transport)
     credentials.register(tokens.secrets)
-    github = InstrumentedGitHub(GitHubClient(transport, tokens), telemetry)
+    github = InstrumentedGitHub(
+        GitHubClient(RetryingTransport(transport), tokens), telemetry
+    )
     return github.get_tarball(event.repo, event.head_sha, limits.max_archive_bytes)
 
 

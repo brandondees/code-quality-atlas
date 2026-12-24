@@ -134,13 +134,22 @@ first connection. Each write is a compare-and-set on the row's version,
 so a second process writing the same queue is refused with a logged
 save failure instead of overwriting it. Each write also carries a
 `write_id`, so a write whose reply was lost is recognised as this
-process's own on the next save.
+process's own on the next save that reaches the database, however many
+fail in between.
 
 The connection opens at boot and stays open. A Postgres outage while
 running is a failed save, which the queue backs off and retries and
-`/health` reports; a database that cannot be read at boot stops the
-boot with exit 2, as an unreadable queue file does. The connect bound
-is 30 seconds, room for the Developer plan to wake from its idle pause,
+`/health` reports. A job whose change could not be saved keeps its state and
+its run directory while the worker tries again every second, so a store that
+comes back loses none of these reviews. (If a newer head replaces the job in
+that time, it settles as superseded and its directory goes.) A stop in that time leaves the job for the next
+boot, which reviews it again unless its post had begun. There is one
+exception: such a stop counts as an interruption when that job was the only
+one running, and at the third (`MAX_REVIEW_INTERRUPTIONS`) the job is failed
+as a crash loop (D1359) instead of reviewed again; comment `/atlas review` to
+start it again. This holds for either backend. A database that cannot be read at boot
+stops the boot with exit 2, as an unreadable queue file does. The connect
+bound is 30 seconds, room for the Developer plan to wake from its idle pause,
 and a save waits it out under the queue's lock, so `postgres` needs the
 intake inbox (D1222) to keep that wait out of GitHub's delivery window.
 Any other value of `ATLAS_QUEUE_BACKEND`, `postgres` without
@@ -2534,6 +2543,17 @@ non-read permission is refused. The webhook poster asks for
 `pull_requests` write and refuses every other write permission.
 The token is cached until five minutes before its `expires_at`.
 
+**Retries for GitHub** (`retry.py`, issue #1392). A review's GitHub reads and
+the service's read-token mint are sent up to twice more after a transport
+error, a 502, 503 or 504, or a rate limit. A wait GitHub names is kept in
+full; one over 60 seconds ends the retries instead. No further retry starts
+once one review's retries have added two minutes, or the mint's one; a retry
+already sent still has its request timeout. An error answer whose body was cut
+off counts by its status, as a whole one does. The webhook process's own reads
+are sent once, because it answers GitHub within seconds. The error that is left says whether GitHub is rate limiting, refusing
+a permission, or not serving a diff that large; a mint lost this way shows on
+the pull request as "GitHub did not answer", not as refused credentials.
+
 **CI evidence ingestion** (`gather.py`, `archive.py`). Every GitHub list
 (check runs, workflow runs, the PR's commits, jobs, artifacts) follows
 `Link: rel="next"` up to 10 pages. Workflow runs listed by branch name are
@@ -4128,6 +4148,7 @@ D41 records the 2026-11-12 probe that did.
 | `harness.py` | skill-bundle harness: loads `collapsed/skills/reviewing-a-change/SKILL.md` | reads the bundle |
 | `providers.py` | `OfflineProvider` (the default) | no |
 | `github_api.py`, `github_auth.py`, `sprites_api.py`, `openrouter.py`, `http.py` | live adapters | network |
+| `retry.py` | the shared `Backoff` schedule, the reading of a GitHub rate limit, and `RetryingTransport`, which repeats a request lost in passing | via `Transport` |
 | `github_fixture.py`, `fakes.py`, `ledger.py`, `clock.py` | offline adapters, local state | local files |
 | `local_runner.py` | the dry-run runner: `LocalSprites` runs each exec's wrapper locally (the same class the bridge and lens-loop tests use) and `LocalTasks` answers the keepalive hold on a unix socket | subprocesses, a local socket |
 | `lens_script.py` | the dry-run lens script: the scripted reviewer's fixed reading behavior and the JSON scenarios the fixture ships | reads the script file |

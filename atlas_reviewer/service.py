@@ -180,7 +180,14 @@ from atlas_reviewer.service_pg import (
     PgStore,
     backend_from_env,
 )
-from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
+from atlas_reviewer.service_queue import (
+    SAVE_BACKOFF_S,
+    Board,
+    Enqueue,
+    Job,
+    JobState,
+    QueueError,
+)
 from atlas_reviewer.service_redeliver import Redeliverer, app_jwt
 from atlas_reviewer.service_redeliver import start_after as start_redelivery
 from atlas_reviewer.service_run import (
@@ -1955,6 +1962,10 @@ def _posted_phase(report: ReviewReport) -> str:
 MAX_REVIEW_INTERRUPTIONS = 3
 
 
+class _StoppedUnsaved(Exception):
+    """The service is stopping and a job's change could not be saved."""
+
+
 class Worker:
     """Claims queued jobs and runs them. A publisher, when set, is called
     only after a review that was not superseded and did not fail."""
@@ -2126,6 +2137,8 @@ class Worker:
                 self._give_up_crashing(job)
             else:
                 self._execute(job)
+        except _StoppedUnsaved as exc:
+            self._left_unsaved(job, exc)
         except Exception as exc:  # noqa: BLE001 -- one job must not kill the worker
             self._fail_closed(job, exc)
         return True
@@ -2173,6 +2186,7 @@ class Worker:
                 if self._stop.is_set():
                     return
                 self._retry_post()
+                self._board.retry_save()
             except Exception as exc:  # noqa: BLE001 -- the thread has to outlive one failure
                 event = getattr(exc, "event", None)
                 try:
@@ -2196,6 +2210,8 @@ class Worker:
             return
         try:
             self._publish_saved(job)
+        except _StoppedUnsaved as exc:
+            self._left_unsaved(job, exc)
         except Exception as exc:  # noqa: BLE001 -- a post retry must not kill the worker
             self._fail_closed(job, exc)
 
@@ -2230,10 +2246,57 @@ class Worker:
                 error=f"pending-head recovery failed: {type(exc).__name__}: {exc}",
             )
 
+    def _saved[T](self, job: Job, transition: Callable[[], T]) -> T:
+        """The Board's ``transition`` of a claimed job, tried until its save
+        works (issue #1472).
+
+        A failed save says nothing about the review: the Board has rolled
+        the change back, so the job, its run directory and the state it was
+        headed for all stand (a job that a newer head replaced meanwhile
+        settles as superseded, its directory gone). The worker waits here rather than going on:
+        with the store down it could claim nothing else, and ``/health``
+        reports the store meanwhile. A stop ends the wait after one last
+        try, and the job then stays as it was, for the next boot."""
+        failed = False
+        while True:
+            stopping = self._stop.is_set()
+            try:
+                result = transition()
+            except (OSError, QueueError) as exc:
+                if stopping:
+                    raise _StoppedUnsaved(f"{type(exc).__name__}: {exc}") from exc
+                if not failed:
+                    _record(
+                        self._telemetry,
+                        "queue save failed, trying again",
+                        _fields(job.event),
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                failed = True
+                self._stop.wait(SAVE_BACKOFF_S)
+                continue
+            if failed:
+                _record(self._telemetry, "queue save recovered", _fields(job.event))
+            return result
+
+    def _left_unsaved(self, job: Job, exc: _StoppedUnsaved) -> None:
+        """The service stopped with a job's last change unsaved. The job
+        and its run directory are left alone, except that a job a newer head
+        replaced may have lost its directory: a restart queues a running
+        job again, and posts a posting one from its draft, unless the
+        review is already on the pull request."""
+        _record(
+            self._telemetry,
+            "worker error",
+            _fields(job.event),
+            error=f"stopped with the queue unsaved: {exc}",
+        )
+
     def _fail_closed(self, job: Job, exc: BaseException) -> None:
-        """The job stays FAILED when the save works. When the save itself
-        raises, the in-memory state is left as it was so a restart can
-        queue a ``running`` job again, and the thread keeps going."""
+        """The job stays FAILED when the save works. A failed queue save is
+        not what brought it here: `_saved` retries those. When the service
+        stops before this save works, the in-memory state is left as it was
+        so a restart can queue a ``running`` job again."""
         note = f"{type(exc).__name__}: {exc}"
         if job.state in {
             JobState.DONE,
@@ -2374,7 +2437,9 @@ class Worker:
             },
         )
         self._drop_run_dir(job)
-        self._stored_supersede(job, self._board.release_claim(job))
+        self._stored_supersede(
+            job, self._saved(job, lambda: self._board.release_claim(job))
+        )
         return True
 
     def _budget_stops(self, job: Job, fields: dict[str, str | int]) -> bool:
@@ -2506,11 +2571,12 @@ class Worker:
             pass
         self._relay_stderr(run, fields)
         source_name = choice.name if choice is not None else ""
-        if job.superseded:
+        superseded, cancelled = self._board.marks(job)
+        if superseded:
             self._cost_event(job, None, source=source_name)
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
-        if job.cancel.is_set():
+        if cancelled:
             # Stop is not a supersede. The same commit can be reviewed
             # again after the process starts. A newer head that landed
             # after the check above is SUPERSEDED, and that directory
@@ -2729,11 +2795,10 @@ class Worker:
             # Keep the draft. This process publishes nothing, and the
             # draft is the record of the review. The child's stderr is
             # not: it can hold a secret the log scrubber would remove.
-            committed, follow_up = self._board.settle(
+            committed, follow_up, _ = self._saved_settle(
                 job, JobState.DONE, covered=report.coverage_complete is True
             )
             if committed is JobState.SUPERSEDED:
-                self._drop_run_dir(job)
                 self._telemetry.record("service", "review superseded", fields)
                 return
             if follow_up is not None:
@@ -2763,7 +2828,7 @@ class Worker:
     def _send(self, job: Job, report: ReviewReport) -> None:
         assert self._publisher is not None
         fields = _fields(job.event)
-        if not self._board.begin_post(job):
+        if not self._saved(job, lambda: self._board.begin_post(job)):
             self._stopped_or_superseded(job, fields)
             return
         # stop() can land after the claim moved the job to POSTING and
@@ -3144,7 +3209,7 @@ class Worker:
         that the review stays unpublished and the job is failed, so a
         dead endpoint cannot spin the worker. A rate-limit wait replaces
         the schedule when it is longer."""
-        if job.superseded or job.cancel.is_set():
+        if any(self._board.marks(job)):
             self._stopped_or_superseded(job, _fields(job.event))
             return
         job.attempts += 1
@@ -3187,7 +3252,7 @@ class Worker:
         commit is reviewed or posted after the process starts again. When
         the save behind that put-back fails, the job and its run
         directory are left as they were and the failure is logged."""
-        if job.superseded:
+        if self._board.marks(job)[0]:
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
         try:
@@ -3214,7 +3279,7 @@ class Worker:
         posting job as post-pending and a running one as queued. A job
         superseded since the caller's check is the exception: it settles
         SUPERSEDED."""
-        if job.superseded:
+        if self._board.marks(job)[0]:
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
         self._telemetry.record(
@@ -3257,12 +3322,7 @@ class Worker:
         that did not read every changed file queues its follow-up as an
         ordinary full review, not as a delta on top of it (round-5
         review of #748)."""
-        dropped = job.superseded
-        if dropped:
-            # Its head can be the pull request's again (#1469), and once the
-            # settle is stored another worker may start it in this directory.
-            self._drop_run_dir(job)
-        committed, follow_up = self._board.settle(job, state, covered=covered)
+        committed, follow_up, dropped = self._saved_settle(job, state, covered=covered)
         if committed in {JobState.DONE, JobState.FAILED, JobState.SUPERSEDED}:
             self._forget_head_cause(job)
             if not dropped:
@@ -3270,6 +3330,31 @@ class Worker:
         if follow_up is not None:
             self._telemetry.record("service", "follow-up queued", _fields(follow_up))
         return committed
+
+    def _saved_settle(
+        self, job: Job, state: JobState, *, covered: bool
+    ) -> tuple[JobState, PrEvent | None, bool]:
+        """`Board.settle` through `_saved`, a superseded job's run directory
+        removed first; the last value says the directory is already gone.
+
+        Its head can be the pull request's again (#1469), and once the
+        settle is stored another worker may start it in that directory. A
+        newer head can also land while a failed save is waited out, so each
+        try looks again."""
+        dropped = False
+
+        def settle() -> tuple[JobState, PrEvent | None]:
+            nonlocal dropped
+            if not dropped and self._board.marks(job)[0]:
+                self._drop_run_dir(job)
+                dropped = True
+            return self._board.settle(job, state, covered=covered)
+
+        committed, follow_up = self._saved(job, settle)
+        if committed is JobState.SUPERSEDED and not dropped:
+            self._drop_run_dir(job)
+            dropped = True
+        return committed, follow_up, dropped
 
     def _stored_supersede(self, job: Job, stored: JobState | None) -> None:
         """The Board settled a supersede the worker had not seen yet.
@@ -3296,29 +3381,29 @@ class Worker:
             # The run's ledger is the only record of a runner its review
             # could not verify gone; a directory whose ledger could not be
             # carried is kept, so the name still has a sweepable record.
-            self._telemetry.record(
-                "service",
+            _record(
+                self._telemetry,
                 "runner ledger not carried",
                 _fields(job.event),
-                status=ERROR,
                 error=f"{type(exc).__name__}: {exc}",
             )
             return
         if left:
-            self._telemetry.record(
-                "service",
-                "runners left",
-                {**_fields(job.event), "runners": " ".join(left)},
-                status=ERROR,
-            )
+            # A log that can't be written must not pass for a failed save.
+            with contextlib.suppress(Exception):
+                self._telemetry.record(
+                    "service",
+                    "runners left",
+                    {**_fields(job.event), "runners": " ".join(left)},
+                    status=ERROR,
+                )
         try:
             shutil.rmtree(path)
         except OSError as exc:
-            self._telemetry.record(
-                "service",
+            _record(
+                self._telemetry,
                 "run dir not removed",
                 _fields(job.event),
-                status=ERROR,
                 error=f"{type(exc).__name__}: {exc}",
             )
 
@@ -3886,7 +3971,9 @@ def _remote_runner(
         registry=registry,
         # The installation token is minted again when the worker asks,
         # so its hour starts with the child, not at submit.
-        token_source=lambda event: _read_token(env, event)[0],
+        # Not retried: the worker's request waits a few seconds, and a
+        # refresh that fails keeps the token minted at submit.
+        token_source=lambda event: _read_token(env, event, retry=False)[0],
         wake=None if scaler is None else scaler.nudge,
     )
     try:

@@ -26,7 +26,9 @@ from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.interpreter import PYENV_VERSIONS, PYTHON_TAG
 from atlas_reviewer.parity_key import KEY_DIR, load_key, load_runs
 from atlas_reviewer.ports import (
+    KEY_OUT_OF_CREDIT,
     BoundaryError,
+    KeyRefusedError,
     NotFoundError,
     RefusedError,
     StreamTimeoutError,
@@ -2924,8 +2926,8 @@ def test_the_agentic_command_builds_its_github_client_from_the_read_token(
     token = "ghs_readonly_token_value"
     seen = {}
 
-    def github(_transport, tokens):
-        seen["tokens"] = tokens
+    def github(transport, tokens):
+        seen["tokens"], seen["transport"] = tokens, transport
         raise BoundaryError("stop before the first GitHub read")
 
     monkeypatch.setattr(cli, "GitHubClient", github)
@@ -2950,6 +2952,8 @@ def test_the_agentic_command_builds_its_github_client_from_the_read_token(
     assert code == cli.EXIT_BOUNDARY, err.getvalue()
     assert "stop before the first GitHub read" in err.getvalue()
     assert cli.ENV_APP_ID not in err.getvalue()
+    # A review's reads are retried (issue #1392).
+    assert isinstance(seen["transport"], cli.RetryingTransport)
     assert isinstance(seen["tokens"], cli._FixedToken)
     assert seen["tokens"].token() == token
 
@@ -4419,6 +4423,26 @@ def test_a_key_refused_mid_review_halts_and_posts_the_error(tmp_path, monkeypatc
     # The refusal was sent once, not retried (D49 does not apply to a key
     # refusal), and the second lens made no call on the halted spend.
     assert len(fake.chat_requests()) == 1
+
+
+def test_a_refusal_that_escapes_the_lenses_is_never_a_review_that_did_not_run(
+    tmp_path, monkeypatch
+):
+    """Issue #1453: the CLI took any key refusal for the picker's and drew
+    an empty error review with the picker's spend alone. One raised after
+    the lenses started ends as the boundary failure it is, with no draft,
+    and the service bills the review from its progress record."""
+
+    def refused(*_args, **_kw):
+        raise KeyRefusedError("the key is spent", review_error=KEY_OUT_OF_CREDIT)
+
+    monkeypatch.setattr(cli, "review_lenses", refused)
+    code, out, err = run_cli(
+        "--state-dir", str(tmp_path), "agentic-review", "--dry-run", "--event", EVENT
+    )
+    assert code == cli.EXIT_BOUNDARY
+    assert "REVIEW ERROR" not in out
+    assert "the key is spent" in err
 
 
 def test_agentic_review_reads_the_source_limits_from_the_environment(tmp_path):

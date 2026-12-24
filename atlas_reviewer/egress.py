@@ -42,8 +42,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from urllib.parse import SplitResult, urlsplit
 
-from atlas_reviewer.http import HttpResponse, safe_url
-from atlas_reviewer.ports import BoundaryError, ResponseTooLargeError
+from atlas_reviewer.http import HttpResponse, failure_text, read_body, safe_url
+from atlas_reviewer.ports import BoundaryError
 
 BLOCKED_V4 = (
     ipaddress.ip_network("0.0.0.0/8"),
@@ -230,16 +230,23 @@ class TenantEndpointTransport:
         pinned = resolve_and_check(host, port)
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)
         conn = self._connect(host, port, timeout_s, pinned)
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request(method, _target(parts), body=body, headers=dict(headers))
             resp = conn.getresponse()
-            data = resp.read(cap + 1)
-            if len(data) > cap:
-                raise ResponseTooLargeError(
-                    f"response from {safe_url(url)} exceeded {cap} bytes"
-                )
+            data = read_body(resp, cap, url)
             return HttpResponse(resp.status, dict(resp.getheaders()), data)
         except (OSError, http.client.HTTPException, ValueError) as exc:
-            raise BoundaryError(f"{method} {safe_url(url)} failed: {exc}") from exc
+            error = BoundaryError(
+                f"{method} {safe_url(url)} failed: {failure_text(exc)}"
+            )
+            if resp is not None and not 200 <= resp.status < 300:
+                # The endpoint's verdict arrived even though its words did
+                # not, so a refused key is still one (`http.answered`).
+                error.cut_answer = HttpResponse(
+                    resp.status, dict(resp.getheaders()), b""
+                )
+                error.http_status = resp.status
+            raise error from exc
         finally:
             conn.close()

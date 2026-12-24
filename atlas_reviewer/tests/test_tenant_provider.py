@@ -34,6 +34,7 @@ from atlas_reviewer.ports import (
     KeyRefusedError,
     TransportError,
 )
+from atlas_reviewer.pricing import PricingUnknownError
 from atlas_reviewer.prompt import Prompt
 from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
@@ -46,6 +47,8 @@ from atlas_reviewer.tenant_provider import (
     terms_from_catalog,
 )
 from atlas_reviewer.tool_model import _bounds
+
+from .helpers import UNREADABLE_JSON, cut_answer
 
 CREDENTIALS = TenantCredentials(
     "https://models.example.invalid/api/v1",
@@ -476,6 +479,34 @@ def test_the_adapters_refusal_path_classifies_the_key_refusals(status, cause):
     assert caught.value.body_excerpt == '{"error": "refused"}'
 
 
+@pytest.mark.parametrize(
+    ("status", "cause"), [(401, KEY_AUTH_REFUSED), (402, KEY_OUT_OF_CREDIT)]
+)
+def test_a_refusal_with_a_cut_body_is_a_key_refusal_on_both_paths(status, cause):
+    """PR #1578's review: it was read as a lost connection, so the review
+    held a reservation instead of stopping at the refusal."""
+    provider, _transport = _provider([cut_answer(status)] * 2)
+    provider.preflight()
+    with pytest.raises(KeyRefusedError) as once:
+        provider.complete(PROMPT)
+    assert provider.budget.held_usd() == Decimal(0)
+    with pytest.raises(KeyRefusedError) as turn:
+        TenantLensModel(provider, per_call=_resolved()).turn(_request(UserText("go")))
+    assert once.value.review_error == turn.value.review_error == cause
+
+
+def test_a_price_table_refusal_with_a_cut_body_is_an_unknown_price(monkeypatch):
+    from atlas_reviewer import tenant_provider
+
+    class Table:
+        def request(self, *_args, **_kw):
+            raise cut_answer(404)
+
+    monkeypatch.setattr(tenant_provider, "UrllibTransport", Table)
+    with pytest.raises(PricingUnknownError, match="HTTP 404"):
+        tenant_provider._catalog_document("/model/x")
+
+
 def test_the_adapters_status_refusal_keeps_the_body_excerpt():
     """The agentic path's non-200 (`_refuse_status`, which
     `TenantLensModel.turn` calls) keeps the response body's bounded
@@ -767,7 +798,12 @@ def test_the_adapter_settles_tool_work_without_reading_usage_cost():
     assert reply.cost_usd == Decimal("0.0000525")
 
 
-def test_a_non_json_200_on_the_adapter_is_served_and_unpriced():
+@pytest.mark.parametrize(
+    "body",
+    [b"not-json", *(raw.encode() for raw in UNREADABLE_JSON.values())],
+    ids=["not json", *UNREADABLE_JSON],
+)
+def test_a_non_json_200_on_the_adapter_is_served_and_unpriced(body):
     """D92's fix round 3: the tenant adapter's non-JSON 200 raise sat
     between the response's arrival and the priced raises, so the settle's
     unset branch released a call the provider served and may have billed.
@@ -776,12 +812,25 @@ def test_a_non_json_200_on_the_adapter_is_served_and_unpriced():
     the non-JSON rewrap."""
     from atlas_reviewer.tool_model import UNPRICED
 
-    provider, _transport = _provider([(200, b"not-json")])
+    provider, _transport = _provider([(200, body)])
     provider.preflight()
     model = TenantLensModel(provider, per_call=_resolved())
     with pytest.raises(BoundaryError, match="non-JSON") as caught:
         model.turn(_request(UserText("go")))
     assert caught.value.reported_cost is UNPRICED
+
+
+@pytest.mark.parametrize("raw", UNREADABLE_JSON.values(), ids=UNREADABLE_JSON)
+def test_a_price_table_python_cannot_load_is_an_unknown_price(monkeypatch, raw):
+    from atlas_reviewer import tenant_provider
+
+    class Table:
+        def request(self, *_args, **_kw):
+            return HttpResponse(200, {}, raw.encode())
+
+    monkeypatch.setattr(tenant_provider, "UrllibTransport", Table)
+    with pytest.raises(PricingUnknownError, match="non-JSON"):
+        tenant_provider._catalog_document("/model/x")
 
 
 def test_a_response_too_large_on_the_tenant_adapter_is_served_and_unpriced():

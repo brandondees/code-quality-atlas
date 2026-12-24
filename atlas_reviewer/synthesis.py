@@ -64,7 +64,6 @@ or reconcile.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -74,14 +73,13 @@ from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.findings import CoCitation, MintedFinding
 from atlas_reviewer.lens_contract import (
     MAX_FINDINGS,
-    NO_OBJECT,
     ContractError,
     LineRange,
     Location,
     Severity,
     WholeFile,
     _severity,
-    last_fenced_object,
+    reply_json,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
 
@@ -434,13 +432,7 @@ def parse_merge_reply(text: str) -> MergeReply:
     cluster, downgrade or drop that states no reason. Whether the ids name
     findings the review holds is the caller's check (`reconcile`), which
     knows the minted set."""
-    stripped = text.strip()
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError:
-        data = last_fenced_object(stripped)
-        if data is NO_OBJECT:
-            raise ContractError("the reply is not one JSON object") from None
+    data = reply_json(text)
     known = {"clusters", "dispositions"}
     if not isinstance(data, dict) or (data and not known & set(data)):
         raise ContractError(

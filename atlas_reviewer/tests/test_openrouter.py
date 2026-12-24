@@ -32,6 +32,8 @@ from atlas_reviewer.openrouter import (
     served_provider_slugs,
 )
 from atlas_reviewer.ports import (
+    KEY_AUTH_REFUSED,
+    KEY_OUT_OF_CREDIT,
     BoundaryError,
     ByokRefusedError,
     KeyRefusedError,
@@ -44,6 +46,8 @@ from atlas_reviewer.pricing import (
     parse_model_terms,
 )
 from atlas_reviewer.prompt import Prompt
+
+from .helpers import UNREADABLE_JSON, cut_answer
 
 KEY = "sk-or-v1-" + "f" * 64
 API = "https://openrouter.ai/api/v1"
@@ -998,6 +1002,38 @@ def test_a_refused_key_is_a_review_error_and_never_retried(status, cause):
     assert len(fake.chat_requests()) == 1
 
 
+def test_an_error_answer_with_a_cut_body_is_read_by_its_status():
+    """PR #1578's review: a cut 401 or 402 was read as a lost connection,
+    so the key's refusal was missed and the reservation held."""
+    for status, cause in ((401, KEY_AUTH_REFUSED), (402, KEY_OUT_OF_CREDIT)):
+        p = provider(OpenRouterFake(cut_answer(status)))
+        with pytest.raises(KeyRefusedError) as caught:
+            p.complete(SMALL)
+        assert caught.value.review_error == cause
+        assert p.budget.held_usd() == p.budget.committed_usd() == Decimal(0)
+    # A retryable status is retried after the wait it names.
+    waits = []
+    busy = OpenRouterFake(cut_answer(503, {"Retry-After": "7"}), reply(completion()))
+    p = OpenRouterProvider(busy, KEY, sleep=waits.append)
+    p.preflight()
+    assert p.complete(SMALL) == "review text"
+    assert waits == [7]
+    # A cut 200 may have been billed: it stays a hold.
+    p = provider(OpenRouterFake(BoundaryError("cut")), max_calls=1)
+    with pytest.raises(BoundaryError):
+        p.complete(SMALL)
+    assert p.budget.held_usd() > 0
+
+
+def test_a_cut_key_or_catalog_refusal_is_still_a_refusal():
+    class Cut(OpenRouterFake):
+        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+            raise cut_answer(401)
+
+    with pytest.raises(PricingUnknownError, match="HTTP 401"):
+        OpenRouterProvider(Cut(), KEY).preflight()
+
+
 def test_a_non_200s_body_rides_as_a_short_excerpt_never_in_the_message():
     """Issue #926, slice D: the error response's own words about the
     failure are kept -- flattened and bounded -- on the raised error's
@@ -1708,6 +1744,7 @@ def test_limits_reject_nonsense():
         (reply({}, status=404), "HTTP 404"),
         (reply(b"<html>"), "non-JSON"),
         (reply(b'{"a": "\xff"}'), "non-JSON"),
+        *((reply(raw.encode()), "non-JSON") for raw in UNREADABLE_JSON.values()),
         (reply([]), "non-object"),
         (reply({"data": "x"}), "no data object"),
         (reply(catalog(prompt="-1")), "unknown"),
@@ -2279,12 +2316,19 @@ def test_dated_variant_of_the_pinned_model_is_accepted():
     assert provider(fake).complete(SMALL) == "review text"
 
 
-@pytest.mark.parametrize("body", [b"<html>", b'{"a": "\xff"}'])
+@pytest.mark.parametrize(
+    "body",
+    [b"<html>", b'{"a": "\xff"}', *(raw.encode() for raw in UNREADABLE_JSON.values())],
+    ids=["html", "not utf-8", *UNREADABLE_JSON],
+)
 def test_unparseable_completion_is_settled_and_raised(body):
     p = provider(OpenRouterFake(reply(body)))
     with pytest.raises(BoundaryError, match="non-JSON"):
         p.complete(SMALL)
     assert "unparseable response" in p.usage_lines()[1]
+    # Served and unpriced: the reservation stays as the bill (D43).
+    (record,) = p.budget.calls
+    assert (record.actual_usd, record.held) == (None, False)
 
 
 def test_max_price_is_the_pinned_endpoints_highest_price_not_the_catalog_headline():
@@ -3184,5 +3228,7 @@ def test_a_flagged_403_and_an_in_flight_402_stay_per_call_errors():
     assert isinstance(dry, KeyRefusedError)
     assert limit_source(b"not json") == ""
     assert limit_source(b"[1]") == ""
+    # Issue #1377: under the size cap, and still too deep to load.
+    assert limit_source(b"[" * 60_000) == ""
     assert limit_source(b'{"error": {"metadata": {"limit_source": 3}}}') == ""
     assert limit_source(b" " * (64 * 1024 + 1)) == ""
