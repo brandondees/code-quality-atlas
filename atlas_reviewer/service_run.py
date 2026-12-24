@@ -100,7 +100,8 @@ from atlas_reviewer.openrouter import (
     ENV_REQUIRE_ZDR,
 )
 from atlas_reviewer.picker import FLOOR_TIER
-from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
+from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT, TransportError
+from atlas_reviewer.retry import RetryingTransport, rate_limited
 from atlas_reviewer.review_mode import ENV_MODE_MAX
 from atlas_reviewer.review_wide import (
     DEFAULT_REVIEW_WALL_MAX_S,
@@ -646,6 +647,10 @@ class ReviewReport:
     """The run's trace id, from the draft status line, when the review ran
     traced (issue #926): the one handle a posted comment may carry to look
     the run up by, in place of the failure text it must not carry."""
+    notes: tuple[str, ...] = ()
+    """What the review did with the repo's settings (#1415), from the draft
+    status line's `settings_notes`: controller text, bounded in count and
+    length. Empty on a draft from before the field existed."""
     merge_verdict: Mapping[str, object] | None = None
     """The draft status line's rule-based `merge_verdict` (D1326), present
     only when the repo opted in. The poster publishes it as a commit
@@ -657,6 +662,11 @@ class ReviewReport:
     masking record. The service logs each as a `lens summary` line, so a
     finished review keeps its per-lens record after its run directory is
     removed. Empty on a draft from before the field existed."""
+    secrets: tuple[str, ...] = ()
+    """The possible committed secrets the controller's scan found in the
+    pull request's diff (D33, issue #1417): the draft's bullets, which name
+    path, line and pattern, never the value. A hit the lenses' tools met
+    in code the diff does not show stays in the draft."""
 
 
 @dataclass(frozen=True)
@@ -1269,6 +1279,7 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         tuple(cost),
         recommended if isinstance(recommended, str) else "",
         findings=_findings(draft),
+        secrets=_diff_secrets(draft),
         resolved=tuple(_bullets(section(draft, "Resolved by the new commits"))),
         carried_unverified=tuple(_bullets(section(draft, "Carried, not re-verified"))),
         lens_decisions=tuple(_bullets(section(draft, "Lens decisions (delta review)"))),
@@ -1279,7 +1290,23 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         trace_id=_trace_id(raw_trace),
         lens_summaries=_lens_summaries(status),
         merge_verdict=_merge_verdict(status),
+        notes=_settings_notes(status),
     )
+
+
+MAX_SETTINGS_NOTES = 20
+SETTINGS_NOTE_CHARS = 1_000
+
+
+def _settings_notes(status: Mapping[str, object]) -> tuple[str, ...]:
+    raw = status.get("settings_notes")
+    if not isinstance(raw, list):
+        return ()
+    notes = [note for note in raw if isinstance(note, str) and note]
+    shown = tuple(note[:SETTINGS_NOTE_CHARS] for note in notes[:MAX_SETTINGS_NOTES])
+    if len(notes) > len(shown):
+        shown += (f"{len(notes) - len(shown)} more note(s) are not shown",)
+    return shown
 
 
 def _merge_verdict(status: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -1300,6 +1327,23 @@ def _findings(draft: str) -> tuple[str, ...]:
     and a marker miss degrades to an empty Findings section, never a
     crash."""
     return tuple(_bullets(section(draft, "Findings (verified quotes only)")))
+
+
+# The kinds `coordinator._secret_line` gives a hit the diff scan located,
+# and no other: a tool's hit in a changed file can sit on a line the pull
+# request never shows, and the post must not point at it.
+_DIFF_SECRET = re.compile(
+    r" in `[^`]*`, (?:introduced|(?:pre-existing|removed), in the diff)"
+    r"; rotate if real$"
+)
+
+
+def _diff_secrets(draft: str) -> tuple[str, ...]:
+    """The committed-secrets bullets the post carries (`secrets`)."""
+    bullets = _bullets(
+        section(draft, "Possible committed secrets (controller findings)")
+    )
+    return tuple(line for line in bullets if _DIFF_SECRET.search(line))
 
 
 # The controller-rendered finding line (`coordinator._finding_line`): the
@@ -1701,10 +1745,22 @@ def _quoted_strings(text: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
+# After how many seconds no further mint retry starts, and the statuses with
+# which GitHub refuses the App's credentials or grant rather than failing.
+MINT_RETRY_TOTAL_S = 60.0
+_MINT_REFUSALS = frozenset({401, 403, 404, 422})
+# `service_status.reason_class` reads this prefix.
+MINT_UNAVAILABLE = "GitHub did not answer the read token request"
+
+
+def _read_token(
+    env: Mapping[str, str], event: PrEvent, *, retry: bool = True
+) -> tuple[str, str]:
     """A read-only installation token for the child, or ``("", "")`` when
     the parent has no App key (offline). The second value is an error
-    label when a live mint fails. The key itself is never returned."""
+    label when a live mint fails. The key itself is never returned. A mint
+    lost in passing is sent again unless ``retry`` is off: the job was
+    claimed already, so nothing else tries it again (issue #1392)."""
     key = env.get(APP_KEY_ENV, "")
     if not key:
         return "", ""
@@ -1723,6 +1779,7 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
         OPTIONAL_READS,
         READ_PERMISSIONS,
         AppInstallationTokens,
+        MintError,
     )
     from atlas_reviewer.http import UrllibTransport
 
@@ -1738,7 +1795,12 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
     )
     try:
         tokens = AppInstallationTokens(
-            UrllibTransport(),
+            RetryingTransport(
+                UrllibTransport(),
+                # A second mint only makes a second short-lived token.
+                methods=frozenset({"POST"} if retry else ()),
+                total_s=MINT_RETRY_TOTAL_S,
+            ),
             SystemClock(),
             app_id=app_id,
             private_key=key.replace("\\n", "\n") if "\n" not in key else key,
@@ -1749,6 +1811,14 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
         )
         return tokens.token(), ""
     except (OSError, ValueError, RuntimeError) as exc:
+        why = type(exc).__name__
+        passing = isinstance(exc, TransportError)
+        if isinstance(exc, MintError):
+            limited = rate_limited(exc.response)
+            why = f"HTTP {exc.response.status}{', rate limited' if limited else ''}"
+            passing = limited or exc.response.status not in _MINT_REFUSALS
+        if passing:
+            return "", f"{MINT_UNAVAILABLE} ({why})"
         return "", (
             f"could not mint a read token ({type(exc).__name__}): the "
             f"installation must grant {wanted}; is a permission missing?"

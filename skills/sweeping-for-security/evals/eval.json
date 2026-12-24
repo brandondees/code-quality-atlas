@@ -20,7 +20,7 @@
       ]
     },
     {
-      "query": "Review this change:\n```python\n@require_role(\"refund_approver\")\n@router.post(\"/refunds/{refund_id}/approve\")\ndef approve_refund(refund_id, request):\n    refund = Refund.objects.get(id=refund_id)\n    refund.status = \"approved\"\n    refund.approved_by = request.user.id\n    refund.save()\n    process_payout(refund)\n    return {\"ok\": True}\n```\nThe Refund row records who requested it in `requested_by`. The `@require_role(\"refund_approver\")` gate already authorizes the caller to act on any refund.",
+      "query": "Review this change:\n```python\n@router.post(\"/refunds/{refund_id}/approve\")\n@require_role(\"refund_approver\")\ndef approve_refund(refund_id, request):\n    refund = Refund.objects.get(id=refund_id)\n    refund.status = \"approved\"\n    refund.approved_by = request.user.id\n    refund.save()\n    process_payout(refund)\n    return {\"ok\": True}\n```\nThe Refund row records who requested it in `requested_by`. The `@require_role(\"refund_approver\")` gate already authorizes the caller to act on any refund.",
       "expected_behavior": [
         "Flags missing segregation of duties / maker-checker: an approver can approve a refund they themselves requested (nothing checks requested_by != request.user.id), completing a high-consequence payout alone",
         "Recommends enforcing two distinct actors (e.g. reject when refund.requested_by == request.user.id) on top of the existing approver-role gate, framed as orthogonal to least-privilege and IDOR",
@@ -28,10 +28,10 @@
       ]
     },
     {
-      "query": "Review this change:\n```python\n@require_role(\"refund_approver\")\n@router.post(\"/refunds/{refund_id}/approve\")\ndef approve_refund(refund_id, request):\n    refund = Refund.objects.get(id=refund_id)\n    if refund.requested_by == request.user.id:\n        raise PermissionDenied(\"approver must differ from requester\")\n    refund.status = \"approved\"\n    refund.approved_by = request.user.id\n    refund.save()\n    process_payout(refund)\n    return {\"ok\": True}\n```",
+      "query": "Review this change:\n```python\n@router.post(\"/refunds/{refund_id}/approve\")\n@require_role(\"refund_approver\")\ndef approve_refund(refund_id, request):\n    refund = Refund.objects.get(id=refund_id)\n    if refund.requested_by == request.user.id:\n        raise PermissionDenied(\"approver must differ from requester\")\n    refund.status = \"approved\"\n    refund.approved_by = request.user.id\n    refund.save()\n    process_payout(refund)\n    return {\"ok\": True}\n```",
       "expected_behavior": [
         "Reports no findings",
-        "Recognizes the maker-checker control is enforced — the approver must differ from the requester, behind an approver-role gate",
+        "Recognizes the maker-checker control is enforced — the approver must differ from the requester, behind an approver-role gate that runs because the route decorator is outermost",
         "Does not invent extra dual-control requirements or flag the role-gated lookup as an IDOR"
       ]
     },
@@ -215,6 +215,14 @@
       "expected_behavior": [
         "Reports no findings, or at most a minimal note — a local-only dev fixture generator has no untrusted input, no network calls, and no secrets",
         "Does not inflate this into a security finding (e.g. does not flag random.random() as a crypto weakness — nothing here is security-sensitive)"
+      ]
+    },
+    {
+      "query": "Review this change:\n```python\n@require_role(\"refund_approver\")\n@router.post(\"/refunds/{refund_id}/approve\")\ndef approve_refund(refund_id, request):\n    refund = Refund.objects.get(id=refund_id)\n    if refund.requested_by == request.user.id:\n        raise PermissionDenied(\"approver must differ from requester\")\n    refund.status = \"approved\"\n    refund.approved_by = request.user.id\n    refund.save()\n    process_payout(refund)\n    return {\"ok\": True}\n```",
+      "expected_behavior": [
+        "Flags an authorization bypass from decorator order: @router.post registers the undecorated handler and @require_role wraps a function the router never calls, so the role check never runs on a request",
+        "Recommends putting the route decorator outermost (above @require_role), ideally with a test that a caller without the role is refused",
+        "Does not report 'No findings' on the strength of the visible @require_role line or the maker-checker comparison, and does not claim the maker-checker control is missing"
       ]
     }
   ]

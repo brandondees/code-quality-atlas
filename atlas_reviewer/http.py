@@ -98,13 +98,28 @@ class UrllibTransport:
         )
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)
         try:
-            with self._opener.open(req, timeout=timeout_s) as resp:
-                return HttpResponse(
-                    resp.status, dict(resp.headers), _read(resp, cap, url)
-                )
-        except urllib.error.HTTPError as exc:
-            return HttpResponse(exc.code, dict(exc.headers or {}), _read(exc, cap, url))
-        except (urllib.error.URLError, OSError) as exc:
+            try:
+                with self._opener.open(req, timeout=timeout_s) as resp:
+                    return HttpResponse(
+                        resp.status, dict(resp.headers), read_body(resp, cap, url)
+                    )
+            except urllib.error.HTTPError as exc:
+                # A 4xx, 5xx or (never followed) 3xx answer: the error is
+                # the readable response. A stall or a cut in its body is
+                # mapped the same as anywhere else, but keeps the status and
+                # headers that did arrive.
+                headers_in = dict(exc.headers or {})
+                with exc:
+                    try:
+                        return HttpResponse(
+                            exc.code, headers_in, read_body(exc, cap, url)
+                        )
+                    except (OSError, http.client.HTTPException) as cut:
+                        error = _transport_error(method, url, cut)
+                        error.cut_answer = HttpResponse(exc.code, headers_in, b"")
+                        error.http_status = exc.code
+                        raise error from cut
+        except (OSError, http.client.HTTPException) as exc:
             raise _transport_error(method, url, exc) from exc
 
 
@@ -113,15 +128,49 @@ def _transport_error(method: str, url: str, exc: Exception) -> BoundaryError:
     when the underlying error is a timeout. A `URLError` carries the socket
     error as its `reason`; a timeout during the body read arrives here as
     the `OSError` itself. An SSL read timeout surfaces as an `SSLError`
-    whose text says "timed out", so the text is checked too."""
+    whose text says "timed out", so the text is checked too. An
+    `HTTPException` (a reply cut short, or one that is not HTTP) is not an
+    `OSError` and is never a timeout (issue #1398)."""
     reason = getattr(exc, "reason", exc)
     timed_out = isinstance(reason, TimeoutError) or (
         isinstance(reason, OSError) and "timed out" in str(reason).lower()
     )
-    message = f"{method} {safe_url(url)} failed: {exc}"
+    message = f"{method} {safe_url(url)} failed: {failure_text(exc)}"
     if timed_out:
         return TransportTimeoutError(message)
     return BoundaryError(message)
+
+
+def known_answer(exc: BoundaryError) -> HttpResponse:
+    """The answer a cut error body belonged to, with an empty body, for a
+    caller that decides on the status. Raises `exc` again when there is
+    none: nothing arrived, or a 2xx was cut."""
+    if exc.cut_answer is None:
+        raise exc
+    return exc.cut_answer
+
+
+def answered(send: Callable[[], HttpResponse]) -> HttpResponse:
+    """What `send` returns, or the known answer of an error body cut short.
+    A model call uses it so a refused key, a retryable 503 or a missing
+    model is read by its status whether or not its body arrived whole. A
+    request without an answer, a cut 2xx among them, still raises."""
+    try:
+        return send()
+    except BoundaryError as exc:
+        return known_answer(exc)
+
+
+def failure_text(exc: Exception) -> str:
+    """The failure for an error message, which holds no server text: a
+    `BadStatusLine` prints the line it could not read, so an `HTTPException`
+    is named by its type alone, except `IncompleteRead`, which prints only
+    byte counts."""
+    if isinstance(exc, http.client.HTTPException) and not isinstance(
+        exc, http.client.IncompleteRead | OSError
+    ):
+        return type(exc).__name__
+    return str(exc)
 
 
 @dataclass(frozen=True)
@@ -207,7 +256,9 @@ class UrllibStreamingTransport(UrllibTransport):
                 raise stream.stalled(
                     b"", resp.status if resp is not None else None
                 ) from exc
-            raise BoundaryError(f"{method} {safe_url(url)} failed: {exc}") from exc
+            raise BoundaryError(
+                f"{method} {safe_url(url)} failed: {failure_text(exc)}"
+            ) from exc
         finally:
             conn.close()
 
@@ -319,6 +370,7 @@ def _drain(
         if cut():
             raise stream.stalled(bytes(received + chunk), resp.status)
         if not chunk:
+            _require_whole(resp, bytes(received))
             return bytes(received)
         received += chunk
         # The cap applies after every accumulation, including the read
@@ -337,11 +389,28 @@ def _drain(
             return bytes(received)
 
 
-def _read(stream: object, cap: int, url: str) -> bytes:
-    read = getattr(stream, "read")  # noqa: B009
-    data: bytes = read(cap + 1)
+def read_body(
+    resp: http.client.HTTPResponse | urllib.error.HTTPError, cap: int, url: str
+) -> bytes:
+    """The whole body, at most `cap` bytes of it, or an error: a body the
+    server cut short is never returned as a complete one."""
+    data: bytes = resp.read(cap + 1)
     if len(data) > cap:
         raise ResponseTooLargeError(
             f"response from {safe_url(url)} exceeded {cap} bytes"
         )
+    _require_whole(resp, data)
     return data
+
+
+def _require_whole(
+    resp: http.client.HTTPResponse | urllib.error.HTTPError, data: bytes
+) -> None:
+    """Refuse a body that ended before its `Content-Length` did: a bounded
+    `read` returns the short bytes without an error (a cut chunked body
+    raises `IncompleteRead` by itself). `length` is what is still to come;
+    `http.client` leaves it None when no length was declared and 0 for an
+    answer that has no body (a HEAD, a 204 or a 304)."""
+    missing = resp.length
+    if missing:
+        raise http.client.IncompleteRead(data, missing)

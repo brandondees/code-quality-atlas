@@ -127,7 +127,7 @@ from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
 from atlas_reviewer.call_facts import report_call
-from atlas_reviewer.committed_secrets import DiffSecrets, scan_diff
+from atlas_reviewer.committed_secrets import NO_SECRETS, DiffSecrets, scan_diff
 from atlas_reviewer.dedupe import dedupe
 from atlas_reviewer.delta import (
     DELTA_DIFF_CHARS,
@@ -281,7 +281,7 @@ from atlas_reviewer.reassess import (
     reassess_system,
     reassess_turn,
 )
-from atlas_reviewer.redact import Redactor
+from atlas_reviewer.redact import ASSIGNMENT, Redactor
 from atlas_reviewer.repo_config import read_repo_config
 from atlas_reviewer.review_wide import (
     InstallationLimits,
@@ -615,6 +615,12 @@ class AgenticReview:
     runners: tuple[RunnerReport, ...] = ()
     """Every lens runner's report, so an unverified delete is named."""
     selection_note: str = ""
+    settings_notes: tuple[str, ...] = ()
+    """What the review did with the repo's settings (#1415): the lines it
+    could not use, the tier and mode it ran on and any cap, the risk level,
+    the merge verdict's reasons and the declared commands it had no time
+    for. Controller text only, unlike `selection_note`, which quotes the
+    lens picker's reply too, so the post can show it."""
     not_picked: tuple[tuple[str, str], ...] = ()
     """Picked names that did not run, with why."""
     planned_lenses: tuple[str, ...] = ()
@@ -969,6 +975,42 @@ def with_advisory(review: AgenticReview, lenses: frozenset[str]) -> AgenticRevie
     )
 
 
+def merged_secrets(
+    diff: DiffSecrets, found: Sequence[BridgeSecret]
+) -> tuple[BridgeSecret, ...]:
+    """The review's possible committed secrets (D33, issue #1417): the
+    controller's scan of the whole diff first, the lines this pull request
+    adds ahead of the ones it only shows, then what the lenses' tools hit
+    elsewhere. A diff line is listed once, under its vendor pattern rather
+    than the generic `assignment` one, and a tool's hit on a line the scan
+    already lists adds nothing. A removed line is numbered on the old side
+    and any other on the new one, so two with one number are two places,
+    and a removed one does not cover a tool's read of HEAD."""
+    labels: dict[tuple[str, int | None, str], list[str]] = {}
+    for hit in diff.findings:
+        labels.setdefault((hit.path, hit.line, hit.side), []).append(hit.label)
+    in_diff: list[BridgeSecret] = []
+    covered: set[tuple[str | None, int | None, str, bool]] = set()
+    for (path, line, side), names in labels.items():
+        vendor = [name for name in names if name != ASSIGNMENT]
+        label = ", ".join(dict.fromkeys(vendor or names))
+        removed = side == "removed"
+        old = removed or side == "context"
+        in_diff.append(
+            BridgeSecret(label, path, line, old, in_diff=True, removed=removed)
+        )
+        covered |= {
+            (path, line, name, preexisting)
+            for name in (*names, ASSIGNMENT)
+            for preexisting in ((True,) if removed else (True, False))
+        }
+    in_diff.sort(key=lambda secret: secret.preexisting)
+    elsewhere = (
+        s for s in found if (s.path, s.line, s.label, s.preexisting) not in covered
+    )
+    return (*in_diff, *dict.fromkeys(elsewhere))
+
+
 def synthesize(
     lenses: Sequence[LensResult],
     secrets_found: Sequence[BridgeSecret] = (),
@@ -983,17 +1025,22 @@ def synthesize(
     endpoint_class: str = "",
     funding_source: str = "",
     advisory: frozenset[str] = frozenset(),
+    diff_secrets: DiffSecrets = NO_SECRETS,
 ) -> AgenticReview:
+    """The review's mechanical synthesis. `diff_secrets` is the
+    controller's scan of the whole diff: its hits are listed and its
+    values scrubbed whatever the lenses read, so neither depends on a
+    tool call or on a lens having run (issue #1417)."""
     findings = rank(dedupe(mint(lenses, advisory)))
     return AgenticReview(
         tuple(lenses),
         findings,
         decide(findings),
-        tuple(dict.fromkeys(secrets_found)),
+        merged_secrets(diff_secrets, secrets_found),
         runner,
         "0" if spend is None else str(spend.committed_usd),
         0 if spend is None else spend.calls,
-        tuple(dict.fromkeys(flagged)),
+        tuple(dict.fromkeys((*diff_secrets.values, *flagged))),
         context_omissions=tuple(context_omissions),
         other_pull_requests=other_pull_requests,
         ceiling_note=ceiling_note,
@@ -1249,6 +1296,8 @@ def review_lens(
     if declared is not None and declared != resolved:
         raise ValueError("the model's per-call limits differ from this review's limits")
 
+    diff_secrets = scan_diff(diff)
+
     def one(active: ReviewTrace) -> AgenticReview:
         blocks, omissions, other_pull_requests, _slow = _review_context(
             event, context, context_omissions, round_log, prior_chars, redactor
@@ -1286,6 +1335,7 @@ def review_lens(
             tool_log=tool_log,
             ci_backing=ci_backing,
             unpack=unpack,
+            diff_secrets=diff_secrets,
         )
         single = synthesize(
             [ran.result],
@@ -1303,6 +1353,7 @@ def review_lens(
             other_pull_requests=other_pull_requests,
             endpoint_class=endpoint_class(model),
             funding_source=funding,
+            diff_secrets=diff_secrets,
         )
         # The evidence digest is stored with the record (D73) whether the
         # review ran one lens or the whole plan: a later delta review's
@@ -1558,6 +1609,9 @@ def review_lenses(
         )
 
     derived, derivation = derive()
+    # Scanned once per review, over the whole diff (D33): the lenses scrub
+    # with the values, and the synthesis reports the hits.
+    diff_secrets = scan_diff(diff)
     refusal = _credit_refusal(model, derivation.per_lens_usd)
     if refusal:
         # The key's remaining credit cannot fund the review's smallest
@@ -1579,6 +1633,7 @@ def review_lenses(
             ceiling_note=_limits_note(derivation),
             endpoint_class=endpoint_class(model),
             funding_source=funding,
+            diff_secrets=diff_secrets,
         )
 
         def refused(active: ReviewTrace) -> AgenticReview:
@@ -1654,6 +1709,7 @@ def review_lenses(
             lenses,
             diff,
             trees,
+            diff_secrets=diff_secrets,
             library=library,
             model=model,
             limits=limits,
@@ -2253,6 +2309,7 @@ def _review_lenses(
     diff: str,
     trees: SourceTrees,
     *,
+    diff_secrets: DiffSecrets,
     library: LensLibrary,
     model: LensModel,
     limits: AgenticLimits,
@@ -2536,6 +2593,7 @@ def _review_lenses(
             unpack=unpack,
             fleet=fleet,
             first_provisions=first_provisions,
+            diff_secrets=diff_secrets,
         )
 
     pass_bytes = doc_claims_pass_bytes(os.environ)
@@ -2621,6 +2679,7 @@ def _review_lenses(
         endpoint_class=endpoint_class(model),
         funding_source=funding,
         advisory=limits.advisory_lenses,
+        diff_secrets=diff_secrets,
     )
     review = _with_merge(
         review,
@@ -3443,6 +3502,7 @@ def _review_one(
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     resume: tuple[tuple[str, int], ...] = (),
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    diff_secrets: DiffSecrets,
     trace: ReviewTrace,
 ) -> _LensRun:
     # The per-call bounds only; the cross-limit relations were checked by
@@ -3496,7 +3556,6 @@ def _review_one(
         telemetry.record(
             "run approvals", "configured", {"proposals": len(run_proposals)}
         )
-    diff_secrets = scan_diff(diff)
     ledger_lens = lens
     if continuation:
         # A continuation is its own ledger entry. The lens's own attempt
@@ -3718,7 +3777,7 @@ def _review_one(
     _record_lens_failure(telemetry, scrub, lens, result)
     _record_not_run(telemetry, scrub, lens, result, report.note)
     secrets = list(session.secrets)
-    flagged = tuple(diff_secrets.values) + tuple(session.flagged())
+    flagged = tuple(session.flagged())
     return _LensRun(
         result, secrets, report, spend, flagged, earlier_reports=earlier_reports
     )
@@ -5279,20 +5338,43 @@ def _with_merge(
         )
     )
     reply: FinalReply | None = None
+    tools_fault = ""
     tree = HeadTree(head_tree, unpack) if head_tree and tool_turns > 0 else None
     fallback = TurnRequest(merge_system(fence_nonce), (first_turn,), (), None)
-    if tree is not None and tree.available:
-        reply = _merge_tool_loop(
-            first_turn,
-            fallback,
-            tree,
-            tool_turns,
-            lens_trace.wrap_model(model),
-            spend,
-            clock,
-            deadline,
-            fence_nonce,
-        )
+
+    def described(exc: Exception) -> str:
+        return f"{type(exc).__name__}: {scrubber(str(exc)).text}"
+
+    def not_applied(detail: str) -> AgenticReview:
+        if tools_fault:
+            first = " (its tools had failed first: "
+            # The draft cuts the whole note to one quoted span. Each fault
+            # gets half the room, and what the other one leaves.
+            room = QUOTED_CHARS - len(_NOT_APPLIED) - len(first) - 1
+            detail = _clipped(detail, max(room // 2, room - len(tools_fault)))
+            detail += f"{first}{_clipped(tools_fault, room - len(detail))})"
+        return _merge_not_applied(review, spend, detail)
+
+    try:
+        if tree is not None and tree.available:
+            reply = _merge_tool_loop(
+                first_turn,
+                fallback,
+                tree,
+                tool_turns,
+                lens_trace.wrap_model(model),
+                spend,
+                clock,
+                deadline,
+                fence_nonce,
+            )
+    except (KeyRefusedError, ByokRefusedError) as exc:
+        # The lenses ran before the refusal, so their findings stand and
+        # the review is partial, not absent (D92, issue #1453). The spend
+        # has halted: the tool-less call would only be refused again.
+        return not_applied(described(exc))
+    except Exception as exc:  # noqa: BLE001 -- the tool-less call is the fallback
+        tools_fault = described(exc)
     if reply is None:
         # The tool-less call: the merge as it was before the tools, and
         # the fallback when the tool loop could not produce a reply.
@@ -5308,21 +5390,24 @@ def _with_merge(
                 usage_lens="merge",
             )
         except BoundedCallRefused as exc:
-            return _merge_not_applied(review, spend, str(exc))
+            return not_applied(str(exc))
         except Exception as exc:  # noqa: BLE001 -- a failed merge leaves the findings standing
-            return _merge_not_applied(
-                review, spend, f"{type(exc).__name__}: {scrubber(str(exc)).text}"
-            )
+            return not_applied(described(exc))
     try:
         kept, result = reconcile(parse_merge_reply(reply.text), findings)
     except ContractError as exc:
-        return _merge_not_applied(
-            review,
-            spend,
+        return not_applied(
             f"the merge reply did not reconcile ({scrubber(str(exc)).text}); "
-            "the findings stand unmerged",
+            "the findings stand unmerged"
         )
     note = _merge_section_note(result)
+    if tools_fault:
+        # The draft renders an applied note as prose, and the fault can hold
+        # the provider's words (its `finish_reason`, say). Unquoted, a line
+        # of it could pass for a heading the post reads findings under.
+        note += " -- without its tools, which failed: " + quote_untrusted(
+            tools_fault, QUOTED_CHARS, scrub=str
+        )
     return replace(
         review,
         findings=rank(kept),
@@ -5353,16 +5438,16 @@ def _merge_tool_loop(
     like the tool-less call (`_reserved_model_turn`).
 
     Returns the final reply, or None when the loop could not produce one
-    -- a refused or failed call, a tool call past the budget, or a
-    deadline -- and the caller falls back to the tool-less call, so the
-    tools can only add checks, never fail a review that would have
-    merged without them. The loop starts or continues a turn only while
-    the review's budgets still hold that turn AND the fallback call: a
-    call and its worst-case dollars beyond the turn's own, and
+    -- a tool call past the budget, or no room for another turn. A call or
+    a tool that fails raises. `_with_merge` answers both with the
+    tool-less call, so the tools can only add checks, never fail a review
+    that would have merged without them. The loop starts or continues a
+    turn only while the review's budgets still hold that turn AND the
+    fallback call: a call and its worst-case dollars beyond the turn's own, and
     `MERGE_FALLBACK_SECONDS` of wall (`_merge_room`), so the fallback is
-    never starved by the loop it falls back from. A key refusal still
-    propagates: the review's spend has halted, and the fallback would
-    only be refused again."""
+    never starved by the loop it falls back from. A key refusal raises
+    too, and `_with_merge` ends the merge there: the review's spend has
+    halted, and the fallback would only be refused again."""
     messages: list[Message] = [first_turn]
     schemas = verify_schemas()
     for used in range(tool_turns + 1):
@@ -5378,21 +5463,16 @@ def _merge_tool_loop(
         )
         if not _merge_room(model, request, fallback, spend, clock, deadline):
             return None
-        try:
-            reply = _reserved_model_turn(
-                model,
-                request,
-                spend,
-                clock,
-                deadline,
-                fit=False,
-                what="the merge call",
-                usage_lens="merge",
-            )
-        except (KeyRefusedError, ByokRefusedError):
-            raise
-        except Exception:  # noqa: BLE001 -- the tool-less call is the fallback
-            return None
+        reply = _reserved_model_turn(
+            model,
+            request,
+            spend,
+            clock,
+            deadline,
+            fit=False,
+            what="the merge call",
+            usage_lens="merge",
+        )
         if isinstance(reply, FinalReply):
             return reply
         if used == tool_turns or not isinstance(reply, ToolCalls) or not reply.calls:
@@ -5433,6 +5513,9 @@ def _merge_room(
     return spend.left() >= needed
 
 
+_NOT_APPLIED = "the merge call was not applied: "
+
+
 def _merge_not_applied(
     review: AgenticReview, spend: Spend, detail: str
 ) -> AgenticReview:
@@ -5442,7 +5525,7 @@ def _merge_not_applied(
     settle, and the review fails closed with the cause named."""
     return replace(
         review,
-        merge=MergeResult(False, note=f"the merge call was not applied: {detail}"),
+        merge=MergeResult(False, note=f"{_NOT_APPLIED}{detail}"),
         model_calls=spend.calls,
         committed_usd=str(spend.committed_usd),
         billed_usd=str(spend.billed_usd()),
@@ -6490,6 +6573,8 @@ def status_line(review: AgenticReview) -> str:
         # synthesis ran from one where it did not, the way it reads the
         # lens states.
         fields["merge"] = "applied" if review.merge.applied else "not_applied"
+    if review.settings_notes:
+        fields["settings_notes"] = list(review.settings_notes)
     if review.trace_id:
         fields["trace_id"] = review.trace_id
     if review.merge_verdict is not None:
@@ -7448,7 +7533,8 @@ def _omission_and_secret_lines(
     review: AgenticReview, scrub: Callable[[str], str]
 ) -> list[str]:
     """The controller's own findings sections: the context the review
-    could not gather whole, and the committed secrets the tools read."""
+    could not gather whole, and the possible committed secrets in the diff
+    and in what the tools read (`merged_secrets`)."""
     lines: list[str] = []
     if review.context_omissions:
         lines += ["", "## Context omissions", ""]
@@ -7507,7 +7593,8 @@ def _merge_lines(review: AgenticReview, scrub: Callable[[str], str]) -> list[str
         ]
     # The applied note is controller text -- the counts the reply's
     # reconciled proposals produced -- so it reads as prose, like the
-    # ceiling note does.
+    # ceiling note does. `_with_merge` quotes the one part that is not, the
+    # fault that cost the call its tools.
     return ["", "## Synthesis merge", "", merge.note]
 
 
@@ -7524,7 +7611,20 @@ def _secret_line(s: BridgeSecret, scrub: Callable[[str], str]) -> str:
         if s.path
         else "an unlocated result"
     )
-    kind = "pre-existing" if s.preexisting else "introduced"
+    # `service_run` reads the kind off this line: the post carries what the
+    # diff scan located, and leaves out what only a tool met, which may sit
+    # on a line the PR never shows. So the first three kinds are for an
+    # `in_diff` hit alone, and the last two for a tool's.
+    if s.in_diff:
+        kind = "pre-existing, in the diff" if s.preexisting else "introduced"
+        if s.removed:
+            kind = "removed, in the diff"
+    else:
+        kind = (
+            "pre-existing"
+            if s.preexisting
+            else "in a changed file, not found by the diff scan"
+        )
     return f"- possible committed secret ({s.label}) in {where}, {kind}; rotate if real"
 
 

@@ -76,7 +76,7 @@ from atlas_reviewer.budget import (
 )
 from atlas_reviewer.cache_stats import CacheLedger, CacheSession
 from atlas_reviewer.call_facts import CallFacts, note_call
-from atlas_reviewer.http import safe_url
+from atlas_reviewer.http import answered, safe_url
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
     AssistantCalls,
@@ -517,10 +517,13 @@ class OpenRouterLensModel:
         """The request, once. A timeout raises `TransportTimeoutError` for
         the loop's retry; a failure before any response arrived is a
         `TransportError`; a response that arrived but was too large is a
-        model-level error, not a transport one (review Minor 2)."""
+        model-level error, not a transport one (review Minor 2). An error
+        answer whose body was cut or stalled is read by its status."""
         try:
-            return self.provider._transport.request(
-                "POST", url, headers, body, timeout_s
+            return answered(
+                lambda: self.provider._transport.request(
+                    "POST", url, headers, body, timeout_s
+                )
             )
         except TransportTimeoutError:
             raise

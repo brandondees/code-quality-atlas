@@ -44,10 +44,11 @@ BACKENDS = ("file", "postgres")
 # holding the queue lock forever.
 CONNECT_TIMEOUT_S = 30
 
-# Unconfirmed writes remembered at once. The Board backs off a second
-# after each failed save, so this covers minutes of a flapping link; past
-# it the oldest are forgotten and a write that landed among them shows up
-# as a conflict, the safe side.
+# Unconfirmed writes remembered at once. Only a write that was sent counts,
+# and one found in the row is confirmed, so an outage of any length keeps the
+# write that landed. Reaching this takes that many writes that were sent and
+# failed with none of them in the row; past it the oldest are forgotten, and
+# one that lands after all shows up as a conflict, the safe side.
 MAX_UNSURE = 64
 STATEMENT_TIMEOUT_MS = 15_000
 
@@ -241,10 +242,10 @@ class PgStore:
         self._conn: _Connection | None = None
         self._version: int | None = None
         # write id -> version of every write since the last confirmed read
-        # or write whose outcome is unknown: its connection failed, so it
-        # may have committed. Kept as a set, not only the latest, because
-        # a later attempt can fail before it reaches the server while an
-        # earlier one landed (round-2 review of #1225).
+        # or write whose outcome is unknown: it was sent and its connection
+        # failed, so it may have committed. Kept as a set, not only the
+        # latest, because a later attempt can fail while an earlier one
+        # landed (round-2 review of #1225).
         self._unsure: dict[str, int] = {}
         self._lock = threading.Lock()
         self.where = f"postgres:atlas_queue/{name}"
@@ -275,9 +276,12 @@ class PgStore:
         write_id = uuid.uuid4().hex
         with self._lock:
             expected = self._version
+            sent = False
             try:
                 with self._transaction() as cur:
-                    expected = self._resolve_unsure(cur, expected)
+                    self._resolve_unsure(cur)
+                    expected = self._version
+                    sent = True
                     if expected is None:
                         cur.execute(
                             "INSERT INTO atlas_queue (name, doc, version, write_id)"
@@ -295,15 +299,18 @@ class PgStore:
                         )
                     written = cur.rowcount == 1
             except Exception as exc:
-                self._remember_unsure(write_id, (expected or 0) + 1)
+                if sent:
+                    self._remember_unsure(write_id, (expected or 0) + 1)
                 self._drop()
                 raise QueueError(f"cannot save the review queue {self.where}") from exc
-            self._unsure.clear()
             if not written:
+                # The unconfirmed writes stay: one of them can have landed
+                # between the check above and this write.
                 raise QueueConflict(
                     f"the review queue {self.where} was changed by another"
                     " process; refusing to overwrite it"
                 )
+            self._unsure.clear()
             self._version = (expected or 0) + 1
 
     def _remember_unsure(self, write_id: str, version: int) -> None:
@@ -311,23 +318,29 @@ class PgStore:
         while len(self._unsure) > MAX_UNSURE:
             del self._unsure[next(iter(self._unsure))]
 
-    def _resolve_unsure(self, cur: _Cursor, expected: int | None) -> int | None:
-        """The version to write over. After writes whose replies were
+    def _resolve_unsure(self, cur: _Cursor) -> None:
+        """Find the version to write over. After writes whose replies were
         lost, the row may hold one of them: if its write id and version
-        match any of them, that write landed and this one replaces it (the
-        Board may since have rolled the change back, so the document need
-        not match). Any other row is left to the compare-and-set to
-        judge."""
+        match any of them, that write landed, its version is this store's
+        from here on, and the next write replaces it (the Board may since
+        have rolled the change back, so the document need not match). The
+        other writes at or below that version can no longer land, so they are
+        forgotten. Any other row is left to the compare-and-set to judge."""
         if not self._unsure:
-            return expected
+            return
         cur.execute(
             "SELECT version, write_id FROM atlas_queue WHERE name = %s",
             (self._name,),
         )
         row = cur.fetchone()
-        if row is not None and self._unsure.get(str(row[1])) == int(row[0]):
-            return int(row[0])
-        return expected
+        if row is None or self._unsure.get(str(row[1])) != int(row[0]):
+            return
+        landed = self._version = int(row[0])
+        self._unsure = {
+            write_id: version
+            for write_id, version in self._unsure.items()
+            if version > landed
+        }
 
     @contextmanager
     def _transaction(self) -> Iterator[_Cursor]:

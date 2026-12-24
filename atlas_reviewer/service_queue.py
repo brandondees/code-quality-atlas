@@ -3,8 +3,9 @@
 
 A second delivery of the same commit is a no-op. A head supersedes an
 in-flight review only when its ``updated_at`` is later than the head this
-PR already accepted. An older redelivery, or a SHA already superseded,
-does not cancel the newer review. The file is the dedupe set:
+PR already accepted. An older redelivery does not cancel the newer review.
+A known SHA the pull request goes back to -- a force-push that drops a bad
+commit -- is its head again (#1469). The file is the dedupe set:
 it is rewritten with ``os.replace`` and an fsync, mode 0600, so a crash
 does not drop a commit that was already accepted. A job left ``running``
 when the process stopped is loaded back as ``queued`` so that one review
@@ -13,10 +14,12 @@ is tried again. A job left ``posting`` is loaded as ``post_pending``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
@@ -143,9 +146,9 @@ class Job:
 # grows by one entry per pull request rather than with every delivery.
 MAX_REMEMBERED = 2_000
 MAX_SEEN = 20_000
-# After a failed queue save the worker waits this long before claiming
-# again. Without it a full disk turns the rollback into a tight loop.
-_SAVE_BACKOFF_S = 1.0
+# After a failed queue save the worker waits this long before claiming or
+# saving again. Without it a full disk turns the rollback into a tight loop.
+SAVE_BACKOFF_S = 1.0
 
 
 class Board:
@@ -212,29 +215,46 @@ class Board:
         re-review -- the job's event carries the id as ``rerun``. A head
         with a review still queued, running or posting stays a
         duplicate, and so does a comment no newer than the last one this
-        pull request's queue acted on."""
+        pull request's queue acted on.
+
+        A head this queue already knows and the pull request has gone back
+        to is its current head again: see ``_go_back``."""
         with self._cv:
             key = (event.repo, event.pr_number, event.head_sha)
             head_key = (event.repo, event.pr_number)
             if request_id and request_id <= self._reruns.get(head_key, 0):
                 return Enqueue.DUPLICATE
+            if self._returned(event, at, request_id):
+                return self._go_back(
+                    event,
+                    at,
+                    request_id,
+                    superseded,
+                    (JobState.RUNNING, JobState.POSTING),
+                    lambda: self.enqueue(
+                        event,
+                        at=at,
+                        superseded=superseded,
+                        delta_from=delta_from,
+                        requested_reviewer=requested_reviewer,
+                        request_id=request_id,
+                    ),
+                )
             if request_id and self._reviewed(key):
                 return self._enqueue_again(event, at, request_id, superseded)
-            if key in self._seen and not (request_id and self._failed(key)):
+            if (
                 # A comment on a failed head outranks the seen set: a
                 # re-review that failed left its head in both (#1112 puts
                 # the done review's key there), and the comment must be
                 # able to retry it. Any other delivery of such a head
                 # stays a duplicate: it carries no rerun identity, so it
                 # would take the review that already posted.
-                return Enqueue.DUPLICATE
-            if (
-                self._pending.get((event.repo, event.pr_number), ("",))[0]
-                == event.head_sha
-            ):
+                (key in self._seen and not (request_id and self._failed(key)))
                 # The head a kept review is holding back is already
                 # accepted as this pull request's follow-up; a
                 # redelivery of it adds nothing.
+                or self._pending.get(head_key, ("",))[0] == event.head_sha
+            ):
                 return Enqueue.DUPLICATE
             failed_job: Job | None = None
             for job in self._jobs:
@@ -287,6 +307,130 @@ class Board:
                 superseded.extend(settled)
             self._cv.notify()
             return Enqueue.QUEUED
+
+    def _returned(
+        self, event: PrEvent, at: datetime | None, request_id: int = 0
+    ) -> bool:
+        """Whether this delivery says the pull request went back to a head
+        this queue already knows (#1469): it is not the current head, and
+        the delivery is strictly newer than the one that brought the
+        current head. A comment names the head GitHub had when the service
+        read it, so it needs only not to be older. An older or equal
+        delivery of a known head is a replay."""
+        key = (event.repo, event.pr_number, event.head_sha)
+        current = self._heads.get((event.repo, event.pr_number))
+        if current is None or current[0] == event.head_sha:
+            return False
+        if key not in self._seen and all(job.key() != key for job in self._jobs):
+            return False
+        current_at = current[1]
+        if at is None or current_at is None:
+            return request_id != 0
+        return at > current_at or (request_id != 0 and at == current_at)
+
+    def _go_back(
+        self,
+        event: PrEvent,
+        at: datetime | None,
+        request_id: int,
+        superseded: list[Job] | None,
+        cancels: tuple[JobState, ...],
+        review: Callable[[], Enqueue],
+    ) -> Enqueue:
+        """Make a known head the pull request's current head again (#1469).
+
+        A head whose review finished, or is still running, is not run
+        again: the answer is a duplicate, and a comment can then ask for a
+        re-review of it as of any current head. A head whose review never
+        finished is queued by ``review``, the ordinary path. When its
+        cancelled run has not ended yet, it waits as the pending follow-up
+        instead, because both runs would use one run directory, and
+        ``recover_pending`` queues it once that run has settled.
+
+        ``cancels`` are the states in which a review of another head is
+        cancelled; a waiting one is superseded either way.
+
+        A failed save, or a full queue, puts the accepted head back. The
+        returned head's own superseded record stays dropped: it refused
+        nothing that the accepted head's time does not."""
+        key = (event.repo, event.pr_number, event.head_sha)
+        head_key = (event.repo, event.pr_number)
+        head, pending = self._heads[head_key], self._pending.pop(head_key, None)
+        self._heads[head_key] = (event.head_sha, at if at is not None else head[1])
+        self._drop_superseded(key)
+        active = [j for j in self._jobs if j.key() == key and j.state in _ACTIVE]
+        finished = self._finished(key)
+        again = request_id and (self._reviewed(key) or self._failed(key))
+        # What a raise leaves behind: the head was not accepted.
+        result = Enqueue.FULL
+        try:
+            if again or not (finished or active):
+                result = review()
+            else:
+                ending = not finished and any(job.superseded for job in active)
+                if ending:
+                    self._pending[head_key] = self._heads[head_key]
+                self._supersede_others(key, cancels, superseded)
+                result = Enqueue.KEPT if ending else Enqueue.DUPLICATE
+        finally:
+            if result is Enqueue.FULL:
+                self._heads[head_key] = head
+                self._pending.pop(head_key, None)
+                if pending is not None:
+                    self._pending[head_key] = pending
+        return result
+
+    def _supersede_others(
+        self,
+        key: tuple[str, int, str],
+        cancels: tuple[JobState, ...],
+        superseded: list[Job] | None,
+    ) -> None:
+        """Supersede the pull request's queued reviews of other heads than
+        ``key``, cancel its reviews of them in a state of ``cancels``, and
+        save. A failed save puts the jobs back."""
+        touched: list[tuple[Job, JobState, bool, bool]] = []
+        settled: list[Job] = []
+        for job in self._jobs:
+            waiting = job.state in {JobState.QUEUED, JobState.POST_PENDING}
+            if (
+                job.key()[:2] != key[:2]
+                or job.key() == key
+                or not (waiting or job.state in cancels)
+            ):
+                continue
+            touched.append((job, job.state, job.superseded, job.cancel.is_set()))
+            job.superseded = True
+            job.cancel.set()
+            if waiting:
+                settled.append(job)
+                job.state = JobState.SUPERSEDED
+        try:
+            self._save()
+        except Exception:
+            for job, state, was_superseded, cancelled in touched:
+                job.state = state
+                job.superseded = was_superseded
+                if not cancelled:
+                    job.cancel.clear()
+            raise
+        if superseded is not None:
+            superseded.extend(settled)
+        self._cv.notify_all()
+
+    def _finished(self, key: tuple[str, int, str]) -> bool:
+        return key in self._seen or any(
+            job.key() == key and job.state is JobState.DONE for job in self._jobs
+        )
+
+    def _drop_superseded(self, key: tuple[str, int, str]) -> None:
+        """Forget a head's settled superseded job, so the head can be
+        queued as one that was never reviewed."""
+        self._jobs = [
+            job
+            for job in self._jobs
+            if job.key() != key or job.state is not JobState.SUPERSEDED
+        ]
 
     def _failed(self, key: tuple[str, int, str]) -> bool:
         return any(
@@ -381,7 +525,9 @@ class Board:
                     if job.state is JobState.SUPERSEDED or job.superseded
                     else Enqueue.DUPLICATE
                 )
-        if not self._newer_than_current(event, at):
+        if not self._newer_than_current(event, at) and not self._retry_of_failed_head(
+            event, at
+        ):
             return Enqueue.STALE
         return None
 
@@ -392,6 +538,7 @@ class Board:
         at: datetime | None = None,
         superseded: list[Job] | None = None,
         requested_reviewer: str = "",
+        request_id: int = 0,
     ) -> Enqueue:
         """Hold a pushed head back while an earlier review of this pull
         request keeps running (#702, D79).
@@ -416,6 +563,20 @@ class Board:
         acknowledge a delivery GitHub will not redeliver, and the pushed
         head would never be reviewed (round-1 review of #747, F2)."""
         with self._cv:
+            if self._returned(event, at, request_id):
+                return self._go_back(
+                    event,
+                    at,
+                    0,
+                    superseded,
+                    (),
+                    lambda: self.keep_head(
+                        event,
+                        at=at,
+                        superseded=superseded,
+                        requested_reviewer=requested_reviewer,
+                    ),
+                )
             refused = self._known_head(event, at)
             if refused is not None:
                 return refused
@@ -548,6 +709,11 @@ class Board:
             self._pending.pop(head_key, None)
             return None
         key = (head_key[0], head_key[1], sha)
+        if any(job.key() == key and job.state in _ACTIVE for job in self._jobs):
+            # The head's own cancelled run has not ended (`_go_back`); the
+            # idle recovery queues it once it has.
+            return None
+        self._drop_superseded(key)
         if key in self._seen or any(job.key() == key for job in self._jobs):
             self._pending.pop(head_key, None)
             return None
@@ -720,6 +886,7 @@ class Board:
                     self._pending.pop(head_key, None)
                     continue
                 key = (head_key[0], head_key[1], sha)
+                self._drop_superseded(key)
                 if key in self._seen or any(job.key() == key for job in self._jobs):
                     self._pending.pop(head_key, None)
                     continue
@@ -755,6 +922,8 @@ class Board:
         post that serves this head can remove it."""
         head_key = (event.repo, event.pr_number)
         previous_head = self._heads.get(head_key)
+        # A head held back earlier is not the pull request's any more.
+        previous_pending = self._pending.pop(head_key, None)
         if failed_job is not None:
             self._jobs.remove(failed_job)
         touched: list[tuple[Job, JobState, bool, bool]] = []
@@ -796,6 +965,8 @@ class Board:
                 self._heads.pop(head_key, None)
             else:
                 self._heads[head_key] = previous_head
+            if previous_pending is not None:
+                self._pending[head_key] = previous_pending
             raise
         return tuple(settled)
 
@@ -885,8 +1056,16 @@ class Board:
                 job.state in {JobState.RUNNING, JobState.POSTING} and not job.superseded
             )
 
+    def marks(self, job: Job) -> tuple[bool, bool]:
+        """Whether the job is superseded, and whether it is cancelled, read
+        together under the lock. A new head marks the running job before it
+        saves and takes both marks back when that save fails; read without
+        the lock, such a mark would end a review nothing replaces."""
+        with self._cv:
+            return job.superseded, job.cancel.is_set()
+
     def head_change_candidate(
-        self, event: PrEvent, *, at: datetime | None = None
+        self, event: PrEvent, *, at: datetime | None = None, request_id: int = 0
     ) -> Job | None:
         """The review a keep-or-cancel decision would be made about
         (#702): the pull request's running or posting job, when this
@@ -894,19 +1073,25 @@ class Board:
         when the delivery is a duplicate or stale against the accepted
         heads, or when the job was already superseded -- a delivery in
         any of those shapes takes the ordinary enqueue path, which is
-        the cancel policy's whole path."""
+        the cancel policy's whole path. A known head the pull request went
+        back to is a newer head here too (#1469), except where a failed
+        review or a comment's re-review of it is to start now."""
         with self._cv:
             key = (event.repo, event.pr_number, event.head_sha)
-            if key in self._seen:
-                return None
-            if any(job.key() == key for job in self._jobs):
-                return None
-            if not self._newer_than_current(event, at):
+            if key in self._seen or any(job.key() == key for job in self._jobs):
+                if (
+                    not self._returned(event, at, request_id)
+                    or self._failed(key)
+                    or (request_id and self._finished(key))
+                ):
+                    return None
+            elif not self._newer_than_current(event, at):
                 return None
             for job in self._jobs:
                 if (
                     job.event.repo == event.repo
                     and job.event.pr_number == event.pr_number
+                    and job.key() != key
                     and job.state in {JobState.RUNNING, JobState.POSTING}
                     and not job.superseded
                 ):
@@ -1044,6 +1229,19 @@ class Board:
         ``/health`` uses this so a full disk is not reported as healthy."""
         return self._saves_ok
 
+    def retry_save(self) -> None:
+        """Save again once the backoff after a failed save is over. The
+        change that failed was rolled back, so its own caller retries it;
+        this only finds out that the store works again. Without it a queue
+        with nothing to claim never saves, and ``/health`` stays at 503
+        after the store has recovered (issue #1472). A save that fails
+        again raises nothing: ``/health`` says it already, and one log line
+        a second would go to a volume that may be the full one."""
+        with self._cv:
+            if not self._saves_ok and time.monotonic() >= self._save_retry_at:
+                with contextlib.suppress(OSError, QueueError):
+                    self._save()
+
     def _delay(self, now: float, *, posts: bool = True) -> float | None:
         save_wait = self._save_retry_at - time.monotonic()
         if save_wait > 0:
@@ -1067,6 +1265,7 @@ class Board:
         return max(0.0, min(waiting))
 
     def _save(self) -> None:
+        untrimmed = list(self._jobs), list(self._seen_order), set(self._seen)
         self._trim()
         try:
             self._store.write(
@@ -1088,8 +1287,11 @@ class Board:
                 }
             )
         except Exception:
+            # The callers roll their own change back. The trim is this
+            # method's: a job it dropped may be the one whose settle failed.
+            self._jobs, self._seen_order, self._seen = untrimmed
             self._saves_ok = False
-            self._save_retry_at = time.monotonic() + _SAVE_BACKOFF_S
+            self._save_retry_at = time.monotonic() + SAVE_BACKOFF_S
             raise
         self._saves_ok = True
         self._save_retry_at = 0.0
@@ -1103,8 +1305,9 @@ class Board:
         overflow = len(self._jobs) - self._max_remembered
         for job in terminal[: max(0, overflow)]:
             # A failure is not a duplicate. Remembering it would block the
-            # only retry GitHub can still deliver.
-            if job.state is not JobState.FAILED:
+            # only retry GitHub can still deliver. A superseded head was
+            # never reviewed, and the accepted head's time refuses a replay.
+            if job.state is JobState.DONE:
                 self._remember(job.key())
             self._jobs.remove(job)
         while len(self._seen_order) > self._max_seen:

@@ -23,6 +23,7 @@ from atlas_reviewer.lens_contract import (
 )
 from atlas_reviewer.prompt import UntrustedBlock
 from atlas_reviewer.synthesis import (
+    MERGE_REASON_CHARS,
     MERGE_TARGET_PREFIX,
     MergeReply,
     findings_block,
@@ -157,21 +158,131 @@ def test_a_reply_buried_in_prose_parses_from_the_last_fence():
         "not json at all",
         "[]",
         '{"clusters": "no"}',
-        '{"clusters": [{"ids": ["L1-F1"], "reason": "alone"}]}',
+        '{"verdict": "fine"}',
         '{"clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": " "}]}',
+        '{"clusters": [{"ids": ["L1-F1", "L2-F1"]}]}',
         '{"clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": "x" * 601}]}',
-        '{"dispositions": [{"id": "L1-F1", "action": "raise", "reason": "no"}]}',
         '{"dispositions": [{"id": "L1-F1", "action": "drop"}]}',
         '{"dispositions": [{"id": "L1-F1", "action": "drop", "reason": " "}]}',
-        '{"dispositions": [{"id": "L1-F1", "action": "downgrade", "reason": "no severity"}]}',
-        '{"dispositions": [{"id": "L1-F1", "action": "downgrade", "severity": "huge", "reason": "r"}]}',
-        '{"dispositions": [{"id": "L1-F1", "action": "drop", "severity": "nit", "reason": "r"}]}',
-        '{"dispositions": [{"id": "L1-F1", "action": "drop", "reason": "r", "extra": 1}]}',
+        '{"dispositions": [{"id": "L1-F1", "action": "downgrade", "severity": "nit"}]}',
+        '{"dispositions": [{"id": "L1-F1", "action": "drop", "reason": 3}]}',
     ],
 )
 def test_a_reply_out_of_shape_is_refused(text):
+    """What still refuses the reply whole (D1287): it is not one JSON
+    object with the reply's keys, or an entry gives no reason."""
     with pytest.raises(ContractError):
         parse_merge_reply(text)
+
+
+@pytest.mark.parametrize(
+    ("clusters", "dispositions", "named"),
+    [
+        (
+            [{"ids": ["L1-F1"], "reason": "alone"}],
+            [],
+            "cluster 1: a cluster merges two or more findings",
+        ),
+        ([{"ids": "L1-F1", "reason": "r"}], [], "cluster 1: ids must be a list"),
+        (
+            [{"ids": ["L1-F1", "L2-F1"], "reason": "r", "`x`": 1}],
+            [],
+            "cluster 1: has keys outside the contract (1)",
+        ),
+        (["L1-F1"], [], "cluster 1: must be an object"),
+        (
+            [],
+            [{"id": "L1-F1", "action": "raise", "reason": "no"}],
+            "disposition 1: action must be exactly",
+        ),
+        (
+            [],
+            [{"id": "L1-F1", "action": "downgrade", "reason": "no severity"}],
+            "disposition 1: a downgrade names the severity",
+        ),
+        (
+            [],
+            [{"id": "L1-F1", "action": "downgrade", "severity": "huge", "reason": "r"}],
+            "disposition 1: a downgrade names the severity",
+        ),
+        (
+            [],
+            [{"id": "L1-F1", "action": "drop", "reason": "r", "`x`": 1}],
+            "disposition 1: has keys outside the contract (1)",
+        ),
+        ([], [{"action": "drop", "reason": "r"}], "disposition 1: id must name"),
+        ([], [None], "disposition 1: must be an object"),
+    ],
+)
+def test_an_entry_out_of_shape_is_ignored_and_named_and_the_rest_applies(
+    clusters, dispositions, named
+):
+    """Issue #1376: D1287 lets one bad entry go and keeps the rest, but the
+    parser ahead of it refused the whole reply. The name is controller
+    text: a key the model wrote is counted, never repeated."""
+    good_cluster = {"ids": ["L2-F1", "L3-F1"], "reason": "one defect"}
+    good_drop = {"id": "L4-F1", "action": "drop", "reason": "the lines say otherwise"}
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[*clusters, good_cluster],
+                dispositions=[*dispositions, good_drop],
+            )
+        ),
+        [minted(f"L{n}-F1", f"lens{n}") for n in range(1, 5)],
+    )
+    assert result.applied
+    assert (result.clusters, result.drops, result.downgrades) == (1, 1, 0)
+    assert [f.id for f in kept] == ["L1-F1", "L2-F1", "L4-F1"]
+    (note,) = result.ignored
+    assert note.startswith(named)
+    assert note.endswith("is ignored")
+    assert "`" not in note
+
+
+def test_a_slip_the_reader_sees_past_is_repaired():
+    """Issue #1376: a reason over the cap is cut to it, a severity reads
+    with a lens reply's leniency, and a severity on a drop is left out and
+    named."""
+    long = "x" * (MERGE_REASON_CHARS + 1)
+    parsed = parse_merge_reply(
+        reply(
+            clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": long}],
+            dispositions=[
+                {"id": "L3-F1", "action": "downgrade", "severity": " Nit", "reason": long},
+                {"id": "L4-F1", "action": "downgrade", "severity": "low", "reason": "r"},
+                {"id": "L5-F1", "action": "drop", "severity": "nit", "reason": "r"},
+            ],
+        )
+    )  # fmt: skip
+    cut = "x" * (MERGE_REASON_CHARS - 3) + "..."
+    assert parsed.clusters[0].reason == parsed.dispositions[0].reason == cut
+    assert [d.severity for d in parsed.dispositions] == [
+        Severity.NIT,
+        Severity.NIT,
+        None,
+    ]
+    assert parsed.ignored == (
+        "disposition 3: a drop carries no severity -- the severity is ignored",
+    )
+
+
+def test_a_null_list_and_an_extra_key_do_not_refuse_the_reply():
+    parsed = parse_merge_reply(
+        '{"clusters": null, "dispositions": [{"id": "L1-F1", "action": "drop", '
+        '"reason": "r"}], "summary": "done"}'
+    )
+    assert parsed.clusters == () and len(parsed.dispositions) == 1
+    assert parsed.ignored == ("the reply has keys outside clusters and dispositions",)
+
+
+@pytest.mark.parametrize("tools", [False, True])
+def test_the_prompt_states_the_reason_cap(tools):
+    system = " ".join(merge_system("f00dfeed", tools).split())
+    assert f"at most {MERGE_REASON_CHARS} characters" in system
+    # The tool procedure's own ask, the one that lists what a reason names.
+    own = f"lines you read, in at most {MERGE_REASON_CHARS} characters" in system
+    assert own is tools
 
 
 def test_a_cluster_merges_into_the_strongest_member_with_every_lens_named():

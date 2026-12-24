@@ -1074,7 +1074,7 @@ def test_an_exec_429s_retry_after_is_honored_over_the_schedule(monkeypatch):
     so a wait that lost the multiplier sleeps 30s and fails here."""
     slept: list[float] = []
     monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
-    monkeypatch.setattr("atlas_reviewer.runner.random.uniform", lambda low, high: high)
+    monkeypatch.setattr("atlas_reviewer.retry.random.uniform", lambda low, high: high)
     api = _flaky(
         "exec",
         RateLimitedError("Sprites HTTP 429 for POST", retry_after=30.0),
@@ -1388,7 +1388,7 @@ def test_the_default_schedule_is_the_six_doubling_waits(monkeypatch):
     """Literal pins for the values #690 asked to lengthen: the default
     retry count, the Retry-After cap, and the exact waits the schedule
     produces -- none of them free to drift with the tests."""
-    monkeypatch.setattr("atlas_reviewer.runner.random.uniform", lambda low, high: 1.0)
+    monkeypatch.setattr("atlas_reviewer.retry.random.uniform", lambda low, high: 1.0)
     slept = []
     monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
 
@@ -1423,7 +1423,7 @@ def test_the_jitter_scales_the_scheduled_wait(monkeypatch):
     """With the jitter pinned low, every wait is half the scheduled one --
     so a schedule that lost its jitter, or its per-wait cap, names itself
     in the waits that were slept."""
-    monkeypatch.setattr("atlas_reviewer.runner.random.uniform", lambda low, high: 0.5)
+    monkeypatch.setattr("atlas_reviewer.retry.random.uniform", lambda low, high: 0.5)
     slept = []
     monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
 

@@ -72,7 +72,7 @@ from atlas_reviewer.completions import (
 )
 from atlas_reviewer.egress import TenantEndpointTransport
 from atlas_reviewer.funding import FundingChoice
-from atlas_reviewer.http import HttpResponse, UrllibTransport, safe_url
+from atlas_reviewer.http import HttpResponse, UrllibTransport, answered, safe_url
 from atlas_reviewer.installation_store import TenantCredentials
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
@@ -381,12 +381,14 @@ class TenantEndpointProvider:
             }
         ).encode()
         try:
-            resp = self._transport.request(
-                "POST",
-                url,
-                self.request_headers(),
-                body,
-                self._timeout_s,
+            resp = answered(
+                lambda: self._transport.request(
+                    "POST",
+                    url,
+                    self.request_headers(),
+                    body,
+                    self._timeout_s,
+                )
             )
         except ResponseTooLargeError as exc:
             # The body arrived and then exceeded the read cap. The
@@ -583,14 +585,17 @@ class TenantLensModel:
         """The request, once. A timeout raises `TransportTimeoutError`
         for the loop's retry; any other failure before a response
         arrived is a `TransportError`; an arrived-but-too-large response
-        is a model-level error, not a transport one."""
+        is a model-level error, not a transport one. An error answer whose
+        body was cut or stalled is read by its status."""
         try:
-            return self.provider._transport.request(
-                "POST",
-                url,
-                self.provider.request_headers(),
-                body,
-                self.provider._timeout_s,
+            return answered(
+                lambda: self.provider._transport.request(
+                    "POST",
+                    url,
+                    self.provider.request_headers(),
+                    body,
+                    self.provider._timeout_s,
+                )
             )
         except TransportTimeoutError:
             raise
@@ -720,9 +725,13 @@ def _tenant_turn(
     finish = choice.get("finish_reason")
     _remember(data, usage_obj, served, finish)
     if finish == "length":
-        raise LimitRefused(
+        # Served and billed before the turn was rejected, as on the operator
+        # path (#913): without the cost a lens turn's settle keeps the whole
+        # reservation and a controller call's releases it at $0 (#1474).
+        refusal = LimitRefused(
             hit("max_output_tokens", bounds.max_output_tokens, "finish_reason=length")
         )
+        raise _priced(refusal, cost)
     message = choice.get("message")
     if not isinstance(message, dict):
         raise _priced(
@@ -861,7 +870,7 @@ def _is_dated_revision(served: str, model_id: str) -> bool:
 def _json_object(raw: bytes) -> Json:
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise BoundaryError(
             "the tenant endpoint returned a non-JSON response"
         ) from None
@@ -949,12 +958,14 @@ def _catalog_document(path: str) -> Json:
     the OpenRouter public catalog. A transport failure or a non-200 is
     the unknown-price refusal it is."""
     transport = UrllibTransport()
-    resp = transport.request(
-        "GET",
-        f"{CATALOG_API_URL}{path}",
-        {"User-Agent": "code-quality-atlas-reviewer", "Accept": "application/json"},
-        None,
-        CATALOG_TIMEOUT_S,
+    resp = answered(
+        lambda: transport.request(
+            "GET",
+            f"{CATALOG_API_URL}{path}",
+            {"User-Agent": "code-quality-atlas-reviewer", "Accept": "application/json"},
+            None,
+            CATALOG_TIMEOUT_S,
+        )
     )
     if resp.status != 200:
         raise PricingUnknownError(
@@ -963,7 +974,7 @@ def _catalog_document(path: str) -> Json:
         )
     try:
         data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise PricingUnknownError(
             "the operator's price table returned a non-JSON response"
         ) from None

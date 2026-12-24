@@ -8,14 +8,14 @@ concurrency group means two runs never overlap; this script adds the
 rest of what a safe deploy needs:
 
 1. **Decide.** The target is a commit, released under the image label
-   `main-<sha8>`. Nothing is deployed when both apps already run it (it
-   is still checked healthy, and a failure there fails the run), when a
-   newer commit is already live (a late run must never roll main back),
+   `main-<sha8>`. Nothing is deployed when both apps already run it, when
+   a newer commit is already live (a late run must never roll main back),
    or when nothing the image is built from changed since the live commit
    (the `COPY` sources in the Dockerfile, the Dockerfile, `.dockerignore`
-   and the two fly configs; `--force` waives only this last skip). An app
-   running mixed images has nothing single to roll back to, so the run
-   defers, forced or not.
+   and the two fly configs; `--force` waives only this last skip). What
+   is live is still checked healthy each time, and a failure there fails
+   the run. An app running mixed images or none has nothing single to
+   roll back to, so the run ends as `blocked`, forced or not.
 2. **Lock.** A release still in progress on either app (a deploy started
    by hand, outside the workflow) is waited out.
 3. **Drain.** The deploy starts only once the service's `/status` says
@@ -36,12 +36,20 @@ rest of what a safe deploy needs:
 6. **Roll back.** A failed deploy or check puts both apps back on the
    images they ran before, with the fly configs they were deployed
    with (Fly's own copy, else the file at the live image's commit; with
-   neither the run defers before changing anything, forced or not),
+   neither the run ends as `blocked` before changing anything, forced or
+   not),
    verifies both, and
    fails the run.
 
-Exit 0: deployed, skipped or deferred (the summary says which). Exit 1:
-the deploy failed (rolled back or not; the log says). Exit 2: bad
+A failed fly read (the Machines, the releases, the saved config) is tried
+again a few times before it counts, so one lost answer is not taken for a
+bad release. A refused token is not retried. Commands that change
+something (`deploy`, `machine start`) are never repeated this way.
+
+Exit 0: deployed, skipped, or deferred, which clears by itself (the
+summary says which). Exit 1: a person must look: the deploy failed (rolled
+back or not; the log says), the live release is unhealthy, or the run is
+blocked until somebody repairs the live state by hand. Exit 2: bad
 arguments or an unreadable repository.
 
 The fly tokens come from the environment: `FLY_DEPLOY_TOKEN_SERVICE` and
@@ -66,6 +74,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -94,10 +103,24 @@ HEALTH_ATTEMPTS = 12
 HEALTH_GAP_S = 10.0
 _STATUS_READ_ATTEMPTS = 3
 _HTTP_TIMEOUT_S = 10.0
+# The waits between tries of one fly read: four tries in all.
+READ_RETRY_DELAYS_S = (2.0, 5.0, 10.0)
+# What fly says when it refuses the token. Trying again cannot help, and
+# the message is what tells a person to renew it.
+_AUTH_ERROR_RE = re.compile(
+    r"unauthori[sz]ed|not authori[sz]ed|unauthenticated|not authenticated"
+    r"|must be authenticated|no access token|(?:invalid|expired)[^\n]{0,20} token"
+    r"|token[^\n]{0,40}(?:invalid|expired)",
+    re.IGNORECASE,
+)
 
 
 class DeployError(Exception):
     """A fly or git call failed, or the live state could not be read."""
+
+
+class UnreadableError(DeployError):
+    """A fly read kept failing. It says nothing about the release itself."""
 
 
 @dataclass(frozen=True)
@@ -202,28 +225,56 @@ def sha8_of(image: str | None) -> str | None:
     return match.group(1) if match else None
 
 
+def tag_of(image: str | None) -> str:
+    """The tag (or digest) that ends an image reference; "" without one."""
+    return (image or "").rpartition(":")[2]
+
+
 # --- reading the live state -------------------------------------------------------
 
 
 class Fly:
-    def __init__(self, runner: Runner, binary: str, tokens: dict[str, str]) -> None:
+    def __init__(
+        self,
+        runner: Runner,
+        binary: str,
+        tokens: dict[str, str],
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._run = runner
         self._bin = binary
         self._tokens = tokens
+        self._sleep = sleep
 
     def _call(self, app: str, *args: str) -> str:
         return self._run([self._bin, *args], {"FLY_API_TOKEN": self._tokens[app]})
 
+    def _read(self, app: str, *args: str, as_json: bool = True) -> Any:
+        """A call that changes nothing, tried again after a failure:
+        UnreadableError once every try failed, but a refused token is a
+        plain DeployError at once."""
+        delays = iter(READ_RETRY_DELAYS_S)
+        while True:
+            cause: Exception
+            try:
+                out = self._call(app, *args)
+                return json.loads(out) if as_json else out
+            except json.JSONDecodeError as exc:
+                cause = exc
+                problem = "fly answered something that is not JSON"
+            except DeployError as exc:
+                if _AUTH_ERROR_RE.search(str(exc)):
+                    raise
+                cause = exc
+                problem = str(exc)
+            delay = next(delays, None)
+            if delay is None:
+                raise UnreadableError(f"{app}: {problem}") from cause
+            self._sleep(delay)
+
     def state(self, app: str) -> AppState:
-        try:
-            machines = json.loads(
-                self._call(app, "machine", "list", "-a", app, "--json")
-            )
-            releases = json.loads(self._call(app, "releases", "-a", app, "--json"))
-        except json.JSONDecodeError as exc:
-            raise DeployError(
-                f"{app}: fly answered something that is not JSON"
-            ) from exc
+        machines = self._read(app, "machine", "list", "-a", app, "--json")
+        releases = self._read(app, "releases", "-a", app, "--json")
         rows = []
         for machine in machines or []:
             checks = machine.get("checks") or []
@@ -269,7 +320,9 @@ class Fly:
         could not. `config save` needs the file to exist already."""
         path.touch()
         try:
-            self._call(app, "config", "save", "-a", app, "-c", str(path), "-y")
+            self._read(
+                app, "config", "save", "-a", app, "-c", str(path), "-y", as_json=False
+            )
         except DeployError:
             return False
         return path.stat().st_size > 0
@@ -333,8 +386,9 @@ def decide(
     *,
     force: bool = False,
 ) -> str:
-    """DEPLOY, SKIP (logged why), or LIVE: both apps already carry the
-    target, which the caller still checks is healthy. `force` waives
+    """DEPLOY, or one of two reasons not to: SKIP (logged why) and LIVE
+    (both apps already carry the target). The caller still checks that
+    what runs is healthy before it accepts either. `force` waives
     only the no-image-change skip, never the already-live or newer-live
     guards."""
     label = label_for(target)
@@ -509,7 +563,11 @@ def verify_service(
         if stopped and not started_once:
             for machine_id in stopped:
                 report.log(f"service Machine {machine_id} is stopped; starting it")
-                fly.start(SERVICE_APP, machine_id)
+                try:
+                    fly.start(SERVICE_APP, machine_id)
+                except DeployError as exc:
+                    # The state was read; it is the service that is down.
+                    report.log(f"service Machine {machine_id} did not start: {exc}")
             started_once = True
             waits.sleep(waits.health_gap_s)
             continue
@@ -532,7 +590,9 @@ def rollback(
 ) -> bool:
     """Put each app back on its earlier image, with the fly config that
     image was released with (`configs`), and verify both; True if both
-    verify. A failure on one app never stops the other's attempt.
+    verify. A failure on one app never stops the other's attempt, and an
+    app whose state cannot be read gets its earlier image anyway: a
+    needless redeploy is better than leaving the failed release up.
 
     The service goes first, since it is what takes webhooks. Before the
     workers are replaced, a review that started on a new worker meanwhile
@@ -547,10 +607,15 @@ def rollback(
             ok = False
             continue
         try:
-            if app == WORKERS_APP and not wait_workers_idle(fly, waits, report):
-                report.log("a worker is still running a review; replacing it anyway")
-            if fly.state(app).image() == image:
-                continue
+            try:
+                if app == WORKERS_APP and not wait_workers_idle(fly, waits, report):
+                    report.log(
+                        "a worker is still running a review; replacing it anyway"
+                    )
+                if fly.state(app).image() == image:
+                    continue
+            except UnreadableError as exc:
+                report.log(f"{app}: its state cannot be read ({exc}); going ahead")
             report.log(f"{app}: rolling back to {image}")
             fly.deploy(app, configs[app], image=image)
         except DeployError as exc:
@@ -560,7 +625,7 @@ def rollback(
         (WORKERS_APP, lambda label: verify_workers(fly, label, report)),
         (SERVICE_APP, lambda label: verify_service(fly, label, waits, report, health)),
     ):
-        label = (before[app].image() or "").rpartition(":")[2]
+        label = tag_of(before[app].image())
         if not label:
             continue
         try:
@@ -615,25 +680,30 @@ def deploy_target(
         return 0
     before = {app: fly.state(app) for app in (SERVICE_APP, WORKERS_APP)}
     choice = decide(target, before, git, patterns, report, force=force)
-    if choice == SKIP:
-        return 0
-    if choice == LIVE:
-        # A run that failed and could not roll back leaves the target's
-        # tag live; the next run must not call that a success.
-        if verify_workers(fly, label, report) and verify_service(
-            fly, label, waits, report, health
-        ):
-            report.outcome = "skipped: already live"
-            return 0
-        report.outcome = "failed: the live release is unhealthy"
-        return 1
     unrestorable = [app for app, st in before.items() if st.image() is None]
     if unrestorable:
-        report.outcome = "deferred: no single image to roll back to"
+        report.outcome = "blocked: no single image to roll back to"
         report.log(
             f"{', '.join(unrestorable)} runs mixed or no images; a failed deploy"
             " could not be undone. Put it on one image by hand first."
         )
+        return 1
+    if choice in (SKIP, LIVE):
+        # Nothing to deploy, but this run is also the only look at the apps
+        # from outside. A run that failed and could not roll back leaves a
+        # bad release live, and a docs-only commit on top of it (SKIP) must
+        # not make the next run green any more than the same commit (LIVE).
+        # Each app is held to the image it runs now, whatever commit it is.
+        live = {app: tag_of(st.image()) for app, st in before.items()}
+        # Both are always checked: a bad worker must not cost a stopped
+        # service its one start.
+        workers_ok = verify_workers(fly, live[WORKERS_APP], report)
+        service_ok = verify_service(fly, live[SERVICE_APP], waits, report, health)
+        if not (workers_ok and service_ok):
+            report.outcome = "failed: the live release is unhealthy"
+            return 1
+        if choice == LIVE:
+            report.outcome = "skipped: already live"
         return 0
     if not wait_idle(fly, waits, report, status):
         report.outcome = "deferred: reviews kept running"
@@ -642,8 +712,8 @@ def deploy_target(
     with tempfile.TemporaryDirectory(prefix="reviewer-deploy-") as workdir:
         configs = earlier_configs(fly, before, git, Path(workdir), report)
         if configs is None:
-            report.outcome = "deferred: no fly config to roll back to"
-            return 0
+            report.outcome = "blocked: no fly config to roll back to"
+            return 1
         # No claim fence exists, so look once more right before the
         # replacement: a worker the pool started since the idle check holds
         # a review. The window that remains is the deploy itself.
@@ -718,14 +788,15 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run) -> int:
             file=sys.stderr,
         )
         return 2
-    fly = Fly(runner, _fly_binary(), tokens)
+    waits = Waits(idle_s=args.idle_wait)
+    fly = Fly(runner, _fly_binary(), tokens, waits.sleep)
     try:
         code = deploy_target(
             args.sha,
             fly,
             git,
             patterns,
-            Waits(idle_s=args.idle_wait),
+            waits,
             report,
             force=args.force,
         )

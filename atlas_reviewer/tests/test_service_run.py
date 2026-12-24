@@ -32,7 +32,12 @@ from atlas_reviewer.lens_contract import (
     Severity,
     Valence,
 )
-from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
+from atlas_reviewer.ports import (
+    KEY_AUTH_REFUSED,
+    KEY_OUT_OF_CREDIT,
+    BoundaryError,
+    TransportTimeoutError,
+)
 from atlas_reviewer.quotes import QuoteSource
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.review_wide import InstallationLimits, installation_limits
@@ -48,6 +53,7 @@ from atlas_reviewer.service_run import (
     APP_KEY_ENV,
     CLEANUP_WAIT_S,
     MAX_SERVICE_DEADLINE_S,
+    MINT_UNAVAILABLE,
     MODE_AGENTIC,
     MODE_ONESHOT,
     READ_TOKEN_ENV,
@@ -74,7 +80,7 @@ from atlas_reviewer.service_run import (
     summarize_draft,
 )
 
-from .helpers import FIXTURE
+from .helpers import FIXTURE, cut_answer, ok
 from .helpers import HEAD as FIXTURE_HEAD
 
 SECRET = "webhook-secret-value"
@@ -507,6 +513,120 @@ def test_a_failed_mint_names_the_permissions_it_asked_for(monkeypatch):
         assert f"{optional} read" not in error
     assert "is a permission missing" in error
     assert "pem-secret-value" not in error
+
+
+MINT_ENV = {
+    APP_KEY_ENV: "pem-secret-value",
+    "ATLAS_GITHUB_APP_ID": "5648875",
+    "ATLAS_GITHUB_INSTALLATION_ID": "12345",
+}
+
+
+def _minted():
+    return ok(
+        {
+            "token": "ghs_read",
+            "expires_at": "2999-01-01T00:00:00Z",
+            "permissions": {"contents": "read"},
+        },
+        status=201,
+    )
+
+
+def _mints(monkeypatch, *answers):
+    """`_read_token`'s live path over scripted answers: the requests it
+    sends, and the waits between them."""
+    sent: list[tuple[str, str]] = []
+    waits: list[float] = []
+    pending = list(answers)
+
+    class Live:
+        def request(self, method, url, *_args, **_kw):
+            sent.append((method, url))
+            answer = pending.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    monkeypatch.setattr("atlas_reviewer.http.UrllibTransport", Live)
+    monkeypatch.setattr("atlas_reviewer.retry.time.sleep", waits.append)
+    monkeypatch.setattr("jwt.encode", lambda *_args, **_kw: "a.b.c")
+    return sent, waits
+
+
+@pytest.mark.parametrize(
+    "passing",
+    [
+        TransportTimeoutError("timed out"),
+        BoundaryError("connection refused"),
+        ok(status=502),
+        ok(status=403, headers={"Retry-After": "2"}),
+    ],
+)
+def test_a_mint_lost_in_passing_is_sent_again_and_the_review_starts(
+    monkeypatch, tmp_path, passing
+):
+    """Issue #1392: the mint ran once, after the job was claimed, so one
+    timeout cost the review and blamed the App's permissions."""
+    sent, waits = _mints(monkeypatch, passing, _minted())
+    started: list[object] = []
+
+    def popen(_argv, **kwargs):
+        started.append(kwargs["env"][READ_TOKEN_ENV])
+        return _Proc(0)
+
+    make_runner(
+        RunConfig("offline", False, tmp_path),
+        MINT_ENV,
+        popen=popen,
+        sleeper=lambda _seconds: None,
+    )(PrEvent(REPO, 7, SHA), threading.Event())
+    assert started == ["ghs_read"]
+    assert (len(sent), len(waits)) == (2, 1)
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        (TransportTimeoutError("timed out"), "TransportTimeoutError"),
+        (ok(status=503), "HTTP 503"),
+        (ok(status=500), "HTTP 500"),
+        (ok(status=403, headers={"Retry-After": "9"}), "HTTP 403, rate limited"),
+    ],
+)
+def test_a_mint_that_keeps_failing_in_passing_does_not_blame_a_permission(
+    monkeypatch, answer, why
+):
+    from atlas_reviewer.service_status import REFUSED, phase_for_error
+
+    _mints(monkeypatch, *[answer] * 3)
+    token, error = _read_token(MINT_ENV, PrEvent(REPO, 7, SHA))
+    assert (token, error) == ("", f"{MINT_UNAVAILABLE} ({why})")
+    assert phase_for_error(error) == (REFUSED, "github-unavailable")
+
+
+def test_a_mint_github_refuses_is_sent_once_and_names_the_permissions(monkeypatch):
+    sent, waits = _mints(monkeypatch, ok(status=403))
+    _token, error = _read_token(MINT_ENV, PrEvent(REPO, 7, SHA))
+    assert error == (
+        "could not mint a read token (MintError): the installation must grant "
+        "contents read, pull_requests read, metadata read; is a permission missing?"
+    )
+    assert (len(sent), waits) == (1, [])
+
+
+def test_a_cut_422_mints_without_the_optional_reads_at_once(monkeypatch):
+    sent, waits = _mints(monkeypatch, cut_answer(422), _minted())
+    assert _read_token(MINT_ENV, PrEvent(REPO, 7, SHA)) == ("ghs_read", "")
+    assert (len(sent), waits) == (2, [])
+
+
+def test_a_token_refresh_for_a_waiting_worker_is_not_retried(monkeypatch):
+    """The worker's request waits `FETCH_TIMEOUT_S`; a refresh that fails
+    keeps the token minted at submit, so waiting here would lose the run."""
+    sent, waits = _mints(monkeypatch, ok(status=502))
+    assert _read_token(MINT_ENV, PrEvent(REPO, 7, SHA), retry=False)[0] == ""
+    assert (len(sent), waits) == (1, [])
 
 
 def test_a_bad_app_id_does_not_start_the_child_or_echo_the_key(tmp_path):

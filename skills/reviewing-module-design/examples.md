@@ -274,18 +274,22 @@ function applyDiscount(customer) {
 class EmailAddress:
     value: str
 
+    def __post_init__(self) -> None:            # runs for the constructor and for parse
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+", self.value):
+            raise InvalidEmail(self.value)
+
     @classmethod
     def parse(cls, raw: str) -> "EmailAddress":
-        if "@" not in raw:
-            raise InvalidEmail(raw)
         return cls(raw.strip().lower())
 ```
 
 **Expected finding:** None — untrusted input is parsed once into a precise immutable
-type at the boundary (parse-don't-validate); downstream code can't hold an invalid
-`EmailAddress`. Report "No findings". Do NOT flag the small surface as "needs more
-methods," do NOT suggest an interface/abstract base for a single implementation, and
-do NOT call a deliberately narrow value object "anemic."
+type at the boundary (parse-don't-validate), and the check lives in `__post_init__`,
+so neither the constructor nor `parse` can hand downstream code a value that fails it.
+(A check in `parse` alone would leave the public constructor open.) Report
+"No findings". Do NOT flag the small surface as "needs more methods," do NOT suggest an
+interface/abstract base for a single implementation, and do NOT call a deliberately
+narrow value object "anemic."
 
 ## Good → no finding
 
@@ -296,8 +300,23 @@ type PaymentState =
   | { kind: "pending" }
   | { kind: "settled"; settledAt: Date }
   | { kind: "failed"; reason: string };
+
+function assertNever(x: never): never {
+  throw new Error(`unhandled state: ${JSON.stringify(x)}`);
+}
+
+function statusLine(state: PaymentState): string {
+  switch (state.kind) {
+    case "pending": return "Pending";
+    case "settled": return `Settled ${state.settledAt.toISOString()}`;
+    case "failed": return `Failed: ${state.reason}`;
+    default: return assertNever(state);
+  }
+}
 ```
 
 **Expected finding:** None — a tagged union where each state carries exactly its own
-data; illegal combinations are unrepresentable and `switch` over `kind` is
-compiler-checked for exhaustiveness. Report "No findings"; do not invent issues.
+data, so illegal combinations are unrepresentable, and the `assertNever` default turns
+a missing case into a compile error. (The union alone does not: TypeScript accepts a
+`switch` that skips a variant unless a declared return type or a lint rule catches
+it.) Report "No findings"; do not invent issues.

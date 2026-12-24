@@ -7,8 +7,8 @@ job on `python || requirements`, which skipped the job -- and with it the
 markdownlint/shellcheck/actionlint steps whose `if:` gates can then never
 fire -- on markdown-only, shell-only and workflows-only PRs, exactly the
 coverage #339's per-step gating exists to keep (a new workflow file under
-`.github/` gets no actionlint at all, since the `python` filter lists only
-ci.yml there). The `gate` aggregator counts a skipped job as passing by
+`.github/` got no actionlint at all, since the `python` filter then listed
+only ci.yml there). The `gate` aggregator counts a skipped job as passing by
 design, so the drop reported green rather than red: no CI signal would
 have caught it. This is that signal, in the repo's established
 `test_ci_*` shape: for every job in ci.yml, every `needs.changes.outputs.*`
