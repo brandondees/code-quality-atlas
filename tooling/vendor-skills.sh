@@ -366,15 +366,23 @@ vendor_one() {
   return 0
 }
 
+# Copy the license and record in the marker that this run wrote it. A run that
+# stops before write_marker_and_summary leaves no `# source=` line, so this one
+# is how do_uninstall tells the license from a file the target repo already had
+# (#1341). The end-of-run rewrite drops it; `# source=` then says the same.
+write_license() {
+  local dest_root=$1
+  cp "LICENSE-CC-BY-4.0" "$dest_root/LICENSE-CC-BY-4.0"
+  grep -q '^# license=' "$dest_root/$MARKER_NAME" 2>/dev/null ||
+    printf '# license=LICENSE-CC-BY-4.0\n' >>"$dest_root/$MARKER_NAME"
+}
+
 # The skill content copied by vendor_one is CC BY 4.0 (LICENSE-CC-BY-4.0), which
 # requires attribution on redistribution. Vendor the actual license text
 # alongside the notice — not just a link to it — so a target repo's copy is
 # self-contained and doesn't depend on a live fetch from GitHub to see the
 # terms it's actually operating under (issue #1157, filed against a consumer
 # repo whose copy had only the link).
-#
-# NOTICE.md goes first: do_uninstall takes a license with no notice beside it,
-# after a run that never finished, for the target repo's own file.
 write_attribution() {
   local dest_root=$1 sha=$2
   if [ "$sha" = "<self>" ]; then
@@ -405,7 +413,7 @@ this repo's own maintainers placed here directly, not through this tool)
 is not covered by this notice and carries its own license/attribution —
 see that subdirectory's own files, not this one (issue #375).
 EOF
-    cp "LICENSE-CC-BY-4.0" "$dest_root/LICENSE-CC-BY-4.0"
+    write_license "$dest_root"
     return 0
   fi
   cat >"$dest_root/NOTICE.md" <<EOF
@@ -430,7 +438,7 @@ the target repo's own maintainers placed here directly, not through this
 tool) is not covered by this notice and carries its own license/attribution
 — see that subdirectory's own files, not this one (issue #375).
 EOF
-  cp "LICENSE-CC-BY-4.0" "$dest_root/LICENSE-CC-BY-4.0"
+  write_license "$dest_root"
 }
 
 # Ensure one PostToolUse/PreToolUse hook entry exists in a settings.json
@@ -655,12 +663,11 @@ do_uninstall() {
   if [ -e "$notice" ] && ! grep -qF 'by `tooling/vendor-skills.sh`.' "$notice" 2>/dev/null; then
     attribution_is_ours=0
   fi
-  # A missing notice normally means someone removed it after a finished run,
-  # so the license beside it is still this tool's. A marker with no source=
-  # line is from a run that stopped partway (#1341): with no notice yet, that
-  # run never reached the license, so one that is there was there before.
-  if [ ! -e "$notice" ] && [ -e "$license" ] && [ "$FORCE" -ne 1 ] &&
-    ! grep -q '^# source=' "$marker"; then
+  # A finished run always wrote the license, and one that stopped partway
+  # (#1341) says so in the marker if it got that far. With neither line, a
+  # license that is there was there before, whether or not a notice is.
+  if [ -e "$license" ] && [ "$FORCE" -ne 1 ] &&
+    ! grep -Eq '^# (source|license)=' "$marker"; then
     printf 'Warning: leaving %s in place -- the run being removed stopped before it wrote one, so this looks like your own file; delete it by hand if not.\n' \
       "$license" >&2
     license=
@@ -692,17 +699,17 @@ do_uninstall() {
     # (#377's own reasoning for why --prune rewrites rather than deletes
     # wholesale). NOTICE.md/LICENSE-CC-BY-4.0 stay too in this case.
     if [ "$attribution_is_ours" -ne 1 ]; then
-      printf 'Warning: %s does not look like something this tool wrote (missing its attribution signature) -- leaving it and %s in place; pass --force to remove them anyway, or delete them by hand if you are sure.\n' \
-        "$notice" "$license" >&2
+      printf 'Warning: %s does not look like something this tool wrote (missing its attribution signature) -- leaving it%s in place; pass --force to remove what is left anyway, or delete it by hand if you are sure.\n' \
+        "$notice" "${license:+ and $license}" >&2
     fi
-    # Read before the redirect below truncates the marker. Without this line
-    # the next --uninstall takes a finished run for one that stopped partway.
-    local source_line
-    source_line=$(grep -m1 '^# source=' "$marker") || source_line=
+    # Read before the redirect below truncates the marker. Without these
+    # lines the next --uninstall takes the license for the target repo's own.
+    local ownership_lines
+    ownership_lines=$(grep -E '^# (source|license)=' "$marker") || ownership_lines=
     {
       printf '# code-quality-atlas vendored skills — do not hand-edit; regenerate with tooling/vendor-skills.sh\n'
       printf '# format=%s\n' "$MARKER_FORMAT"
-      [ -z "$source_line" ] || printf '%s\n' "$source_line"
+      [ -z "$ownership_lines" ] || printf '%s\n' "$ownership_lines"
       local old
       # Guarded on count (same bash-3.2 "${ARR[@]}" nounset hazard as the
       # OLD_NAMES loop above) -- skipped_names is legitimately empty right

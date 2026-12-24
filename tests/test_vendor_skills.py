@@ -1189,6 +1189,49 @@ def test_uninstalling_a_partial_run_keeps_a_license_that_was_already_there(tmp_p
     assert [p.name for p in skills_dir.iterdir()] == ["LICENSE-CC-BY-4.0"]
 
 
+def test_a_run_that_stopped_between_the_notice_and_the_license_keeps_the_license(
+    tmp_path,
+):
+    """The notice is this tool's, but the run never got to the license: the
+    one that is there is the target repo's. A signed notice alone must not
+    let --uninstall delete it."""
+    target = tmp_path / "target-repo"
+    skills_dir = target / ".claude" / "skills"
+    # A directory where the license file goes, holding one of the same name
+    # as a directory, makes the copy fail after the notice is written.
+    (skills_dir / "LICENSE-CC-BY-4.0" / "LICENSE-CC-BY-4.0").mkdir(parents=True)
+    assert run_vendor_raw(target, "--collapsed").returncode != 0
+    assert "tooling/vendor-skills.sh" in (skills_dir / "NOTICE.md").read_text()
+
+    (skills_dir / "LICENSE-CC-BY-4.0" / "LICENSE-CC-BY-4.0").rmdir()
+    (skills_dir / "LICENSE-CC-BY-4.0").rmdir()
+    license_file = skills_dir / "LICENSE-CC-BY-4.0"
+    license_file.write_text("the target repo's own copy\n")
+    result = run_vendor(target, "--uninstall")
+    assert "leaving" in result.stderr
+    assert [p.name for p in skills_dir.iterdir()] == ["LICENSE-CC-BY-4.0"]
+    assert license_file.read_text() == "the target repo's own copy\n"
+
+
+def test_uninstalling_a_run_that_stopped_after_the_license_removes_it(tmp_path):
+    """The other side: this run wrote the license and then stopped, so the
+    marker says so and --uninstall leaves nothing behind, also when the
+    notice is gone by then."""
+    target = tmp_path / "target-repo"
+    skills_dir = target / ".claude" / "skills"
+    skills_dir.mkdir(parents=True)
+    (target / ".claude" / "settings.json").write_text("{not json\n")
+    failed = run_vendor_raw(target, "--collapsed", "--with-lens-coverage-hook")
+    assert failed.returncode != 0
+    assert (skills_dir / "LICENSE-CC-BY-4.0").is_file()
+    assert "# source=" not in (skills_dir / ".atlas-vendored").read_text()
+
+    (skills_dir / "NOTICE.md").unlink()
+    result = run_vendor(target, "--uninstall")
+    assert "leaving" not in result.stderr
+    assert not skills_dir.exists()
+
+
 def test_uninstalling_again_after_a_kept_notice_still_removes_the_license(tmp_path):
     """An --uninstall that leaves an edited NOTICE.md rewrites the marker.
     That marker still says the run finished, so once the notice is gone the
