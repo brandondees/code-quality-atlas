@@ -5748,8 +5748,10 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
             f"audit-fixture: {name!r} is not a planned shard; audit-plan lists them"
         )
     ceiling = plan.budget_usd
-    raw_ceiling = args.review_ceiling_usd or run.env.get("ATLAS_REVIEW_CEILING_USD")
-    if raw_ceiling:
+    raw_ceiling = args.review_ceiling_usd
+    if raw_ceiling is None:
+        raw_ceiling = run.env.get("ATLAS_REVIEW_CEILING_USD") or None
+    if raw_ceiling is not None:
         try:
             operator = Decimal(raw_ceiling)
         except ArithmeticError:
@@ -5764,7 +5766,7 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
     else:
         ceiling = min(ceiling, DEFAULT_REVIEW_CEILING_USD)
     try:
-        audit_fixture.with_ceiling("", ceiling)  # refuse before anything is written
+        ceiling = audit_fixture.round_ceiling(ceiling)  # refuse before writing
     except ValueError as exc:
         raise UsageError(f"audit-fixture: {exc}") from None
     excluded = [re.compile(x) for x in settings.exclude]

@@ -185,3 +185,11 @@ def test_each_copy_carries_one_guidelines_list():
     assert "docs/research/README.md" not in _GUIDELINES_LIST.search(
         _read("templates/REVIEW.md")
     ).group(0)
+
+
+def test_the_template_ships_no_live_audit_exclude_line():
+    """The root copy's `audit_paths_exclude:` is this repo's own setting and
+    normalized out of the comparison, so the template must not carry one."""
+    assert not re.search(
+        r"^audit_paths_exclude:", _read("templates/REVIEW.md"), re.MULTILINE
+    )

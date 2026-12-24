@@ -278,3 +278,101 @@ def test_the_flag_sets_the_ceiling_and_a_sub_cent_one_writes_nothing(tmp_path):
     )
     assert code == 2 and "one cent" in err
     assert not (tmp_path / "fx2").exists()
+
+
+def test_with_ceiling_edges():
+    from decimal import Decimal
+
+    from atlas_reviewer.audit_fixture import round_ceiling, with_ceiling
+
+    assert round_ceiling(Decimal("1.999")) == Decimal("1.99")
+    one = with_ceiling("note\u2028review_ceiling_usd: 25\n", Decimal(6))
+    assert one.count("review_ceiling_usd:") == 1
+    big = "x" * 65_520 + "\n"
+    with pytest.raises(ValueError, match="size bound"):
+        with_ceiling(big, Decimal(6))
+
+
+def test_an_empty_flag_is_refused_and_the_printed_ceiling_is_the_stored_one(tmp_path):
+    repo = _git(tmp_path / "r")
+    code, _, err = _run(
+        "audit-fixture",
+        "--root",
+        str(repo),
+        "--out",
+        str(tmp_path / "a"),
+        "--review-ceiling-usd",
+        "",
+    )
+    assert code == 2 and "number" in err
+    code, out, _ = _run(
+        "audit-fixture",
+        "--root",
+        str(repo),
+        "--out",
+        str(tmp_path / "b"),
+        "--review-ceiling-usd",
+        "1.999",
+    )
+    assert code == 0 and "$1.99" in out and "$2.00" not in out
+
+
+def test_a_non_utf8_base_review_md_keeps_its_bytes(tmp_path):
+    from decimal import Decimal
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    (repo / "REVIEW.md").write_bytes(b"review_dependency_advisories: off\n\xff\n")
+    out, _ = build_shard_fixture(
+        repo,
+        ["a.py", "REVIEW.md"],
+        "s",
+        ["a.py"],
+        tmp_path / "fx",
+        ceiling_usd=Decimal(3),
+    )
+    base = next(d for d in out.iterdir() if d.name.startswith("source-"))
+    data = (base / "REVIEW.md").read_bytes()
+    assert data.startswith(b"review_dependency_advisories: off\n\xff\n")
+    assert data.endswith(b"review_ceiling_usd: 3.00\n")
+
+
+def test_an_over_bound_review_md_is_refused_before_anything_is_written(tmp_path):
+    from decimal import Decimal
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    (repo / "REVIEW.md").write_text("review_ceiling_usd: 25\n" + "x" * 65_520 + "\n")
+    with pytest.raises(ValueError, match="size bound"):
+        build_shard_fixture(
+            repo,
+            ["a.py", "REVIEW.md"],
+            "s",
+            ["a.py"],
+            tmp_path / "fx",
+            ceiling_usd=Decimal(6),
+        )
+    assert not (tmp_path / "fx").exists() or not any((tmp_path / "fx").iterdir())
+
+
+def test_crlf_in_the_base_review_md_is_kept(tmp_path):
+    from decimal import Decimal
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    (repo / "REVIEW.md").write_bytes(b"keep: me\r\nreview_ceiling_usd: 25\r\n")
+    out, _ = build_shard_fixture(
+        repo,
+        ["a.py", "REVIEW.md"],
+        "s",
+        ["a.py"],
+        tmp_path / "fx",
+        ceiling_usd=Decimal(6),
+    )
+    base = next(d for d in out.iterdir() if d.name.startswith("source-"))
+    assert (
+        base / "REVIEW.md"
+    ).read_bytes() == b"keep: me\r\nreview_ceiling_usd: 6.00\n"
