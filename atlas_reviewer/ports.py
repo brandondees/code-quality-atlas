@@ -14,10 +14,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from functools import partial
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from atlas_reviewer.prompt import LoadedLens, Prompt, UntrustedBlock
 from atlas_reviewer.redact import RedactedText, redact
+
+if TYPE_CHECKING:
+    from atlas_reviewer.http import HttpResponse
 
 Json = Mapping[str, Any]
 
@@ -60,6 +63,12 @@ class BoundaryError(RuntimeError):
     http_status: int | None = None
     """The HTTP status the failure's response carried, when one arrived;
     None for a transport failure the server never answered."""
+
+    cut_answer: HttpResponse | None = None
+    """The status and headers of a non-2xx answer whose body did not
+    arrive whole, with an empty body, attached by `UrllibTransport`. The
+    server's verdict is known even though its words are not, so a caller
+    that decides on the status reads it here (`http.known_answer`)."""
 
     request_id: str = ""
     """The request id the failed response's headers named, when it sent

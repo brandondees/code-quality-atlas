@@ -118,7 +118,9 @@ class RetryingTransport:
     A wait the server named is kept, never shortened: one longer than the
     backoff allows, or than what is left of `total_s`, ends the retries, and
     the caller gets the answer it had. A request that never got an answer
-    raises `TransportError` (a timeout stays a `TransportTimeoutError`)."""
+    raises `TransportError` (a timeout stays a `TransportTimeoutError`). An
+    error answer whose body was cut is judged by its status, like a whole
+    one, and raises with that status still on it."""
 
     def __init__(
         self,
@@ -159,6 +161,7 @@ class RetryingTransport:
                 return exc
             except BoundaryError as exc:
                 lost = TransportError(str(exc))
+                lost.cut_answer, lost.http_status = exc.cut_answer, exc.http_status
                 lost.__cause__ = exc
                 return lost
 
@@ -180,13 +183,14 @@ class RetryingTransport:
     def _wait(self, result: HttpResponse | TransportError, number: int) -> float | None:
         """Seconds before the next attempt, or None when there is none."""
         named: float | None = None
-        if isinstance(result, HttpResponse):
-            if rate_limited(result):
-                named = rate_limit_wait(result, self._now)
+        answer = result if isinstance(result, HttpResponse) else result.cut_answer
+        if answer is not None:
+            if rate_limited(answer):
+                named = rate_limit_wait(answer, self._now)
                 cap = self._backoff.retry_after_cap_s
                 if cap is not None and named > cap:
                     return None
-            elif result.status not in PASSING_STATUSES:
+            elif answer.status not in PASSING_STATUSES:
                 return None
         wait = self._backoff.wait(number, named)
         with self._lock:

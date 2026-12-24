@@ -28,7 +28,7 @@ from typing import Any
 
 import jwt
 
-from atlas_reviewer.http import HttpResponse, Transport, safe_url
+from atlas_reviewer.http import HttpResponse, Transport, known_answer, safe_url
 from atlas_reviewer.ports import BoundaryError, Clock
 
 _monotonic = time.monotonic
@@ -275,19 +275,20 @@ class AppInstallationTokens:
         body: dict[str, Any] = {"permissions": dict(permissions)}
         if self._repositories:
             body["repositories"] = list(self._repositories)
-        resp = self._transport.request(
-            "POST",
-            url,
-            {
-                "Authorization": f"Bearer {self._jwt()}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "code-quality-atlas-reviewer",
-                "Content-Type": "application/json",
-            },
-            json.dumps(body).encode(),
-            self._mint_timeout(),
-        )
+        headers = {
+            "Authorization": f"Bearer {self._jwt()}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "code-quality-atlas-reviewer",
+            "Content-Type": "application/json",
+        }
+        try:
+            resp = self._transport.request(
+                "POST", url, headers, json.dumps(body).encode(), self._mint_timeout()
+            )
+        except BoundaryError as exc:
+            # The status alone decides what a refused mint means.
+            resp = known_answer(exc)
         if resp.status != 201:
             raise MintError(
                 f"GitHub App token mint: HTTP {resp.status} for {safe_url(url)}",

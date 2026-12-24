@@ -92,8 +92,30 @@ def test_a_cut_or_garbled_reply_is_a_boundary_error(reply):
 
 def test_an_error_body_that_stalls_is_a_transport_timeout():
     head = b"HTTP/1.1 503 Busy\r\nContent-Length: 100\r\n\r\nhel"
-    with raw_server(head, stall=True) as port, pytest.raises(TransportTimeoutError):
+    with (
+        raw_server(head, stall=True) as port,
+        pytest.raises(TransportTimeoutError) as failed,
+    ):
         _transport().request("GET", f"http://127.0.0.1:{port}/", {}, None, 0.3)
+    assert failed.value.cut_answer is not None
+    assert failed.value.cut_answer.status == 503
+
+
+@pytest.mark.parametrize(
+    "framing", [b"Content-Length: 100", b"Transfer-Encoding: chunked"]
+)
+def test_a_cut_error_body_keeps_the_status_and_headers_that_arrived(framing):
+    """The server's answer to the request is known even though its words
+    about it are lost; a cut 200 has no such answer."""
+    head = b" X\r\nRetry-After: 9\r\n" + framing + b"\r\n\r\n64\r\nhel"
+    with raw_server(b"HTTP/1.1 429" + head) as port, pytest.raises(BoundaryError) as e:
+        _transport().request("GET", f"http://127.0.0.1:{port}/", {}, None, 5)
+    answer = e.value.cut_answer
+    assert answer is not None and e.value.http_status == 429
+    assert (answer.status, answer.header("retry-after"), answer.body) == (429, "9", b"")
+    with raw_server(b"HTTP/1.1 200" + head) as port, pytest.raises(BoundaryError) as e:
+        _transport().request("GET", f"http://127.0.0.1:{port}/", {}, None, 5)
+    assert (e.value.cut_answer, e.value.http_status) == (None, None)
 
 
 @pytest.mark.parametrize(

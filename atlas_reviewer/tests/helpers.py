@@ -31,6 +31,7 @@ from atlas_reviewer.lenses import LensLibrary
 # this module, and the dry run uses the same class
 # (`atlas_reviewer.local_runner`).
 from atlas_reviewer.local_runner import LocalSprites  # noqa: F401
+from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.redact import redact
 
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "sample-pr"
@@ -115,6 +116,14 @@ def raw_server(reply: bytes, *, stall: bool = False) -> Iterator[int]:
             socket.create_connection(("127.0.0.1", port), timeout=1).close()
         thread.join(5)
         listener.close()
+
+
+def cut_answer(status: int, headers: dict[str, str] | None = None) -> BoundaryError:
+    """The error a transport raises for a non-2xx answer whose body was cut."""
+    error = BoundaryError(f"POST failed: IncompleteRead ({status})")
+    error.cut_answer = HttpResponse(status, headers or {}, b"")
+    error.http_status = status
+    return error
 
 
 def source_tarball(files: dict[str, bytes] | None = None, top: str = "src") -> bytes:

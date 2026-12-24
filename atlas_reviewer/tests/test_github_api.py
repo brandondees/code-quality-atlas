@@ -15,7 +15,7 @@ from atlas_reviewer.ports import (
 )
 from atlas_reviewer.retry import RetryingTransport
 
-from .helpers import HEAD, Recorder, fake_token, ok
+from .helpers import HEAD, Recorder, cut_answer, fake_token, ok
 
 TOKEN = fake_token("ghs_")
 API = "https://api.github.com"
@@ -387,6 +387,26 @@ def test_a_refusal_says_whether_to_wait_to_fix_a_permission_or_that_it_is_too_bi
     big = refused(ok(status=406), "get_pull_diff")
     assert "over what GitHub serves" in str(big)
     assert waits == []
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "error"),
+    [(404, {}, NotFoundError), (429, {"Retry-After": "600"}, RateLimitedError)],
+)
+def test_a_refusal_whose_body_was_cut_is_still_read_by_its_status(
+    status, headers, error
+):
+    class Cut:
+        calls = 0
+
+        def request(self, *_args, **_kw):
+            self.calls += 1
+            raise cut_answer(status, headers)
+
+    t = Cut()
+    with pytest.raises(error) as info:
+        retrying(t, []).get_pull("o/r", 1)
+    assert (info.value.http_status, t.calls) == (status, 1)
 
 
 def test_github_error_messages_do_not_carry_query_strings():

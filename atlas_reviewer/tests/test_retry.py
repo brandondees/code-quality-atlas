@@ -19,7 +19,7 @@ from atlas_reviewer.retry import (
     rate_limited,
 )
 
-from .helpers import FakeClock, ok
+from .helpers import FakeClock, cut_answer, ok
 
 URL = "https://api.github.com/x"
 FINE = ok({"x": 1})
@@ -95,6 +95,21 @@ def test_a_request_never_answered_ends_as_a_transport_error():
 @pytest.mark.parametrize("status", [200, 302, 400, 401, 403, 404, 406, 422, 500])
 def test_any_other_answer_stands_at_once(status):
     _, calls, _ = send(ok(status=status))
+    assert calls == 1
+
+
+def test_an_answer_whose_body_was_cut_is_judged_by_its_status():
+    """A refusal stands at once and keeps its status for the caller; a
+    gateway error or a rate limit is waited out like a whole one."""
+    result, calls, _ = send(cut_answer(422), method="GET")
+    assert isinstance(result, TransportError) and calls == 1
+    assert result.cut_answer is not None and result.cut_answer.status == 422
+    assert result.http_status == 422
+    result, calls, _ = send(cut_answer(503), FINE)
+    assert (result, calls) == (FINE, 2)
+    result, calls, waits = send(cut_answer(429, {"Retry-After": "30"}), FINE)
+    assert (result, calls) == (FINE, 2) and waits[0] >= 30
+    _, calls, _ = send(cut_answer(429, {"Retry-After": "600"}))
     assert calls == 1
 
 

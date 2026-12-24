@@ -80,7 +80,7 @@ from atlas_reviewer.service_run import (
     summarize_draft,
 )
 
-from .helpers import FIXTURE, ok
+from .helpers import FIXTURE, cut_answer, ok
 from .helpers import HEAD as FIXTURE_HEAD
 
 SECRET = "webhook-secret-value"
@@ -613,6 +613,12 @@ def test_a_mint_github_refuses_is_sent_once_and_names_the_permissions(monkeypatc
         "contents read, pull_requests read, metadata read; is a permission missing?"
     )
     assert (len(sent), waits) == (1, [])
+
+
+def test_a_cut_422_mints_without_the_optional_reads_at_once(monkeypatch):
+    sent, waits = _mints(monkeypatch, cut_answer(422), _minted())
+    assert _read_token(MINT_ENV, PrEvent(REPO, 7, SHA)) == ("ghs_read", "")
+    assert (len(sent), waits) == (2, [])
 
 
 def test_a_token_refresh_for_a_waiting_worker_is_not_retried(monkeypatch):

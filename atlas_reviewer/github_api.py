@@ -20,7 +20,13 @@ from __future__ import annotations
 import json
 from urllib.parse import quote, urlsplit
 
-from atlas_reviewer.http import REDIRECT_STATUSES, HttpResponse, Transport, safe_url
+from atlas_reviewer.http import (
+    REDIRECT_STATUSES,
+    HttpResponse,
+    Transport,
+    known_answer,
+    safe_url,
+)
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import (
     BoundaryError,
@@ -74,9 +80,7 @@ class GitHubClient:
         the rest of it, so a pre-signed download never sees it."""
         headers = self._headers(accept)
         answered = url
-        resp = self._transport.request(
-            "GET", url, headers, None, self._timeout_s, max_bytes
-        )
+        resp = self._request(url, headers, max_bytes)
         for _ in range(_MAX_REDIRECTS):
             if resp.status not in REDIRECT_STATUSES:
                 break
@@ -86,11 +90,21 @@ class GitHubClient:
             if not location.startswith(f"{self._api_url}/"):
                 headers = {"User-Agent": "code-quality-atlas-reviewer"}
             answered = location
-            resp = self._transport.request(
-                "GET", location, headers, None, self._timeout_s, max_bytes
-            )
+            resp = self._request(location, headers, max_bytes)
         _check(resp, url, answered, accept)
         return resp
+
+    def _request(
+        self, url: str, headers: dict[str, str], max_bytes: int | None
+    ) -> HttpResponse:
+        """One GET. A refusal whose body was cut is still read by its
+        status, so a 404 stays "not found" and not a lost connection."""
+        try:
+            return self._transport.request(
+                "GET", url, headers, None, self._timeout_s, max_bytes
+            )
+        except BoundaryError as exc:
+            return known_answer(exc)
 
     def _get(
         self, path: str, accept: str = _JSON, max_bytes: int | None = None

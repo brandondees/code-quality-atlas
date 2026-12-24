@@ -105,12 +105,20 @@ class UrllibTransport:
                     )
             except urllib.error.HTTPError as exc:
                 # A 4xx, 5xx or (never followed) 3xx answer: the error is
-                # the readable response. Its body read is inside the outer
-                # `try` too, so a stall or a cut there is mapped the same.
+                # the readable response. A stall or a cut in its body is
+                # mapped the same as anywhere else, but keeps the status and
+                # headers that did arrive.
+                headers_in = dict(exc.headers or {})
                 with exc:
-                    return HttpResponse(
-                        exc.code, dict(exc.headers or {}), read_body(exc, cap, url)
-                    )
+                    try:
+                        return HttpResponse(
+                            exc.code, headers_in, read_body(exc, cap, url)
+                        )
+                    except (OSError, http.client.HTTPException) as cut:
+                        error = _transport_error(method, url, cut)
+                        error.cut_answer = HttpResponse(exc.code, headers_in, b"")
+                        error.http_status = exc.code
+                        raise error from cut
         except (OSError, http.client.HTTPException) as exc:
             raise _transport_error(method, url, exc) from exc
 
@@ -131,6 +139,15 @@ def _transport_error(method: str, url: str, exc: Exception) -> BoundaryError:
     if timed_out:
         return TransportTimeoutError(message)
     return BoundaryError(message)
+
+
+def known_answer(exc: BoundaryError) -> HttpResponse:
+    """The answer a cut error body belonged to, with an empty body, for a
+    caller that decides on the status. Raises `exc` again when there is
+    none: nothing arrived, or a 2xx was cut."""
+    if exc.cut_answer is None:
+        raise exc
+    return exc.cut_answer
 
 
 def failure_text(exc: Exception) -> str:

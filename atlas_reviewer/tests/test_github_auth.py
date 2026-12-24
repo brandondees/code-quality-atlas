@@ -17,7 +17,7 @@ from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.redact import Redactor
 
-from .helpers import NOW, FakeClock, fake_token
+from .helpers import NOW, FakeClock, cut_answer, fake_token
 
 KEY = "-----BEGIN PRIVATE KEY-----\nfake-key-material\n-----END PRIVATE KEY-----"
 URL = "https://api.github.com/app/installations/42/access_tokens"
@@ -376,6 +376,25 @@ def test_a_refused_optional_read_is_dropped_and_the_mint_retried_once():
         "metadata",
     }
     assert len(t.requests) == 3
+
+
+def test_a_422_whose_body_was_cut_still_drops_the_optional_reads():
+    """The status is the whole answer to a mint, so the fallback does not
+    depend on the error body arriving."""
+    from atlas_reviewer.github_auth import OPTIONAL_READS
+
+    class Cut(GrantMinter):
+        def request(self, *args, **kw):
+            answer = super().request(*args, **kw)
+            if answer.status == 422:
+                raise cut_answer(422)
+            return answer
+
+    clock = FakeClock()
+    t = Cut(clock, {"contents", "pull_requests", "metadata"})
+    source = tokens(t, clock, optional=OPTIONAL_READS)
+    assert source.token().startswith("ghs_2")
+    assert source.dropped == frozenset({"checks", "actions"})
 
 
 def test_a_refused_required_read_still_fails_the_mint():
