@@ -577,7 +577,9 @@ def test_a_relative_output_path_still_gets_history(tmp_path, monkeypatch):
     assert (work / "fx" / "history.bundle").is_file()
 
 
-def test_both_trees_carry_the_same_review_md_when_a_ceiling_is_written(tmp_path):
+def test_head_tree_keeps_the_real_review_md_and_the_body_names_the_ceiling_line(
+    tmp_path,
+):
     root = tmp_path / "repo"
     root.mkdir()
     tracked = _checkout(root)
@@ -591,22 +593,14 @@ def test_both_trees_carry_the_same_review_md_when_a_ceiling_is_written(tmp_path)
         repo="o/r",
         ceiling_usd=Decimal("0.60"),
     )
-    texts = {
-        (d / "REVIEW.md").read_text()
-        for d in out.iterdir()
-        if d.name.startswith("source")
-    }
-    assert len(texts) == 1 and "review_ceiling_usd: 0.60" in texts.pop()
-    # A shard that itself holds REVIEW.md keeps the real file in the head tree.
-    out2, _ = build_shard_fixture(
-        root,
-        tracked,
-        "rv",
-        ["REVIEW.md"],
-        tmp_path / "fx2",
-        ceiling_usd=Decimal("0.60"),
-    )
-    assert (out2 / "source" / "REVIEW.md").read_text() == "review_ceiling_usd: 25\n"
+    base = next(d for d in out.iterdir() if d.name.startswith("source-"))
+    assert (out / "source" / "REVIEW.md").read_text() == "review_ceiling_usd: 25\n"
+    assert "review_ceiling_usd: 0.60" in (base / "REVIEW.md").read_text()
+    body = json.loads((out / "pull.json").read_text())["body"]
+    assert "audit plumbing" in body
+    # No ceiling written: no note, no rewrite.
+    out2, _ = build_shard_fixture(root, tracked, "pkg", ["pkg/a.py"], tmp_path / "fx2")
+    assert "audit plumbing" not in json.loads((out2 / "pull.json").read_text())["body"]
 
 
 def test_setup_files_named_by_review_md_reach_the_fixture_root(tmp_path):
