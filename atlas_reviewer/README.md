@@ -509,9 +509,13 @@ this post in any form.
 **No repeats, and no thread the service resolves.** Before the inline
 comments are built, the poster reads the pull request's existing review
 comments: an inline comment the service's own bot has already posted
-over the same path, side and lines is skipped, and its finding stays in
+over the same path, side and lines for the same finding is skipped, and
+the finding stays in
 the summary body marked as already raised -- a person's comment and
-another bot's never suppress anything. The same post also reads the
+another bot's never suppress anything. The poster knows its comment's
+finding by a hidden last line, `<!-- atlas-finding: <sha256> -->`, the
+hash of the finding's text; a comment posted before that line existed is
+compared by its text. The same post also reads the
 pull request's review threads and **reports** the bot's own ones GitHub
 marks outdated, that no human has replied to, and that no finding of
 this review still covers -- the lines go to the service log and the

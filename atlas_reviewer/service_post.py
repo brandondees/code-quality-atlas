@@ -111,11 +111,13 @@ from atlas_reviewer.service_run import (
 )
 from atlas_reviewer.suggestions import checked_replacement, suggestion_block
 from atlas_reviewer.threads import (
+    INLINE_FINDING_CHARS,
     THREADS_QUERY,
     Coverage,
     ExistingComment,
     ReviewThread,
     covering,
+    finding_marker,
     parse_comments,
     stale_threads,
     threads_page,
@@ -248,11 +250,6 @@ reference publishes no cap on the `comments` array; this bound is ours,
 keeping one review's payload bounded -- a finding past it stays in the
 body, named there."""
 
-INLINE_FINDING_CHARS = 600
-"""An inline comment's finding and fix caps, the controller's own mint
-sizes for those fields: a field the draft already holds whole never
-loses text to the inline body's quoting."""
-
 _DIFF_ACCEPT = "application/vnd.github.diff"
 _JSON_ACCEPT = "application/vnd.github+json"
 _INLINE_BATCH_FULL = "the review's inline batch is full"
@@ -303,7 +300,9 @@ def inline_body(
     the evidence, which is the code the comment sits on. A merged
     finding's kept citations (D1210) are named after the fix, so the one
     thread for the defect points at every line a lens cited for it,
-    rather than opening a thread on each (issue #822)."""
+    rather than opening a thread on each (issue #822). The last line is
+    the hidden key `threads.covering` knows the comment's finding by, so a
+    later review of the pull request does not post it again."""
     severity = f" ({parsed.severity.value})" if parsed.severity is not None else ""
     text = f"**{parsed.id}**{severity}: "
     text += quote_untrusted(parsed.finding, INLINE_FINDING_CHARS, scrub=scrub)
@@ -315,7 +314,11 @@ def inline_body(
         text += " Also cited at: " + quote_untrusted(
             parsed.also_cited_at, INLINE_FINDING_CHARS, scrub=scrub
         )
-    return render_quoted(text) + _suggestion_tail(parsed, position, files)
+    return (
+        render_quoted(text)
+        + _suggestion_tail(parsed, position, files)
+        + f"\n\n{finding_marker(parsed.finding, scrub)}"
+    )
 
 
 def _suggestion_tail(
@@ -404,6 +407,7 @@ def _suppress(
     placement: Placement,
     prior: Sequence[ExistingComment],
     bot_login: str,
+    scrub: Callable[[str], str],
 ) -> Placement:
     """The placement the service's own earlier comment already covers,
     read as kept: the finding stays in the body, marked as already
@@ -417,7 +421,7 @@ def _suppress(
         return placement
     parsed = parsed_finding(line)
     claim = parsed.finding if parsed is not None else ""
-    cover = covering(placement, prior, bot_login, claim)
+    cover = covering(placement, prior, bot_login, claim, scrub)
     if cover is None:
         return placement
     span = str(cover.end) if cover.start == cover.end else f"{cover.start}-{cover.end}"
@@ -1137,7 +1141,7 @@ class ReviewPoster:
                     except Exception:  # noqa: BLE001 -- a comments read must never fail the post
                         prior = ()
                     placements = tuple(
-                        _suppress(line, placement, prior, self._bot_login)
+                        _suppress(line, placement, prior, self._bot_login, self._scrub)
                         for line, placement in zip(
                             report.findings, placements, strict=True
                         )

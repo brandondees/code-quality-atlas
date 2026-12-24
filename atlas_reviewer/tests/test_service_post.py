@@ -21,6 +21,8 @@ from atlas_reviewer.github_auth import (
     AppInstallationTokens,
 )
 from atlas_reviewer.http import HttpResponse
+from atlas_reviewer.lens_contract import Severity
+from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.post_markdown import render_quoted
 from atlas_reviewer.repo_config import PostConfigRead
@@ -47,14 +49,22 @@ from atlas_reviewer.service_post import (
     comment_only,
     comment_payload,
     error_marker_for,
+    inline_body,
     marker_for,
     post_key,
     render_comment,
     repository_names,
 )
 from atlas_reviewer.service_queue import Board, JobState
-from atlas_reviewer.service_run import ReviewReport, ReviewRun, run_dir, summarize_draft
+from atlas_reviewer.service_run import (
+    ParsedFinding,
+    ReviewReport,
+    ReviewRun,
+    run_dir,
+    summarize_draft,
+)
 from atlas_reviewer.telemetry import Telemetry
+from atlas_reviewer.threads import finding_marker
 
 SECRET = "webhook-secret-value"
 SHA = "d" * 40
@@ -899,7 +909,6 @@ def test_the_hard_cut_fallback_lands_on_a_line_boundary():
     assert cut.count("`") % 2 == 0
     content = cut.split("\n\n[comment cut", 1)[0]
     last = content.rstrip("\n").splitlines()[-1]
-    from atlas_reviewer.notes import quote_untrusted
 
     expected = {
         f"- {render_quoted(quote_untrusted(_SPAN_ITEM.format(i=i), scrub=identity))}"
@@ -2712,6 +2721,15 @@ CARRIED = inline_finding(
 )
 
 
+def identity(text: str) -> str:
+    return text
+
+
+def _key(finding: str) -> str:
+    """The hidden last line an inline comment on `finding` ends with."""
+    return f"\n\n{finding_marker(finding, identity)}"
+
+
 def _inline_report(*findings: str) -> ReviewReport:
     return ReviewReport(
         (),
@@ -2744,7 +2762,7 @@ def test_the_payload_gains_the_comments_array(tmp_path):
             "side": "RIGHT",
             "line": 2,
             "body": "**L1-F1** (minor): the sum rounds before it accumulates "
-            "Fix: sum first, round last",
+            "Fix: sum first, round last" + _key("the sum rounds before it accumulates"),
         }
     ]
     body = payload["body"]
@@ -2777,7 +2795,8 @@ def test_a_multiline_quote_spans_its_range_in_the_payload(tmp_path):
             "start_line": 2,
             "start_side": "RIGHT",
             "line": 3,
-            "body": "**L1-F1** (minor): spans both added lines",
+            "body": "**L1-F1** (minor): spans both added lines"
+            + _key("spans both added lines"),
         }
     ]
 
@@ -3057,8 +3076,16 @@ def rest_comment(**overrides: object) -> dict[str, object]:
         "line": 2,
         "start_line": None,
         "in_reply_to_id": None,
-        "body": '**L1-F0** (minor): `"the sum rounds before it '
-        'accumulates"` Fix: `"sum first, round last"`',
+        "body": inline_body(
+            ParsedFinding(
+                "L1-F0",
+                Severity.MINOR,
+                "calc.py:2",
+                "the sum rounds before it accumulates",
+                "sum first, round last",
+            ),
+            identity,
+        ),
     }
     shape.update(overrides)
     return shape
@@ -3111,6 +3138,49 @@ def test_the_bots_own_prior_comment_suppresses_the_repeat(tmp_path):
     assert (
         "(kept in this list: already raised by an earlier comment on "
         "`calc.py:2`)" in payload["body"]
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the sum rounds before it accumulates",
+        "`compute` returns None when `a` is empty",
+        "a_b < c * d is never true for __init__",
+        "compute",
+    ],
+)
+@pytest.mark.parametrize("carried", [False, True])
+def test_a_second_review_does_not_repeat_its_own_comment(tmp_path, text, carried):
+    """The comment the poster itself writes, served back as the pull
+    request's existing comment: the next head's review keeps the finding in
+    its body and posts no second thread, whether it found the defect again
+    or carried it. Mutant: `inline_body` without its key line, or a reader
+    that parses the prose."""
+
+    def finding(identifier: str, **kwargs: object) -> str:
+        line = inline_finding(
+            identifier,
+            "calc.py:2",
+            "",
+            evidence="cleaned = [round(x, 2) for x in xs]",
+            **kwargs,
+        )
+        return line.replace("): ``", f"): {quote_untrusted(text, scrub=identity)}")
+
+    first = GitHub(diff=SERVICE_DIFF)
+    _poster(tmp_path / "one", first)[0].post(
+        EVENT, _inline_report(finding("L1-F1", severity="major", fix="do it"))
+    )
+    (comment,) = _posted_body(first)["comments"]
+    second = GitHub(diff=SERVICE_DIFF, review_comments=[rest_comment(**comment)])
+    again = finding("P1", severity="major", carried=carried)
+    _poster(tmp_path / "two", second)[0].post(EVENT, _inline_report(again))
+    payload = _posted_body(second)
+    assert "comments" not in payload
+    assert (
+        "(kept in this list: already raised by an earlier comment on `calc.py:2`)"
+        in payload["body"]
     )
 
 
@@ -3368,6 +3438,7 @@ def test_a_merged_findings_inline_comment_names_its_kept_citations(tmp_path):
         (
             "**L1-F1** (minor): the sum rounds before it accumulates "
             "Fix: sum first, round last Also cited at: `calc.py:9`"
+            + _key("the sum rounds before it accumulates")
         )
     ]
 
@@ -3681,6 +3752,7 @@ def test_a_checked_suggestion_posts_as_a_suggestion_block(tmp_path):
     (comment,) = _posted_body(github)["comments"]
     assert comment["body"].endswith(
         "\n\n```suggestion\n    cleaned = [round(x, 4) for x in xs]\n```"
+        + _key("the sum rounds before it accumulates")
     )
 
 
