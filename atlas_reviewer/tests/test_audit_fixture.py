@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: MIT
+"""A repo-audit shard written as an ordinary review fixture."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+import pytest
+
+from atlas_reviewer import cli
+from atlas_reviewer.audit_fixture import added_file_diff, build_shard_fixture
+from atlas_reviewer.github_fixture import FixtureGitHub
+from atlas_reviewer.repo_audit import repo_excludes
+
+
+def test_added_file_diff_counts_lines_and_marks_a_missing_final_newline():
+    assert "@@ -0,0 +1,2 @@\n+a\n+b\n" in added_file_diff("x.py", "a\nb\n")
+    tail = added_file_diff("x.py", "a\nb")
+    assert "@@ -0,0 +1,2 @@" in tail and tail.endswith("\\ No newline at end of file\n")
+    assert "@@" not in added_file_diff("empty.py", "")
+
+
+def _checkout(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "a.py").write_text("x = 1\ny = 2\n")
+    (tmp_path / "pkg" / "blob.bin").write_bytes(b"\xff\xfe\x00")
+    (tmp_path / "other.py").write_text("z = 3\n")
+    (tmp_path / "REVIEW.md").write_text("# policy\n")
+    return ["pkg/a.py", "pkg/blob.bin", "other.py", "REVIEW.md"]
+
+
+def test_the_fixture_is_a_synthetic_pull_request_the_reader_serves(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    tracked = _checkout(root)
+    out, unreadable = build_shard_fixture(
+        root, tracked, "pkg", ["pkg/a.py", "pkg/blob.bin"], tmp_path / "fx", repo="o/r"
+    )
+    assert unreadable == ("pkg/blob.bin",)
+    event = json.loads((out / "event.json").read_text())
+    github = FixtureGitHub(out)
+    pull = github.get_pull("o/r", event["pr_number"])
+    assert pull["changed_files"] == 1 and pull["head"]["sha"] == event["head_sha"]
+    diff = github.get_pull_diff("o/r", 1)
+    assert "+++ b/pkg/a.py" in diff and "blob.bin" not in diff
+    base7 = pull["base"]["sha"][:7]
+    assert (out / "source" / "pkg" / "a.py").is_file()
+    assert (out / f"source-{base7}" / "other.py").is_file()
+    assert not (out / f"source-{base7}" / "pkg").exists()
+    assert (out / "REVIEW.md").is_file()
+
+
+def test_a_whole_repo_shard_gets_a_placeholder_base_and_a_rerun_is_refused(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.py").write_text("x\n")
+    out, _ = build_shard_fixture(root, ["a.py"], "all", ["a.py"], tmp_path / "fx")
+    base = next(p for p in out.iterdir() if p.name.startswith("source-"))
+    assert [p.name for p in base.iterdir()] == [".atlas-audit-base"]
+    with pytest.raises(FileExistsError):
+        build_shard_fixture(root, ["a.py"], "all", ["a.py"], out)
+
+
+def test_repo_excludes_reads_the_review_md_line_and_names_bad_patterns():
+    patterns, notes = repo_excludes(
+        "audit_paths_exclude: ^collapsed/, \\.claude/skills/  # mirrors\naudit_paths_exclude: (\n"
+    )
+    assert patterns == ("^collapsed/", "\\.claude/skills/")
+    assert len(notes) == 1 and "invalid regex" in notes[0]
+    assert repo_excludes("# nothing here\n") == ((), ())
+
+
+def _run(*argv, env=None):
+    import io
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(list(argv), env=env or {}, out=out, err=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def _mk(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    return repo
+
+
+def _git(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "login.py").write_text("x = 1\n" * 50)
+    (tmp_path / "mirror").mkdir()
+    (tmp_path / "mirror" / "copy.py").write_text("y = 1\n" * 50)
+    (tmp_path / "REVIEW.md").write_text("audit_paths_exclude: ^mirror/\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+    return tmp_path
+
+
+def test_audit_plan_honours_the_repo_exclude_key(tmp_path):
+    code, out, _ = _run("audit-plan", "--root", str(_git(tmp_path)), "--all-skipped")
+    assert code == cli.EXIT_OK
+    assert "review pkg" in out and "mirror" not in out
+
+
+def test_audit_fixture_writes_the_top_shard_and_prints_the_estimate(tmp_path):
+    root = _git(tmp_path / "repo")
+    fx = tmp_path / "fx"
+    code, out, _ = _run("audit-fixture", "--root", str(root), "--out", str(fx))
+    assert (
+        code == cli.EXIT_OK and "shard: pkg" in out and "estimate for this shard" in out
+    )
+    assert (fx / "pull.diff").read_text().count("+++ b/") == 1
+    again, _, err = _run("audit-fixture", "--root", str(root), "--out", str(fx))
+    assert again == cli.EXIT_USAGE and "not empty" in err
+    missing, _, err = _run(
+        "audit-fixture",
+        "--root",
+        str(root),
+        "--out",
+        str(tmp_path / "f2"),
+        "--shard",
+        "nope",
+    )
+    assert missing == cli.EXIT_USAGE and "not a planned shard" in err

@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: MIT
+"""A repo-audit shard as a fixture the existing review path can run.
+
+A repo audit has no pull request. This module writes one shard of a
+checkout as a synthetic one: the pull request "adds" every file of the
+shard to a tree that lacks them, so `pull.diff` is an all-added diff, the
+head tree is the whole checkout and the base tree is the checkout without
+the shard's files. The result is an ordinary fixture directory
+(`github_fixture.FixtureGitHub`), so `eval-run --fixture` reviews the
+shard with the product's own lens loop, picker, coverage accounting and
+budget limits, with no second review engine to keep in step.
+
+It writes files only: no model call, no network, nothing spent. Running
+the fixture with `--allow-live-inference` is what spends, and is the
+operator's to start after reading the estimate `audit-fixture` prints.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from collections.abc import Sequence
+from pathlib import Path
+
+DEFAULT_REPO = "local/audit"
+_EMPTY_BASE_PLACEHOLDER = ".atlas-audit-base"
+
+
+def _sha(label: str) -> str:
+    return hashlib.sha1(label.encode(), usedforsecurity=False).hexdigest()
+
+
+def added_file_diff(path: str, text: str) -> str:
+    """One new-file section of a unified diff. A file that does not end in
+    a newline carries git's marker, so line counts stay exact."""
+    if text == "":
+        return (
+            f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+            f"--- /dev/null\n+++ b/{path}\n"
+        )
+    lines = text.split("\n")
+    trailing_newline = text.endswith("\n")
+    if trailing_newline:
+        lines.pop()
+    head = (
+        f"diff --git a/{path} b/{path}\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        f"+++ b/{path}\n"
+    )
+    body = "".join(f"+{line}\n" for line in lines)
+    if not trailing_newline:
+        body += "\\ No newline at end of file\n"
+    return f"{head}@@ -0,0 +1,{len(lines)} @@\n{body}"
+
+
+def _write_json(path: Path, value: object) -> None:
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def _copy_tree(root: Path, paths: Sequence[str], dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for rel in paths:
+        src = root / rel
+        if not src.is_file():
+            continue
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
+
+
+def build_shard_fixture(
+    root: Path,
+    tracked: Sequence[str],
+    shard_name: str,
+    shard_paths: Sequence[str],
+    out: Path,
+    *,
+    repo: str = DEFAULT_REPO,
+) -> tuple[Path, tuple[str, ...]]:
+    """Write the fixture for one shard under `out` (created; refused when
+    it already holds files, so a rerun never mixes two shards). Returns the
+    directory and the shard paths that could not be read as UTF-8 text:
+    they are left out of the diff and the caller must report them as not
+    reviewed, never as clean."""
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} is not empty")
+    out.mkdir(parents=True, exist_ok=True)
+    head_sha = _sha(f"audit-head:{repo}:{shard_name}")
+    base_sha = _sha(f"audit-base:{repo}:{shard_name}")
+
+    sections: list[str] = []
+    unreadable: list[str] = []
+    for rel in shard_paths:
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            unreadable.append(rel)
+            continue
+        sections.append(added_file_diff(rel, text))
+    (out / "pull.diff").write_text("".join(sections), encoding="utf-8")
+
+    _write_json(
+        out / "event.json", {"repo": repo, "pr_number": 1, "head_sha": head_sha}
+    )
+    _write_json(
+        out / "pull.json",
+        {
+            "number": 1,
+            "title": f"Audit of {shard_name}",
+            "body": (
+                f"A synthetic pull request: a repo audit of the shard {shard_name!r}, "
+                "presented as the addition of its files. There is no author to "
+                "persuade and no earlier version; review the code as it stands."
+            ),
+            "user": {"login": "atlas-audit"},
+            "head": {"sha": head_sha, "ref": "atlas-audit/shard"},
+            "base": {"ref": "main", "sha": base_sha},
+            "changed_files": len(sections),
+            "labels": [],
+            "requested_reviewers": [],
+            "requested_teams": [],
+            "draft": False,
+        },
+    )
+    _write_json(
+        out / "pull-commits.json",
+        [
+            {
+                "sha": head_sha,
+                "parents": [{"sha": base_sha}],
+                "commit": {
+                    "message": f"Audit {shard_name}",
+                    "committer": {"date": "2026-01-01T00:00:00Z"},
+                },
+            }
+        ],
+    )
+    for name in ("issue-comments.json", "review-comments.json", "reviews.json"):
+        _write_json(out / name, [])
+    _write_json(out / "check-runs.json", {"total_count": 0, "check_runs": []})
+    _write_json(out / "workflow-runs.json", {"total_count": 0, "workflow_runs": []})
+    _write_json(
+        out / "compare.json",
+        {
+            "status": "ahead",
+            "ahead_by": 1,
+            "behind_by": 0,
+            "merge_base_commit": {"sha": base_sha},
+        },
+    )
+    _write_json(out / "repository.json", {"default_branch": "main"})
+    for name, target in (("REVIEW.md", "REVIEW.md"), ("AGENTS.md", "agents-md.txt")):
+        if (root / name).is_file():
+            shutil.copyfile(root / name, out / target)
+
+    in_shard = set(shard_paths)
+    _copy_tree(root, tracked, out / "source")
+    base_paths = [p for p in tracked if p not in in_shard]
+    _copy_tree(root, base_paths, out / f"source-{base_sha[:7]}")
+    if not base_paths:
+        base_dir = out / f"source-{base_sha[:7]}"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        (base_dir / _EMPTY_BASE_PLACEHOLDER).write_text("", encoding="utf-8")
+    return out, tuple(unreadable)
