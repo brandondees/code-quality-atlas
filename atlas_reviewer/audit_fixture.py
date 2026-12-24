@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -38,7 +39,23 @@ def _sha(label: str) -> str:
     return hashlib.sha1(label.encode(), usedforsecurity=False).hexdigest()
 
 
+# Repository-location overrides an operator's environment may carry: any of
+# them would point these git calls at another repository, index or object
+# store than the checkout (or the temporary repository) they name.
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_NAMESPACE",
+)
+
+
 def _git(root: Path, *args: str) -> str | None:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
     try:
         done = subprocess.run(
             ["git", "-C", str(root), *args],
@@ -46,6 +63,7 @@ def _git(root: Path, *args: str) -> str | None:
             text=True,
             timeout=120,
             check=False,
+            env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -78,7 +96,17 @@ def write_history(root: Path, out: Path, shard_name: str) -> tuple[str, str] | s
         return "no HEAD commit"
     if _git(root, "rev-list", "--count", "HEAD") == "1":
         return "the checkout has a single commit"
-    bundle = out / "history.bundle"
+    bundle = (out / "history.bundle").resolve()
+    try:
+        return _bundle_history(root, out, shard_name, real, bundle)
+    except BaseException:
+        bundle.unlink(missing_ok=True)
+        raise
+
+
+def _bundle_history(
+    root: Path, out: Path, shard_name: str, real: str, bundle: Path
+) -> tuple[str, str] | str:
     with tempfile.TemporaryDirectory(prefix="atlas-audit-history-") as tmp:
         side = Path(tmp)
         if _git(side, "init", "--bare", "-q") is None:
@@ -104,6 +132,7 @@ def write_history(root: Path, out: Path, shard_name: str) -> tuple[str, str] | s
         if not head or _git(side, "update-ref", HISTORY_REF, head) is None:
             return "git failed"
         if _git(side, "bundle", "create", str(bundle), HISTORY_REF) is None:
+            bundle.unlink(missing_ok=True)
             return "git failed"
     if bundle.stat().st_size > HISTORY_BUNDLE_MAX_BYTES:
         bundle.unlink()

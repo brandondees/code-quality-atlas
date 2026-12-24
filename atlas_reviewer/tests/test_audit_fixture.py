@@ -9,6 +9,7 @@ import subprocess
 
 import pytest
 
+from atlas_reviewer import audit_fixture as af
 from atlas_reviewer import cli
 from atlas_reviewer.audit_fixture import (
     added_file_diff,
@@ -403,6 +404,18 @@ def test_executable_bits_survive_in_both_trees(tmp_path):
     assert all(os.access(d / "REVIEW.md", os.W_OK) for d in trees if d.name != "source")
 
 
+@pytest.fixture(autouse=True)
+def _no_git_location_overrides(monkeypatch):
+    for var in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _repo_with_commits(path, n):
     env = {
         **os.environ,
@@ -522,3 +535,32 @@ def test_no_usable_history_leaves_the_synthetic_commits_and_says_why(
         capped, ["a.py"], "s", ["a.py"], tmp_path / "fx2", history_note=note
     )
     assert note[0].startswith("history: none (") and "gap" in note[0]
+
+
+def test_a_git_location_override_cannot_redirect_the_history(tmp_path, monkeypatch):
+    repo = _repo_with_commits(tmp_path / "r", 2)
+    other = _repo_with_commits(tmp_path / "other", 3)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    out = tmp_path / "fx"
+    out.mkdir()
+    result = write_history(repo, out, "s")
+    assert not isinstance(result, str)
+    monkeypatch.delenv("GIT_DIR")
+    assert result[1] == _rev(repo, "rev-parse", "HEAD")
+
+
+def test_a_failed_bundle_leaves_no_file(tmp_path, monkeypatch):
+    repo = _repo_with_commits(tmp_path / "r", 2)
+    out = tmp_path / "fx"
+    out.mkdir()
+    real_git = af._git
+
+    def boom(root, *args):
+        if args[:2] == ("bundle", "create"):
+            (out / "history.bundle").write_bytes(b"partial")
+            return None
+        return real_git(root, *args)
+
+    monkeypatch.setattr(af, "_git", boom)
+    assert write_history(repo, out, "s") == "git failed"
+    assert list(out.iterdir()) == []
