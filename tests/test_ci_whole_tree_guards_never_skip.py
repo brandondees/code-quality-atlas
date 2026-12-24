@@ -23,6 +23,7 @@ _NEVER_SKIPPED = (
     "tests/test_source_limit_docs_match_code.py",
     "tests/test_learnings_abstraction_sync.py",
     "tests/test_map_citations.py",
+    "tests/test_agent_orientation_paths.py",
     "tests/test_ci_runners_are_github_hosted.py",
     "tests/test_ci_actions_are_sha_pinned.py",
 )
