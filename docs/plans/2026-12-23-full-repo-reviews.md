@@ -1,6 +1,6 @@
 # Full repo reviews in the service
 
-**Status:** accepted as a starting design (Brandon, 2026-12-23: "defaults are fine but definitely not final, so design for future changes"). Step 1 built (D1360): planning only, no model call. Step 2 built (D1570, this branch's PR): a shard written as a fixture the existing review path runs, and a repo-level exclude key. Later steps are not built.
+**Status:** accepted as a starting design (Brandon, 2026-12-23: "defaults are fine but definitely not final, so design for future changes"). Step 1 built (D1360): planning only, no model call. Step 2 built (D1569, this branch's PR): a shard written as a fixture the existing review path runs, and a repo-level exclude key. Later steps are not built.
 
 The service reviews pull requests. A full repo review reads code that is already there, with no diff to bound it.
 
