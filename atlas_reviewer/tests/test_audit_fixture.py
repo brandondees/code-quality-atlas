@@ -142,13 +142,16 @@ def test_exclude_patterns_survive_hash_and_braces():
     assert pats == ("^src/C#/", "^gen{1,3}/") and notes == ()
 
 
-def test_excluded_paths_are_not_copied(tmp_path):
+def test_excluded_paths_stay_in_the_trees_but_out_of_the_diff(tmp_path):
     repo = _git(tmp_path / "r")
     code, out, _ = _run(
         "audit-fixture", "--root", str(repo), "--out", str(tmp_path / "fx")
     )
     assert code == 0
-    assert not (tmp_path / "fx" / "source" / "mirror").exists()
+    # Mirrors are not audited, but tests read them: 48 tests of this repo
+    # fail in a tree without them.
+    assert (tmp_path / "fx" / "source" / "mirror" / "copy.py").is_file()
+    assert "mirror/" not in (tmp_path / "fx" / "pull.diff").read_text()
     assert "ceiling:" in out and "--provider" in out
     base = next(d for d in (tmp_path / "fx").iterdir() if d.name.startswith("source-"))
     line = [

@@ -5769,12 +5769,10 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
         ceiling = audit_fixture.round_ceiling(ceiling)  # refuse before writing
     except ValueError as exc:
         raise UsageError(f"audit-fixture: {exc}") from None
-    excluded = [re.compile(x) for x in settings.exclude]
-    kept = [t for t in tracked if not any(rx.search(t) for rx in excluded)]
     try:
         out, unread = audit_fixture.build_shard_fixture(
             root,
-            kept,
+            tracked,
             shard.name,
             shard.paths,
             Path(args.out),
