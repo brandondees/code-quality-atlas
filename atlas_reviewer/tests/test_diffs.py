@@ -224,6 +224,10 @@ def test_text_before_the_first_header_is_kept_as_a_pseudo_file():
         ("atlas_reviewer/tests/test_redact.py", TESTS),
         ("atlas_reviewer/fixtures/sample-pr/runner-script.json", TESTS),
         ("docs/security.md", DOCS),
+        ("docs/requirements.md", DOCS),
+        ("requirements/README.md", DOCS),
+        ("README.txt", DOCS),
+        ("robots.txt", DOCS),
         ("skills/reviewing-ai-authored-code/examples.md", DOCS),
     ],
 )
@@ -355,6 +359,15 @@ def test_the_smallest_allowed_part_still_marks_a_cut_file_cut():
         "docker/Dockerfile.ci",
         "Makefile",
         "tests/conftest.py",
+        "requirements/dev.txt",
+        "requirements/edx/base.in",
+        "docs/requirements/build.txt",
+        "dev-requirements.txt",
+        "CMakeLists.txt",
+        "src/CMakeLists.txt",
+        ".npmrc",
+        "go.work",
+        "bun.lockb",
     ],
 )
 def test_ci_dependency_and_build_files_rank_high_whatever_their_directory(path):

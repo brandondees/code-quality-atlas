@@ -2926,8 +2926,9 @@ of at most `--diff-chars-per-call` characters each, one model call per part
 (`diffs.py`). Files are ordered by risk, not by their order in the diff:
 security, auth, secrets and redaction first; then CI workflows, dependency
 manifests, lockfiles and build hooks (`.github/workflows/`, composite
-actions, `requirements*.txt`, `pyproject.toml`, `package.json`, `*.lock`,
-`go.sum`, `Dockerfile`, `Makefile`, `conftest.py`, and the like); then the
+actions, `requirements*.txt`, `requirements/*.txt`, `constraints.txt`,
+`pyproject.toml`, `package.json`, `.npmrc`, `*.lock`, `go.sum`, `go.work`,
+`Dockerfile`, `Makefile`, `CMakeLists.txt`, `conftest.py`, and the like); then the
 runner, sandbox, HTTP and model boundary; other code; other config; tests
 and fixtures; docs last. Tier is decided by path patterns. CI, dependency
 and build files are matched first, so no directory (`tests/`, `docs/`,

@@ -44,6 +44,22 @@ def test_requirements_pins_only_added_exact_versions():
     assert _pins(diff) == [("PyPI", "requests", "2.19.0", "requirements-dev.txt", 2)]
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "requirements/base.txt",
+        "requirements/dev.in",
+        "dev-requirements.txt",
+        "constraints.txt",
+    ],
+)
+def test_every_pip_requirements_file_yields_its_pins(path):
+    """Issue #1538: only a file name that starts with `requirements` was
+    read, and nothing said the other pins went unchecked."""
+    diff = _diff(path, "@@ -1 +1,2 @@\n flask==3.0.0\n+foo==1.2.3\n")
+    assert _pins(diff) == [("PyPI", "foo", "1.2.3", path, 2)]
+
+
 def test_a_lockfile_bump_takes_its_name_from_a_context_line():
     diff = _diff(
         "uv.lock",

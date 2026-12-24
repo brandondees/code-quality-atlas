@@ -29,7 +29,8 @@ third-party outage must not hold back an approval the lenses earned.
 
 Files read (added lines only; a removed line pins nothing new):
 
-* PyPI: `requirements*.txt` / `*.in` (`name==version`), and `uv.lock`,
+* PyPI: pip requirements and constraints files, as
+  `diffs.is_requirements_file` names them (`name==version`), and `uv.lock`,
   `poetry.lock`, `pdm.lock` (`name = "..."` then `version = "..."`);
 * npm: `package-lock.json` / `npm-shrinkwrap.json` (`"node_modules/x"`
   then `"version"`);
@@ -48,7 +49,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from atlas_reviewer.diffs import split_files
+from atlas_reviewer.diffs import is_requirements_file, split_files
 from atlas_reviewer.http import StreamingTransport, StreamWindow
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
@@ -165,7 +166,7 @@ def _ecosystem(path: str) -> str | None:
     name = path.rsplit("/", 1)[-1]
     if name in ("uv.lock", "poetry.lock", "pdm.lock"):
         return "PyPI"
-    if re.fullmatch(r"requirements[^/]*\.(?:txt|in)", name):
+    if is_requirements_file(path):
         return "PyPI"
     if name in ("package-lock.json", "npm-shrinkwrap.json"):
         return "npm"
@@ -224,7 +225,7 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
     lines = _new_side(text)
     if ecosystem == "Go":
         found = _go_pins(lines)
-    elif path.rsplit("/", 1)[-1].startswith("requirements"):
+    elif is_requirements_file(path):
         found = [
             (m.group(1), m.group(2), n)
             for a, t, n in lines
