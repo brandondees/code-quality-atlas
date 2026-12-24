@@ -150,6 +150,38 @@ def test_excluded_paths_are_not_copied(tmp_path):
     assert code == 0
     assert not (tmp_path / "fx" / "source" / "mirror").exists()
     assert "ceiling:" in out and "--provider" in out
+    base = next(d for d in (tmp_path / "fx").iterdir() if d.name.startswith("source-"))
+    line = [
+        x
+        for x in (base / "REVIEW.md").read_text().splitlines()
+        if x.startswith("review_ceiling_usd:")
+    ]
+    assert line == ["review_ceiling_usd: 6.00"]
+
+
+def test_ceiling_never_exceeds_the_operator_ceiling(tmp_path):
+    repo = _git(tmp_path / "r")
+    code, out, _ = _run(
+        "audit-fixture",
+        "--root",
+        str(repo),
+        "--out",
+        str(tmp_path / "fx"),
+        env={"ATLAS_REVIEW_CEILING_USD": "2"},
+    )
+    assert code == 0 and "$2.00" in out
+    base = next(d for d in (tmp_path / "fx").iterdir() if d.name.startswith("source-"))
+    assert "review_ceiling_usd: 2.00\n" in (base / "REVIEW.md").read_text()
+
+
+def test_a_sub_cent_ceiling_is_refused(tmp_path):
+    from decimal import Decimal
+
+    from atlas_reviewer.audit_fixture import with_ceiling
+
+    assert with_ceiling("", Decimal("0.019")) == "review_ceiling_usd: 0.01\n"
+    with pytest.raises(ValueError):
+        with_ceiling("", Decimal("0.005"))
 
 
 def test_root_guideline_files_that_link_outside_are_not_copied(tmp_path):

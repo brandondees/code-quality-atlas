@@ -23,7 +23,7 @@ import json
 import re
 import shutil
 from collections.abc import Sequence
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 
 DEFAULT_REPO = "local/audit"
@@ -63,8 +63,15 @@ _CEILING_LINE = re.compile(r"^review_ceiling_usd:.*(?:\n|$)", re.MULTILINE)
 
 def with_ceiling(review_md: str, ceiling_usd: Decimal) -> str:
     """`review_md` with its `review_ceiling_usd:` line replaced by this
-    one (the product reads the line from the merge-base REVIEW.md and
-    clamps it to the operator max, so it can lower but not raise)."""
+    one, rounded down to whole cents. The product reads the line from the
+    merge-base REVIEW.md, lets it win over the operator's own ceiling and
+    clamps it only to the operator max, so the caller must pass a value
+    that is already no higher than the operator's ceiling. A ceiling under
+    one cent is refused: the product reads `0.00` as unusable and would
+    fall back to its default."""
+    ceiling_usd = ceiling_usd.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    if ceiling_usd <= 0:
+        raise ValueError("the audit budget is under one cent; no run is allowed")
     rest = _CEILING_LINE.sub("", review_md)
     if rest and not rest.endswith("\n"):
         rest += "\n"

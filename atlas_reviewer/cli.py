@@ -314,6 +314,7 @@ from atlas_reviewer.repo_config import (
 )
 from atlas_reviewer.review_mode import DEEP, choose_mode, operator_mode_cap
 from atlas_reviewer.review_wide import (
+    DEFAULT_REVIEW_CEILING_USD,
     InstallationLimits,
     derive_review_wide,
     installation_limits,
@@ -5739,6 +5740,19 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
         raise UsageError(
             f"audit-fixture: {name!r} is not a planned shard; audit-plan lists them"
         )
+    ceiling = plan.budget_usd
+    raw_ceiling = run.env.get("ATLAS_REVIEW_CEILING_USD")
+    if raw_ceiling:
+        try:
+            operator = Decimal(raw_ceiling)
+        except ArithmeticError:
+            raise UsageError(
+                "audit-fixture: ATLAS_REVIEW_CEILING_USD is not a number"
+            ) from None
+        if operator.is_finite() and operator > 0:
+            ceiling = min(ceiling, operator)
+    else:
+        ceiling = min(ceiling, DEFAULT_REVIEW_CEILING_USD)
     excluded = [re.compile(x) for x in settings.exclude]
     kept = [t for t in tracked if not any(rx.search(t) for rx in excluded)]
     try:
@@ -5749,9 +5763,9 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
             shard.paths,
             Path(args.out),
             repo=args.repo,
-            ceiling_usd=plan.budget_usd,
+            ceiling_usd=ceiling,
         )
-    except FileExistsError as exc:
+    except (FileExistsError, ValueError) as exc:
         raise UsageError(f"audit-fixture: {exc}") from None
     cost = repo_audit.shard_cost(
         shard, plan.lenses_per_shard, settings, plan.strong_model
@@ -5769,8 +5783,10 @@ def _cmd_audit_fixture(args: argparse.Namespace, run: _Run) -> int:
             f"{', '.join(unread)}\n"
         )
     run.out.write(
-        f"ceiling: ${plan.budget_usd:.2f} (the audit budget for the run), written into "
-        "the fixture's base REVIEW.md as review_ceiling_usd; the estimate above is not a cap\n"
+        f"ceiling: ${ceiling:.2f} for this shard's run (the lower of the audit run budget "
+        f"${plan.budget_usd:.2f} and the operator's per-review ceiling), written into the "
+        "fixture's base REVIEW.md as review_ceiling_usd. Each shard gets this whole amount: "
+        "the run budget is not enforced across shards, and the estimate above is not a cap\n"
     )
     run.out.write(f"run: python -m atlas_reviewer eval-run --fixture {out}\n")
     run.out.write(
