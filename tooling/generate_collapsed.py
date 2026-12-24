@@ -28,9 +28,10 @@ from tooling.generate_common import (
     reviewer_discipline_intro,
 )
 from tooling.generate_prepass import build_collapsed_prepass
+from tooling.generate_router import entrypoint_how_to_pick
 from tooling.generate_skill import build_artifact_rubric
 from tooling.generate_synthesizer import build_synthesizer_md
-from tooling.manifest import Entrypoint, Manifest, Skill
+from tooling.manifest import Entrypoint, Manifest, Route, Skill
 from tooling.sections import _FenceTracker, _iter_lines
 
 # Matches skill-md.md's own ~100-line ToC rubric (category #101); a lens
@@ -312,9 +313,41 @@ def generate_lens_bundle(
     return dest
 
 
+def _bundled_elsewhere(manifest: Manifest, lens_names: set[str]) -> dict[str, str]:
+    """Each lens outside `lens_names` -> the first entrypoint that bundles it.
+    A lens no entrypoint bundles is left out: there is nowhere to send a
+    reader for it."""
+    homes: dict[str, str] = {}
+    for ep in manifest.entrypoints:
+        for skill in entrypoint_lenses(manifest, ep):
+            if skill.name not in lens_names:
+                homes.setdefault(skill.name, ep.name)
+    return homes
+
+
+def _route_cell(route: Route, lens_names: set[str], elsewhere: dict[str, str]) -> str:
+    """The `Run` cell: the route's bundled lenses, then the ones it loses to
+    another entrypoint, then its note. A lost lens is bold rather than code so
+    it can't be read as one of the bundles this entrypoint loads."""
+    parts = [f"`{lens}`" for lens in route.run if lens in lens_names]
+    lost: dict[str, list[str]] = {}
+    for lens in route.run:
+        if lens in elsewhere:
+            lost.setdefault(elsewhere[lens], []).append(f"**{lens}**")
+    parts += [
+        f"{' and '.join(lenses)} from `{home}` (see How to pick)"
+        for home, lenses in lost.items()
+    ]
+    cell = ", ".join(parts)
+    if route.note:
+        cell += f" — {_escape_table_cell(route.note)}"
+    return cell
+
+
 def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
     lenses = entrypoint_lenses(manifest, entrypoint)
     lens_names = {s.name for s in lenses}
+    elsewhere = _bundled_elsewhere(manifest, lens_names)
     front = {
         "name": entrypoint.name,
         "description": entrypoint.description,
@@ -325,7 +358,7 @@ def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
     ).strip()
 
     # Routes from the router that (a) belong to this entrypoint's own shape
-    # and (b) touch this entrypoint's lenses. (a) alone isn't enough: lens
+    # and (b) name a lens some entrypoint bundles. (a) is needed because lens
     # overlap can happen purely because `include_design` bundles every
     # design-capable diff lens into a non-diff entrypoint (e.g. the decision
     # entrypoint), which would otherwise pull in every diff-shaped route
@@ -336,21 +369,18 @@ def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
     # and artifact rows (and the diff+decision-shared "Design doc" row) need
     # an explicit tag in manifest.yaml.
     #
-    # A route's note still travels with it even when the note calls out a
-    # lens the shape filter excluded from `run` (e.g. a repo-shaped
-    # auto-include on a diff-shaped entrypoint) — otherwise that lens has no
-    # path into this entrypoint at all: not bundled (shape-filtered), not in
-    # the run list (shape-filtered), and silently missing from the note too.
+    # (b) is not "bundled here": a lens this entrypoint leaves to another one
+    # is named with that entrypoint, and a row with only such lenses is still
+    # emitted. Dropping either in silence left a dependency bump with no
+    # supply-chain check and nothing to disclose (issue #1501).
     rows = []
     if manifest.router:
         for route in manifest.router.routes:
             route_shapes = route.shapes or ["diff"]
             if any(shape in entrypoint.shapes for shape in route_shapes) and any(
-                lens in lens_names for lens in route.run
+                lens in lens_names or lens in elsewhere for lens in route.run
             ):
-                run = ", ".join(f"`{lens}`" for lens in route.run if lens in lens_names)
-                if route.note:
-                    run += f" — {_escape_table_cell(route.note)}"
+                run = _route_cell(route, lens_names, elsewhere)
                 rows.append(f"| {_escape_table_cell(route.when)} | {run} |")
     routes_table = (
         "\n".join(rows) if rows else "| (any item in scope) | all lenses below |"
@@ -398,7 +428,10 @@ def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
         "the coverage line instead.\n"
         "- After the lenses run, merge their findings with the procedure in "
         "`reference/synthesis.md` — one deduplicated, ranked report with a single verdict.\n\n"
-        + modes_section(manifest)
+        + entrypoint_how_to_pick(manifest, entrypoint, lens_names, elsewhere)
+        + modes_section(
+            manifest, bundled=lens_names, repo_scope="repo" in entrypoint.shapes
+        )
         + "## Routes\n\n"
         "| When reviewing… | Run |\n"
         "|---|---|\n"

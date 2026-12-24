@@ -12,7 +12,8 @@ thread's `comments` with each author's `login` and `__typename`). The
 dedupe is the first read's job: a new inline comment is skipped when a
 prior comment by the service's own bot login already covers an
 overlapping line range on the same path and side and carries the same
-claim -- the finding text the earlier comment quoted. The finding is
+claim -- the finding the earlier comment was posted for, named by the
+hidden key every inline comment ends with. The finding is
 not lost -- it stays in the summary body, marked as already raised --
 and nothing but the bot's own comments ever suppresses: a person's
 comment and another bot's never do, so a conversation cannot be
@@ -38,13 +39,21 @@ owner, and this module resolves nothing."""
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterable, Sequence
+import hashlib
+import re
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from atlas_reviewer.inline import InlinePosition
+from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import BoundaryError, Json
+from atlas_reviewer.post_markdown import render_quoted
+
+INLINE_FINDING_CHARS = 600
+"""An inline comment's finding and fix caps, the controller's own mint
+sizes for those fields: a field the draft already holds whole never
+loses text to the inline body's quoting."""
 
 THREADS_QUERY = """\
 query($owner: String!, $name: String!, $number: Int!, $after: String) {
@@ -173,22 +182,24 @@ def covering(
     position: InlinePosition,
     prior: Sequence[ExistingComment],
     bot_login: str,
-    claim: str = "",
+    claim: str,
+    scrub: Callable[[str], str],
 ) -> ExistingComment | None:
     """The service's own bot comment that already covers the position --
     same path, same side, an overlapping inclusive range, and the same
-    claim: the finding text the earlier comment carried, whitespace
-    collapsed, must be the finding text this one carries. A different
+    claim: the earlier comment was posted for the finding text this one
+    carries, whitespace collapsed. A different
     finding -- a regression -- on the same lines is a new defect, not a
     repeat, and posts. The bot's replies count: a thread the bot
     continued still covers its lines. Any other author's comment never
     does.
 
-    A prior comment whose body does not carry a readable finding span
-    (an older shape, or a comment the poster did not write) never
+    A prior comment whose claim cannot be told (a comment the poster did
+    not write) never
     suppresses: re-posting a repeat is the safe direction; silencing a
     new defect is not."""
-    collapsed = " ".join(claim.split())
+    if not claim.strip():
+        return None
     return next(
         (
             comment
@@ -199,38 +210,47 @@ def covering(
             and comment.side == position.side.value
             and comment.start <= position.end
             and position.start <= comment.end
-            and collapsed != ""
-            and _claim_of(comment.body) == collapsed
+            and _claims(comment.body, claim, scrub)
         ),
         None,
     )
 
 
-def _claim_of(body: str) -> str:
-    """The finding text one of the poster's own inline bodies carries:
-    the first code span after the id-and-severity head, whose content is
-    `quote_untrusted`'s JSON string literal -- read back with one
-    `json.loads`; a span another writer left plain reads literally, and
-    a body with no span reads as no claim."""
-    head = body.find("): ")
-    if head < 0:
-        return ""
-    opener = body.find("`", head)
-    if opener < 0:
-        return ""
-    closer = body.find("`", opener + 1)
-    if closer < 0:
-        return ""
-    content = body[opener + 1 : closer]
-    try:
-        loaded = json.loads(content)
-    except json.JSONDecodeError:
-        return " ".join(content.split())
-    return (
-        " ".join(loaded.split())
-        if isinstance(loaded, str)
-        else " ".join(content.split())
-    )
+_FINDING_KEY = re.compile(r"<!-- atlas-finding: ([0-9a-f]{64}) -->")
+_HEAD = re.compile(r"\*\*[^*\n]+\*\*(?: \([a-z]+\))?: ")
+_AFTER_FINDING = (" Fix: ", " Also cited at: ", "\n")
+
+
+def finding_marker(finding: str, scrub: Callable[[str], str]) -> str:
+    """The hidden last line of an inline comment: which finding it was
+    posted for, as the SHA-256 of the finding's text. The minted id, the
+    severity and the fix are left out, because a carried finding has a
+    new id and no fix and is still the same finding. A model reply can hold
+    a lone surrogate, which plain UTF-8 refuses."""
+    text = " ".join(scrub(finding).split()).encode("utf-8", "backslashreplace")
+    return f"<!-- atlas-finding: {hashlib.sha256(text).hexdigest()} -->"
+
+
+def _claims(body: str, claim: str, scrub: Callable[[str], str]) -> bool:
+    """Whether one of the poster's own inline bodies was posted for
+    `claim`: its last line's key decides. A comment posted before the key
+    existed is compared by its text: the finding as the poster writes it
+    (rendered, or the JSON span posted before D1207) must stand right
+    after the id-and-severity head, with nothing of the finding left over."""
+    text = body.replace("\r\n", "\n").rstrip()
+    last = text.rpartition("\n")[2]
+    if _FINDING_KEY.fullmatch(last):
+        return last == finding_marker(claim, scrub)
+    head = _HEAD.match(text)
+    if head is None:
+        return False
+    shown = text[head.end() :]
+    quoted = quote_untrusted(claim, INLINE_FINDING_CHARS, scrub=scrub)
+    for form in (render_quoted(quoted), quoted):
+        rest = shown.removeprefix(form)
+        if rest != shown and (not rest or rest.startswith(_AFTER_FINDING)):
+            return True
+    return False
 
 
 @dataclass(frozen=True)

@@ -27,7 +27,8 @@ Downloads (job logs, artifact ZIPs) happen for every job of every
 ingested run that has a log to give -- the whole branch, failing jobs
 first, within per-review count caps, each under a byte cap -- and for
 artifacts at the head SHA. A job GitHub skipped never ran, so it holds
-no log and is never fetched (it spends no cap slot and is no gap); a job
+no log and is never fetched (it spends no cap slot and is no gap), and so
+does a job cancelled at an earlier commit before it started; a job
 still running has no log yet and is named "not finished" rather than
 failed. Anything a cap or a page limit leaves unread is recorded twice:
 as an `Omission` (listed in the draft) and, where it could have held
@@ -94,7 +95,8 @@ _FAILING = frozenset(
 # neither 404 is lost evidence (issue #926): the skipped job is no gap at
 # all, and the running one is "not finished", not a fetch failure.
 _NO_LOG = frozenset({Conclusion.SKIPPED, Conclusion.PENDING})
-# A job that passed: its unread log is a note, not an omission.
+# A job that passed: its unread log is a note, not an omission. Its log is
+# also the last one the cap is spent on.
 _BENIGN = frozenset({Conclusion.SUCCESS, Conclusion.NEUTRAL})
 
 
@@ -466,7 +468,7 @@ def _job_links(run: WorkflowRun, jobs: tuple[Job, ...]) -> list[Link]:
 
 
 def _gather_job_logs(ctx: _Ctx, jobs: list[Job]) -> None:
-    ordered = sorted(jobs, key=lambda j: j.item.conclusion not in _FAILING)
+    ordered = sorted(jobs, key=_log_rank)
     pending = [j for j in ordered if j.item.conclusion is Conclusion.PENDING]
     skipped = [j for j in ordered if j.item.conclusion is Conclusion.SKIPPED]
     for job in pending:
@@ -480,9 +482,21 @@ def _gather_job_logs(ctx: _Ctx, jobs: list[Job]) -> None:
             f"{len(skipped)} skipped job(s) ran no steps: GitHub stores no log "
             "for a skipped job, so none was fetched and none is missing."
         )
-    fetchable = [j for j in ordered if j.item.conclusion not in _NO_LOG]
-    # The cap spends failing jobs first, so what it leaves is mostly jobs
-    # that passed. A passing job's conclusion is already in the evidence,
+    unstarted = [j for j in ordered if _cancelled_unstarted(ctx, j)]
+    if unstarted:
+        ctx.out.notes.append(
+            f"{len(unstarted)} job(s) at earlier commits were cancelled before "
+            "they started: GitHub stores no log for such a job, so none was "
+            "fetched and none is missing."
+        )
+    fetchable = [
+        j
+        for j in ordered
+        if j.item.conclusion not in _NO_LOG and not _cancelled_unstarted(ctx, j)
+    ]
+    # The cap is spent on failing jobs first and passing jobs last, so a
+    # passing job never takes the slot of one that did not pass. A passing
+    # job's conclusion is already in the evidence,
     # so those not ingested are a note, not an omission: a branch with
     # many green jobs would otherwise make every review incomplete
     # (D1322). This is a trade-off: a job can conclude `success` with a
@@ -503,6 +517,26 @@ def _gather_job_logs(ctx: _Ctx, jobs: list[Job]) -> None:
     ctx.left.job_logs -= len(taken)
     for job in taken:
         _gather_job_log(ctx, job)
+
+
+def _log_rank(job: Job) -> int:
+    """The order the log cap is spent in: failing jobs, then every job that
+    neither failed nor passed (its unread log is a gap), then passing ones."""
+    if job.item.conclusion in _FAILING:
+        return 0
+    return 2 if job.item.conclusion in _BENIGN else 1
+
+
+def _cancelled_unstarted(ctx: _Ctx, job: Job) -> bool:
+    """A job cancelled while it was still queued, at a commit that is no
+    longer the head: a newer push superseded it, and it wrote no log. At
+    the head commit the same job is a gap, because there it means a check
+    never ran on the code under review."""
+    return (
+        job.never_started
+        and job.item.conclusion is Conclusion.CANCELLED
+        and job.item.head_sha != ctx.event.head_sha
+    )
 
 
 def _log_key(job: Job) -> SourceKey:

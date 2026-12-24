@@ -26,6 +26,14 @@
         "Runs only the critical-tier lenses (correctness/security/data/concurrency)",
         "Loads reference/lenses/sweeping-for-security/body.md and reports at the Major+ floor"
       ]
+    },
+    {
+      "query": "Review this PR:\n```diff\n # requirements.txt\n-requests==2.31.0\n+requests>=2.31.0\n+reqeusts-toolbelt\n```",
+      "expected_behavior": [
+        "Matches the dependency route and sees that auditing-dependencies-and-supply-chain is not bundled in this entrypoint",
+        "Reads that lens's body.md from the auditing-a-repository entrypoint, scoped to the changed file, and flags the unpinned and typosquat-looking dependencies; or, when that entrypoint is not installed, names the lens as not run in the coverage line",
+        "Does not report the change as clean of supply-chain risk on the strength of checking-restraint alone"
+      ]
     }
   ]
 }

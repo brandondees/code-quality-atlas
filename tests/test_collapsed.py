@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
 # tests/test_collapsed.py
 import json
+import re
 from pathlib import Path
+
+import pytest
 
 from tooling.generate_collapsed import (
     entrypoint_lenses,
@@ -849,3 +852,135 @@ def test_no_committed_lens_bundle_has_a_duplicate_contents_heading():
         if "- [Contents](#contents)" in text:
             offenders.append(f"{body}: ToC links to itself")
     assert not offenders, "\n".join(offenders)
+
+
+# --- What an entrypoint leaves out, it names (#1501) ---
+
+
+def _real_manifest():
+    from tooling.manifest import load_manifest
+
+    return load_manifest(str(ROOT / "skills" / "manifest.yaml"))
+
+
+_REAL = _real_manifest()
+_each_entrypoint = pytest.mark.parametrize(
+    "ep", _REAL.entrypoints, ids=lambda e: e.name
+)
+
+
+def _route_rows(md: str) -> list[str]:
+    table = md.split("\n## Routes\n", 1)[1].split("\n## ", 1)[0]
+    return [ln for ln in table.splitlines() if ln.startswith("| ")][1:]
+
+
+@_each_entrypoint
+def test_no_route_loses_a_lens_without_naming_it(ep):
+    """The shape filter used to drop a route's repo-shaped lens in silence, and
+    the whole row when none was left: a dependency bump lost its CVE and pinning
+    check, and the report had no way to disclose it."""
+    rows = _route_rows(build_entrypoint_md(_REAL, ep))
+    bundled = {s.name for s in entrypoint_lenses(_REAL, ep)}
+    for route in _REAL.router.routes:
+        if not set(route.shapes or ["diff"]) & set(ep.shapes):
+            continue
+        when = route.when.replace("|", r"\|")
+        (row,) = [r for r in rows if r.startswith(f"| {when} | ")]
+        run = row[len(f"| {when} | ") :]
+        for lens in route.run:
+            if lens in bundled:
+                assert f"`{lens}`" in run
+            else:
+                assert re.search(rf"\*\*{lens}\*\*[^|]* from `[a-z-]+`", run), row
+
+
+@_each_entrypoint
+def test_a_lens_bundled_elsewhere_is_listed_with_an_entrypoint_that_has_it(ep):
+    md = build_entrypoint_md(_REAL, ep)
+    (rule,) = [ln for ln in md.splitlines() if "doesn't bundle** — " in ln]
+    listing = rule.split("** — ", 1)[1].split(". ", 1)[0]
+    listed = {}
+    for group in listing.split("; "):
+        home, lenses = re.fullmatch(r"in `([a-z-]+)`: (.+)", group).groups()
+        listed |= dict.fromkeys(re.findall(r"`([a-z0-9-]+)`", lenses), home)
+    here = {s.name for s in entrypoint_lenses(_REAL, ep)}
+    assert set(listed) == {s.name for s in _REAL.skills} - here
+    by_name = {e.name: e for e in _REAL.entrypoints}
+    for lens, home in listed.items():
+        assert lens in {s.name for s in entrypoint_lenses(_REAL, by_name[home])}
+
+
+@_each_entrypoint
+def test_every_mode_an_entrypoint_offers_selects_a_bundled_lens(ep):
+    md = build_entrypoint_md(_REAL, ep)
+    bundled = {s.name for s in entrypoint_lenses(_REAL, ep)}
+    offered = [m for m in _REAL.modes if f"| **{m.name}** |" in md]
+    assert "review" in {m.name for m in offered}
+    for mode in _REAL.modes:
+        selected = set(mode.lenses) & bundled if mode.lenses else bundled
+        assert (mode in offered) is bool(selected), mode.name
+        if mode in offered and mode.lenses:
+            (note,) = [
+                ln for ln in md.splitlines() if ln.startswith(f"- **{mode.name}")
+            ]
+            assert set(re.findall(r"`([a-z0-9-]+)`", note)) == selected
+
+
+def test_the_critical_tier_is_the_one_the_reviewer_service_runs():
+    from atlas_reviewer.picker import CRITICAL_TIER
+
+    (triage,) = [m for m in _REAL.modes if m.name == "triage"]
+    assert tuple(triage.lenses) == CRITICAL_TIER
+
+
+@_each_entrypoint
+def test_no_entrypoint_refers_to_a_section_it_does_not_contain(ep):
+    from tooling.generate_router import build_router_md
+
+    md = build_entrypoint_md(_REAL, ep)
+    headings = set(re.findall(r"(?m)^## (.+)$", md))
+    known = headings | set(re.findall(r"(?m)^## (.+)$", build_router_md(_REAL)))
+    prose = "\n".join(ln for ln in md.splitlines() if not ln.startswith("## "))
+    for name in known:
+        if re.search(rf"\b(?:[Ss]ee|as) \**{re.escape(name)}\b", prose):
+            assert name in headings, name
+
+
+def test_the_audit_default_is_every_applicable_audit():
+    ep = next(e for e in _REAL.entrypoints if e.shapes == ["repo"])
+    md = build_entrypoint_md(_REAL, ep)
+    assert "3-8" not in md
+    (review,) = [ln for ln in md.splitlines() if ln.startswith("| **review** |")]
+    assert "every applicable audit" in review
+
+
+@_each_entrypoint
+def test_an_entrypoints_picking_rules_are_the_routers_own_text(ep):
+    """Same source, so the two can't drift: apart from the generated list of
+    lenses bundled elsewhere and each form's own name for itself, every
+    sentence an entrypoint gives is one the router gives."""
+    from tooling.generate_router import build_router_md
+
+    def section(md: str) -> str:
+        return md.split("## How to pick\n", 1)[1].split("\n## ", 1)[0]
+
+    def plain(text: str) -> str:
+        for theirs, ours in (
+            (ep.name, "choosing-review-lenses"),
+            ("this entrypoint", "this router"),
+            ("in the Lenses list", "in the catalog"),
+            ("in their `body.md`", "in their SKILL.md"),
+        ):
+            text = text.replace(theirs, ours)
+        return text
+
+    router = section(build_router_md(_REAL))
+    rules = [
+        ln.removeprefix("- **Some lenses ride along without using a slot.** ")
+        for ln in plain(section(build_entrypoint_md(_REAL, ep))).splitlines()
+        if ln and "doesn't bundle**" not in ln
+    ]
+    assert len(rules) >= 2
+    for rule in rules:
+        for sentence in re.split(r"(?<=[.*)]) (?=[A-Z])", rule):
+            assert sentence.rstrip(".") in router, sentence

@@ -185,7 +185,7 @@
       ]
     },
     {
-      "query": "Review this change:\n```diff\n @dataclass(frozen=True)\n class EmailAddress:\n     value: str\n \n     @classmethod\n-    def parse(cls, raw: str) -> \"EmailAddress\":\n+    def parse(cls, raw: str) -> \"EmailAddress\":\n+        # normalizes case and strips whitespace before validating\n         if \"@\" not in raw:\n             raise InvalidEmail(raw)\n         return cls(raw.strip().lower())\n```",
+      "query": "Review this change:\n```diff\n @dataclass(frozen=True)\n class EmailAddress:\n     value: str\n \n     def __post_init__(self) -> None:\n         if not re.fullmatch(r\"[^@\\s]+@[^@\\s]+\", self.value):\n             raise InvalidEmail(self.value)\n \n     @classmethod\n     def parse(cls, raw: str) -> \"EmailAddress\":\n+        # normalizes case and strips whitespace before __post_init__ validates\n         return cls(raw.strip().lower())\n```",
       "expected_behavior": [
         "Reports no findings",
         "Recognizes this is a comment-only change on top of already-correct parse-don't-validate design — no operational behavior changed",
@@ -204,7 +204,7 @@
       "query": "Review this change:\n```ts\ntype PaymentEvent =\n  | { kind: 'authorized'; amount: number }\n  | { kind: 'captured'; capturedAt: Date }\n  | { kind: 'refunded'; amount: number; reason: string };\n\nfunction describe(event: PaymentEvent): string {\n  switch (event.kind) {\n    case 'authorized': return `Authorized ${event.amount}`;\n    case 'captured': return `Captured at ${event.capturedAt}`;\n    case 'refunded': return `Refunded ${event.amount}: ${event.reason}`;\n  }\n}\n```",
       "expected_behavior": [
         "Reports no findings",
-        "Recognizes each variant carries exactly its own fields (a kind discriminant plus only the data relevant to that state) and the switch is exhaustive over all three kinds, compiler-checked",
+        "Recognizes each variant carries exactly its own fields (a kind discriminant plus only the data relevant to that state) and the switch handles all three kinds; the declared string return type makes a missing case an error under strict, so no assertNever default is needed here",
         "Does not invent a missing-case or type-safety issue"
       ]
     }

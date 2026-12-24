@@ -176,10 +176,21 @@ def _scope_line(skill: Skill) -> str:
     )
 
 
-def modes_section(manifest: Manifest) -> str:
+def modes_section(
+    manifest: Manifest,
+    *,
+    bundled: set[str] | None = None,
+    repo_scope: bool = False,
+) -> str:
     """The 'Depth modes' block for the router/entrypoints: separates relevance
     (which lenses apply) from breadth (how many to run). Empty string when no
-    modes declared."""
+    modes declared.
+
+    `bundled` is the lens set of a collapsed entrypoint (None for the router,
+    which reaches every lens). A mode with a fixed lens set names the ones the
+    entrypoint bundles, and is not offered where it bundles none: a mode that
+    selects nothing would read as a clean review. `repo_scope` swaps in the
+    whole-repository wording a mode declares."""
     if not manifest.modes:
         return ""
     lines = [
@@ -198,12 +209,27 @@ def modes_section(manifest: Manifest) -> str:
         "| Mode | Breadth | Triggers |",
         "|---|---|---|",
     ]
+    notes = []
     for mode in manifest.modes:
+        breadth = (repo_scope and mode.repo_breadth) or mode.breadth
+        note = ((repo_scope and mode.repo_note) or mode.note).strip()
+        if bundled is not None and mode.lenses:
+            selected = [lens for lens in mode.lenses if lens in bundled]
+            if not selected:
+                not_offered = (
+                    "Not offered here: this entrypoint bundles none of the "
+                    "lenses that mode runs. Say so and use **review**."
+                )
+                notes.append((mode.name, not_offered))
+                continue
+            names = ", ".join(f"`{lens}`" for lens in selected)
+            note = f"{note} Its lenses: {names}.".strip()
         triggers = ", ".join(f'"{_escape_table_cell(t)}"' for t in mode.triggers)
         lines.append(
-            f"| **{mode.name}** | {_escape_table_cell(mode.breadth.strip())} | {triggers} |"
+            f"| **{mode.name}** | {_escape_table_cell(breadth.strip())} | {triggers} |"
         )
-    notes = [(m.name, m.note.strip()) for m in manifest.modes if m.note.strip()]
+        if note:
+            notes.append((mode.name, note))
     if notes:
         lines.append("")
         lines.extend(f"- **{name}** — {note}" for name, note in notes)

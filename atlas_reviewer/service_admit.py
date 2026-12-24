@@ -596,7 +596,9 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
     code block is a repo documenting a key, not configuring one: lines
     inside a fence are skipped, the way the review-side parse skips
     them, so a fenced ``review_requesters:`` example cannot widen who
-    may ask for a paid review. A fence still open at the end of the
+    may ask for a paid review. A key that is set only inside a closed
+    fence is named in ``notes`` (issue #1436): its owner may have meant
+    it. A fence still open at the end of the
     text has skipped every line after its opener; ``notes`` names that
     (issue #1082), whether or not a skipped line carried a key."""
     if text is None:
@@ -604,6 +606,8 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
     values: dict[str, tuple[str, ...]] = {}
     unusable: set[str] = set()
     notes: list[str] = []
+    fenced: list[str] = []
+    seen: set[str] = set()
     fence: str | None = None
     for line in text.removeprefix("\ufeff").splitlines():
         marker = _FENCE_MARKER.match(line)
@@ -615,6 +619,8 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
                 and not line[marker.end() :].strip()
             ):
                 fence = None
+            elif (inside := _matching_key(line)) is not None:
+                fenced.append(inside[0])
             continue
         if marker is not None:
             fence = marker.group(1)
@@ -623,6 +629,7 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
         if found is None:
             continue
         key, raw = found
+        seen.add(key)
         if key in values or key in unusable:
             if key not in unusable:
                 unusable.add(key)
@@ -636,7 +643,12 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
             continue
         values[key] = entries
     if fence is not None:
+        # This note already says why no line in the fence applied.
         notes.append(_UNCLOSED_FENCE_NOTE)
+    else:
+        notes.extend(
+            _fenced_note(key) for key in dict.fromkeys(fenced) if key not in seen
+        )
     return RepoAdmission(
         base_include=values.get("review_base_include", ()),
         base_exclude=values.get("review_base_exclude", ()),
@@ -677,6 +689,14 @@ _UNCLOSED_FENCE_NOTE = (
     "never closes; every line after it is read as fenced, and no admission "
     "line there applies"
 )
+
+
+def _fenced_note(key: str) -> str:
+    return (
+        f"the reviewed repo's default-branch {REVIEW_MD} carries a {key}: line "
+        "only inside a code fence, so it is not applied; move the line out of "
+        "the fence to turn it on"
+    )
 
 
 def _unusable_note(key: str) -> str:

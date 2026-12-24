@@ -62,9 +62,12 @@ the collapsed form **in cloud**, enable it as account skills or vendor it with t
 /plugin install code-quality-atlas-collapsed@code-quality-atlas
 ```
 
-Or per-repo via settings — commit this to a project's `.claude/settings.json`,
-which installs the plugin for **local CLI / desktop / IDE** sessions that trust
-the folder (it avoids the interactive `/plugin` command):
+### Per-repo settings, for a team
+
+Commit this to a project's `.claude/settings.json` to declare the marketplace and
+the wish to have the plugin enabled for **local CLI / desktop / IDE** sessions that
+trust the folder. **The snippet alone does not install the plugin** — each person
+also runs the two commands below it once:
 
 > **Does not work in Claude Code web/cloud.** `enabledPlugins` /
 > `extraKnownMarketplaces` is a CLI-local mechanism — the cloud runtime does not
@@ -89,10 +92,24 @@ the folder (it avoids the interactive `/plugin` command):
 }
 ```
 
-> **Pinning (issue #388).** The snippet above tracks `main` — every session
-> installs whatever commit is there the moment it starts, including the three
-> `SessionStart`/`PostToolUse`/`SessionEnd` hooks that then run unattended for
-> that whole session. Claude Code's **marketplace**-source schema (what
+Then, once per person, from inside the project:
+
+```bash
+claude plugin marketplace add brandondees/code-quality-atlas
+claude plugin install code-quality-atlas@code-quality-atlas --scope project
+```
+
+`claude plugin list` then shows the plugin with `Scope: project`. Without that step no
+lens, command, or hook loads, and the only sign is a line in the plugin errors:
+`Plugin "code-quality-atlas" is enabled in project settings but isn't installed`.
+Checked with Claude Code 2.1.357. In *user* settings (`~/.claude/settings.json`) the
+same snippet does install the plugin on its own, but later sessions keep that copy.
+Neither form keeps itself current: see "How updates reach you" below.
+
+> **Pinning (issue #388).** The snippet above names no `ref`, so the marketplace
+> follows `main`: an install takes whatever commit is there at that moment,
+> including the three `SessionStart`/`PostToolUse`/`SessionEnd` hooks that then
+> run unattended in every session. Claude Code's **marketplace**-source schema (what
 > `extraKnownMarketplaces` uses) accepts a `ref` — but only a **branch or
 > tag, not a commit SHA**: exact-commit pinning exists only one level down,
 > on a *plugin* source inside a marketplace's own `marketplace.json`, a
@@ -129,7 +146,8 @@ the folder (it avoids the interactive `/plugin` command):
 For the **collapsed** form instead, keep the same `extraKnownMarketplaces` block
 (one marketplace serves both) and swap the `enabledPlugins` key to
 `"code-quality-atlas-collapsed@code-quality-atlas": true` — enable one form, not
-both.
+both. Name the same plugin in the `claude plugin install` command above, and in the
+uninstall and reinstall commands below; the marketplace's name stays the same.
 
 > **Note:** if installing from a private copy/fork of this repo, the installing
 > machine needs git credentials that can read it (`gh` auth or SSH keys; web
@@ -137,47 +155,59 @@ both.
 
 ## How updates reach you
 
-All 49 standalone skills load with provenance intact (4 in the collapsed form — see above), and updates ship with every merged
-commit (commit-SHA versioning — no version bumps). Which install path you used
-decides how those updates arrive:
+All 49 standalone skills load with provenance intact (4 in the collapsed form — see above), and every merged
+commit is available from the marketplace at once. Which install path you used decides
+how it reaches your copy, and the known limit below applies to both:
 
-- **Settings-based installs** (the `.claude/settings.json` snippet above, including
-  web sessions) install fresh at session start — every new session already has the
-  latest merged commit, nothing to do.
+- **Settings-based installs** (the `.claude/settings.json` snippet above) are cached
+  like any other install. A new session reuses the copy it has and does not fetch the
+  marketplace, so the snippet keeps nothing current. Update as for an interactive
+  install, below. Web sessions don't load the plugin at all.
 - **Interactive installs** (`/plugin install` on CLI/desktop/IDE) cache the plugin
   and do **not** auto-refresh by default. Either pull manually with
   `/plugin marketplace update code-quality-atlas`, or enable auto-update once
   (`/plugin` → **Marketplaces** → `code-quality-atlas` → **Enable auto-update**).
 
+> **Known limit (issue #1490).** `plugin.json` carries a fixed `version` (`0.1.0`), and
+> `claude plugin update` compares that string, not the commit. While it stays fixed, an
+> update refreshes the marketplace copy but reports `already at the latest version` and
+> leaves the installed plugin as it was; `keep-plugin-current.sh` prints `Done.` over the
+> same result. Auto-update is expected to make the same comparison; that was not tested.
+> To move an installed copy to the current commit, refresh the marketplace
+> and then reinstall, with the same `--scope` in both commands (`user` if you gave none):
+> `claude plugin marketplace update code-quality-atlas`, then
+> `claude plugin uninstall code-quality-atlas@code-quality-atlas --scope <scope>`, then
+> `claude plugin install code-quality-atlas@code-quality-atlas --scope <scope>`. At
+> project scope the two commands also rewrite `.claude/settings.json`; the entries come
+> back the same, so discard that diff.
+
 The same mechanics apply to the **collapsed** plugin
-(`code-quality-atlas-collapsed`): the settings snippet below installs and refreshes
-it per session on local CLI, and an interactive `/plugin install` caches it until you
-update or enable auto-update. Both plugins share the one marketplace, so
+(`code-quality-atlas-collapsed`): declared in settings or installed interactively, it
+is cached until you update it. Both plugins share the one marketplace, so
 `/plugin marketplace update code-quality-atlas` (and `keep-plugin-current.sh`)
 refresh whichever form you installed. In **cloud**, neither plugin loads — refresh
 the collapsed form by re-enabling its account skills or re-running
 `vendor-skills.sh --collapsed` and committing, exactly as for the standalone form.
 
-> **Stale-install gotcha (esp. for routines).** An interactive cached install with
-> auto-update *off* stays pinned to whatever commit it was installed at and can
-> silently run a months-old copy — the tell is a session reporting that
-> `commands/atlas-review-pr.md` or `REVIEW.md` is *"not in the repo or its
-> history."* For any repo a routine reviews, prefer the **settings-based install**
-> (always fresh per session) or **enable auto-update**. "Always fresh" is a
-> tradeoff, though, not a free lunch: it also means every session runs
-> whatever lands on `main` before you've had a chance to look at it, for
-> hooks that then execute unattended. If you'd rather review before you
-> trust, pin the settings-based install's `ref` to a branch you control and
-> vet (see above — it's branch/tag-level, not a commit SHA) and advance it
-> deliberately, or keep an interactive install with auto-update off and
-> refresh it on your own schedule.
+> **Stale-install gotcha (esp. for routines).** A cached install stays pinned to
+> whatever commit it was installed at and can silently run a months-old copy — the tell
+> is a session reporting that `commands/atlas-review-pr.md` or `REVIEW.md` is *"not in
+> the repo or its history."* The settings snippet does not prevent this. For a repo a
+> **cloud routine** reviews, the plugin isn't loaded at all: vendor `.claude/skills/`
+> into the repo or enable the suite as account skills, and refresh that copy when you
+> want a newer one ([`distribution.md`](distribution.md) has both). For a routine on
+> your own machine, reinstall as above on your own schedule. Staying on the copy you
+> have is also a choice: every update brings hooks that run unattended. To review
+> before you trust, pin the marketplace's `ref` to a branch you control and vet (see
+> above — it's branch/tag-level, not a commit SHA) and advance it deliberately.
 
 ## Keeping an interactive install current (opt-in)
 
 If you stay on an interactive install and don't want to enable auto-update,
 [`../tooling/keep-plugin-current.sh`](../tooling/keep-plugin-current.sh) refreshes
-the marketplace clone and re-pins **every** scope (user + each project) to the
-latest commit. It reads the scopes from `~/.claude/plugins/installed_plugins.json`,
+the marketplace clone and runs the plugin update for **every** scope (user + each
+project). While the known limit above stands, that leaves an installed copy of this
+plugin as it was, and the reinstall there is what moves it. It reads the scopes from `~/.claude/plugins/installed_plugins.json`,
 so new projects are picked up automatically. A Claude restart still applies the
 staged update — the script only stages it for the next session.
 
@@ -327,9 +357,9 @@ matching the install sections above:
   after (or instead of) the per-plugin uninstall above.
 - **Settings-based marketplace** (`.claude/settings.json`'s `extraKnownMarketplaces`
   / `enabledPlugins`, per the "Pinning" callout above). Remove the
-  `code-quality-atlas` entries from both objects and commit the change — there
-  is no separate uninstall command for this path since nothing was installed
-  outside the settings file itself.
+  `code-quality-atlas` entries from both objects and commit the change. That
+  only withdraws the declaration: each person who installed the plugin also
+  uninstalls it as above, with `--scope project`.
 - **Skulto.** `skulto uninstall <slug>` removes one previously-installed skill;
   `skulto remove brandondees/code-quality-atlas` (add `--force` to skip the
   confirmation prompt) deregisters the whole repo and, per Skulto's own docs,

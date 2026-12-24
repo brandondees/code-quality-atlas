@@ -11,7 +11,7 @@ provenance:
   built_from:
   - category: 25
     source: docs/research/cluster-4-runtime.md#25
-    hash: 3c25b2e7b87bb65211317bfdf8f477ebc281978b8ba6271795c7318cf6018eda
+    hash: 0958e79060bbe7f4341a4ca1599419362d3ed4efa50ee6f09a8a55d718a08b43
   - category: 27
     source: docs/research/cluster-6-evolution.md#27
     hash: 4899c319feef767139bc981714376fac8e2b0e56642f55355be67f09aaa60343

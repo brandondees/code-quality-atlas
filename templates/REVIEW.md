@@ -258,6 +258,12 @@ from the **merge base** — the tree a pull request branched from, not the
 base-ref tip and never the PR head — so a PR cannot raise its own ceiling,
 and a change to the line takes effect for pull requests branched after it.
 
+A setting that stands commented out inside a code fence in this file is an
+example, and is off. To turn it on, copy its line below the block, without the
+`#` and the space at its start, and set your own value. Leave no setting inside
+a fence: the admission settings (see *When the reviewer service runs*) are
+ignored there, so that an example cannot change who may ask for a review.
+
 A repo copying this file should set its own value on a `review_ceiling_usd:`
 line, or carry none and take the deployment's default; the value in
 code-quality-atlas's own copy of this file is that repo's own setting, not
@@ -358,11 +364,11 @@ verdict like any other. `off` does not run the check. Read from the same
 merge base.
 
 ```text
-# review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
+# review_strong_paths: src/payments/**, migrations/**   # example — to turn this on, copy this line below the block, without the leading `# `, and name your sensitive paths; or delete to leave the tier to the first line
 ```
 
 ```text
-# review_ceiling_usd: 25   # example — uncomment and set your repo's own value, or delete to take the deployment's default
+# review_ceiling_usd: 25   # example — to turn this on, copy this line below the block, without the leading `# `, and set your repo's own value; or delete to take the deployment's default
 ```
 
 ## When the reviewer service runs (the service's admission settings)
@@ -398,7 +404,7 @@ admission-parser test refuses an entry that is not a skippable event or
 a line it cannot parse.
 
 ```text
-# review_skip_events: opened, synchronize, ready_for_review, edited   # example — uncomment to skip those deliveries, or delete to review on every admitted event
+# review_skip_events: opened, synchronize, ready_for_review, edited   # example — to turn this on, copy this line below the block, without the leading `# `, to skip those deliveries; or delete to review on every admitted event
 ```
 
 ## Setup phase (the execution tools' interpreter)
@@ -459,10 +465,10 @@ naming the path instead of a test run. The validator moves the outputs
 into the checkout for the verify commands and back again afterwards.
 
 ```text
-# review_setup_commands: {python} -m pip install --no-user -r requirements.txt   # example — uncomment and set your repo's own value, or delete to run no setup phase
-# review_setup_files: requirements.txt   # example — the default-branch files the setup commands read; uncomment with the commands line, or delete to run no setup phase
-# review_verify_commands: {python} -m pytest --collect-only -q   # example — the commands that prove the environment works; checked by the validator, not yet run by a review
-# review_setup_outputs: node_modules   # example — what the setup builds that the test tools need; uncomment with the commands line, or delete to link nothing
+# review_setup_commands: {python} -m pip install --no-user -r requirements.txt   # example — to turn this on, copy this line below the block, without the leading `# `, and set your repo's own value; or delete to run no setup phase
+# review_setup_files: requirements.txt   # example — to turn this on, copy this line below the block, without the leading `# `, with the commands line; the default-branch files the setup commands read; or delete to run no setup phase
+# review_verify_commands: {python} -m pytest --collect-only -q   # example — to turn this on, copy this line below the block, without the leading `# `; the commands that prove the environment works, checked by the validator, not yet run by a review
+# review_setup_outputs: node_modules   # example — to turn this on, copy this line below the block, without the leading `# `, with the commands line; what the setup builds that the test tools need; or delete to link nothing
 ```
 
 ## Repository guidelines

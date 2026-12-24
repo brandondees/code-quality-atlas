@@ -28,8 +28,11 @@ def serialize(event):
 1. **RFC 3339 violation at the boundary:** `str(datetime)` emits a space separator
    and no timezone offset, which a strict RFC 3339 parser (the partner's) rejects or
    misreads. The value may be correct internally (#4's concern); it is
-   *un-interoperable* on the wire. Emit `created_at.astimezone(timezone.utc).isoformat()`
-   (e.g. `2026-06-24T12:00:00.123456+00:00`) or an explicit `T`…`Z` form.
+   *un-interoperable* on the wire. The missing offset means `created_at` is naive: if it
+   is known to hold UTC, emit `created_at.replace(tzinfo=timezone.utc).isoformat()`
+   (`2026-06-24T12:00:00.123456+00:00`) or an explicit `T`…`Z` form. Don't recommend
+   `astimezone(timezone.utc)` on a naive value: Python reads it as server-local time and
+   shifts it. `astimezone` is right only once the datetime is timezone-aware.
 
 ## Bad → finding (OAuth `state` not validated — detect-and-route)
 
@@ -74,20 +77,29 @@ def callback(code, state):
 @app.post("/charge")
 def charge(req):
     key = req.headers["Idempotency-Key"]      # retries dedupe on this key
-    if seen(key):
-        return stored_response(key)
-    resp = do_charge(req)
+    if not claim(key):                        # one atomic INSERT ... ON CONFLICT DO NOTHING
+        return stored_response(key)           # the saved response, or 409 while the first still runs
+    try:
+        resp = do_charge(req)
+    except ChargeDeclined:                    # nothing was charged, so a retry may try again
+        release(key)
+        raise                                 # any other error may have charged: stays claimed until reconciled
     return remember(key, resp)
 
 def serialize(event):
+    # created_at is timezone-aware
     return {"ts": event.created_at.astimezone(timezone.utc).isoformat()}   # 2026-06-24T12:00:00+00:00
 ```
 
 **Expected finding:** No findings
 
-Note: the `POST` is made retry-safe via an `Idempotency-Key` (correct HTTP semantics)
-and the timestamp is emitted in RFC 3339 with an explicit offset. Do NOT invent a
-conformance defect on code that already speaks the external standards correctly.
+Note: the `POST` is made retry-safe via an `Idempotency-Key` that is claimed in one
+atomic step *before* the charge, so two concurrent retries cannot both charge (a plain
+`if seen(key)` read would let both through). A charge known not to have happened frees
+the key, and one whose outcome is unknown keeps it, so a retry can neither charge twice
+nor be refused forever after a plain decline. And an aware timestamp is emitted in RFC
+3339 with an explicit offset. Do NOT invent a conformance defect on code that already
+speaks the external standards correctly.
 
 ## Bad → finding (breaking change, unreflected version)
 

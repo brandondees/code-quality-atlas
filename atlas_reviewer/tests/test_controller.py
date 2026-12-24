@@ -1308,7 +1308,8 @@ def test_the_largest_planned_prompt_passes_the_token_check_and_fits_one_reservat
 def test_a_diff_that_fits_beside_the_prompt_goes_in_one_call():
     from atlas_reviewer.controller import PROMPT_TOKEN_ROOM
 
-    s = with_diff(sized_diff(10, 7_000))
+    # The rest of the room holds a shipped lens body, which grows with its lens.
+    s = with_diff(sized_diff(10, 6_000))
     draft = s.run()
     (prompt,) = s.provider.prompts
     assert prompt_bound(prompt) <= PROMPT_TOKEN_ROOM
