@@ -130,6 +130,11 @@ class RoundRecord:
     # judged against the base it would be compared against now. Empty on a
     # record from before the field, which is unproven.
     base_sha: str = ""
+    # The lenses that had a finding dropped for an unknown severity this
+    # round (D54, issue #680). None of them is in `clean_lenses`, but that
+    # alone can't take back an earlier round's clean result at the same
+    # head: `_reuse_eligible` also reads this list to do so.
+    dropped_lenses: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -391,6 +396,7 @@ def fit_record(record: RoundRecord) -> RoundRecord:
         trimmed.grounding_skipped,
         trimmed.grounding_ran,
         trimmed.base_sha,
+        trimmed.dropped_lenses,
     )
 
 
@@ -525,6 +531,11 @@ def _dump(record: RoundRecord) -> dict[str, object]:
         ),
         **({"base_sha": record.base_sha} if record.base_sha else {}),
         **(
+            {"dropped_lenses": list(record.dropped_lenses)}
+            if record.dropped_lenses
+            else {}
+        ),
+        **(
             {}
             if record.grounding_slow is None
             else {
@@ -599,6 +610,13 @@ def _parse(line: str) -> RoundRecord | None:
     ran = _strings(data.get("grounding_ran", []))
     if slow is None or skipped is None or ran is None:
         slow, skipped, ran = None, (), ()
+    # A damaged dropped list can't say which lens to run again, so every
+    # lens of the round is taken as having dropped one: they all run again.
+    dropped = _strings(data.get("dropped_lenses", []))
+    if dropped is None:
+        dropped = tuple(
+            name.strip() for name in data["lens"].split(",") if name.strip()
+        )
     return RoundRecord(
         data["repo"],
         pr,
@@ -617,6 +635,7 @@ def _parse(line: str) -> RoundRecord | None:
         skipped,
         ran,
         base if isinstance(base := data.get("base_sha"), str) else "",
+        dropped,
     )
 
 
