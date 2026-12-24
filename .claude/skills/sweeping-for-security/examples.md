@@ -9,6 +9,7 @@ finding — finding one does not end the sweep. When the input is correct, the e
 - [Bad → finding](#bad--finding)
 - [Bad → finding](#bad--finding-1)
 - [Bad → finding](#bad--finding-2)
+- [Bad → finding (a role check above the route decorator never runs)](#bad--finding-a-role-check-above-the-route-decorator-never-runs)
 - [Good → no finding](#good--no-finding)
 - [Good → no finding](#good--no-finding-1)
 
@@ -64,8 +65,8 @@ def render_user_template(request):
 **Input (diff):**
 
 ```python
-@require_role("refund_approver")              # caller is authorized to approve any refund
 @router.post("/refunds/{refund_id}/approve")
+@require_role("refund_approver")              # caller is authorized to approve any refund
 def approve_refund(refund_id, request):
     refund = Refund.objects.get(id=refund_id)
     refund.status = "approved"
@@ -94,6 +95,38 @@ approver but never compares their identities, the maker-checker control is missi
 and you must report it, *even though* an authorization gate is present. "Auth is
 handled" is not evidence of dual-control.
 
+## Bad → finding (a role check above the route decorator never runs)
+
+**Input (diff):**
+
+```python
+@require_role("refund_approver")
+@router.post("/refunds/{refund_id}/approve")
+def approve_refund(refund_id, request):
+    refund = Refund.objects.get(id=refund_id)
+    if refund.requested_by == request.user.id:
+        raise PermissionDenied("approver must differ from requester")
+    refund.status = "approved"
+    refund.approved_by = request.user.id
+    refund.save()
+    process_payout(refund)
+    return {"ok": True}
+```
+
+**Expected finding:**
+
+1. **Authorization bypass (decorator order):** decorators apply bottom-up, so
+   `@router.post` registers the bare `approve_refund` first and `@require_role` then
+   wraps a function the router never calls. No request reaches the role check: any
+   caller who gets past the router can approve someone else's refund. Put the route
+   decorator outermost (`@router.post(...)` above `@require_role(...)`), and add a
+   test that sends the request without the role and expects a refusal.
+
+**Decision rule:** a check that is present in the source is not yet a check that
+runs. When a route decorator registers the function it is handed (Flask's `route()`
+and FastAPI's path decorators do), every authorization decorator must sit *below*
+it. Read the order before you credit the gate.
+
 ## Good → no finding
 
 **Input (diff):**
@@ -117,8 +150,8 @@ it reaches the sink.
 **Input (diff):**
 
 ```python
-@require_role("refund_approver")
 @router.post("/refunds/{refund_id}/approve")
+@require_role("refund_approver")                      # below the route: the registered handler is gated
 def approve_refund(refund_id, request):
     refund = Refund.objects.get(id=refund_id)
     if refund.requested_by == request.user.id:        # maker-checker enforced
@@ -131,7 +164,8 @@ def approve_refund(refund_id, request):
 ```
 
 **Expected finding:** None — segregation of duties is enforced: an approver-role
-gate plus an explicit check that the approver is not the requester, so no single
+gate that runs (the route decorator is outermost, so the handler it registers is the
+gated one) plus an explicit check that the approver is not the requester, so no single
 actor completes the payout alone. Report "No findings". Do NOT invent further
 dual-control requirements, and do NOT flag the role-gated `get(id=...)` as an IDOR
 — an approver is meant to act on others' refunds.

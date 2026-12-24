@@ -6,7 +6,7 @@
     {
       "query": "Review this change:\n```python\n# Returns the last `n` readings, oldest first.\ndef last_readings(readings, n):\n    result = []\n    for i in range(len(readings) - n, len(readings)):\n        result.append(readings[i])\n    return result\n```",
       "expected_behavior": [
-        "Flags the negative-start bug: when n > len(readings), range(len-n, len) has a negative start so readings[i] wraps around and returns wrong elements",
+        "Flags the negative-start bug: when n > len(readings), range(len-n, len) has a negative start so readings[i] wraps around and returns wrong elements (and raises IndexError once n > 2 * len(readings))",
         "Flags the unhandled boundary cases (n = 0, empty readings, n larger than the list) against the function's stated contract",
         "Recommends an explicit clamp or slice (readings[-n:] with n validated) so the function is total over its inputs"
       ]
