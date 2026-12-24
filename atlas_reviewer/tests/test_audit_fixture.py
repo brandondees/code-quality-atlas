@@ -163,3 +163,16 @@ def test_root_guideline_files_that_link_outside_are_not_copied(tmp_path):
     out, _ = build_shard_fixture(repo, ["a.py"], "s", ["a.py"], tmp_path / "fx")
     assert not (out / "agents-md.txt").exists()
     assert not (out / "REVIEW.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("audit_paths_exclude:   # mirrors\n", ()),
+        ("audit_paths_exclude:  # e.g. collapsed/, .claude/\n", ()),
+        ("audit_paths_exclude: ^a[{]/, ^b/\n", ("^a[{]/", "^b/")),
+        ("audit_paths_exclude: ^a\\{/, ^b/\n", ("^a\\{/", "^b/")),
+    ],
+)
+def test_exclude_line_comment_and_class_edges(line, expected):
+    assert repo_excludes(line) == (expected, ())

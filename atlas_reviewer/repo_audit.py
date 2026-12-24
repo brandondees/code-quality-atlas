@@ -180,25 +180,38 @@ class AuditSettings:
 
 
 _EXCLUDE_LINE = re.compile(r"^audit_paths_exclude:[ \t]*(.*?)[ \t]*$", re.MULTILINE)
-_COMMENT = re.compile(r"[ \t]#.*$")
+_COMMENT = re.compile(r"(^|[ \t])#.*$")
 
 
 def _split_patterns(value: str) -> list[str]:
-    """Split on commas that are not inside `{}` or `[]`, so a quantifier
-    such as `gen{1,3}/` or a class such as `[a,b]` stays one pattern."""
+    """Split on commas outside a `[...]` class or a `{...}` quantifier, and
+    never on an escaped character, so `gen{1,3}/` and `[a,b]` stay whole and
+    a `{` inside a class or after a backslash opens nothing."""
     parts: list[str] = []
-    depth = 0
     cur: list[str] = []
-    for ch in value:
-        if ch in "{[":
-            depth += 1
-        elif ch in "}]":
-            depth = max(0, depth - 1)
-        if ch == "," and depth == 0:
+    in_class = False
+    braces = 0
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value):
+            cur.append(value[i : i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "{":
+            braces += 1
+        elif ch == "}":
+            braces = max(0, braces - 1)
+        if ch == "," and not in_class and braces == 0:
             parts.append("".join(cur))
             cur = []
         else:
             cur.append(ch)
+        i += 1
     parts.append("".join(cur))
     return parts
 
