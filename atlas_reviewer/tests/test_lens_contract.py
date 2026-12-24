@@ -87,6 +87,18 @@ def test_json_python_cannot_load_breaks_the_contract_in_every_parser(parse, raw,
         parse(wrap.replace("{}", raw))
 
 
+def test_a_bare_reply_is_never_searched_for_fences(monkeypatch):
+    """The search is quadratic on a long run of backticks, which a finding
+    may quote; a reply that already parsed does not pay for it."""
+
+    class Untouched:
+        def findall(self, _text):
+            raise AssertionError("searched a bare reply for fences")
+
+    monkeypatch.setattr("atlas_reviewer.lens_contract._ANY_FENCE", Untouched())
+    assert parse_reply(reply(finding(finding="`" * 40))).findings
+
+
 @pytest.mark.parametrize("key", ["clusters", "dispositions"])
 def test_a_merge_replys_lists_may_be_null_but_nothing_else(key):
     assert parse_merge_reply(json.dumps({key: None})) == MergeReply((), ())

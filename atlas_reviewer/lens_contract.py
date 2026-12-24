@@ -22,6 +22,7 @@ never guessed or clamped into range."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from dataclasses import dataclass
@@ -259,13 +260,15 @@ def reply_json(text: str) -> Any:
     the reply; the last block is that JSON. A reply that holds neither is a
     `ContractError`. `json.loads` raises more than `JSONDecodeError` on a
     model's text: a plain `ValueError` for an integer of over 4,300 digits
-    and a `RecursionError` for deep nesting (issue #1377)."""
+    and a `RecursionError` for deep nesting (issue #1377). The fences are
+    looked for only once the bare reply has failed: the search is quadratic
+    on a long run of backticks."""
     stripped = text.strip()
-    for candidate in (stripped, *_ANY_FENCE.findall(stripped)[-1:]):
-        try:
-            return json.loads(candidate)
-        except (ValueError, RecursionError):
-            continue
+    with contextlib.suppress(ValueError, RecursionError):
+        return json.loads(stripped)
+    for block in _ANY_FENCE.findall(stripped)[-1:]:
+        with contextlib.suppress(ValueError, RecursionError):
+            return json.loads(block)
     raise ContractError("the reply is not one JSON object")
 
 
