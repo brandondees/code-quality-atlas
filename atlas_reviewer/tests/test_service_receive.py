@@ -2079,9 +2079,11 @@ def test_a_stop_while_a_settle_waits_keeps_the_posted_reviews_job_and_draft(
     worker = _worker(board, runner, publish, tmp_path)
     board.enqueue(event)
     worker.start()
-    assert posted.wait(5)
-    assert _becomes_true(lambda: not board.saves_ok())
-    worker.stop(5)
+    try:
+        assert posted.wait(5)
+        assert _becomes_true(lambda: not board.saves_ok())
+    finally:
+        worker.stop(5)
     assert not worker.healthy()
     assert board.states() == ((SHA_A, JobState.POSTING),)
     assert draft.is_file()
