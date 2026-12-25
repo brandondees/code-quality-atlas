@@ -199,24 +199,23 @@ def _in_fence(line: str, fence: str, column: int) -> tuple[bool, str]:
     return True, "" if closes else fence
 
 
-def _shown(text: str) -> tuple[str, bool]:
-    """One block's text with a NUL for each comment and code span, and
-    whether a comment is still open at its end. The text is read once, left
-    to right, however many marks have no end: a pull request's author writes
-    it, and every review reads it."""
+def _shown(text: str) -> str:
+    """One block's text with a NUL for each comment and code span. A mark
+    with no end in the block is text. It is read once, left to right, however
+    many marks have no end: a pull request's author writes it, and every
+    review reads it."""
     runs: dict[int, list[int]] = {}
     for run in _TICKS.finditer(text):
         runs.setdefault(len(run[0]), []).append(run.start())
+    last_comment_end = text.rfind("-->")
     parts: list[str] = []
     start = at = 0
     while mark := _MARK.search(text, at):
         at = mark.end()
         if mark[0] == "<!--":
-            end = text.find("-->", at)
-            if end < 0:
-                parts.append(text[start : mark.start()])
-                return "\0".join(parts), True
-            end += len("-->")
+            if last_comment_end < at:
+                continue
+            end = text.index("-->", at) + len("-->")
         elif mark[0][0] == "`":
             same = runs.get(len(mark[0]), [])
             closing = bisect_left(same, at)
@@ -228,7 +227,7 @@ def _shown(text: str) -> tuple[str, bool]:
         parts.append(text[start : mark.start()])
         start = at = end
     parts.append(text[start:])
-    return "\0".join(parts), False
+    return "\0".join(parts)
 
 
 def _prose(body: str) -> str:
@@ -244,18 +243,18 @@ def _prose(body: str) -> str:
     in_comment = False
     column = 0
 
-    def end_block() -> bool:
-        """Show the block; is a comment still open after it?"""
-        text, open_comment = _shown("\n".join(block))
-        shown.append(text)
+    def end_block() -> None:
+        shown.append(_shown("\n".join(block)))
         block.clear()
-        return open_comment
 
     def after_comment(line: str) -> bool:
-        """Show what follows the comment's end in `line`; is one still open?"""
+        """Show what follows the comment's end in `line`; is one still open?
+        That text is HTML too, so the next comment in it may run on as well."""
         _, closed, rest = line.partition("-->")
-        block.append(rest)
-        return end_block() or not closed
+        opened = rest.find("<!--", rest.rfind("-->") + 1)
+        block.append(rest if opened < 0 else rest[:opened])
+        end_block()
+        return not closed or opened >= 0
 
     for raw in body.splitlines():
         line = raw.expandtabs(4)
@@ -272,7 +271,7 @@ def _prose(body: str) -> str:
         item = _LIST_ITEM.match(line) if block or not deep else None
         starts = not deep and (_FENCE.match(text) or text.startswith("<!--"))
         if block and (not text or item or starts or _HEADING.match(line)):
-            in_comment = end_block()
+            end_block()
         if in_comment:
             in_comment = after_comment(line)
             continue
@@ -294,7 +293,7 @@ def _prose(body: str) -> str:
             continue
         block.append(line)
         if _HEADING.match(line):
-            in_comment = end_block()
+            end_block()
     end_block()
     return "\0".join(shown)
 
