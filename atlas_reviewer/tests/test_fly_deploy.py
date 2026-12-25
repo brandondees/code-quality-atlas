@@ -1475,13 +1475,11 @@ def test_an_early_flyctl_return_is_polled_until_the_machines_own_line():
     assert probe_poll.sleep_seconds > 0
     assert sweep_poll.deadline_seconds == 3600
     assert probe_poll.deadline_seconds == 3600
+    # The exit line covers every Sprite the sweep found, or that it found
+    # none. One Sprite's own line covers only that one.
     assert sweep_poll.grep_argv == (
         "grep",
         "-F",
-        "-e",
-        "destroyed (verified absent)",
-        "-e",
-        "already absent, nothing deleted (verified absent)",
         "-e",
         "Main child exited normally with code:",
     )
@@ -1506,7 +1504,8 @@ def test_an_early_flyctl_return_is_polled_until_the_machines_own_line():
     assert exit_poll.sleep_seconds > 0
     every_poll = [loop for block in shell_blocks(RUNBOOK) for loop in poll_loops(block)]
     assert every_poll == [exit_poll, sweep_poll, probe_poll]
-    after_probe = recover.split(probe_block, 1)[1]
+    # The sweep's poll is the same block, and comes first.
+    after_probe = recover.rsplit(probe_block, 1)[1]
     assert after_probe.lstrip("\n").startswith("```")
     probe_fallback = flattened(
         after_probe.split("```", 1)[1]
@@ -1520,8 +1519,9 @@ def test_an_early_flyctl_return_is_polled_until_the_machines_own_line():
     assert "stderr stays on the terminal" in flat
     assert "was not measured" in flat
     assert (
-        "If `$found` is only the exit line, the runner was not verified gone." in flat
+        "One Sprite's `<name>: destroyed (verified absent)` line is not enough" in flat
     )
+    assert "With any other code, read that Machine's full log" in flat
     assert (
         "If `$found` is empty after the hour, this Machine may still be running."
         in flat
