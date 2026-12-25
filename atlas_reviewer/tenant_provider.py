@@ -75,7 +75,11 @@ from atlas_reviewer.completions import (
 from atlas_reviewer.completions import (
     retry_wait as _retry_wait,
 )
-from atlas_reviewer.egress import EgressRefused, TenantEndpointTransport
+from atlas_reviewer.egress import (
+    EgressRefused,
+    RequestNotSent,
+    TenantEndpointTransport,
+)
 from atlas_reviewer.funding import FundingChoice
 from atlas_reviewer.http import HttpResponse, UrllibTransport, answered, safe_url
 from atlas_reviewer.installation_store import TenantCredentials
@@ -412,6 +416,10 @@ class TenantEndpointProvider:
             # is owed, and a second try would be refused the same way.
             ReviewBudget.release(record, f"not sent: {exc}")
             raise
+        except RequestNotSent as exc:
+            # Nothing is owed here either, but the next try may get through.
+            ReviewBudget.release(record, f"not sent: {exc}")
+            return exc, None
         except BoundaryError as exc:
             # Written and never answered: the reservation stays, and it
             # is a hold, not a bill (D58 item 5, D93).
@@ -618,9 +626,9 @@ class TenantLensModel:
                     self.provider._timeout_s,
                 )
             )
-        except (TransportTimeoutError, EgressRefused):
-            # An `EgressRefused` stays what it is: the request was never
-            # sent, so the loop owes nothing for it and doesn't send it again.
+        except (TransportTimeoutError, EgressRefused, RequestNotSent):
+            # The last two stay what they are: the request was never sent, so
+            # the loop owes nothing for it. It sends only the second again.
             raise
         except ResponseTooLargeError as exc:
             # The response arrived and may have been billed: served but

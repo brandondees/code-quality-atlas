@@ -24,7 +24,7 @@ import posixpath
 import re
 import shlex
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
@@ -45,6 +45,7 @@ from atlas_reviewer.interpreter import (
     trusted_path,
 )
 from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
+from atlas_reviewer.quotes import SourceReader, SourceText
 from atlas_reviewer.runner import (
     GUEST_TAIL_CHARS,
     UNPACK_BUDGET_S,
@@ -138,6 +139,7 @@ class _Unpacked:
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     entries: dict[Rev, TreeEntries] = field(default_factory=dict)
+    readers: dict[UnpackLimits, SourceReader] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -170,6 +172,17 @@ class SourceTrees:
                 found = MappingProxyType(files), MappingProxyType(links)
                 self._unpacked.entries[rev] = found
             return found
+
+    def sources(
+        self, diff: str, paths: Iterable[str], limits: UnpackLimits
+    ) -> SourceText:
+        """`read_sources` over the head tree, read once for the whole review."""
+        with self._unpacked.lock:
+            reader = self._unpacked.readers.get(limits)
+            if reader is None:
+                reader = SourceReader(self.head, limits)
+                self._unpacked.readers[limits] = reader
+        return reader.read(diff, paths)
 
     def staged(self) -> tuple[tuple[Rev, bytes], ...]:
         trees = (

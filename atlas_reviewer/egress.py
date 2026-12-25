@@ -88,8 +88,13 @@ class EgressRefused(BoundaryError):
 
 class LookupUnavailable(EgressRefused):
     """The name lookup could not be made just now, which says nothing about
-    the address. The transport raises it as a plain `BoundaryError`, so a
-    model call that met it is tried again like a lost connection."""
+    the address. The transport raises it as `RequestNotSent`."""
+
+
+class RequestNotSent(BoundaryError):
+    """No connection was opened, for a reason that can pass. A model call may
+    be tried again, and unlike a lost connection it owes nothing: its
+    reservation is released, not held."""
 
 
 @dataclass(frozen=True)
@@ -244,7 +249,7 @@ class TenantEndpointTransport:
             try:
                 pinned = resolve_and_check(host, port)
             except LookupUnavailable as exc:
-                raise BoundaryError(str(exc)) from exc
+                raise RequestNotSent(str(exc)) from exc
             conn = self._connect(host, port, timeout_s, pinned)
             clock.watch(conn)
             return self._exchange(

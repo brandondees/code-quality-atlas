@@ -171,6 +171,8 @@ _CHILD_MACHINE = frozenset(
         "SSL_CERT_DIR",
         "REQUESTS_CA_BUNDLE",
         "CURL_CA_BUNDLE",
+        # The path of the toolchain archive the setup phase may use (#819).
+        "ATLAS_TOOLCHAIN_ARCHIVE",
         # The app name Fly gives each Machine, which the review's OpenRouter
         # calls name when `ATLAS_DEPLOY_ENV` is unset (D1253).
         FLY_APP_NAME,
@@ -272,8 +274,6 @@ CHILD_SETTINGS = frozenset(
         "ATLAS_MERGE_TOOL_TURNS",
         # The opt-in diff link map (D1280).
         "ATLAS_TOUCH_MAP",
-        # The toolchain archive the setup phase may use (issue #819).
-        "ATLAS_TOOLCHAIN_ARCHIVE",
         # The Sprites running cap and its headroom, read by the child's
         # Sprite gate.
         "ATLAS_SPRITES_RUNNING_LIMIT",
@@ -877,10 +877,10 @@ def child_env(
 def sent_settings(env: Mapping[str, str]) -> dict[str, str]:
     """The service's settings a worker's child must run on (#1473): what a
     child of the service itself would get, less the Machine's own names and
-    every credential. A trace endpoint with a query string is left out, since
-    a query can hold a key; a worker then needs its own."""
+    every credential. A trace endpoint with a query string or a user name is
+    left out, since either can hold a key; a worker then needs its own."""
     sent = {k: v for k, v in child_env(env).items() if k in CHILD_SETTINGS}
-    if "?" in sent.get(OTEL_ENDPOINT_ENV, ""):
+    if {"?", "@"} & set(sent.get(OTEL_ENDPOINT_ENV, "")):
         del sent[OTEL_ENDPOINT_ENV]
     return sent
 

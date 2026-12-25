@@ -13,7 +13,7 @@ from decimal import Decimal
 import pytest
 
 from atlas_reviewer.budget import CallLimits
-from atlas_reviewer.egress import EgressRefused
+from atlas_reviewer.egress import EgressRefused, RequestNotSent
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.installation_store import TenantCredentials
 from atlas_reviewer.lens_loop import (
@@ -675,6 +675,20 @@ def test_an_unsent_request_costs_nothing_and_is_not_sent_again():
         provider.complete(PROMPT)
     assert (len(transport.calls), waits) == (1, [])
     assert provider.budget.held_usd() == Decimal(0)
+    assert provider.budget.committed_usd() == Decimal(0)
+
+
+def test_a_request_not_sent_for_now_is_tried_again_and_owes_nothing():
+    waits: list[float] = []
+    provider, transport = _provider(
+        [RequestNotSent("busy"), (200, _completion_body())], sleep=waits.append
+    )
+    provider.preflight()
+    provider.complete(PROMPT)
+    assert (len(transport.calls), len(waits)) == (2, 1)
+    unsent, served = provider.budget.calls
+    assert (unsent.committed_usd, unsent.held) == (Decimal(0), False)
+    assert served.committed_usd > 0
 
 
 def test_a_retryable_status_retries_within_the_call_cap():
@@ -972,6 +986,19 @@ def test_an_unsent_lens_turn_is_not_held_or_sent_again(tmp_path):
     outcome, _model, _spend = attempt(tmp_path, [], model=model, spend=spend)
     assert len(transport.calls) == 1
     assert Cause.MODEL_REFUSED in outcome.causes
+    assert spend.snapshot()[1:] == (Decimal(0), Decimal(0))
+
+
+def test_a_lens_turn_not_sent_for_now_is_sent_again_and_owes_nothing(tmp_path):
+    from .test_lens_loop import attempt
+
+    provider, transport = _provider([RequestNotSent("busy"), RequestNotSent("busy")])
+    provider.preflight()
+    model = TenantLensModel(provider, per_call=_resolved())
+    transport.calls.clear()
+    spend = Spend(AgenticLimits().resolve())
+    attempt(tmp_path, [], model=model, spend=spend)
+    assert len(transport.calls) == 2
     assert spend.snapshot()[1:] == (Decimal(0), Decimal(0))
 
 

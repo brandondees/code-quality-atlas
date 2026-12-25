@@ -2020,6 +2020,17 @@ def test_the_settings_sent_to_a_worker_hold_no_credential(monkeypatch, tmp_path)
         assert service[name] not in sent
     assert "k-secret" not in sent
     assert "ATLAS_OPENROUTER_API_KEY" not in sent_settings(service)
+    # A path is the Machine's own: the worker may hold the file, or not.
+    assert "ATLAS_TOOLCHAIN_ARCHIVE" not in sent_settings(service)
+
+
+@pytest.mark.parametrize("url", ["https://h/v1?k=s", "https://u:s@h/v1", "https://s@h"])
+def test_a_trace_endpoint_that_can_hold_a_key_is_not_sent(url):
+    from atlas_reviewer.service_run import sent_settings
+
+    assert sent_settings({"ATLAS_OTEL_ENDPOINT": url}) == {}
+    plain = {"ATLAS_OTEL_ENDPOINT": "https://h/v1"}
+    assert sent_settings(plain) == plain
 
 
 def test_a_worker_takes_only_settings_from_the_service(monkeypatch):

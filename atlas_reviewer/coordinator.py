@@ -283,7 +283,7 @@ from atlas_reviewer.ports import (
     readable_detail,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
-from atlas_reviewer.quotes import QuoteSource, drift_label, read_sources
+from atlas_reviewer.quotes import QuoteSource, drift_label
 from atlas_reviewer.reassess import (
     REASSESS_SUFFIX,
     Withdrawn,
@@ -3695,7 +3695,7 @@ def _review_one(
         contract,
         first_turn_from(shared_context, files_listing),
         scope,
-        read_sources(trees.head, diff, scope, unpack),
+        trees.sources(diff, scope, unpack),
         fence_nonce,
         trees.head,
         diff,
@@ -4312,7 +4312,7 @@ def _reassess_call(
     spend the way one in the loop does. The settled call is reported to
     the eval run's usage sink under `reassess`, like the other
     controller calls, so the run's log carries it beside the lenses'."""
-    sources = read_sources(trees.head, diff, scope, unpack)
+    sources = trees.sources(diff, scope, unpack)
     request = TurnRequest(
         reassess_system(lens, body, contract, fence_nonce),
         (
@@ -5272,7 +5272,7 @@ def _carry_call(
     # the payload: a re-statement quoting the payload's added lines
     # verifies against the head tree (they are head content), and its
     # removed runs are the range's deletions.
-    sources = read_sources(trees.head, payload, changed, unpack)
+    sources = trees.sources(payload, changed, unpack)
     checked_prior = [
         CheckedFinding(finding, QuoteSource.HEAD) for _id, finding in prior
     ]
@@ -5454,7 +5454,7 @@ def _merge_head(
     if not paths or not trees.head:
         return None
     try:
-        sources = read_sources(trees.head, diff, paths, unpack)
+        sources = trees.sources(diff, paths, unpack)
     except Exception:  # noqa: BLE001 -- excerpts are an extra, never a reason to fail
         return None
     return None if sources.unreadable else sources.head

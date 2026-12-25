@@ -41,7 +41,9 @@ kill_timeout = "300s"
   # reaches it.
   ATLAS_COORDINATOR_URL = "http://atlas-reviewer-service.internal:8081"
   # Review settings, as in fly.service.toml: a run's inputs carry the
-  # service's own values, which win over these (#1473). Change them there.
+  # service's own values, which win over these (#1473). Change both files
+  # together. To turn a setting off, set its off value in both: one removed
+  # from the service alone still applies here.
   ATLAS_MODEL_STRONG = "anthropic/claude-sonnet-5.5"
   ATLAS_MODEL_STRONG_WALL_FACTOR = "2"
   # One second-look turn per lens (D1252): an accepted answer goes back

@@ -18,6 +18,7 @@ from atlas_reviewer.egress import (
     EgressRefused,
     Pinned,
     PinnedHTTPSConnection,
+    RequestNotSent,
     TenantEndpointTransport,
     blocked_reason,
     check_url,
@@ -221,7 +222,7 @@ def test_a_host_that_does_not_resolve_refuses_with_the_reason_named(
     assert "does not resolve" in str(exc.value)
 
 
-def test_a_lookup_that_failed_for_now_is_a_lost_connection_to_a_call(monkeypatch):
+def test_a_lookup_that_failed_for_now_is_an_unsent_request_to_a_call(monkeypatch):
     """A busy resolver is no verdict on the address: the settings page still
     refuses it, and a model call may be tried again."""
 
@@ -235,6 +236,7 @@ def test_a_lookup_that_failed_for_now_is_a_lost_connection_to_a_call(monkeypatch
         TenantEndpointTransport(1024).request(
             "POST", "https://api.example.invalid/v1", {}, b"{}", 30.0
         )
+    assert isinstance(exc.value, RequestNotSent)
     assert not isinstance(exc.value, EgressRefused)
 
 

@@ -191,8 +191,8 @@ Sprites token its runner uses (`ATLAS_SPRITES_TOKEN` or
 tenant credentials, review limits and funding choice (or, with no named
 funding source, its own model key) in the worker thread, at the point a
 local run would, adds the review settings set on itself
-(`service_run.CHILD_SETTINGS`, no credential among them), which win over
-the worker's own, and serves them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
+(`service_run.CHILD_SETTINGS`, no credential among them, and no trace
+endpoint with a query string or a user name), which win over the worker's own, and serves them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
 8080). That port is not in `fly.service.toml`'s services, so on Fly
 only Machines on the organisation's private network can reach it. The
 worker reads the run's random submit token from its claim, asks
