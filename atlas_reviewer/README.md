@@ -3939,9 +3939,8 @@ D41 records the 2026-11-12 probe that did.
 - **Ledger and retries** (`attestation.py`). Each attempt is fsynced to an
   append-only ledger when it starts and again when it ends, keyed by
   repository, PR, head SHA, lens and body digest. A failed attestation, an
-  unparsed reply, a failed quote, an abandoned attempt or a turn that spent its
-  whole output cap (`finish_reason=length`, D1585) is retried once
-  with the body injected again; a second one escalates. A settled lens
+  unparsed reply, a failed quote or a turn that spent its whole output cap
+  (`finish_reason=length`, D1585) is retried once with the body injected again; a second one escalates. A settled lens
   keeps what the earlier attempts verified (#691): the last attempt's
   outcome stands -- its attestation and causes, so a retry that still
   failed is still partial or failed -- with the earlier attested attempts'
@@ -3950,9 +3949,10 @@ D41 records the 2026-11-12 probe that did.
   the retry's unverified copy at the same citation, and one the retry does
   not restate is appended; the identity is the location, the severity,
   valence and attribution, and the normalized finding and evidence text).
-  A crash leaves an
-  abandoned attempt that counts as used. A lens already settled for this
-  head and body is reused without a runner, and (D73) the reused result
+  A crash or a stop leaves an abandoned attempt. It uses up no retry, and
+  the attempt after it is not told that an earlier one failed, but a lens
+  with three of them (`MAX_ABANDONED`) is settled as failed. A lens already
+  settled for this head and body is reused without a runner, and (D73) the reused result
   keeps its findings while a moved evidence-snapshot digest -- the
   gathered CI items and the PR's remarks, fetch times excluded,
   stored with the finished attempt -- earns it one bounded no-tools
