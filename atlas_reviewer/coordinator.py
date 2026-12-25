@@ -1142,14 +1142,14 @@ class _CountedModel:
     name: str = ""
 
     def __post_init__(self) -> None:
-        # The protocol's `name` is a settable member, not a read-only
-        # property; the wrapper carries the wrapped model's name.
+        # The wrapper carries the wrapped model's name.
         self.name = self.model.name
 
     def __getattr__(self, name: str) -> Any:
-        # The loop asks the model beyond the protocol's four members (the
-        # prefix room, the per-call limits); a counting wrapper delegates
-        # whatever it does not carry itself. Dunder lookups stop here --
+        # The loop asks the model beyond the members below (the request
+        # timeout, the prefix room, the per-call limits); a counting
+        # wrapper delegates whatever it does not carry itself. Dunder
+        # lookups stop here --
         # a copy or a pickle asking this wrapper for the model's own
         # protocol must not receive it.
         if name.startswith("__"):

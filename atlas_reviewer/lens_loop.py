@@ -1107,9 +1107,16 @@ class LensModel(Protocol):
     """One model turn with tools. `worst_case_usd` is what the turn could
     cost at most, reserved before it is sent; `turn` raises `BoundaryError`
     when the call fails. `output_tokens_within` is the largest output cap
-    whose worst case for the request fits a dollar amount."""
+    whose worst case for the request fits a dollar amount. `timeout_s` is
+    how long one request may take, which the clock checks hold back; None
+    turns those checks off, so only a model that sends nothing says it
+    (issue #1397: a live client left it out and every check read None)."""
 
-    name: str
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def timeout_s(self) -> float | None: ...
 
     def worst_case_usd(self, request: TurnRequest) -> Decimal: ...
 

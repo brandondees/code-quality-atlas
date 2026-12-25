@@ -1189,3 +1189,58 @@ def test_a_go_usage_limit_429_is_a_key_refusal_on_both_paths():
     with pytest.raises(BoundaryError) as nested:
         _refuse_status(HttpResponse(429, {}, deep), "m")
     assert not isinstance(nested.value, KeyRefusedError)
+
+
+# --------------------------------------------- the request's own timeout
+
+
+def test_both_live_adapters_hold_back_the_same_time_for_the_merge_call():
+    """Issue #1397: the tenant adapter named no timeout, which the clock
+    checks read as a test double, so an OpenCode Go review kept no time
+    for its merge call (D1215)."""
+    from atlas_reviewer.coordinator import post_lens_reserve_s
+
+    from .test_tool_model import model as openrouter_adapter
+
+    provider, _transport = _provider([])
+    tenant = TenantLensModel(provider)
+    operator, _fake = openrouter_adapter()
+    reserves = {
+        post_lens_reserve_s(model, 1800.0, delta=True) for model in (tenant, operator)
+    }
+    assert reserves == {450.0}
+
+
+@pytest.mark.parametrize(("elapsed", "requests"), [(0, 2), (350, 1)])
+def test_a_timed_out_turn_is_retried_only_when_another_timeout_fits(
+    tmp_path, monkeypatch, elapsed, requests
+):
+    """D58's one retry on the tenant client, over its real transport. With
+    350 of the review's 600 seconds gone, a second 300-second request
+    could not end in time."""
+    from dataclasses import replace
+
+    from atlas_reviewer.attestation import Cause
+
+    from .helpers import FakeClock
+    from .test_egress import _FakeConn, _transport
+    from .test_lens_loop import LIMITS, attempt
+
+    conn = _FakeConn(fail=TimeoutError("timed out"))
+    transport, _seen, _conn = _transport(monkeypatch, conn=conn)
+    provider = TenantEndpointProvider(
+        transport, CREDENTIALS, catalog=lambda _path: _catalog_doc()
+    )
+    clock = FakeClock()
+    outcome, _model, _spend = attempt(
+        tmp_path,
+        [],
+        model=TenantLensModel(provider),
+        clock=clock,
+        deadline=600 - elapsed,
+        spend=Spend(
+            replace(LIMITS, reservation_usd=Decimal(5), lens_wall_s=600).resolve()
+        ),
+    )
+    assert Cause.TRANSPORT_ERROR in outcome.causes
+    assert len(conn.calls) == requests

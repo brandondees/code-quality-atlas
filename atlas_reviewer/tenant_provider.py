@@ -492,6 +492,12 @@ class TenantLensModel:
         return self.provider.name
 
     @property
+    def timeout_s(self) -> float:
+        """The per-request timeout this adapter sends with: the time the
+        review keeps for its merge call and one more turn (D1215)."""
+        return self.provider._timeout_s
+
+    @property
     def bound_note(self) -> str:
         """How the last worst-case input bound was computed (the trace
         records it), the same record the operator adapter keeps."""
