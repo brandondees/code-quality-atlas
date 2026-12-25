@@ -51,6 +51,8 @@ def test_the_real_egress_check_refuses_an_unresolvable_host() -> None:
         "https://api.example.com:99999/v1",
         "https://api.example.com:abc/v1",
         "https://exa..com/v1",
+        f"https://{'a' * 64}.example.com/v1",
+        "https://[::1/v1",
     ],
 )
 def test_a_malformed_port_or_label_refuses_under_any_resolver(url: str) -> None:

@@ -1020,8 +1020,8 @@ endpoint class served the review — the operator's, or the installation's
 own.
 
 **The egress guard.** A user-supplied base URL is user-controlled egress.
-The tenant transport is HTTPS-only and refuses a URL with userinfo. At
-connect time every address the hostname resolves to is checked against
+The tenant transport is HTTPS-only and refuses a URL with userinfo, or
+one whose host or port cannot be used, by name. At connect time every address the hostname resolves to is checked against
 the blocked set — the plan §4 list (the RFC 1918 ranges, `127.0.0.0/8`,
 `169.254.0.0/16`, `0.0.0.0/8`, `100.64.0.0/10`, ULA `fc00::/7`,
 link-local `fe80::/10`, `::1`, `::`, all IPv4-mapped IPv6
@@ -1029,7 +1029,7 @@ link-local `fe80::/10`, `::1`, `::`, all IPv4-mapped IPv6
 IPv4-embedding IPv6 forms an HTTPS model API has no business on —
 IPv4-compatible `::/96`, 6to4 `2002::/16`, NAT64 `64:ff9b::/96` and
 `64:ff9b:1::/48`, Teredo `2001::/32` — plus the discard-only `100::/64`,
-IPv6 multicast `ff00::/8`, and the IPv4 multicast, benchmarking and
+the retired site-local `fec0::/10`, IPv6 multicast `ff00::/8`, and the IPv4 multicast, benchmarking and
 reserved ranges. The check runs over IPv4 and IPv6 alike, and any blocked
 address refuses the whole host — the connection never races a round-robin
 resolver — then the socket connects to the checked address itself while

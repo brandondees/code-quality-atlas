@@ -9,9 +9,9 @@ stored (D90):
   tenant money, and the per-connection pinned connect is the review
   path's own half. Every failure is the guard's own named refusal: a
   non-numeric or out-of-range port, an empty or over-long DNS label,
-  and a resolver failure are caught and re-raised as `EgressRefused`
-  with fixed text — tenant input never escapes as a raw `ValueError`,
-  `UnicodeError`, or a message quoting it.
+  a URL that does not parse, and a resolver failure are all
+  `EgressRefused` with fixed text — tenant input never escapes as a raw
+  `ValueError`, `UnicodeError`, or a message quoting it.
 - the chosen model passes the operator's price table — the same public
   catalog read and parse part A's tenant provider runs. A model that is
   not a visible model id is refused before any URL is built from it; a
@@ -33,7 +33,6 @@ import json
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
-from urllib.parse import urlsplit
 
 from atlas_reviewer import egress
 from atlas_reviewer.http import UrllibTransport
@@ -61,9 +60,6 @@ _MODEL_SHAPE_REFUSED = (
     "the model id is not a visible model id of the shape the store "
     "accepts; the model is refused"
 )
-# The DNS label limit (RFC 1035): a label longer than this, or an empty
-# one, is a host no resolver can use.
-_MAX_DNS_LABEL_CHARS = 63
 _MODEL_UNKNOWN_REFUSED = (
     "the operator's price table has no readable entry for this model; "
     "the model is refused"
@@ -78,30 +74,10 @@ def validate_endpoint(
     """The endpoint's intake check: the URL-level guard, then the host's
     resolution against the blocked set. Raises `EgressRefused` — the
     guard's own refusal, the same words the review path refuses with —
-    when either half fails, and when the URL itself is unusable in a
-    shape the guard's own checks do not name (a port outside its range,
-    a port that is not a number, an empty or over-long DNS label)."""
-    egress.check_url(url)
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    if any(
-        label == "" or len(label) > _MAX_DNS_LABEL_CHARS for label in host.split(".")
-    ):
-        raise egress.EgressRefused(
-            "egress refused: the endpoint's host has an empty or over-long DNS label"
-        )
-    try:
-        # `parts.port` raises for a non-numeric or out-of-range port and
-        # `getaddrinfo` for an unusable label; both are the tenant's
-        # input, and both are the named refusal, never a raw traceback
-        # quoting the token.
-        port = parts.port if parts.port is not None else 443
-        resolver = resolve if resolve is not None else egress.resolve_and_check
-        resolver(host, port)
-    except (ValueError, UnicodeError) as exc:
-        raise egress.EgressRefused(
-            "egress refused: the endpoint's URL is not a usable host and port"
-        ) from exc
+    when either half fails."""
+    parts = egress.check_url(url)
+    resolver = resolve if resolve is not None else egress.resolve_and_check
+    resolver(parts.hostname or "", parts.port if parts.port is not None else 443)
 
 
 def validate_model(

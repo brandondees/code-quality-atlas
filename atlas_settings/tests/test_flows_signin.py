@@ -26,6 +26,7 @@ from atlas_settings.phrases import (
     CONSENT_STATEMENT,
     CONSENT_UNCHECKED,
     CSRF_REFUSED,
+    ENDPOINT_REFUSED_PREFIX,
     GATE_REFUSED,
     GITHUB_CHECK_FAILED,
     KEY_REFUSED,
@@ -708,6 +709,20 @@ def test_hostile_endpoints_are_refused_by_the_real_egress_check(
         assert "the endpoint was refused" in response.body.decode()
         record = world.app.store.load("42")
         assert record is None or not record.has_credentials
+
+
+def test_a_url_that_does_not_parse_is_a_refusal_the_admin_can_read(
+    tmp_path: Path,
+) -> None:
+    """Issue #1399: a mistyped IPv6 address was an internal error."""
+    world = build_world(tmp_path)
+    sign_in(world)
+    world.submit("consent", acknowledge="1")
+    response = world.save_credentials(endpoint="https://[::1/x")
+    assert response.status == 400
+    assert ENDPOINT_REFUSED_PREFIX in response.body.decode()
+    record = world.app.store.load("42")
+    assert record is not None and not record.has_credentials
 
 
 def test_an_allowlisted_shape_endpoint_passes_the_guard(tmp_path: Path) -> None:

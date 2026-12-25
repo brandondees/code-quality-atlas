@@ -82,6 +82,7 @@ def test_every_blocked_ipv4_range_is_refused_by_name(address):
         "fd00::1",
         "fe80::1",
         "febf::1",
+        "fec0::1",
         "ff01::1",
         "ff0e::1",
     ],
@@ -128,6 +129,7 @@ def test_the_blocked_set_names_the_plans_required_ranges():
         "2002::/16",
         "fc00::/7",
         "fe80::/10",
+        "fec0::/10",
         "ff00::/8",
     ):
         wanted = ipaddress.ip_network(required)
@@ -241,6 +243,31 @@ def test_an_empty_host_refuses():
 def test_a_non_https_or_hostless_url_is_refused_at_the_url_level(url):
     with pytest.raises(EgressRefused):
         check_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"https://{'a' * 64}.example/",
+        "https://a..b/",
+        "https://h.example:99999/x",
+        "https://h.example:port/x",
+        "https://[::1/x",
+        "https://h\0.example/x",
+    ],
+)
+def test_a_malformed_url_is_a_named_refusal_that_sends_nothing(url):
+    """Issue #1399: through the real resolver step, so a name it can't even
+    encode is a refusal too, and the URL's own text is in no message."""
+
+    def connect(*_args):
+        raise AssertionError("a refused URL reached the connect")
+
+    with pytest.raises(EgressRefused, match="egress refused") as exc:
+        TenantEndpointTransport(1024, connect=connect).request(
+            "POST", url, {}, b"{}", 30.0
+        )
+    assert not any(part in str(exc.value) for part in ("example", "99999", "port/"))
 
 
 def test_an_https_url_with_a_host_passes_the_url_level_check():
