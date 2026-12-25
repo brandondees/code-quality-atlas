@@ -4568,34 +4568,37 @@ def serve(
                 f" default-branch {REVIEW_MD} will not be read"
                 f" ({post_config_reason})"
             )
-        worker.start()
-        _start_intake(intake, server, log)
-        # After the listener is built, so the redeliveries GitHub sends
-        # land on it (slice 2 of the scale-out plan, D1223).
-        start_redelivery(redeliverer, log)
-        _start_retention_sweep(store, config, log, uninstall_check)
-        _start_self_test(self_test, log)
-        log(
-            "atlas-reviewer: service listening"
-            f" on {config.host}:{config.port};"
-            f" concurrency {config.concurrency} (refuses above {MAX_CONCURRENCY});"
-            f" repos {', '.join(sorted(config.allowlist))};"
-            f" repo daily budget ${config.repo_daily_budget_usd}"
-            f" head-change policy {config.head_change_policy}"
-            f" (cancel fraction {config.cancel_fraction:.0%})"
-            + (
-                f"; comment trigger `{REVIEW_COMMAND}` by {config.review_command_login}"
-                if config.review_command_login
-                else f"; comment trigger `{REVIEW_COMMAND}` by the repo owner"
+
+        def boot() -> None:
+            worker.start()
+            _start_intake(intake, server, log)
+            # After the listener is built, so the redeliveries GitHub sends
+            # land on it (slice 2 of the scale-out plan, D1223).
+            start_redelivery(redeliverer, log)
+            _start_retention_sweep(store, config, log, uninstall_check)
+            _start_self_test(self_test, log)
+            log(
+                "atlas-reviewer: service listening"
+                f" on {config.host}:{config.port};"
+                f" concurrency {config.concurrency} (refuses above {MAX_CONCURRENCY});"
+                f" repos {', '.join(sorted(config.allowlist))};"
+                f" repo daily budget ${config.repo_daily_budget_usd}"
+                f" head-change policy {config.head_change_policy}"
+                f" (cancel fraction {config.cancel_fraction:.0%})"
+                + (
+                    f"; comment trigger `{REVIEW_COMMAND}` by {config.review_command_login}"
+                    if config.review_command_login
+                    else f"; comment trigger `{REVIEW_COMMAND}` by the repo owner"
+                )
+                + (
+                    f"; pending follow-ups {len(board.pending_heads())}"
+                    if board.pending_heads()
+                    else ""
+                )
             )
-            + (
-                f"; pending follow-ups {len(board.pending_heads())}"
-                if board.pending_heads()
-                else ""
-            )
-        )
+
         try:
-            _serve_until_stopped(server, worker, log)
+            _serve_until_stopped(server, worker, log, boot)
         finally:
             _stop_intake(intake)
             self_test.stop()
@@ -4681,10 +4684,19 @@ def _start_self_test(self_test: SelfTest, log: Callable[[str], None]) -> None:
 
 
 def _serve_until_stopped(
-    server: ThreadingHTTPServer, worker: Worker, log: Callable[[str], None]
+    server: ThreadingHTTPServer,
+    worker: Worker,
+    log: Callable[[str], None],
+    boot: Callable[[], None] = lambda: None,
 ) -> None:
-    """Serve until the first stop signal, drain, then stop the worker."""
+    """Serve until the first stop signal, drain, then stop the worker.
+
+    ``boot`` starts the worker and what runs beside it. It runs in here so
+    that a failure or a stop signal in it stops the worker too: its threads
+    are not daemons, and left alone they kept the process, and the reviews
+    it pays for, going with no server (#1519)."""
     try:
+        boot()
         server.serve_forever()
     except KeyboardInterrupt:
         _drain_on_stop(server, worker, log)
