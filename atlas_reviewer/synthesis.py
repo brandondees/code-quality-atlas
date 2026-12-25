@@ -353,6 +353,23 @@ def merge_turn(
     return "\n\n".join(parts)
 
 
+def merge_first_turn(
+    event: PrEvent,
+    findings: Sequence[MintedFinding],
+    head: Mapping[str, Sequence[str]] | None,
+    priors: UntrustedBlock | None,
+    context: Sequence[UntrustedBlock],
+    nonce: str,
+) -> str:
+    """The merge call's first user turn from the findings themselves,
+    with the head file's lines around each citation (`head` None when the
+    head tree could not be read). The review and the benchmark's verify
+    step (`bench_verify`) both build it here, so what the benchmark
+    measures is what the review sends (issue #1440)."""
+    excerpts = None if head is None else head_excerpts(findings, head)
+    return merge_turn(event, findings_block(findings, excerpts), priors, context, nonce)
+
+
 def findings_block(
     findings: Sequence[MintedFinding],
     excerpts: Mapping[str, str] | None = None,

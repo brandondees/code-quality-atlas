@@ -15,21 +15,28 @@ What the quote check then tests is the part it owns -- whether the
 span's lines are where the golden says they are -- and what the
 merge/verify call judges is the claim: a golden whose span is not in
 the tree at all is unverified with that named, and the verified
-findings go to `synthesis.merge_turn` and `reconcile` with the review's
-model.
+findings go to `synthesis.merge_first_turn` and `reconcile` with the
+review's model. That is the review's own first turn, head excerpts
+included, without a conversation or prior rounds. The review also gives
+the call read-only tools first; this step has no tool loop, sends the
+review's tool-less fallback prompt, and says so in the report
+(`tool_loop_ran`).
 
-Three ways a finding leaves the kept set, each with its own reason and
+Two ways a finding leaves the kept set, each with its own reason and
 none deleted silently: the quote check refused its span (the
 controller's own gate -- the controller mints only findings whose
-quoted evidence holds); the verify call proposed the drop; or the
-verify call merged it away into a surviving representative. The report
-carries every scored row with its outcome and the reason, and the four
-outcomes the labels read:
+quoted evidence holds); or the verify call proposed the drop. A finding
+the verify call merged into another one is not lost: its comment is
+counted on its own, and in the rates it takes the fate of the comment it
+was merged into (issue #1440). The report carries every scored row with
+its outcome and the reason, and the outcomes the labels read:
 
 - kept on a correct-labeled golden: the verify step kept a real finding;
 - kept on an incorrect-labeled golden: the bad comment got through;
 - dropped on a correct-labeled golden: the step lost a real finding;
-- dropped on an incorrect-labeled golden: the step caught it.
+- dropped on an incorrect-labeled golden: the step caught it;
+- merged, on either label: the step folded it into another golden, and
+  judged nothing false.
 
 The mode runs offline against a scripted model; the real merge call is
 the operator's, the same way the review's own is. This module keeps no
@@ -72,9 +79,8 @@ from atlas_reviewer.quotes import (
 )
 from atlas_reviewer.synthesis import (
     DROP_PROPOSAL_PREFIX,
-    findings_block,
+    merge_first_turn,
     merge_system,
-    merge_turn,
     parse_merge_reply,
     reconcile,
 )
@@ -110,6 +116,9 @@ class RowOutcome:
     mixed_span: bool = False
     check_reason: str = ""
     drop_reason: str = ""
+    # The row id of the golden this one was merged into, or "". `kept` is
+    # then that golden's fate.
+    merged_into: str = ""
 
     @property
     def label(self) -> str:
@@ -117,6 +126,8 @@ class RowOutcome:
 
     @property
     def outcome(self) -> str:
+        if self.merged_into:
+            return "merged_correct" if self.label == CORRECT else "merged_incorrect"
         if self.kept:
             return "kept_correct" if self.label == CORRECT else "kept_incorrect"
         return "dropped_correct" if self.label == CORRECT else "dropped_incorrect"
@@ -140,7 +151,7 @@ def verify_rows(
     Rows the quote check cannot grade -- outside the Python slice, no
     line span -- are skipped here with their reason, as is a row that
     repeats an earlier row of another dataset version (the pooled merge
-    call would fold the twin into it and score it as dropped). A left-side span is
+    call would fold the twin into it and count one golden twice). A left-side span is
     not a gap here: with the diff's old-side line numbers, the golden's
     span grounds on the removed lines the same way a right-side span
     grounds on the head's. A golden whose span grounds on nothing -- a
@@ -184,19 +195,20 @@ def verify_rows(
         )
         for item in staged
     ]
-    kept, drop_reasons, refusal, called, not_run = _verify(
-        _minted(staged), event, model, nonce
+    kept, drop_reasons, merged_into, refusal, called, not_run = _verify(
+        _minted(staged), event, sources, model, nonce
     )
     final = tuple(
         RowOutcome(
             row=outcome.row,
             verified=outcome.verified,
             quote_source=outcome.quote_source,
-            kept=_kept(outcome, kept),
+            kept=_kept(outcome, kept, merged_into),
             grounded=outcome.grounded,
             mixed_span=outcome.mixed_span,
             check_reason=outcome.check_reason,
             drop_reason=_drop_reason(outcome, kept, drop_reasons),
+            merged_into=merged_into.get(outcome.row.row_id, ""),
         )
         for outcome in outcomes
     )
@@ -208,7 +220,7 @@ def _skip_reasons(rows: Sequence[BenchRow]) -> list[tuple[BenchRow, str | None]]
     `verify_skip_reason`, a row identical to an earlier row of another
     dataset version (same path, side, span, note and label) is left out:
     the pooled merge call would fold the twin into the first, and the
-    folded row would score as a dropped golden the step never lost. The
+    rates would count one golden twice. The
     key leaves out the head and base commits because every row of one
     call is verified against one event head. A twin whose label differs
     is deliberately still scored: the merge turn does not carry labels,
@@ -331,8 +343,23 @@ def planned_verify_prompt(
     verified = [finding for finding in _minted(staged) if finding.verified]
     if not verified:
         return None
-    block = findings_block(verified)
-    return merge_system(nonce) + merge_turn(event, block, None, (), nonce)
+    prompt = _verify_prompt(verified, event, sources, nonce)
+    return prompt.system + prompt.user
+
+
+def _verify_prompt(
+    verified: Sequence[MintedFinding],
+    event: PrEvent,
+    sources: SourceText,
+    nonce: str,
+) -> Prompt:
+    """The verify call's one prompt, for the call and for the plan that
+    sizes its reservation: the review's own tool-less merge prompt."""
+    return Prompt(
+        system=merge_system(nonce),
+        user=merge_first_turn(event, verified, sources.head, None, (), nonce),
+        labels=("findings",),
+    )
 
 
 def _grounded(
@@ -435,10 +462,11 @@ def _numbered_removed(text: str) -> dict[int, str]:
     return numbered
 
 
-def _kept(outcome: RowOutcome, kept: set[str]) -> bool:
+def _kept(outcome: RowOutcome, kept: set[str], merged_into: Mapping[str, str]) -> bool:
     if not outcome.verified:
         return False
-    return outcome.row.row_id in kept
+    row_id = outcome.row.row_id
+    return merged_into.get(row_id, row_id) in kept
 
 
 def _drop_reason(
@@ -500,13 +528,15 @@ def _golden_finding(row: BenchRow, evidence: str, start: int, end: int) -> Findi
 def _verify(
     minted: Sequence[MintedFinding],
     event: PrEvent,
+    sources: SourceText,
     model: ModelProvider,
     nonce: str,
-) -> tuple[set[str], dict[str, str], str, bool, str]:
+) -> tuple[set[str], dict[str, str], dict[str, str], str, bool, str]:
     """The verify call over the verified minted findings.
 
     Returns the kept ids, each filtered id's own reason (a drop
-    proposal's, or the merge a cluster folded it into), the refusal when
+    proposal's, or the merge a cluster folded it into), each merged id's
+    representative, the refusal when
     the reply did not reconcile, whether the call ran at all, and the
     named reason it did not. The findings go as the merge turn's own
     data block; the reply is untrusted model output reconciled by the
@@ -522,34 +552,33 @@ def _verify(
         return (
             set(),
             {},
+            {},
             "",
             False,
             not_run,
         )
-    block = findings_block(verified)
-    prompt = Prompt(
-        system=merge_system(nonce),
-        user=merge_turn(event, block, None, (), nonce),
-        labels=(block.label,),
-    )
-    reply = model.complete(prompt)
+    reply = model.complete(_verify_prompt(verified, event, sources, nonce))
     try:
         parsed = parse_merge_reply(reply)
         kept, result = reconcile(parsed, verified)
     except ContractError as exc:
-        return {finding.id for finding in verified}, {}, str(exc), True, ""
+        return {finding.id for finding in verified}, {}, {}, str(exc), True, ""
     drops = {
         identifier: text.removeprefix(DROP_PREFIX).strip()
         for identifier, text in result.proposals
         if text.startswith(DROP_PREFIX)
     }
-    merged = {
-        member: f"merged into finding {representative}"
+    merged_into = {
+        member: representative
         for representative, members in result.merged
         for member in members
     }
+    reasons = {
+        member: f"merged into finding {representative}"
+        for member, representative in merged_into.items()
+    }
     kept_ids = {finding.id for finding in kept if finding.id not in drops}
-    return kept_ids, {**merged, **drops}, "", True, ""
+    return kept_ids, {**reasons, **drops}, merged_into, "", True, ""
 
 
 def _score(
@@ -560,12 +589,23 @@ def _score(
     not_run: str,
 ) -> dict[str, Any]:
     counts = dict.fromkeys(
-        ("kept_correct", "kept_incorrect", "dropped_correct", "dropped_incorrect"), 0
+        (
+            "kept_correct",
+            "kept_incorrect",
+            "dropped_correct",
+            "dropped_incorrect",
+            "merged_correct",
+            "merged_incorrect",
+        ),
+        0,
     )
     for outcome in outcomes:
         counts[outcome.outcome] += 1
-    kept = counts["kept_correct"] + counts["kept_incorrect"]
-    correct = counts["kept_correct"] + counts["dropped_correct"]
+    # The rates read each row's fate, so a merged row counts as what became
+    # of the golden it was merged into.
+    kept = [outcome for outcome in outcomes if outcome.kept]
+    correct = [outcome for outcome in outcomes if outcome.label == CORRECT]
+    kept_correct = sum(1 for outcome in correct if outcome.kept)
     report = {
         "mode": "verification-only",
         "rows_scored": len(outcomes),
@@ -574,6 +614,10 @@ def _score(
         # reply reconciled, never true because it never ran.
         "verify_call_applied": called and not refusal,
         "refusal": refusal,
+        # The review offers its merge call read-only tools over the head
+        # tree first. This step never does, so its numbers describe the
+        # review's tool-less fallback call.
+        "tool_loop_ran": False,
         "outcomes": counts,
         # The ungrounded left-side goldens whose spans mix removed lines
         # with lines the diff does not remove, by row id: their own gap
@@ -584,8 +628,8 @@ def _score(
         ],
         # Of the comments the step kept, the share that are real
         # findings; and of the real findings, the share that survived.
-        "filter_precision": _ratio(counts["kept_correct"], kept),
-        "survivor_recall": _ratio(counts["kept_correct"], correct),
+        "filter_precision": _ratio(kept_correct, len(kept)),
+        "survivor_recall": _ratio(kept_correct, len(correct)),
         "rows": [
             {
                 "row_id": outcome.row.row_id,

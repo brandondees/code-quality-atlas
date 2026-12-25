@@ -4,13 +4,20 @@ offline: a scripted model answers the verify call, a scripted judge
 answers the coverage calls, and no test touches the network or a key."""
 
 import json
+from dataclasses import replace
+from decimal import Decimal
 
 from atlas_reviewer import bench_judge, bench_verify
 from atlas_reviewer.aacr import parse_row
+from atlas_reviewer.coordinator import _with_merge, synthesize
 from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.lens_loop import FinalReply, Spend, TurnRequest
 from atlas_reviewer.quotes import read_sources
+from atlas_reviewer.redact import Redactor
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
-from atlas_reviewer.tests.helpers import source_tarball
+from atlas_reviewer.tests.agentic import LIMITS
+from atlas_reviewer.tests.helpers import FakeClock, source_tarball
+from atlas_reviewer.tracing import trace_from_env
 
 _HEAD = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
 _EVENT = PrEvent("comfyanonymous/ComfyUI", 7952, _HEAD)
@@ -435,9 +442,10 @@ def test_a_mixed_left_side_span_is_named_as_its_own_gap_class():
 
 
 def test_a_cluster_reply_merges_goldens_with_the_merge_named():
-    """A cluster's merged-away golden is not a silent drop: its outcome
-    is dropped with the merge named, so the filter's counts read what
-    actually happened."""
+    """A cluster's merged-away golden is not a lost finding (#1440): it
+    is counted on its own with the merge named, and the recall reads it as
+    the survivor it was merged into. Mutant: a merged row scored by its
+    own id, which reads `dropped_correct` and a recall of 0.5."""
     first = _row(note="the same defect once", from_line=4, to_line=5)
     second = _row(note="the same defect twice", from_line=5, to_line=5)
     model = ScriptedMerge(
@@ -458,13 +466,94 @@ def test_a_cluster_reply_merges_goldens_with_the_merge_named():
         diff="",
     )
     assert report["outcomes"]["kept_correct"] == 1
-    assert report["outcomes"]["dropped_correct"] == 1
-    dropped = [row for row in report["rows"] if row["outcome"] == "dropped_correct"]
-    (merged_row,) = dropped
+    assert report["outcomes"]["merged_correct"] == 1
+    assert report["outcomes"]["dropped_correct"] == 0
+    assert report["survivor_recall"] == 1.0
+    assert report["filter_precision"] == 1.0
+    (merged_row,) = [r for r in report["rows"] if r["outcome"] == "merged_correct"]
     assert merged_row["drop_reason"].startswith("merged into finding ")
     kept = [row for row in report["rows"] if row["outcome"] == "kept_correct"]
     (survivor,) = kept
     assert merged_row["drop_reason"] == f"merged into finding {survivor['row_id']}"
+
+
+def test_two_incorrect_goldens_merged_are_not_a_caught_comment():
+    """Merging two bad comments judged neither of them false, so nothing
+    reads as caught, and both count against the precision."""
+    rows = [
+        _row(note="wrong once", from_line=5, to_line=5, label=0),
+        _row(note="wrong twice", from_line=5, to_line=5, label=0),
+    ]
+    reply = {"clusters": [{"ids": [r.row_id for r in rows], "reason": "one"}]}
+    report = bench_verify.verify_rows(
+        rows,
+        _EVENT,
+        _sources(),
+        ScriptedMerge(reply=json.dumps(reply)),
+        _NONCE,
+        diff="",
+    )
+    assert report["outcomes"] == {
+        "kept_correct": 0,
+        "kept_incorrect": 1,
+        "dropped_correct": 0,
+        "dropped_incorrect": 0,
+        "merged_correct": 0,
+        "merged_incorrect": 1,
+    }
+    assert report["filter_precision"] == 0.0
+
+
+def test_the_benchmarks_first_turn_is_the_reviews_own():
+    """The verify step measures the review's merge call, so both send the
+    same first turn for the same findings, with no context and no prior
+    rounds: head excerpts included (#1440). The plan that sizes the call's
+    reservation reads the same prompt. Mutant: the excerpts dropped from
+    the benchmark's turn."""
+    rows = [_row(note="returns the flag unchecked", from_line=5, to_line=5)]
+    sources = _sources()
+    model = ScriptedMerge()
+    report = bench_verify.verify_rows(rows, _EVENT, sources, model, _NONCE, diff="")
+
+    findings = bench_verify._minted(bench_verify._stage(rows, sources, {}))
+    seen: list[TurnRequest] = []
+
+    class Recording:
+        name = "recording"
+
+        def worst_case_usd(self, request):
+            return Decimal("0.01")
+
+        def turn(self, request):
+            seen.append(request)
+            return FinalReply("{}", cost_usd=Decimal(0))
+
+    clock = FakeClock()
+    limits = LIMITS.resolve(cross_limits=False)
+    _with_merge(
+        replace(synthesize([]), findings=tuple(findings)),
+        _EVENT,
+        (),
+        None,
+        Recording(),
+        Spend(limits),
+        limits,
+        clock,
+        clock.monotonic() + 600.0,
+        _NONCE,
+        trace_from_env({}, scrub=str),
+        Redactor(),
+        head=sources.head,
+    )
+    (request,) = seen
+    (first,) = request.messages
+    assert model.prompts == [first.text]
+    assert "code at head:" in first.text
+    assert "        5|     return flag" in first.text
+    planned = bench_verify.planned_verify_prompt(rows, _EVENT, sources, "", _NONCE)
+    assert planned == request.system + first.text
+    # The review runs a tool loop before this call; the benchmark does not.
+    assert report["tool_loop_ran"] is False
 
 
 def test_contract_error_in_the_reply_fails_closed():
