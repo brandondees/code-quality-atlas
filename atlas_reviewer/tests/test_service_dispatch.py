@@ -1016,8 +1016,13 @@ def _remote(service, tmp_path, env, log=print, store=None):
     )
 
 
+def _no_token(env, event, retry=True):
+    return "", ""
+
+
 def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
     from atlas_reviewer import service, service_jobinputs
+    from atlas_reviewer.review_wide import InstallationLimits
 
     started = []
     monkeypatch.setattr(sd.RemoteRunner, "recover", lambda self: 0)
@@ -1026,7 +1031,7 @@ def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
         "start_inputs_server",
         lambda registry, port: started.append((registry, port)),
     )
-    env = {"DATABASE_URL": "postgresql://u@db/x"}
+    env = {"DATABASE_URL": "postgresql://u@db/x", "ATLAS_REVIEW_CEILING_USD": "3"}
     lines: list[str] = []
     # An installation store and funding sources no longer refuse (D1232).
     runner = _remote(service, tmp_path, env, lines.append, _Store(True))
@@ -1035,6 +1040,14 @@ def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
     assert runner._registry is started[0][0]
     # The listener answers only while the run's lease is live (D1232).
     assert runner._registry._held == runner._store.held
+    # A run carries the settings that are set on the service (#1473).
+    monkeypatch.setattr("atlas_reviewer.service_run._read_token", _no_token)
+    monkeypatch.setattr(
+        service, "_installation_limits_source", lambda *_a: InstallationLimits
+    )
+    assert _remote(service, tmp_path, env)._resolver(EVENT, None).settings == {
+        "ATLAS_REVIEW_CEILING_USD": "3"
+    }
     assert "run inputs served on port 8081" in lines[0]
     assert "worker pool scaler is off" in lines[1]
     assert runner._wake is None
@@ -1921,6 +1934,121 @@ def test_an_operator_run_carries_the_coordinators_default_key(monkeypatch):
         assert envs[-1].get("ATLAS_OPENROUTER_API_KEY") == key
         assert envs[-1]["ATLAS_SPRITES2_TOKEN"] == "s2"
     assert "ATLAS_OPENROUTER_API_KEY" not in worker_env
+
+
+def _worker_child_env(service_env, worker_env, monkeypatch, tmp_path):
+    """The environment a worker's review child starts with: the service's
+    resolver, the JSON the listener sends, the worker's own runner, and a
+    process that is only recorded. Also returns what was sent."""
+    from atlas_reviewer import service_jobinputs as ji
+    from atlas_reviewer import service_run as sr
+    from atlas_reviewer.service_run import RunConfig
+
+    resolve = ji.make_resolver(
+        service_env,
+        read_token=lambda env, event: ("ghs_run", ""),
+        settings=sr.sent_settings(service_env),
+    )
+    sent = json.dumps(ji.inputs_to_json(resolve(EVENT, None)))
+    started = {}
+
+    def run_process(argv, env, *_args, **_kw):
+        started.update(env)
+        return 1
+
+    monkeypatch.setattr(sr, "run_process", run_process)
+    runner = sd.worker_runner(
+        RunConfig("openrouter", False, tmp_path, "agentic"),
+        worker_env,
+        "http://c",
+        deadline_s=60,
+        fetch=lambda _url, _token: ji.inputs_from_json(json.loads(sent)),
+    )
+    sd.current_token.set("t" * 32)
+    runner(EVENT, threading.Event())
+    return started, sent
+
+
+def test_every_setting_on_the_service_reaches_a_workers_child(monkeypatch, tmp_path):
+    """Issue #1473: only the credentials and limits were sent, so a worker's
+    review ran on the default ceiling, model and lookups whatever the
+    service was set to."""
+    from atlas_reviewer.service_run import _CHILD_ALLOWED, CHILD_SETTINGS
+
+    service = {name: f"service-{name}" for name in _CHILD_ALLOWED}
+    worker = {name: f"worker-{name}" for name in _CHILD_ALLOWED}
+    for own in ({}, worker):
+        child, _sent = _worker_child_env(service, own, monkeypatch, tmp_path)
+        assert {name: child.get(name) for name in CHILD_SETTINGS} == {
+            name: service[name] for name in CHILD_SETTINGS
+        }
+    # The worker keeps what describes its Machine, and its own credentials.
+    for name in ("PATH", "HOME", "FLY_APP_NAME", "ATLAS_SPRITES_TOKEN"):
+        assert child[name] == worker[name]
+    # Off is a value too, and a name set only on the worker still counts.
+    child, _sent = _worker_child_env(
+        {"ATLAS_SWEEP_LENSES": "", "ATLAS_DEPENDENCY_ADVISORIES": "0"},
+        {"ATLAS_SWEEP_LENSES": "x", "ATLAS_MAX_TURNS": "9"},
+        monkeypatch,
+        tmp_path,
+    )
+    assert child["ATLAS_SWEEP_LENSES"] == ""
+    assert child["ATLAS_DEPENDENCY_ADVISORIES"] == "0"
+    assert child["ATLAS_MAX_TURNS"] == "9"
+
+
+def test_the_settings_sent_to_a_worker_hold_no_credential(monkeypatch, tmp_path):
+    from atlas_reviewer.service_run import (
+        _CHILD_ALLOWED,
+        CHILD_WITHHELD,
+        sent_settings,
+    )
+
+    service = {name: f"service-{name}" for name in (*_CHILD_ALLOWED, *CHILD_WITHHELD)}
+    service["ATLAS_OTEL_ENDPOINT"] = "https://collector.example/v1?api_key=k-secret"
+    _child, sent = _worker_child_env(service, {}, monkeypatch, tmp_path)
+    for name in (
+        "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
+        "ATLAS_OTEL_HEADERS",
+        "ATLAS_TENANT_MODEL_KEY",
+        "ATLAS_GITHUB_INSTALLATION_TOKEN",
+        "ATLAS_GITHUB_APP_PRIVATE_KEY",
+        "ATLAS_INSTALLATION_STORE_KEY",
+        "ATLAS_WORKER_FLY_TOKEN",
+    ):
+        assert service[name] not in sent
+    assert "k-secret" not in sent
+    assert "ATLAS_OPENROUTER_API_KEY" not in sent_settings(service)
+
+
+def test_a_worker_takes_only_settings_from_the_service(monkeypatch):
+    """The answer names no path, loader or credential of the worker's."""
+    from atlas_reviewer.service_jobinputs import JobInputs
+
+    envs = []
+
+    def make_runner(config, env, **kwargs):
+        envs.append(dict(env))
+        return lambda event, cancel: ReviewRun(False, error="x")
+
+    monkeypatch.setattr(sd, "make_runner", make_runner)
+    sd.current_token.set("t" * 32)
+    odd = {"PYTHONPATH": "/x", "ATLAS_SPRITES_TOKEN": "x", "ATLAS_NEWER": "x"}
+    inputs = JobInputs("ghs", settings={**odd, "ATLAS_MODEL": "v/m"})
+    runner = sd.worker_runner(
+        None, {}, "http://c", deadline_s=60, fetch=lambda _u, _t: inputs
+    )
+    runner(EVENT, threading.Event())
+    assert envs == [{"ATLAS_MODEL": "v/m"}]
+
+
+def test_a_shorter_deadline_on_the_service_still_caps_a_workers_wall():
+    """A local child gets this cap from the service's deadline (D1163)."""
+    from atlas_reviewer.service_run import WALL_CAP_HEADROOM_S, sent_settings
+
+    sent = sent_settings({"ATLAS_SERVICE_DEADLINE_S": "1200"})
+    assert sent == {"ATLAS_REVIEW_WALL_MAX_S": f"{1200 - WALL_CAP_HEADROOM_S:.0f}"}
 
 
 def test_the_runner_closes_its_inputs_listener():

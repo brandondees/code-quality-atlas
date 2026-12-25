@@ -146,16 +146,15 @@ TOKEN_REFRESH_RETRY_S = 60.0
 MODEL_KEY_ENV = "ATLAS_OPENROUTER_API_KEY"
 # The child reviews with a read-only installation token. The App private
 # key stays in the parent, so the child cannot mint a write token.
-# Passed through to the child. Everything else the parent holds stays there.
-_CHILD_ALLOWED = frozenset(
+# The three sets below are what passes through to the child. Everything else
+# the parent holds stays there. A review on a worker Machine (D1230) gets the
+# service's own values of `CHILD_SETTINGS` with its inputs (#1473), so the set
+# a new name joins also says whether it is sent. A name that can hold a
+# credential belongs in `_CHILD_SECRETS`, which is never sent.
+#
+# What describes the Machine the child runs on: a worker keeps its own.
+_CHILD_MACHINE = frozenset(
     {
-        # The org-level CI-bypass setting (D1301): `never` must reach the
-        # review that reads it.
-        "ATLAS_ORG_CI_BYPASS",
-        # The operator's off switch for the dependency advisory lookup
-        # (D1321): a setting, and the only way to stop every repo's pinned
-        # package names from reaching the OSV database.
-        "ATLAS_DEPENDENCY_ADVISORIES",
         "PATH",
         "HOME",
         "LANG",
@@ -172,19 +171,58 @@ _CHILD_ALLOWED = frozenset(
         "SSL_CERT_DIR",
         "REQUESTS_CA_BUNDLE",
         "CURL_CA_BUNDLE",
-        MODEL_KEY_ENV,
-        # Which deployment the review's OpenRouter calls name (D1253):
-        # settings, not credentials.
-        ENV_DEPLOY_ENV,
+        # The app name Fly gives each Machine, which the review's OpenRouter
+        # calls name when `ATLAS_DEPLOY_ENV` is unset (D1253).
         FLY_APP_NAME,
+    }
+)
+# Credentials, and what travels with one. A worker has its own Sprites tokens
+# and collector headers; the rest reach it as named fields of its run inputs.
+_CHILD_SECRETS = frozenset(
+    {
+        MODEL_KEY_ENV,
         "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
+        READ_TOKEN_ENV,
+        # The tenant-supplied model credentials (config slice S10): the
+        # key is the one credential variable the allowlist gains, the
+        # way the operator key above is held; the endpoint base URL and
+        # the chosen model are settings. The three travel together only
+        # on a tenant-path run, where `child_env` also drops the
+        # operator's key, so the two paths never share a child env.
+        ENV_TENANT_MODEL_KEY,
+        ENV_TENANT_BASE_URL,
+        ENV_TENANT_MODEL,
+        ENV_TENANT_WIRE_MODEL,
+        ENV_TENANT_SESSION_HEADER,
+        # Which operator funding source this child was pinned to (D94),
+        # and whether that source is BYOK. Settings, not credentials:
+        # the key itself arrives in the operator key variable above.
+        ENV_FUNDING_SOURCE,
+        ENV_FUNDING_BYOK,
+        # The headers value carries the trace collector's credential, which
+        # is why it is registered with the parent's scrubber
+        # (`_child_secrets`) and never logged.
+        OTEL_HEADERS_ENV,
+    }
+)
+# Settings, none a credential.
+CHILD_SETTINGS = frozenset(
+    {
+        # The org-level CI-bypass setting (D1301): `never` must reach the
+        # review that reads it.
+        "ATLAS_ORG_CI_BYPASS",
+        # The operator's off switch for the dependency advisory lookup
+        # (D1321): a setting, and the only way to stop every repo's pinned
+        # package names from reaching the OSV database.
+        "ATLAS_DEPENDENCY_ADVISORIES",
+        # Which deployment the review's OpenRouter calls name (D1253).
+        ENV_DEPLOY_ENV,
         # The Sprites 2 beta selection (D1070): the backend is a setting,
         # the beta organization's token its credential -- both must reach
         # the child, or a sprites2 deployment's reviews fall back to
         # Sprites 1 and fail demanding a token it does not hold.
         "ATLAS_SPRITES_BACKEND",
-        "ATLAS_SPRITES2_TOKEN",
-        READ_TOKEN_ENV,
         ENV_MODEL,
         # The fast and strong tiers' models (D1172): settings, like the
         # standard model above. The child picks the tier.
@@ -204,22 +242,6 @@ _CHILD_ALLOWED = frozenset(
         ENV_REPO_CEILING_MAX_USD,
         # The longest size-scaled review wall (D1163): a setting too.
         ENV_REVIEW_WALL_MAX_S,
-        # The tenant-supplied model credentials (config slice S10): the
-        # key is the one credential variable the allowlist gains, the
-        # way the operator key above is held; the endpoint base URL and
-        # the chosen model are settings. The three travel together only
-        # on a tenant-path run, where `child_env` also drops the
-        # operator's key, so the two paths never share a child env.
-        ENV_TENANT_MODEL_KEY,
-        ENV_TENANT_BASE_URL,
-        ENV_TENANT_MODEL,
-        ENV_TENANT_WIRE_MODEL,
-        ENV_TENANT_SESSION_HEADER,
-        # Which operator funding source this child was pinned to (D94),
-        # and whether that source is BYOK. Settings, not credentials:
-        # the key itself arrives in the operator key variable above.
-        ENV_FUNDING_SOURCE,
-        ENV_FUNDING_BYOK,
         # The execution tools' per-process test clock (D80's 2026-11-26
         # environment update): a setting, not a credential; the child's
         # run_bridge applies it to `run_tests` and `mutate`.
@@ -259,11 +281,8 @@ _CHILD_ALLOWED = frozenset(
         # The OpenInference export settings (D105's stack): when the
         # operator sets them, an agentic review exports its spans to the
         # Phoenix endpoint. The endpoint and the bodies flag are
-        # settings; the headers value carries the collector's
-        # credential, which is why it is registered with the parent's
-        # scrubber (`_child_secrets`) and never logged.
+        # settings; the headers value is a credential (`_CHILD_SECRETS`).
         OTEL_ENDPOINT_ENV,
-        OTEL_HEADERS_ENV,
         OTEL_BODIES_ENV,
     }
     # The agentic limits (D68's per-lens knobs and the per-review dollar
@@ -273,6 +292,7 @@ _CHILD_ALLOWED = frozenset(
     # credentials.
     | set(AGENTIC_LIMIT_ENV.values())
 )
+_CHILD_ALLOWED = _CHILD_MACHINE | _CHILD_SECRETS | CHILD_SETTINGS
 # Every other `ATLAS_*` name the package reads, and why the review child
 # does not get it (D1323). `test_child_env_settings` fails when a new name
 # is in neither this map nor `_CHILD_ALLOWED`, so each new setting gets a
@@ -852,6 +872,17 @@ def child_env(
     cleaned.pop(ENV_FUNDING_SOURCE, None)
     cleaned.pop(ENV_FUNDING_BYOK, None)
     return cleaned
+
+
+def sent_settings(env: Mapping[str, str]) -> dict[str, str]:
+    """The service's settings a worker's child must run on (#1473): what a
+    child of the service itself would get, less the Machine's own names and
+    every credential. A trace endpoint with a query string is left out, since
+    a query can hold a key; a worker then needs its own."""
+    sent = {k: v for k, v in child_env(env).items() if k in CHILD_SETTINGS}
+    if "?" in sent.get(OTEL_ENDPOINT_ENV, ""):
+        del sent[OTEL_ENDPOINT_ENV]
+    return sent
 
 
 def make_runner(

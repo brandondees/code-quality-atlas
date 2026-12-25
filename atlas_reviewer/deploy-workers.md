@@ -48,15 +48,29 @@ after a clean exit keeps it running, and billing.
    in hand means the restart policy did not apply.
 
 2. Give the workers what every run needs and the service does not hand
-   out: the queue, and the Sprites and model route settings. Copy the
-   values from the service's own secrets; never print them.
+   out: the queue, the Sprites tokens, and how the review child is
+   started. Copy the values from the service's own secrets; never print
+   them.
 
    ```sh
    fly mpg attach <cluster id> -a atlas-reviewer-workers   # sets DATABASE_URL
    fly secrets set -a atlas-reviewer-workers --stage \
-     ATLAS_SPRITES_TOKEN=... ATLAS_SPRITES2_TOKEN=... ATLAS_SPRITES_BACKEND=... \
+     ATLAS_SPRITES_TOKEN=... ATLAS_SPRITES2_TOKEN=... \
      ATLAS_SERVICE_PROVIDER=... ATLAS_ALLOW_LIVE_INFERENCE=1
    ```
+
+   Where the service sets them, also set these to the same values:
+   `ATLAS_SERVICE_MODE`, `ATLAS_SERVICE_DEADLINE_S`, and
+   `ATLAS_OTEL_HEADERS` (it holds the trace collector's credential, so the
+   service doesn't send it).
+
+   Set nothing else. Each run's inputs carry the review settings that are
+   set on the service: the ceilings, walls, models, provider pin, privacy
+   and trace settings, and the lookup and CI switches
+   (`service_run.CHILD_SETTINGS`). They win over a value set on the
+   workers. A setting that is on the workers alone still applies there, so
+   remove any left from before. A trace endpoint with a query string isn't
+   sent, since a query can hold a key: set that one on the workers too.
 
    A worker holds no App key and no model key (D1232): the service sends
    each run's read token, and its model key with its funding choice or,
