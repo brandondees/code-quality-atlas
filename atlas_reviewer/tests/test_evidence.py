@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+import time
+
 import pytest
 
 from atlas_reviewer.archive import ArchiveMember, ArchiveRead
@@ -176,6 +178,139 @@ def test_pull_parsing_keeps_only_a_usable_changed_file_count(value, parsed):
     assert parse_pull(pull, R).changed_files == parsed
     del pull["changed_files"]
     assert parse_pull(pull, R).changed_files is None
+
+
+@pytest.mark.parametrize(
+    ("body", "refs"),
+    [
+        ("Closes #12", (12,)),
+        ("Closes: #12", (12,)),
+        ("CLOSES: #12", (12,)),
+        ("closes o/r#12", (12,)),
+        ("Closes: O/R#12", (12,)),
+        ("Closes https://github.com/o/r/issues/12", (12,)),
+        ("Resolves #10, resolves #123, resolves o/r#4", (10, 123, 4)),
+        # Another repository's issue is not read (D1298).
+        ("closes o/other#12", ()),
+        ("Closes https://github.com/o/other/issues/12", ()),
+        ("Closes https://github.com/o/r/pull/12", ()),
+        ("Closes https://example.com/o/r/issues/12", ()),
+        # What GitHub shows as no reference.
+        ("<!-- Closes #99 -->", ()),
+        ("<!--\nCloses #99\n-->\nCloses #1", (1,)),
+        ("Write `Closes #99` to link one. Closes #1", (1,)),
+        ("``Closes `#99` ``", ()),
+        ("```md\nCloses #99\n```\nCloses #1", (1,)),
+        ("~~~\nCloses #99\n```\n~~~\nCloses #1", (1,)),
+        ("```\nCloses #99", ()),
+        # A stray backtick hides nothing past its own paragraph.
+        ("It`s broken.\n\nCloses #1\n\nIt`s fixed.", (1,)),
+        ("Closes `x` #99", ()),
+        # GitHub's web form saves CRLF.
+        ("```\r\ncode\r\n```\r\n\r\nCloses #1", (1,)),
+        ("It`s broken.\r\n\r\nCloses #1\r\n\r\nIt`s fixed.", (1,)),
+        ("<!--\r\nCloses #99\r\n-->\r\nCloses #1", (1,)),
+        # An escaped backtick opens no code span; an escaped backslash does
+        # not escape the backtick after it.
+        ("\\`Closes #5\\`", (5,)),
+        ("\\\\`Closes #99`", ()),
+        ("\\\\\\`Closes #5\\`", (5,)),
+        # An indented block is code, and opens neither a fence nor a comment.
+        ("Text:\n\n    ```\n\nCloses #1", (1,)),
+        ("Text:\n\n    <!--\n\nCloses #1", (1,)),
+        ("Text:\n\n    Closes #99\n\nCloses #1", (1,)),
+        # A fence ends with the list item it is in, and only on its own marks.
+        ("- Example:\n  ```\n  code\n\nCloses #1", (1,)),
+        ("- Example:\n\n  ```\n  Closes #99\n  ```\n- Closes #1", (1,)),
+        ("```\n```~\nCloses #99\n```\nCloses #1", (1,)),
+        ("```\n    ```\nCloses #99\n```\nCloses #1", (1,)),
+        ("- a\n\n  ```\n      ```\n  Closes #99\n  ```\n- Closes #1", (1,)),
+        ("```\nCloses #99\n   ```\nCloses #1", (1,)),
+        # A code span stays in its own block.
+        ("- Use `foo\n- Closes #1\n- Use bar`", (1,)),
+        ("# The `x\nCloses #1\n\nand y`", (1,)),
+        ("Use `a\nCloses #99\nb` here", ()),
+        # Only a comment that starts a line runs on past its own paragraph.
+        ("Adds a <!-- marker.\n\nCloses #1", (1,)),
+        ("A <!-- note\n\nCloses #99\n--> Closes #1", (99, 1)),
+        ("A <!-- note\nCloses #99\n--> Closes #1", (1,)),
+        ("<!-- a --> b <!-- c\n\nCloses #99\n-->\nCloses #1", (1,)),
+        ("Mind the `<!--` mark.\n\nCloses #1", (1,)),
+        ("Use `<!--\nx` here.\n\nCloses #1", (1,)),
+        ("Mind the \\<!-- mark.\n\nCloses #1", (1,)),
+        # A comment that starts a line is no part of the text before it.
+        ("It`s\n<!-- don`t\nCloses #99\n-->\nCloses #1", (1,)),
+        ("<!-- a\n\n```\n- b\n-->\nCloses #1", (1,)),
+        ("Closes #1 <!-- never closed\n\nCloses #99", (1, 99)),
+        ("<!-- never closed\n\nCloses #99", ()),
+        # No reference spans what stood between its two halves.
+        ("Closes\n```\nexample\n```\n#99", ()),
+        ("Closes\n\n    example\n\n#99", ()),
+        ("Closes\n\n#99", ()),
+        ("Closes\n#1", (1,)),
+        # A paragraph after a nested list goes back to the item it lines up with.
+        ("1. foo\n   - bar\n\n    Closes #1", (1,)),
+        ("- a\n  - b\n    - c\n\n     Closes #1\n\n   Closes #2", (1, 2)),
+        ("- a\n  - b\n\n  ```\n  Closes #99\n  ```\n  Closes #1", (1,)),
+        ("- a\n  - b\n\nText:\n\n    Closes #99", ()),
+        ("1. foo\n   - bar\n\n       Closes #1\n\n           Closes #99", (1,)),
+        # Five blanks after an item's mark make its text code.
+        ("-     Closes o/r#99\n\nCloses #1", (1,)),
+        ("-    Closes #1", (1,)),
+        ("1. a\n2.     Closes #99", ()),
+        ("a\n-     Closes #99", ()),
+        ("-     a\n\n  Closes #1\n\n      Closes #99", (1,)),
+        ("-     \n  Closes #1", (1,)),
+        # In a paragraph, neither of these starts an item.
+        ("a\n2.     Closes #1", (1,)),
+        ("a\n      -     Closes #1", (1,)),
+        # A fence left of a list item's text ends the list.
+        ("- item\n```\nCloses #99\n```\nCloses #1", (1,)),
+    ],
+)
+def test_closing_references_are_read_as_github_reads_them(body, refs):
+    """Issue #1537: every form but `Closes #12` was passed over, and the
+    linked-issue check then did not run, with no word of it."""
+    assert issue_refs(body, "o/r") == refs
+
+
+@pytest.mark.parametrize(
+    "piece",
+    [
+        "a\n",
+        "<!-- ",
+        "a <!-- ",
+        "a <!-- -->",
+        "<!--\n- ",
+        "`a\n",
+        "".join(" " * n + "- a\n" for n in range(0, 300, 2)) + "\n" * 9_000,
+        " ".join("`" * n for n in range(1, 362)),
+    ],
+    ids=[
+        "lines",
+        "comments",
+        "marks-in-text",
+        "comments-in-text",
+        "comment-lines",
+        "code-spans",
+        "nested-lists",
+        "unlike-backticks",
+    ],
+)
+def test_a_body_as_long_as_github_takes_is_read_in_linear_time(piece):
+    """The author writes the body and every review reads it: 64 K of short
+    lines in one block took 54 s, and takes under 0.1 s read once."""
+    body = (piece * (65_536 // len(piece) + 1))[:65_536]
+    started = time.process_time()
+    issue_refs(body, "o/r")
+    assert time.process_time() - started < 2
+
+
+def test_a_pull_says_how_many_closed_issues_it_left_out():
+    body = "Closes #1\nCloses #2\nCloses #3\nCloses #4\nCloses #4\nCloses o/r#5"
+    pull = {"title": "t", "body": body, "head": {"sha": HEAD, "ref": "b"}}
+    info = parse_pull(pull, R, repo="o/r")
+    assert (info.issue_refs, info.issue_refs_left_out) == ((1, 2, 3), 2)
 
 
 def test_an_oversized_issue_ref_is_skipped_and_parsing_stops_at_three():

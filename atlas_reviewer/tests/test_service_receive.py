@@ -3,6 +3,7 @@
 
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import hmac
 import json
@@ -1740,6 +1741,39 @@ def test_the_worker_relays_the_childs_sprites_failures_to_the_service_log(tmp_pa
     assert '"http_status": 500' in logged
     assert '"sprites_step": "resolve python"' in logged
     assert any("sprites failure" in line and "01ABC" in line for line in lines), lines
+
+
+def test_a_failed_service_log_write_costs_no_review(tmp_path):
+    """Issue #1414: a finished, billed review was thrown away because its
+    `review cost` line could not be written, and the operator log lost the
+    line with the file."""
+    from atlas_reviewer.service import _LoggingSink
+
+    class FullDisk:
+        def emit(self, event):
+            if event.step == "review cost":
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+    board = Board(tmp_path / "queue.json")
+    lines: list[str] = []
+    posted: list[str] = []
+    worker = Worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT),
+        Telemetry(
+            SystemClock(), sink=_LoggingSink(FullDisk(), lines.append), scrub=str
+        ),
+        lambda event, report: posted.append(event.head_sha) or True,
+        state_root=tmp_path,
+    )
+    board.enqueue(PrEvent(REPO, 7, SHA_A))
+    assert worker.run_one() is True
+    assert posted == [SHA_A]
+    assert board.states() == ((SHA_A, JobState.DONE),)
+    cost = [line for line in lines if "review cost" in line]
+    assert len(cost) == 2
+    assert "status=ok" in cost[0]
+    assert "No space left on device" in cost[1]
 
 
 def test_the_worker_relays_the_childs_stderr_when_no_lens_ran(tmp_path):
@@ -6569,8 +6603,8 @@ def test_an_unset_cap_leaves_the_budget_the_only_bound(tmp_path):
 
 def test_an_unreadable_spend_file_refuses_and_names_the_gap(tmp_path):
     """Fail closed: a spend file the service cannot parse holds the
-    budget until it is repaired, and the record names the ledger gap
-    beside the plain refusal."""
+    budget until it is repaired, and the record names the ledger, not a
+    spent budget, with the gap beside it (issue #1381)."""
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
     telemetry = Telemetry(SystemClock())
@@ -6580,10 +6614,10 @@ def test_an_unreadable_spend_file_refuses_and_names_the_gap(tmp_path):
     result = _deliver(
         config, board, _body(), telemetry=telemetry, spend=_spend(tmp_path)
     )
-    assert result.detail == "ignored:daily-budget"
+    assert result.detail == "ignored:spend-ledger"
     assert board.states() == ()
     skips = [e for e in telemetry.events if e.step == "review skipped"]
-    assert "skipped: daily budget reached" in skips[0].error
+    assert "skipped: spend ledger unreadable" in skips[0].error
     assert "unreadable record" in skips[0].error
 
 

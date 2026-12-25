@@ -448,7 +448,8 @@ restart as what was run, not as a confirmed sole fix.
 
 `review` exits 4 when file coverage is incomplete (D36). With complete
 coverage it exits 5 when the review requests changes and 0 otherwise.
-Usage is 2 and a boundary failure is 3. A stop is 130, the
+Usage is 2, a boundary failure is 3, and a draft that could not be
+written to `--out` is 7. A stop is 130, the
 shell's status for a process that died on SIGINT (`subprocess` sees
 the signal as a negative code). flyctl's own exit status is not one
 of those. With no code after an hour, the review is hung. Go to

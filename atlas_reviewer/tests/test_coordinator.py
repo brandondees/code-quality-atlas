@@ -10432,6 +10432,40 @@ def test_the_grounding_pass_needs_a_runner_only_for_commands_it_would_run():
     )
 
 
+def test_a_grounding_preflight_that_raises_does_not_end_the_review(
+    tmp_path, monkeypatch
+):
+    """Issue #1535: the background check read the workflows outside the
+    guard the lenses' own pass has, so its error ended the review."""
+    from atlas_reviewer import coordinator
+    from atlas_reviewer.telemetry import Telemetry
+
+    def broken(contents):
+        raise ValueError("day is out of range for month")
+
+    monkeypatch.setattr(coordinator, "grounding_plan", broken)
+
+    class FullDisk:
+        """A log that can't take this one event."""
+
+        def emit(self, event):
+            if event.step == "background skipped":
+                raise OSError(28, "No space left on device")
+
+    telemetry = Telemetry(FakeClock(), sink=FullDisk(), scrub=str)
+    result = review_lenses(
+        EVENT, (LENS,), DIFF, _workflow_trees(),
+        library=StubLibrary({LENS: BODY}),
+        model=ScriptedLensModel([READ_DIFF, final()]),
+        limits=LIMITS, ledger=ledger(tmp_path), sprites=_staged_sprites(),
+        runner_ledger=MemoryLedger(), redactor=Redactor(), clock=FakeClock(),
+        bridge_root=str(tmp_path / "bridge"), telemetry=telemetry,
+    )  # fmt: skip
+    assert {run.lens for run in result.lenses} == {LENS}
+    skipped = [e for e in telemetry.events if e.step == "background skipped"]
+    assert [(e.status, e.fields["why"]) for e in skipped] == [("error", "ValueError")]
+
+
 def test_a_command_skipped_for_being_slow_needs_no_runner():
     """D1244: a command this pull request's earlier rounds saw time out
     twice is skipped, so when it is the only command left the review
@@ -10459,6 +10493,26 @@ def test_a_command_with_its_own_environment_needs_a_runner_only_with_a_setup():
     tree = replace(tree, base=source_tarball(files, TOP))
     assert _grounding_preflight(DIFF, tree, CHANGED, None) is None
     assert _grounding_preflight(DIFF, tree, CHANGED, None, repo_setup=True) is not None
+
+
+@pytest.mark.parametrize(
+    ("setup", "told"),
+    [(SetupSpec((("true",),), tolerate_failure=True), True), (None, False)],
+)
+def test_the_background_check_knows_the_repo_declares_a_setup(
+    tmp_path, monkeypatch, setup, told
+):
+    from atlas_reviewer import coordinator
+
+    seen: list[bool] = []
+
+    def preflight(diff, trees, changed, ci_backing, slow, repo_setup):
+        seen.append(repo_setup)
+
+    monkeypatch.setattr(coordinator, "_grounding_preflight", preflight)
+    model = ScriptedLensModel([READ_ALL, final()])
+    _lenses(tmp_path, [LENS], model, setup=setup)
+    assert seen == [told]
 
 
 def _own_environment_trees():

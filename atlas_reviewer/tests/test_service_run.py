@@ -898,6 +898,49 @@ def test_an_unreadable_draft_fails_with_a_label(tmp_path):
     assert "draft parse failed" in result.error
 
 
+def test_a_draft_cut_before_its_findings_is_refused_not_posted_as_clean(tmp_path):
+    """Issue #1379: the status line is the draft's first line, so a draft
+    the disk cut short parsed as a complete review with no findings."""
+    whole = _two_finding_draft()
+    assert len(summarize_draft(whole, expect="agentic").findings) == 2
+    heading = whole.index("## Findings (verified quotes only)")
+    second = whole.rindex("\n- **", 0, whole.index("## Lens coverage"))
+    for cut, listed in ((heading, 0), (second, 1)):
+
+        def popen(argv, env, stdout, stderr, text=whole[:cut]):
+            Path(argv[argv.index("--out") + 1]).write_text(text, encoding="utf-8")
+            stderr.write(b"why it stopped\n")
+            return _Proc(0)
+
+        result = make_runner(
+            RunConfig("offline", False, tmp_path, MODE_AGENTIC), {}, popen=popen
+        )(PrEvent(REPO, 7, SHA), threading.Event())
+        assert result.ok is False and result.report is None
+        assert f"lists {listed} of the 2 verified findings" in result.error
+        assert "why it stopped" in result.error
+
+
+def test_an_earlier_attempts_draft_is_not_this_runs_result(tmp_path):
+    """Issue #1379: a requeued head keeps its run directory. A child that
+    writes no draft fails with its own stderr, not with the old draft."""
+    event = PrEvent(REPO, 7, SHA)
+    old = run_dir(tmp_path, event) / "draft.md"
+    old.parent.mkdir(parents=True)
+    old.write_text(_two_finding_draft(), encoding="utf-8")
+
+    def popen(argv, env, stdout, stderr):
+        stderr.write(b"could not write --out: No space left on device\n")
+        return _Proc(0)
+
+    result = make_runner(
+        RunConfig("offline", False, tmp_path, MODE_AGENTIC), {}, popen=popen
+    )(event, threading.Event())
+    assert result.ok is False and result.report is None
+    assert "without a draft" in result.error
+    assert "No space left on device" in result.error
+    assert not old.exists()
+
+
 def test_the_relay_anchors_on_the_offset_the_runner_recorded(tmp_path):
     """Runner-level pin for the relay's anchor: the parent records the
     byte offset each events file stood at before the child starts, and

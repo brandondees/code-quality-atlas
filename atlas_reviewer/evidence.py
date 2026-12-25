@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -40,10 +41,21 @@ NAME_CHARS = 300
 LOG_TAIL_CHARS = 6_000
 ARTIFACT_EXCERPT_CHARS = 4_000
 _TIMEOUT_EXITS = frozenset({124, 137})
+# GitHub's closing references: a keyword, an optional colon, then `#12`,
+# `owner/repo#12` or the issue's URL.
 _CLOSING_REF = re.compile(
-    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d{1,9})\b"
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+"
+    r"(?:https?://(?:www\.)?github\.com/(?P<url>[\w.-]+/[\w.-]+)/issues/"
+    r"|(?P<repo>[\w.-]+/[\w.-]+)?#)(?P<number>\d{1,9})\b"
 )
-_MAX_ISSUE_REFS = 3
+# What can hide text inside a block: a code span or a comment. An escaped
+# character opens neither.
+_MARK = re.compile(r"\\.|`+|<!--", re.DOTALL)
+_TICKS = re.compile(r"`+")
+_FENCE = re.compile(r"(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
+_LIST_ITEM = re.compile(r"(?P<mark> *(?:[-*+]|(?P<number>\d{1,9})[.)]))(?P<gap> +|$)")
+_HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
+MAX_ISSUE_REFS = 3
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -104,12 +116,15 @@ class PullInfo:
     reviewers: tuple[str, ...] = ()
     teams: tuple[str, ...] = ()
     draft: bool = False
+    issue_refs_left_out: int = 0
+    """How many more issues the body closes than `issue_refs` holds."""
 
 
 def parse_pull(
-    data: Json, redactor: Redactor, body_chars: int | None = None
+    data: Json, redactor: Redactor, body_chars: int | None = None, repo: str = ""
 ) -> PullInfo:
-    """`body_chars` caps the body's characters; None keeps it whole. The
+    """`repo` is the reviewed repository, for a closing reference that
+    names one. `body_chars` caps the body's characters; None keeps it whole. The
     cap is the owner's lifted-context decision (2026-11-26): the full body
     is what Claude Code sees, and the model's input room -- which the
     agentic path sizes the block against and names when it binds -- is
@@ -117,12 +132,14 @@ def parse_pull(
     head = _field(data, "head", dict)
     body = _optional_str(data, "body")
     changed = data.get("changed_files")
+    closes = _closing_refs(body, repo)
     return PullInfo(
         head_sha=_field(head, "sha", str),
         head_ref=_field(head, "ref", str),
         title=redactor(_field(data, "title", str), NAME_CHARS),
         body=redactor(body, body_chars),
-        issue_refs=issue_refs(body),
+        issue_refs=closes[:MAX_ISSUE_REFS],
+        issue_refs_left_out=len(closes[MAX_ISSUE_REFS:]),
         changed_files=(
             changed
             if isinstance(changed, int)
@@ -166,12 +183,158 @@ def _names(data: Json, key: str, field: str, redactor: Redactor) -> tuple[str, .
     return tuple(_text(redactor, v) for v in values if isinstance(v, str))
 
 
-def issue_refs(body: str) -> tuple[int, ...]:
+def issue_refs(body: str, repo: str = "") -> tuple[int, ...]:
+    """The issues of `repo` a pull request body closes, the first
+    `MAX_ISSUE_REFS` of them."""
+    return _closing_refs(body, repo)[:MAX_ISSUE_REFS]
+
+
+def _in_fence(line: str, fence: str, column: int) -> tuple[bool, str]:
+    """Whether `line` is in the code block `fence` opened in a list item at
+    `column`, and the fence that is open after it."""
+    text = line.strip()
+    indent = len(line) - len(line.lstrip()) - column
+    if text and indent < 0:
+        return False, ""
+    # Marks four columns in are code, not the block's end.
+    closes = indent < 4 and len(text) >= len(fence) and not text.strip(fence[0])
+    return True, "" if closes else fence
+
+
+def _shown(text: str) -> str:
+    """One block's text with a NUL for each comment and code span. A mark
+    with no end in the block is text. It is read once, left to right, however
+    many marks have no end: a pull request's author writes it, and every
+    review reads it."""
+    runs: dict[int, list[int]] = {}
+    for run in _TICKS.finditer(text):
+        runs.setdefault(len(run[0]), []).append(run.start())
+    last_comment_end = text.rfind("-->")
+    parts: list[str] = []
+    start = at = 0
+    while mark := _MARK.search(text, at):
+        at = mark.end()
+        if mark[0] == "<!--":
+            if last_comment_end < at:
+                continue
+            end = text.index("-->", at) + len("-->")
+        elif mark[0][0] == "`":
+            same = runs.get(len(mark[0]), [])
+            closing = bisect_left(same, at)
+            if closing == len(same):
+                continue
+            end = same[closing] + len(mark[0])
+        else:
+            continue
+        parts.append(text[start : mark.start()])
+        start = at = end
+    parts.append(text[start:])
+    return "\0".join(parts)
+
+
+def _holds_code(
+    line: str, item: re.Match[str] | None, *, sure: bool, left: bool
+) -> bool:
+    """Whether the item `line` starts holds code: of five blanks after its
+    mark one is the item's, and the rest make its text code. Only a `sure`
+    item counts, and in a paragraph the line has not `left`, a number starts
+    one only when it is 1."""
+    return bool(
+        item
+        and len(item["gap"]) > 4
+        and line[item.end() :]
+        and sure
+        and (left or int(item["number"] or 1) == 1)
+    )
+
+
+def _prose(body: str) -> str:
+    """`body` without what GitHub shows as no reference: comments, code
+    blocks and code spans. It reads as much Markdown as that takes, and
+    where the two could differ it keeps the text: a reference too many costs
+    one lookup, and one too few leaves the issue unread. A NUL stands
+    between two blocks, so no reference spans them."""
+    shown: list[str] = []
+    block: list[str] = []
+    # The fence a code block is in, and the column its list item starts at.
+    fence, fence_column = "", 0
+    in_comment = False
+    # The columns of the open list items' text, the innermost last.
+    columns: list[int] = []
+
+    def end_block() -> None:
+        shown.append(_shown("\n".join(block)))
+        block.clear()
+
+    def after_comment(line: str) -> bool:
+        """Show what follows the comment's end in `line`; is one still open?
+        That text is HTML too, so the next comment in it may run on as well."""
+        _, closed, rest = line.partition("-->")
+        opened = rest.find("<!--", rest.rfind("-->") + 1)
+        block.append(rest if opened < 0 else rest[:opened])
+        end_block()
+        return not closed or opened >= 0
+
+    for raw in body.splitlines():
+        line = raw.expandtabs(4)
+        text = line.lstrip()
+        indent = len(line) - len(text)
+        if fence:
+            inside, fence = _in_fence(line, fence, fence_column)
+            if inside:
+                continue
+        # The items this line is far enough in to belong to, the column of the
+        # block it would start, and whether it is too far in to start any but
+        # indented code.
+        depth = bisect_right(columns, indent)
+        base = columns[depth - 1] if depth else 0
+        deep = indent >= base + 4
+        item = _LIST_ITEM.match(line) if block or not deep else None
+        # In a paragraph the line may be no item.
+        code = _holds_code(
+            line,
+            item,
+            sure=not block or not deep,
+            left=not block or depth < len(columns),
+        )
+        starts = not deep and (_FENCE.match(text) or text.startswith("<!--"))
+        if block and (not text or item or starts or _HEADING.match(line)):
+            end_block()
+        if in_comment:
+            in_comment = after_comment(line)
+            continue
+        if not text:
+            continue
+        if item:
+            columns[depth:] = [item.end("mark") + 1 if code else item.end()]
+            line = " " * item.end() + line[item.end() :]
+            text = line.lstrip()
+        elif not block:
+            del columns[depth:]
+            code = deep
+        if code:
+            continue
+        if not block and (opened := _FENCE.match(text)):
+            fence, fence_column = opened["fence"], columns[-1] if columns else 0
+            continue
+        if not block and text.startswith("<!--"):
+            in_comment = after_comment(text)
+            continue
+        block.append(line)
+        if _HEADING.match(line):
+            end_block()
+    end_block()
+    return "\0".join(shown)
+
+
+def _closing_refs(body: str, repo: str) -> tuple[int, ...]:
+    """Every issue the body closes, once, in order. A reference that names
+    another repository is left out (D1298)."""
     refs: dict[int, None] = {}
-    for m in _CLOSING_REF.finditer(body):
-        refs[int(m.group(1))] = None
-        if len(refs) == _MAX_ISSUE_REFS:
-            break
+    for m in _CLOSING_REF.finditer(_prose(body)):
+        named = m["url"] or m["repo"]
+        if named is None or named.casefold() == repo.casefold():
+            refs[int(m["number"])] = None
     return tuple(refs)
 
 

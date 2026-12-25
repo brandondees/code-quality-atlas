@@ -44,6 +44,76 @@ def test_requirements_pins_only_added_exact_versions():
     assert _pins(diff) == [("PyPI", "requests", "2.19.0", "requirements-dev.txt", 2)]
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "requirements/base.txt",
+        "requirements/dev.in",
+        "dev-requirements.txt",
+        "constraints.txt",
+    ],
+)
+def test_every_pip_requirements_file_yields_its_pins(path):
+    """Issue #1538: only a file name that starts with `requirements` was
+    read, and nothing said the other pins went unchecked."""
+    diff = _diff(path, "@@ -1 +1,2 @@\n flask==3.0.0\n+foo==1.2.3\n")
+    assert _pins(diff) == [("PyPI", "foo", "1.2.3", path, 2)]
+
+
+def test_a_requirement_carried_on_over_two_lines_is_one_pin():
+    diff = _diff(
+        "requirements/dev.txt",
+        "@@ -1,5 +1,9 @@\n"
+        "+foo \\\n+==1.2.3\n"
+        " bar \\\n-    ==1.0\n+    ==2.0 \\\n+    --hash=sha256:aa\n"
+        " baz==3.0 \\\n+    --hash=sha256:bb\n"
+        "+qux==4.0\n",
+    )
+    path = "requirements/dev.txt"
+    assert _pins(diff) == [
+        ("PyPI", "foo", "1.2.3", path, 1),
+        ("PyPI", "bar", "2.0", path, 4),
+        ("PyPI", "qux", "4.0", path, 8),
+    ]
+
+
+def test_a_name_at_a_hunks_end_takes_no_version_from_the_next():
+    diff = _diff(
+        "requirements.txt", "@@ -1 +1,2 @@\n+foo \\\n@@ -9 +10,2 @@\n+==1.2.3\n"
+    )
+    assert _pins(diff) == []
+
+
+def test_a_comment_line_is_not_carried_on_to_the_pin_below_it():
+    diff = _diff(
+        "requirements.txt",
+        "@@ -0,0 +1,4 @@\n+# see C:\\pins\\\n+foo==1.2.3\n+bar==1.3\\\n+# why\\\n",
+    )
+    assert [pin[1:3] for pin in _pins(diff)] == [("foo", "1.2.3"), ("bar", "1.3")]
+
+
+def test_a_requirement_over_very_many_lines_is_read_in_linear_time():
+    """The author picks how many lines carry on: 80,000 of them took 25 s
+    when each was joined to all those before it."""
+    lines = 40_000
+    diff = _diff(
+        "requirements.txt",
+        f"@@ -0,0 +1,{lines} @@\n" + ("+" + "a" * 60 + "\\\n") * lines,
+    )
+    started = time.process_time()
+    assert _pins(diff) == []
+    assert time.process_time() - started < 2
+
+
+def test_a_version_that_is_more_than_a_plain_one_pins_nothing():
+    """`===` takes any text, and a part of it is another version."""
+    diff = _diff(
+        "requirements.txt",
+        "@@ -0,0 +1,3 @@\n+foo===1.2~vendor\n+bar===1.3; python_version > '3'\n+baz==1.4,<2\n",
+    )
+    assert [pin[1:3] for pin in _pins(diff)] == [("bar", "1.3"), ("baz", "1.4")]
+
+
 def test_a_lockfile_bump_takes_its_name_from_a_context_line():
     diff = _diff(
         "uv.lock",

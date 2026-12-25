@@ -530,6 +530,11 @@ flyp logs --app "$APP"
 flyp ssh console --app "$APP" -C "tail -n 200 /data/service.jsonl"
 ```
 
+The service writes each event to its own log (`flyp logs`) first and to
+`service.jsonl` second. A write to the file that fails, on a full volume
+for example, costs no review: the log then has a line that the event "is
+missing from the service log file", with the cause.
+
 If `flyp checks list` shows `/health` critical while the Machine is
 started, read the log. A 503 there means a worker died or the queue could
 not be saved, and GitHub will not redeliver the webhook. For a failed save
@@ -726,7 +731,8 @@ never arrived:
 - **Refused or failed.** A review that did not run, or ran and stopped,
   closes its status with one reason class, each a fixed sentence in the
   service's own text: the source archive over the upload cap, a source
-  tree the archive limits refused, the day's budget spent, a refused
+  tree the archive limits refused, the day's budget spent, an unreadable
+  record of the day's spend, a refused
   model key, no funding source available to the review, an
   unresolvable tenant credential, an unmintable read
   token, the wall-clock deadline, a comment that never landed, or an

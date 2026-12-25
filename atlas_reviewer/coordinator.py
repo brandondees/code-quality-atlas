@@ -80,7 +80,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
@@ -2201,6 +2201,33 @@ def _grounding_preflight(
     )
 
 
+def _guarded_grounding_preflight(
+    diff: str,
+    trees: SourceTrees,
+    changed: frozenset[str],
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None,
+    slow: Mapping[str, str] | None,
+    repo_setup: bool,
+    telemetry: Telemetry | None,
+) -> GroundingOutcome | None:
+    """`_grounding_preflight`, with None and a telemetry event when it
+    raises: this check runs before the lenses and must not end their review.
+    Their own pass then meets the same fault and reports it as its outcome."""
+    try:
+        return _grounding_preflight(diff, trees, changed, ci_backing, slow, repo_setup)
+    except Exception as exc:  # noqa: BLE001 -- see the docstring
+        if telemetry is not None:
+            # A log that can't be written must not end the review either.
+            with suppress(OSError):
+                telemetry.record(
+                    "grounding",
+                    "background skipped",
+                    {"why": type(exc).__name__},
+                    status=ERROR,
+                )
+        return None
+
+
 def _start_background_grounding(
     event: PrEvent,
     diff: str,
@@ -2245,13 +2272,14 @@ def _start_background_grounding(
     (`_BackgroundPass`)."""
     if spend.halted:
         return None
-    fallback = _grounding_preflight(
+    fallback = _guarded_grounding_preflight(
         diff,
         trees,
         changed,
         ci_backing,
         shared_grounding.slow,
         shared_grounding.repo_setup,
+        telemetry,
     )
     if fallback is None or not shared_grounding.claim_background():
         return None

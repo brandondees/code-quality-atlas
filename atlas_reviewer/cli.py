@@ -34,7 +34,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -245,7 +245,7 @@ from atlas_reviewer.lenses import (
     LensStatus,
     plan_agentic_lenses,
 )
-from atlas_reviewer.linked_issues import linked_issues_block
+from atlas_reviewer.linked_issues import left_out_note, linked_issues_block
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.merge_verdict import (
     DEFAULT_MAX_LINES as DEFAULT_MERGE_MAX_LINES,
@@ -510,6 +510,10 @@ EXIT_CHANGES_REQUESTED = 5
 # codes and the boundary error, so the kit reads it as a failed run
 # whose evidence cannot be trusted for the provider's row.
 EXIT_OFF_ROUTE = 6
+# The review finished but its draft could not be written to `--out`. It
+# outranks the review's own code: the file a caller would read is not there,
+# so 0, 4 or 5 would send it to an empty or an older draft (issue #1379).
+EXIT_DRAFT_NOT_WRITTEN = 7
 
 
 class UsageError(Exception):
@@ -1100,6 +1104,8 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
         f"{str(verdict.coverage_complete).lower()}; unreviewed_files="
         f"{len(verdict.coverage.unreviewed)}\n"
     )
+    if args.out is not None and not written:
+        return EXIT_DRAFT_NOT_WRITTEN
     return review_exit(verdict)
 
 
@@ -1683,7 +1689,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         conversation_budget = ConversationBudget()
         try:
             pull_info: PullInfo | None = parse_pull(
-                pull, redactor, conversation_budget.body_chars
+                pull, redactor, conversation_budget.body_chars, event.repo
             )
         except BoundaryError:
             # The picker falls back to its old title-only view and the
@@ -2001,7 +2007,14 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 review = replace(
                     review,
                     selection_note=" ".join(
-                        n for n in (selection.note, advisories.note, advisory_note) if n
+                        n
+                        for n in (
+                            selection.note,
+                            advisories.note,
+                            advisory_note,
+                            left_out_note(pull_info),
+                        )
+                        if n
                     ),
                     settings_notes=tuple(
                         scrub(note)
@@ -2063,7 +2076,8 @@ def _emit_agentic_draft(
     orders them by lens name (round-2 review, Nit 4). The exit follows
     `review_exit`'s order: 4 when coverage is incomplete, whatever the
     event; with complete coverage, 5 when the event requests changes,
-    else 0 (D55's 2026-12-09 update, issue #685)."""
+    else 0 (D55's 2026-12-09 update, issue #685). Before either, a draft
+    that did not reach `--out` exits 7."""
     written = _emit(render_draft(review, redactor, cache=cache), args.out, out, err)
     (out if written else err).write(
         f"{_telemetry_line(run, telemetry)}"
@@ -2072,6 +2086,8 @@ def _emit_agentic_draft(
         f"{len(review.unreviewed_paths)}; lenses={len(tuple(names))}; "
         f"not_run={len(review.not_picked)}\n"
     )
+    if args.out is not None and not written:
+        return EXIT_DRAFT_NOT_WRITTEN
     if not review.coverage_complete:
         return EXIT_INCOMPLETE
     if review.event is ReviewEvent.REQUEST_CHANGES:
@@ -2899,15 +2915,23 @@ def _check_out_path(out_path: str | None) -> None:
 
 def _emit(draft: str, out_path: str | None, out: TextIO, err: TextIO) -> bool:
     """True if the draft went to `out_path`. A failed write still delivers
-    the draft on stdout and leaves the exit code to the review's result:
-    the review finished, so a retry would only repeat it."""
+    the draft on stdout, since the review finished, and leaves nothing of
+    it in the file: a draft cut short parses as a review with fewer
+    findings. The caller exits with `EXIT_DRAFT_NOT_WRITTEN`."""
     if out_path is None:
         out.write(draft)
         return False
     try:
         fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(draft)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(draft)
+        except OSError:
+            # Emptied in place, not replaced by a rename: `--out` may be a
+            # symlink, a device or a mounted file.
+            with suppress(OSError):
+                os.truncate(out_path, 0)
+            raise
     except OSError as exc:
         out.write(draft)
         err.write(

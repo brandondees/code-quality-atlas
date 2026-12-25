@@ -4,17 +4,24 @@ append-only per-repo-per-day ledger, its percent-encoded file names, the
 UTC reset, the stricter-of-the-two refusal, and the named, bounded
 check-then-act race. Offline: temp files only."""
 
+import errno
+import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from atlas_reviewer import budget as budget_module
 from atlas_reviewer.budget import (
     BUDGET_REACHED,
     CAP_REACHED,
     DEFAULT_REPO_DAILY_BUDGET_USD,
     ENV_REPO_DAILY_BUDGET_USD,
+    LEDGER_UNREADABLE,
     SKIP_BUDGET_REASON,
     STORE_UNAVAILABLE,
     DailySpend,
@@ -342,12 +349,12 @@ def test_another_repos_unreadable_file_holds_the_cap_and_not_the_budget(tmp_path
     damaged = spend_file(tmp_path, "org/b", DAY)
     damaged.write_text("garbage\n", encoding="utf-8")
     message, gap = spend.refusal("org/a", "42")
-    assert message == CAP_REACHED
+    assert message == LEDGER_UNREADABLE
     assert damaged.name in gap and "unreadable record" in gap
     # No cap: only the repo's own file matters.
     uncapped = _spend(tmp_path)
     assert uncapped.refusal("org/a", "42") == ("", "")
-    assert uncapped.refusal("org/b", "42")[0] == BUDGET_REACHED
+    assert uncapped.refusal("org/b", "42")[0] == LEDGER_UNREADABLE
 
 
 def test_an_unknown_total_refuses_and_carries_the_gap(tmp_path):
@@ -355,8 +362,307 @@ def test_an_unknown_total_refuses_and_carries_the_gap(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_text("garbage\n", encoding="utf-8")
     message, gap = _spend(tmp_path).refusal("o/r", "")
-    assert message == BUDGET_REACHED
+    assert message == LEDGER_UNREADABLE == "skipped: spend ledger unreadable"
+    assert skip_reason(message) == "spend-ledger"
     assert "unreadable record" in gap
+
+
+def _failing_write(monkeypatch, *, kept: int = 20):
+    """`os.write` as a full disk leaves it: the first bytes land, the rest
+    raises. Returns the undo."""
+    real = os.write
+    calls: list[int] = []
+
+    def write(fd, data):
+        calls.append(fd)
+        if len(calls) % 2:
+            return real(fd, bytes(data)[:kept])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("atlas_reviewer.budget.os.write", write)
+    return lambda: monkeypatch.setattr("atlas_reviewer.budget.os.write", real)
+
+
+def test_a_failed_append_leaves_the_file_as_it_was(tmp_path, monkeypatch):
+    """Issue #1381: the first bytes of a line the disk could not hold took
+    the next review's line with them, and the repo was refused all day."""
+    spend = _spend(tmp_path)
+    undo = _failing_write(monkeypatch)
+    with pytest.raises(OSError, match="No space left"):
+        spend.record("o/r", Decimal("1.0000"), 1)
+    undo()
+    assert spend.file("o/r").read_bytes() == b""
+    spend.record("o/r", Decimal("2.0000"), 1)
+    assert spend.committed("o/r") == (Decimal("2.0000"), "")
+    assert spend.refusal("o/r", "42") == ("", "")
+    assert len(spend.file("o/r").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_a_bill_the_disk_could_not_take_still_holds_the_bounds(tmp_path, monkeypatch):
+    """A volume that stays full must not leave the budget open: the file
+    reads whole and says less than was spent."""
+    spend = _spend(tmp_path, cap=_cap({"42": Decimal("90.00")}))
+    undo = _failing_write(monkeypatch)
+    for _ in range(3):
+        assert spend.refusal("o/r", "42") == ("", "")
+        with pytest.raises(OSError):
+            spend.record("o/r", Decimal("30.0000"), 1)
+    assert spend.refusal("o/r", "42") == (CAP_REACHED, "")
+    with pytest.raises(OSError):
+        spend.record("o/r", Decimal("30.0000"), 1)
+    undo()
+    assert spend.refusal("o/r", "42") == (BUDGET_REACHED, "")
+    # The bill is that repository's, and that day's.
+    assert spend.refusal("a/b", "") == ("", "")
+
+
+def test_bills_the_disk_could_not_take_hold_the_cap_over_every_repo(
+    tmp_path, monkeypatch
+):
+    spend = _for_installation(tmp_path, "42", cap="5.00")
+    _failing_write(monkeypatch)
+    for repo in ("org/a", "org/b"):
+        with pytest.raises(OSError):
+            spend.record(repo, Decimal("3.00"), 1)
+    assert spend.refusal("org/c", "42") == (CAP_REACHED, "")
+    # Another installation's cap is not held by them.
+    assert spend.refusal("org/c", "43") == ("", "")
+
+
+def test_a_once_only_bill_is_not_held_and_written_both(tmp_path, monkeypatch):
+    spend = _spend(tmp_path)
+    undo = _failing_write(monkeypatch)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            spend.record_once("o/r", Decimal("60.0000"), 1, "attempt")
+    assert spend.refusal("o/r", "") == ("", "")
+    undo()
+    assert spend.record_once("o/r", Decimal("60.0000"), 1, "attempt") == (True, "")
+    assert spend.refusal("o/r", "") == ("", "")
+    assert spend.committed("o/r") == (Decimal("60.0000"), "")
+
+
+def test_a_retry_that_knows_less_does_not_lower_a_held_bill(tmp_path, monkeypatch):
+    """The review's final bill could not be written. A recovery then settles
+    the same attempt from its last progress record, which is smaller."""
+    spend = _spend(tmp_path)
+    undo = _failing_write(monkeypatch)
+    for usd in ("100.0000", "40.0000"):
+        with pytest.raises(OSError):
+            spend.record_once("o/r", Decimal(usd), 1, "attempt")
+        assert spend.refusal("o/r", "") == (BUDGET_REACHED, "")
+    undo()
+    assert spend.record_once("o/r", Decimal("40.0000"), 1, "attempt") == (True, "")
+    assert spend.committed("o/r") == (Decimal("100.0000"), "")
+
+
+def test_a_bill_whose_write_failed_when_whole_is_counted_once_after_a_retry(
+    tmp_path, monkeypatch
+):
+    spend = _spend(tmp_path)
+    real = budget_module._append_line
+
+    def append(path, line):
+        real(path, line)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(budget_module, "_append_line", append)
+    with pytest.raises(OSError):
+        spend.record_once("o/r", Decimal("60.0000"), 1, "attempt")
+    assert spend.record_once("o/r", Decimal("60.0000"), 1, "attempt") == (False, "")
+    assert spend.refusal("o/r", "") == ("", "")
+
+
+class _Meanwhile:
+    """Runs `work` on a second thread from inside the first one's call. The
+    first goes on once the second is done or is waiting for the ledger's
+    lock, so the interleaving is the same on every run."""
+
+    def __init__(self, spend, work):
+        self._lock = threading.RLock()
+        self._first = threading.get_ident()
+        self._settled = threading.Event()
+        self._pool = ThreadPoolExecutor(1)
+        self._work = work
+        self._running = None
+        object.__setattr__(spend, "_ledger_lock", self)
+
+    def __enter__(self):
+        if self.on_second_thread():
+            self._settled.set()
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self._lock.__exit__(*exc)
+
+    def on_second_thread(self):
+        return threading.get_ident() != self._first
+
+    def start(self):
+        if self.on_second_thread() or self._running is not None:
+            return
+        self._running = self._pool.submit(self._work)
+        self._running.add_done_callback(lambda _: self._settled.set())
+        assert self._settled.wait(timeout=30)
+
+    def result(self):
+        assert self._running is not None, "the second thread never started"
+        with self._pool:
+            return self._running.result(timeout=30)
+
+
+def test_two_workers_settling_one_attempt_write_it_once(tmp_path, monkeypatch):
+    spend = _spend(tmp_path)
+
+    def settle():
+        return spend.record_once("o/r", Decimal("60.0000"), 1, "attempt")
+
+    other = _Meanwhile(spend, settle)
+    real = DailySpend._has_key
+
+    def has_key(self, repo, key):
+        found = real(self, repo, key)
+        other.start()
+        return found
+
+    monkeypatch.setattr(DailySpend, "_has_key", has_key)
+    assert settle() == (True, "")
+    assert other.result() == (False, "")
+    assert spend.committed("o/r") == (Decimal("60.0000"), "")
+
+
+def test_a_bill_settled_while_another_append_is_undone_is_not_lost(
+    tmp_path, monkeypatch
+):
+    """The part-written line read as an unreadable ledger, and the bill was
+    neither written nor held."""
+    spend = _spend(tmp_path)
+
+    def settle():
+        return spend.record_once("o/r", Decimal("60.0000"), 1, "second")
+
+    other = _Meanwhile(spend, settle)
+    real = os.write
+
+    def write(fd, data):
+        if other.on_second_thread():
+            return real(fd, data)
+        if os.fstat(fd).st_size:
+            other.start()
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(fd, bytes(data)[:20])
+
+    monkeypatch.setattr("atlas_reviewer.budget.os.write", write)
+    with pytest.raises(OSError, match="No space left"):
+        spend.record_once("o/r", Decimal("50.0000"), 1, "first")
+    assert other.result() == (True, "")
+    assert spend.committed("o/r") == (Decimal("60.0000"), "")
+    assert spend.refusal("o/r", "") == (BUDGET_REACHED, "")
+
+
+# The two bounds a held bill counts against, $100 either way.
+_BOUNDS = pytest.mark.parametrize(
+    ("budget", "cap", "read", "reached"),
+    [
+        ("100.00", None, "committed", BUDGET_REACHED),
+        ("900.00", "100.00", "installation_committed", CAP_REACHED),
+    ],
+)
+
+
+def _holding(tmp_path, monkeypatch, usd, budget, cap, today=lambda: DAY):
+    """A ledger that holds one bill the disk now has room for, and the retry
+    that writes it."""
+    spend = DailySpend(
+        tmp_path,
+        Decimal(budget),
+        cap_for=_cap({"42": Decimal(cap)} if cap else {}),
+        today=today,
+        installation="42",
+    )
+
+    def retry():
+        return spend.record_once("o/r", Decimal(usd), 1, "attempt")
+
+    undo = _failing_write(monkeypatch)
+    with pytest.raises(OSError):
+        retry()
+    undo()
+    return spend, retry
+
+
+@_BOUNDS
+def test_a_bill_on_its_way_to_the_file_is_not_counted_twice(
+    tmp_path, monkeypatch, budget, cap, read, reached
+):
+    spend, retry = _holding(tmp_path, monkeypatch, "60.0000", budget, cap)
+    admission = _Meanwhile(spend, lambda: spend.refusal("o/r", "42"))
+    real = budget_module._append_line
+
+    def append(path, line):
+        real(path, line)
+        admission.start()
+
+    monkeypatch.setattr(budget_module, "_append_line", append)
+    assert retry() == (True, "")
+    assert admission.result() == ("", "")
+
+
+@_BOUNDS
+def test_a_bill_on_its_way_to_the_file_is_not_missed(
+    tmp_path, monkeypatch, budget, cap, read, reached
+):
+    spend, retry = _holding(tmp_path, monkeypatch, "100.0000", budget, cap)
+    settling = _Meanwhile(spend, retry)
+    real = getattr(DailySpend, read)
+
+    def total(self, name, **of):
+        found = real(self, name, **of)
+        settling.start()
+        return found
+
+    monkeypatch.setattr(DailySpend, read, total)
+    assert spend.refusal("o/r", "42") == (reached, "")
+    assert settling.result() == (True, "")
+    assert spend.committed("o/r") == (Decimal("100.0000"), "")
+
+
+@_BOUNDS
+def test_midnight_during_a_check_does_not_mix_two_days(
+    tmp_path, monkeypatch, budget, cap, read, reached
+):
+    """One bill is on the disk and one is held. A check that read the two for
+    different days would miss a part."""
+    days = [DAY]
+    spend, _ = _holding(
+        tmp_path,
+        monkeypatch,
+        "60.0000",
+        budget,
+        cap,
+        today=lambda: days.pop(0) if len(days) > 1 else days[0],
+    )
+    spend.record("o/r", Decimal("40.0000"), 1)
+    days[:] = [DAY, *[date(2026, 11, 20)] * 2]
+    if read == "committed":
+        assert spend._spent("o/r") == (Decimal("100.0000"), "")
+    else:
+        assert spend._installation_spent("42") == (Decimal("100.0000"), "")
+
+
+def test_a_torn_last_line_does_not_take_the_next_one_with_it(tmp_path):
+    """A crash part-way through a line: the day stays refused, since what
+    that line said is unknown, and the lines after it stay readable."""
+    spend = _spend(tmp_path)
+    spend.record("o/r", Decimal("1.0000"), 1)
+    with spend.file("o/r").open("ab") as handle:
+        handle.write(b'{"recorded_at": "202')
+    spend.record("o/r", Decimal("2.0000"), 1)
+    lines = spend.file("o/r").read_text(encoding="utf-8").splitlines()
+    assert lines[1] == '{"recorded_at": "202'
+    assert json.loads(lines[2])["committed_usd"] == "2.0000"
+    message, gap = spend.refusal("o/r", "")
+    assert message == LEDGER_UNREADABLE and "line 2" in gap
 
 
 # ------------------------------------- the named, bounded check-then-act race

@@ -29,7 +29,8 @@ third-party outage must not hold back an approval the lenses earned.
 
 Files read (added lines only; a removed line pins nothing new):
 
-* PyPI: `requirements*.txt` / `*.in` (`name==version`), and `uv.lock`,
+* PyPI: pip requirements and constraints files, as
+  `diffs.is_requirements_file` names them (`name==version`), and `uv.lock`,
   `poetry.lock`, `pdm.lock` (`name = "..."` then `version = "..."`);
 * npm: `package-lock.json` / `npm-shrinkwrap.json` (`"node_modules/x"`
   then `"version"`);
@@ -48,7 +49,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from atlas_reviewer.diffs import split_files
+from atlas_reviewer.diffs import is_requirements_file, split_files
 from atlas_reviewer.http import StreamingTransport, StreamWindow
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
@@ -91,8 +92,11 @@ MAX_ALIASES = 10
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _REQ = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*"
-    r"([A-Za-z0-9!+_-]+(?:\.[A-Za-z0-9!+_-]+)*)(?![.*A-Za-z0-9!+_-])"
+    r"([A-Za-z0-9!+_-]+(?:\.[A-Za-z0-9!+_-]+)*)(?=[\s;,]|$)"
 )
+"""One requirement's exact version. A version with more to it than a plain
+one (`1.*`, or `===1.2~vendor`) is not matched: a part of it is another
+version."""
 _TOML_NAME = re.compile(r'^name\s*=\s*"([^"]+)"\s*$')
 _TOML_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"\s*$')
 _NPM_KEY = re.compile(r'^\s*"(?:[^"]*/)?node_modules/((?:@[^/"]+/)?[^/"]+)"\s*:\s*\{')
@@ -165,7 +169,7 @@ def _ecosystem(path: str) -> str | None:
     name = path.rsplit("/", 1)[-1]
     if name in ("uv.lock", "poetry.lock", "pdm.lock"):
         return "PyPI"
-    if re.fullmatch(r"requirements[^/]*\.(?:txt|in)", name):
+    if is_requirements_file(path):
         return "PyPI"
     if name in ("package-lock.json", "npm-shrinkwrap.json"):
         return "npm"
@@ -224,12 +228,8 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
     lines = _new_side(text)
     if ecosystem == "Go":
         found = _go_pins(lines)
-    elif path.rsplit("/", 1)[-1].startswith("requirements"):
-        found = [
-            (m.group(1), m.group(2), n)
-            for a, t, n in lines
-            if a and (m := _REQ.match(t))
-        ]
+    elif is_requirements_file(path):
+        found = _requirement_pins(lines)
     elif ecosystem == "RubyGems":
         found = _gem_pins(lines)
     elif ecosystem == "npm":
@@ -241,6 +241,44 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
         # poetry.lock and pdm.lock name the index by leaving the source out.
         found = _whole_block_pins(lines)
     return [Pinned(ecosystem, name, version, path, n) for name, version, n in found]
+
+
+def _requirement_pins(
+    lines: list[tuple[bool, str, int]],
+) -> list[tuple[str, str, int]]:
+    """A requirements file's pins. pip joins a line that ends in a backslash
+    to the next one, so a name and its version can stand on two lines. The
+    pin is new when an added line holds a part of it, and stands at the
+    first one that does: an added `--hash` under an old pin changes none."""
+    out: list[tuple[str, str, int]] = []
+    # Each line of the requirement, whether it was added, and its number. They
+    # are joined once, at its end: the author picks how many there are.
+    parts: list[tuple[str, bool, int]] = []
+
+    def flush() -> None:
+        if m := _REQ.match("".join(text for text, _, _ in parts)):
+            start = 0
+            for text, added, n in parts:
+                if added and start < m.end() and text.strip():
+                    out.append((m.group(1), m.group(2), n))
+                    break
+                start += len(text)
+        parts.clear()
+
+    for added, line, n in lines:
+        if n == 0:
+            flush()
+            continue
+        comment = line.lstrip().startswith("#")
+        # pip ends the requirement at a comment line, backslash or not.
+        carries_on = line.endswith("\\") and not comment
+        if comment:
+            line = " " + line
+        parts.append((line[:-1] if carries_on else line, added, n))
+        if not carries_on:
+            flush()
+    flush()
+    return out
 
 
 def _gem_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:

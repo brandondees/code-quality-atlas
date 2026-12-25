@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from atlas_reviewer import service_status
 from atlas_reviewer.budget import (
     DEFAULT_REPO_DAILY_BUDGET_USD,
+    LEDGER_UNREADABLE,
     DailySpend,
     SourceNameError,
     repo_daily_budget_usd,
@@ -2477,7 +2478,12 @@ class Worker:
         if committed is JobState.SUPERSEDED:
             self._note(job, committed, fields)
             return True
-        self._status_update(job.event, service_status.REFUSED, service_status.BUDGET)
+        reason = (
+            service_status.LEDGER_UNREADABLE
+            if refusal == LEDGER_UNREADABLE
+            else service_status.BUDGET
+        )
+        self._status_update(job.event, service_status.REFUSED, reason)
         return True
 
     def _note_skipped_sources(self, fields: dict[str, str | int]) -> None:
@@ -2706,7 +2712,9 @@ class Worker:
         either records
         nothing: the amount is never guessed, and the gap the cost event
         carries is where the miss stays visible. A write failure is a
-        named gap and leaves the total short rather than wrong. When the
+        named gap and leaves the total short rather than wrong, and
+        `DailySpend.refusal` still counts the bill while this process
+        runs. When the
         attempt has progress evidence, the bill is recorded once under
         that evidence's key. An unreadable ledger is not appended to:
         its total is unknown, the gap is logged as spend not recorded,
@@ -4210,15 +4218,17 @@ def _state_is_writable(path: Path) -> bool:
 
 
 class _LoggingSink:
-    """Writes each service event to the JSONL sink and to the operator log.
-    The event is already scrubbed by the time it is emitted."""
+    """Writes each service event to the operator log and to the JSONL sink.
+    The event is already scrubbed by the time it is emitted. It never
+    raises: a log that cannot be written must not cost a review (issue
+    #1414). The operator log goes first and then names a file write that
+    failed, since the file cannot."""
 
     def __init__(self, inner: EventSink, log: Callable[[str], None]) -> None:
         self._inner = inner
         self._log = log
 
     def emit(self, event: Event) -> None:
-        self._inner.emit(event)
         pr = event.fields.get("pr", "")
         sha = event.fields.get("sha12", "")
         attempts = event.fields.get("attempts", "")
@@ -4259,7 +4269,16 @@ class _LoggingSink:
             line += _child_event_text(event.fields)
         if event.error:
             line += f" error={event.error}"
-        self._log(line)
+        with contextlib.suppress(OSError, ValueError):
+            self._log(line)
+        try:
+            self._inner.emit(event)
+        except Exception as exc:  # noqa: BLE001 -- see the class docstring
+            with contextlib.suppress(OSError, ValueError):
+                self._log(
+                    f"atlas-reviewer: the {event.step} event is missing from the "
+                    f"service log file: {type(exc).__name__}: {exc}"
+                )
 
 
 REVIEW_EVENT_STEP = "review event"

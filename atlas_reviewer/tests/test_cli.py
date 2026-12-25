@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 import argparse
+import errno
 import io
 import json
 import os
@@ -42,6 +43,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     lens_runner_name,
 )
+from atlas_reviewer.service_run import POSTABLE_EXITS
 from atlas_reviewer.sprites2 import Sprites2Client
 from atlas_reviewer.sprites_api import SpritesClient
 from atlas_reviewer.tracing import ReviewTrace
@@ -542,12 +544,45 @@ def test_a_failed_draft_write_still_prints_the_draft(tmp_path, monkeypatch):
     code, out, err = run_cli(
         "--state-dir", str(tmp_path), "review", "--event", EVENT, "--dry-run", "--out", str(target),
     )  # fmt: skip
-    assert code == cli.EXIT_INCOMPLETE
+    assert code == cli.EXIT_DRAFT_NOT_WRITTEN
     assert "\n# Code Quality Atlas review -- DRAFT\n" in out
     assert "review event:" not in out
     assert "disk full" in err
     assert "the draft went to stdout" in err
     assert "review event: COMMENT; coverage_complete=false; unreviewed_files=2" in err
+
+
+@pytest.mark.parametrize("command", ["review", "agentic-review"])
+def test_a_draft_cut_short_leaves_nothing_at_out(tmp_path, monkeypatch, command):
+    """Issue #1379: the disk fills part-way through the draft. The service
+    reads the file by the exit code, so neither may say there is a review."""
+    target = tmp_path / "draft.md"
+    target.write_text("an earlier draft\n", encoding="utf-8")
+    real = cli.os.fdopen
+
+    def filling(fd, *args, **kwargs):
+        handle = real(fd, *args, **kwargs)
+        if target.stat().st_ino == os.fstat(fd).st_ino:
+            write = handle.write
+
+            def short(text):
+                write(text[:200])
+                handle.flush()
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            handle.write = short
+        return handle
+
+    monkeypatch.setattr(cli.os, "fdopen", filling)
+    code, out, err = run_cli(
+        "--state-dir", str(tmp_path / "state"), command, "--event", EVENT,
+        "--dry-run", "--out", str(target),
+    )  # fmt: skip
+    assert "No space left on device" in err
+    assert "<!-- atlas-review-status: {" in out
+    assert target.read_text(encoding="utf-8") == ""
+    assert code == cli.EXIT_DRAFT_NOT_WRITTEN
+    assert code not in POSTABLE_EXITS
 
 
 def test_without_out_the_summary_goes_to_stderr_and_stdout_is_only_the_draft(tmp_path):
@@ -6910,6 +6945,21 @@ def test_a_linked_issue_finding_sets_the_verdict_only_when_required(
     assert "rounded on its own" in out
     assert f"Verdict: {verdict}." in out
     assert ("optional: not counted toward the verdict" in out) is optional
+
+
+def test_a_colon_after_the_keyword_runs_the_check_and_a_fourth_issue_is_named(
+    tmp_path,
+):
+    """Issue #1537, end to end: the lens runs for `Fixes: #7`, and the
+    issues past the bound are a note, which holds no approval back."""
+    one, two = tmp_path / "one", tmp_path / "two"
+    fixtures = _fixture_copy(one, body="Fixes: #7")
+    _code, out, err = _agentic_on(one, fixtures, "--depth", "review")
+    assert "checking-linked-issue-requirements" in out, err
+    assert "a review reads" not in out
+    fixtures = _fixture_copy(two, body="Fixes #7, fixes #8, fixes #9, fixes #10")
+    _code, out, _err = _agentic_on(two, fixtures, "--depth", "review")
+    assert "closes 1 more issue(s) than the 3 a review reads" in out
 
 
 def test_off_keeps_the_linked_issue_lens_from_running(tmp_path):

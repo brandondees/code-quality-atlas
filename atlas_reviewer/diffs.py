@@ -68,14 +68,26 @@ SECURITY = RiskTier(
     r"secur|auth(?!or)|redact|secret|token|credential|crypt|permission|polic|"
     r"sanitiz|escap|\bkeys?\b|_key",
 )
+# The files pip installs from: `requirements-dev.txt`, `dev-requirements.txt`,
+# `constraints.txt`, and every `.txt` or `.in` in a `requirements/` directory.
+_REQUIREMENTS = (
+    r"(^|/)([^/]*[-_.])?(requirements|constraints)[^/]*\.(txt|in)$|"
+    r"(^|/)requirements/(.*/)?[^/]+\.(txt|in)$"
+)
+
+
+def is_requirements_file(path: str) -> bool:
+    return re.search(_REQUIREMENTS, path, re.IGNORECASE) is not None
+
+
 SUPPLY_CHAIN = RiskTier(
     1,
     "CI workflows, dependency manifests, lockfiles and build hooks",
     r"(^|/)\.github/(workflows|actions)/|(^|/)action\.ya?ml$|(^|/)\.gitlab-ci\.ya?ml$|"
     r"(^|/)\.circleci/|(^|/)Jenkinsfile$|(^|/)\.github/dependabot\.ya?ml$|"
-    r"(^|/)requirements[^/]*\.(txt|in)$|(^|/)constraints[^/]*\.txt$|"
-    r"(^|/)(pyproject\.toml|setup\.py|setup\.cfg|Pipfile|package\.json|go\.mod|"
-    r"go\.sum|Cargo\.toml|Gemfile|composer\.json|pom\.xml|build\.gradle(\.kts)?)$|"
+    rf"{_REQUIREMENTS}|"
+    r"(^|/)(pyproject\.toml|setup\.py|setup\.cfg|Pipfile|package\.json|\.npmrc|"
+    r"go\.mod|go\.sum|go\.work(\.sum)?|bun\.lockb|CMakeLists\.txt|Cargo\.toml|Gemfile|composer\.json|pom\.xml|build\.gradle(\.kts)?)$|"
     r"\.gemspec$|\.lock(file)?$|(^|/)(package-lock|npm-shrinkwrap)\.json$|"
     r"(^|/)pnpm-lock\.ya?ml$|(^|/)(Dockerfile|Makefile)[^/]*$|(^|/)conftest\.py$",
 )

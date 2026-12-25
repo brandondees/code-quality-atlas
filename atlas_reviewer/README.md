@@ -933,8 +933,9 @@ per installation:
   day's committed spend of all the installation's repositories together:
   each ledger line names the installation it was spent for, and a line
   from before lines did counts as this one's. A spend file of any of its
-  repositories that cannot be read holds the cap (the gap names the
-  file), but not another repository's daily budget. When no cap is set, none
+  repositories that cannot be read holds the cap (refused as
+  "skipped: spend ledger unreadable", and the gap names the file), but not
+  another repository's daily budget. When no cap is set, none
   applies and the per-repo budgets remain the bound. Its value is S10's
   installation store (see the next section); the store-backed provider
   replaces S9's always-none one wherever the store is configured, and a
@@ -1105,7 +1106,12 @@ append-only pattern as the per-PR round logs, and the same trade: the
 operator can prune old days by hand when the volume matters. A file the
 service cannot parse holds the budget (the total reads unknown and the
 refusal stands) until it is repaired, with the gap named on the record —
-a ledger the service cannot read never opens the budget.
+a ledger the service cannot read never opens the budget. That refusal
+says "skipped: spend ledger unreadable", with the reason `spend-ledger`,
+and the pull request's status says the same, not that the budget is
+spent. A write that fails (a full disk) leaves the file as it was, and
+the bill it could not write still counts against the bounds until the
+service restarts; the log names it as spend not recorded.
 
 **The race is named and bounded, not locked.** Two concurrent deliveries
 for one repo can both pass admission (and preflight) before either
@@ -3059,8 +3065,9 @@ of at most `--diff-chars-per-call` characters each, one model call per part
 (`diffs.py`). Files are ordered by risk, not by their order in the diff:
 security, auth, secrets and redaction first; then CI workflows, dependency
 manifests, lockfiles and build hooks (`.github/workflows/`, composite
-actions, `requirements*.txt`, `pyproject.toml`, `package.json`, `*.lock`,
-`go.sum`, `Dockerfile`, `Makefile`, `conftest.py`, and the like); then the
+actions, `requirements*.txt`, `requirements/*.txt`, `constraints.txt`,
+`pyproject.toml`, `package.json`, `.npmrc`, `*.lock`, `go.sum`, `go.work`,
+`Dockerfile`, `Makefile`, `CMakeLists.txt`, `conftest.py`, and the like); then the
 runner, sandbox, HTTP and model boundary; other code; other config; tests
 and fixtures; docs last. Tier is decided by path patterns. CI, dependency
 and build files are matched first, so no directory (`tests/`, `docs/`,
@@ -3186,6 +3193,7 @@ this rule: it is about files only.
   | 4 | file coverage incomplete, whatever the model proposed (D36) |
   | 2 | usage error, or another review holds the lock |
   | 3 | boundary error (GitHub, Sprites or OpenRouter refused or failed) |
+  | 7 | the review finished, but its draft could not be written to `--out` |
 
   No other exit is a review result. An uncaught crash exits 1, a
   malformed command line exits 2 from `argparse` itself, the same code as
@@ -3196,8 +3204,12 @@ this rule: it is about files only.
   `review_event` and the printed summary, `review event: ...;
   coverage_complete=...; unreviewed_files=N`, do. With `--out` the summary goes to stdout; without it,
   stdout is the draft alone and the summary goes to stderr. A failed
-  `--out` write prints the draft to stdout and the error to stderr, and
-  keeps the exit code of the review, since the review itself finished.
+  `--out` write prints the draft to stdout and the error to stderr, empties
+  the file if it could open it, and exits 7 in place of the review's own code, so nothing reads
+  a missing or cut-off draft as the review. The webhook service starts no
+  review over an earlier attempt's draft, posts nothing for exit 7, and
+  refuses a draft that lists fewer verified findings than its status line
+  counts.
 
 ## Lifecycle telemetry
 
