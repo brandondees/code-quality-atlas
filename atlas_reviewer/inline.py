@@ -293,6 +293,8 @@ def place(
     evidence: str,
     files: Sequence[DiffFile],
     tolerance: int = QUOTE_TOLERANCE,
+    *,
+    removed_side: bool = False,
 ) -> Placement:
     """The inline position a verified finding anchors to, or why it
     cannot.
@@ -306,7 +308,10 @@ def place(
     first, then the diff's removed lines (LEFT), then a RIGHT-side
     window within `tolerance` lines of the citation -- so a quote of a
     removed line anchors LEFT even when the same text also sits near the
-    citation on the right, the checker's own rule.
+    citation on the right, the checker's own rule. `removed_side` says that
+    the checker verified the quote against the removed lines: the cited range
+    on the right is then passed over, because the part of a cut quote that is
+    left can match a replacement that differs only further on.
 
     The two refusal reasons that can follow a real match are the tie's:
     on the removed side, a quote found at more than one line number
@@ -322,7 +327,7 @@ def place(
     file = next((f for f in files if f.answers_to(location.path)), None)
     if file is None:
         return NotPlaceable(NOT_IN_DIFF)
-    window = _cited_window(file, location)
+    window = None if removed_side else _cited_window(file, location)
     if (kept := kept_part(evidence, EVIDENCE_CHARS)) is not None:
         if window is not None and _starts_with(window, kept):
             return InlinePosition(file.path, Side.RIGHT, location.start, location.end)

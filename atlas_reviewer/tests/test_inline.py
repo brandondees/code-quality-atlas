@@ -456,12 +456,11 @@ def test_a_carried_finding_without_a_span_cites_no_line():
 # ------------------------------------------- as the draft writes the quote
 
 
-def _placed(diff: str, location: str, evidence: str):
+def _placed(diff: str, location: str, evidence: str, source: str = "head"):
     """The placement of a finding whose line the real draft writer wrote."""
     from atlas_reviewer.coordinator import _finding_line
     from atlas_reviewer.findings import MintedFinding
     from atlas_reviewer.lens_contract import parse_location
-    from atlas_reviewer.quotes import QuoteSource
     from atlas_reviewer.service_post import draft_placement
 
     from .test_attestation import finding
@@ -471,7 +470,7 @@ def _placed(diff: str, location: str, evidence: str):
         "tracing-correctness-and-invariants",
         replace(finding(evidence), location=parse_location(location)),
         verified=True,
-        source=QuoteSource.HEAD.value,
+        source=source,
     )
     line = _finding_line(minted, str).removeprefix("- ")
     where = draft_placement(line, parse(diff))
@@ -527,6 +526,23 @@ def test_a_quote_the_draft_cut_is_placed_at_its_cited_range():
         Side.LEFT,
         "m.py:1-25",
     )
+
+
+def test_a_cut_quote_of_removed_lines_stays_on_the_removed_side():
+    """Only the last line changed, after the part of the quote the draft
+    keeps, so the old text and the new one start alike. The review verified
+    the quote against the removed lines, and the line's tag says so."""
+    from atlas_reviewer.quotes import QuoteSource
+
+    new = [*LONG[:-1], "    total_24 = 0"]
+    diff = (
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1,25 +1,25 @@\n"
+        + "".join(f"-{line}\n" for line in LONG)
+        + "".join(f"+{line}\n" for line in new)
+    )
+    removed = _placed(diff, "m.py:1-25", "\n".join(LONG), QuoteSource.REMOVED.value)
+    assert removed == (Side.LEFT, "m.py:1-25")
+    assert _placed(diff, "m.py:1-25", "\n".join(new)) == (Side.RIGHT, "m.py:1-25")
 
 
 def test_a_cut_quote_is_not_placed_on_a_guess():

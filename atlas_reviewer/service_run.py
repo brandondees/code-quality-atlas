@@ -103,6 +103,7 @@ from atlas_reviewer.openrouter import (
 )
 from atlas_reviewer.picker import FLOOR_TIER
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT, TransportError
+from atlas_reviewer.quotes import QuoteSource
 from atlas_reviewer.retry import RetryingTransport, rate_limited
 from atlas_reviewer.review_mode import ENV_MODE_MAX
 from atlas_reviewer.review_wide import (
@@ -1550,6 +1551,9 @@ class ParsedFinding:
     replacement written for the lens's cited lines no longer names the lines
     the location does (D1328). Read from the tag itself, not from how many
     there are: an optional lens's finding carries one more (issue #1412)."""
+    removed_side: bool = False
+    """True when the source tag says that the quote was found in the diff's
+    removed lines."""
 
 
 _SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
@@ -1622,6 +1626,7 @@ def parsed_finding(line: str) -> ParsedFinding | None:
         spans.get("also_at", ""),
         spans.get("suggestion", ""),
         not _PLACE_FREE_TAGS.issuperset(tags),
+        QuoteSource.REMOVED.value in tags,
     )
 
 
