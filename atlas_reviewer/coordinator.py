@@ -80,7 +80,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
@@ -2217,12 +2217,14 @@ def _guarded_grounding_preflight(
         return _grounding_preflight(diff, trees, changed, ci_backing, slow, repo_setup)
     except Exception as exc:  # noqa: BLE001 -- see the docstring
         if telemetry is not None:
-            telemetry.record(
-                "grounding",
-                "background skipped",
-                {"why": type(exc).__name__},
-                status=ERROR,
-            )
+            # A log that can't be written must not end the review either.
+            with suppress(OSError):
+                telemetry.record(
+                    "grounding",
+                    "background skipped",
+                    {"why": type(exc).__name__},
+                    status=ERROR,
+                )
         return None
 
 

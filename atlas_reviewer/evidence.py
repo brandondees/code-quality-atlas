@@ -193,9 +193,11 @@ def _in_fence(line: str, fence: str, column: int) -> tuple[bool, str]:
     """Whether `line` is in the code block `fence` opened in a list item at
     `column`, and the fence that is open after it."""
     text = line.strip()
-    if text and len(line) - len(line.lstrip()) < column:
+    indent = len(line) - len(line.lstrip()) - column
+    if text and indent < 0:
         return False, ""
-    closes = len(text) >= len(fence) and not text.strip(fence[0])
+    # Marks four columns in are code, not the block's end.
+    closes = indent < 4 and len(text) >= len(fence) and not text.strip(fence[0])
     return True, "" if closes else fence
 
 

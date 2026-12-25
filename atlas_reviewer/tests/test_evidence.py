@@ -223,6 +223,9 @@ def test_pull_parsing_keeps_only_a_usable_changed_file_count(value, parsed):
         ("- Example:\n  ```\n  code\n\nCloses #1", (1,)),
         ("- Example:\n\n  ```\n  Closes #99\n  ```\n- Closes #1", (1,)),
         ("```\n```~\nCloses #99\n```\nCloses #1", (1,)),
+        ("```\n    ```\nCloses #99\n```\nCloses #1", (1,)),
+        ("- a\n\n  ```\n      ```\n  Closes #99\n  ```\n- Closes #1", (1,)),
+        ("```\nCloses #99\n   ```\nCloses #1", (1,)),
         # A code span stays in its own block.
         ("- Use `foo\n- Closes #1\n- Use bar`", (1,)),
         ("# The `x\nCloses #1\n\nand y`", (1,)),

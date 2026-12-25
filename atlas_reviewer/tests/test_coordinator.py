@@ -10444,7 +10444,15 @@ def test_a_grounding_preflight_that_raises_does_not_end_the_review(
         raise ValueError("day is out of range for month")
 
     monkeypatch.setattr(coordinator, "grounding_plan", broken)
-    telemetry = Telemetry(FakeClock())
+
+    class FullDisk:
+        """A log that can't take this one event."""
+
+        def emit(self, event):
+            if event.step == "background skipped":
+                raise OSError(28, "No space left on device")
+
+    telemetry = Telemetry(FakeClock(), sink=FullDisk(), scrub=str)
     result = review_lenses(
         EVENT, (LENS,), DIFF, _workflow_trees(),
         library=StubLibrary({LENS: BODY}),
