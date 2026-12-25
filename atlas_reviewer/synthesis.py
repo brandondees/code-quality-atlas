@@ -68,9 +68,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from atlas_reviewer.dedupe import stronger
+from atlas_reviewer.dedupe import (
+    carries,
+    co_citations,
+    dedupe_with_folds,
+    stronger,
+)
 from atlas_reviewer.domain import PrEvent
-from atlas_reviewer.findings import CoCitation, MintedFinding
+from atlas_reviewer.findings import MintedFinding
 from atlas_reviewer.lens_contract import (
     MAX_FINDINGS,
     ContractError,
@@ -629,7 +634,7 @@ def reconcile(
             held[i]
             for i in ids
             if i != representative.id
-            and not _carries(representative.finding.location, held[i].finding.location)
+            and not carries(representative.finding.location, held[i].finding.location)
         ]
         # A member the representative's lines carry is still a distinct
         # claim when its statement says something the representative's
@@ -665,8 +670,8 @@ def reconcile(
         held[representative.id] = replace(
             representative,
             lenses=tuple(dict.fromkeys(lenses)),
-            also_cited=_co_citations(
-                representative, ids, held, (*uncarried, *distinct)
+            also_cited=co_citations(
+                representative, [held[i] for i in ids], (*uncarried, *distinct)
             ),
         )
         merged.append(
@@ -786,28 +791,6 @@ def _distinct_statement(representative: MintedFinding, member: MintedFinding) ->
     return shared / min(len(mine), len(theirs)) < 0.7
 
 
-def _carries(representative: Location, member: Location) -> bool:
-    """Whether the representative's citation still carries a merged-away
-    member's own: the same path contained in it, a whole file over
-    anything in that file, or the identical location for the kinds that
-    cite no span. A member it does not carry is kept beside it as a
-    `CoCitation` when it cites the same file (D1210); this is containment, not `dedupe._overlap`'s
-    proximity question."""
-    if representative == member:
-        return True
-    if isinstance(representative, WholeFile):
-        return isinstance(member, LineRange | WholeFile) and (
-            representative.path == member.path
-        )
-    if isinstance(representative, LineRange) and isinstance(member, LineRange):
-        return (
-            representative.path == member.path
-            and representative.start <= member.start
-            and member.end <= representative.end
-        )
-    return False
-
-
 def _same_file(representative: Location, member: Location) -> bool:
     """Whether a member the representative does not carry still cites
     the representative's own file, so the merge can keep the member's
@@ -819,34 +802,6 @@ def _same_file(representative: Location, member: Location) -> bool:
         and isinstance(member, LineRange | WholeFile)
         and representative.path == member.path
     )
-
-
-def _co_citations(
-    representative: MintedFinding,
-    ids: Sequence[str],
-    held: dict[str, MintedFinding],
-    shown: Sequence[MintedFinding],
-) -> tuple[CoCitation, ...]:
-    """The merged finding's kept citations (D1210): the representative's
-    own, then every member's in reply order -- the citations an earlier
-    cluster folded under a member travel with it -- and each member the
-    representative's location does not carry, and each same-line member
-    whose statement says something new (D1293), with its own statement.
-    `shown` is those members. One entry per id."""
-    kept: dict[str, CoCitation] = {c.id: c for c in representative.also_cited}
-    away = {member.id for member in shown}
-    for identifier in ids:
-        if identifier == representative.id:
-            continue
-        member = held[identifier]
-        for citation in member.also_cited:
-            kept.setdefault(citation.id, citation)
-        if identifier in away:
-            kept.setdefault(
-                identifier,
-                CoCitation(identifier, member.finding.location, member.finding.finding),
-            )
-    return tuple(kept.values())
 
 
 def merged_away(f: MintedFinding, merge: MergeResult) -> tuple[str, ...] | None:
@@ -863,3 +818,34 @@ def proposals_on(f: MintedFinding, merge: MergeResult) -> tuple[str, ...]:
     appends them to its line: every downgrade or drop the reply
     proposed, with its stated reason."""
     return tuple(text for identifier, text in merge.proposals if identifier == f.id)
+
+
+def dedupe_merged(
+    findings: Sequence[MintedFinding], merge: MergeResult | None
+) -> tuple[tuple[MintedFinding, ...], MergeResult | None]:
+    """A dedupe over findings the merge call has already judged, with its
+    result re-homed onto the findings that still stand."""
+    kept, folds = dedupe_with_folds(findings)
+    return kept, None if merge is None else rehomed(merge, folds)
+
+
+def rehomed(merge: MergeResult, folds: Mapping[str, str]) -> MergeResult:
+    """The merge result after a later dedupe folded findings away: what it
+    recorded against a lost id moves to the id that now stands for it
+    (`folds`). A moved proposal names the finding it was made for, and a
+    lost representative joins the ids merged away under the new one."""
+    merged: dict[str, tuple[str, ...]] = {}
+    for representative, members in merge.merged:
+        kept = folds.get(representative, representative)
+        lost = () if kept == representative else (representative,)
+        merged[kept] = (*merged.get(kept, ()), *lost, *members)
+    return replace(
+        merge,
+        merged=tuple(merged.items()),
+        proposals=tuple(
+            (folds[identifier], f"on {identifier}, {text}")
+            if identifier in folds
+            else (identifier, text)
+            for identifier, text in merge.proposals
+        ),
+    )

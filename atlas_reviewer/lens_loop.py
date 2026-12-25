@@ -1144,7 +1144,7 @@ _DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
         "diff_stat": "files the pull request changes, with line counts",
         "diff_file": "one changed file's diff, a page at a time",
         "list_files": "files at a revision under a prefix",
-        "read_file": "lines of a file at a revision, at most 400 a call",
+        "read_file": "lines of a file at a revision, at most 400 a call; the result says which lines it holds when that is not the whole file, and the next start",
         "grep": "search a revision for a pattern",
         "run_tests": "run the head tree's pytest suite, or the named test selector, on a disposable copy; the result is evidence at the head SHA",
         "mutate": "apply one mutant (an operator at one line of one file) to a disposable copy of the head tree and report whether the selected tests still pass after it: survived means the guard the mutant stands for is unpinned",

@@ -14,6 +14,11 @@ from dataclasses import dataclass
 
 from atlas_reviewer.lens_contract import Finding, Location
 
+OPTIONAL_TAG = "optional: not counted toward the verdict"
+"""The tag an optional lens's finding carries in the draft: reported, but
+not counted toward the verdict (`coordinator.with_advisory`). The post's
+parser reads it back (`service_run.parsed_finding`)."""
+
 
 @dataclass(frozen=True)
 class CoCitation:
@@ -53,9 +58,10 @@ class MintedFinding:
     finding stands alone under its own `lens`."""
     also_cited: tuple[CoCitation, ...] = ()
     """The merged-away members whose citations this finding's location
-    does not carry (D1210), each with its own statement, in reply order.
-    Empty unless a merge cluster folded a same-file member cited at
-    other lines."""
+    does not carry (D1210), each with its own statement, in cluster
+    order. Empty unless the dedupe or the merge call folded a same-file
+    member cited at other lines, or the merge call one whose statement
+    says something new (D1293)."""
     advisory: bool = False
     """True when every lens the finding is attributed to is optional for
     this review (`AgenticLimits.advisory_lenses`): the finding is reported

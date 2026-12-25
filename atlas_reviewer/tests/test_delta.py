@@ -7,6 +7,7 @@ each kills is named. The quote check itself is the re-assessment judge's
 (shared, not re-pinned here); what is pinned here is what the delta
 review does around it."""
 
+import difflib
 import json
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from atlas_reviewer.attestation import CheckedFinding
 from atlas_reviewer.delta import (
     DELTA_DIFF_CHARS,
+    CarryResult,
     DeltaScope,
     _patch_removed,
     apply_carry,
@@ -25,6 +27,8 @@ from atlas_reviewer.delta import (
     delta_block,
     delta_scope,
     fallback_decisions,
+    followed_to_head,
+    judged_carry,
     parse_carry_reply,
     parse_decision_reply,
     parse_prior_line,
@@ -35,6 +39,7 @@ from atlas_reviewer.lens_contract import (
     ContractError,
     Finding,
     LineRange,
+    PullBody,
     Route,
     Severity,
     Valence,
@@ -42,8 +47,11 @@ from atlas_reviewer.lens_contract import (
 )
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
-from atlas_reviewer.quotes import QuoteSource
+from atlas_reviewer.quotes import QuoteSource, SourceText
 from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
+from atlas_reviewer.source_archive import UnpackLimits
+
+from .helpers import source_tarball
 
 OLD = "a" * 40
 NEW = "b" * 40
@@ -1228,3 +1236,233 @@ def test_an_empty_or_unestablished_delta_builds_no_highlight_block():
         _delta(note="the delta range could not be established"), None, Redactor()
     )
     assert block is None and omissions == ()
+
+
+# ------------------------------------------ marked quotes, moved lines (#1476)
+
+
+@pytest.mark.parametrize(
+    ("quote", "accepted"),
+    [
+        ("    eval(x)", True),
+        ("-    eval(x)", True),
+        ("-    eval(x)\n-    log(x)", True),
+        ("- item", True),
+        ("-- a comment", True),
+        ("--- a comment", True),
+        ("    keep(x)", False),
+        ("-    keep(x)", False),
+        ("-    eval(x)\n     keep(x)", False),
+        ("--    eval(x)", False),
+        ("-", False),
+        ("-\n\n", False),
+        ("+    eval(x)", False),
+    ],
+)
+def test_a_quote_that_keeps_the_diffs_marker_is_read_without_it(quote, accepted):
+    """Issue #1476: the turn shows removed lines with their `-`, and a line
+    copied that way is the same evidence. A line the range did not remove is
+    refused either way, and a bare marker quotes nothing."""
+    pool = _removed(
+        (2, "    eval(x)"), (3, "    log(x)"), (3, ""), (4, "- item"), (4, "-- a comment")
+    )  # fmt: skip
+    result = apply_carry(
+        [_prior("P1", "evaluates input")],
+        [],
+        [],
+        [("P1", "removed", quote)],
+        frozenset({"calc.py"}),
+        pool,
+        tolerance=3,
+    )
+    assert bool(result.resolved) is accepted
+
+
+def _push(old: list[str], new: list[str], **entry: object) -> DeltaScope:
+    """The delta scope of one push that rewrote calc.py's lines."""
+    patch = "".join(
+        f"{line}\n" for line in list(difflib.unified_diff(old, new, lineterm=""))[2:]
+    )
+    item = {"filename": "calc.py", "status": "modified", "patch": patch, **entry}
+    return delta_scope(
+        _FakeGitHub({"merge_base_commit": {"sha": OLD}, "files": [item]}), EVENT
+    )
+
+
+def _kept(start: int, end: int | None = None) -> CarryResult:
+    place = LineRange("calc.py", start, end or start)
+    found = Finding(place, Severity.MAJOR, Valence.DEFECT, Route.ENG,
+                    Attribution.INTRODUCED, "evaluates input", "")  # fmt: skip
+    return CarryResult((), (("P1", found),), ())
+
+
+BEFORE = [f"line {n}" for n in range(1, 31)]
+
+
+def test_a_finding_a_push_moved_can_be_resolved_by_the_next_one():
+    """Issue #1476: a finding at line 10 is carried unanchored through a push
+    that adds 40 lines above it. The next push removes the line, now 50."""
+    shifted = [f"new {n}" for n in range(40)] + BEFORE
+    carried = followed_to_head(_kept(10), _push(BEFORE, shifted))
+    ((_label, finding),) = carried.unanchored
+    assert str(finding.location) == "calc.py:50"
+    assert carried.notes == ()
+    second = _push(shifted, [line for line in shifted if line != "line 10"])
+    result = apply_carry(
+        [("P1", finding)],
+        [],
+        [],
+        [("P1", "removed", "-line 10")],
+        second.resolution_paths,
+        second.removed,
+        tolerance=3,
+    )
+    assert [label for label, _reason, _finding in result.resolved] == ["P1"]
+
+
+@pytest.mark.parametrize(
+    ("after", "span", "place"),
+    [
+        # Below the change, and above it.
+        ([*BEFORE[:4], *BEFORE[6:]], (20, 21), "calc.py:18-19"),
+        ([*BEFORE[:24], "x", *BEFORE[24:]], (3, 3), "calc.py:3"),
+        # A kept line beside an added one, inside the same hunk.
+        ([*BEFORE[:9], "x", *BEFORE[9:]], (10, 11), "calc.py:11-12"),
+        # Two hunks add up.
+        (["x", *BEFORE[:14], "y", *BEFORE[14:]], (28, 28), "calc.py:30"),
+        # The cited line itself changed; the citation was split.
+        ([*BEFORE[:9], "x", *BEFORE[10:]], (10, 10), None),
+        ([*BEFORE[:10], "x", *BEFORE[10:]], (10, 11), None),
+    ],
+)
+def test_the_ranges_hunks_say_where_a_cited_line_went(after, span, place):
+    result = followed_to_head(_kept(*span), _push(BEFORE, after))
+    ((_label, finding),) = result.unanchored
+    if place is None:
+        assert (finding.location.start, finding.location.end) == span
+        assert "P1: the cited lines could not be followed" in result.notes[0]
+    else:
+        assert (str(finding.location), result.notes) == (place, ())
+
+
+def test_a_line_that_cannot_be_followed_keeps_its_number_and_says_so():
+    moved = ["x", *BEFORE]
+    cut = _push(BEFORE, moved, patch="@@ -1,30 +1,31 @@\n+x\n line 1\n")
+    absent = _push(BEFORE, moved, patch=None)
+    unknown = delta_scope(_FakeGitHub({"files": []}), EVENT)
+    for scope in (cut, absent, unknown):
+        result = followed_to_head(_kept(10), scope)
+        assert result.unanchored == _kept(10).unanchored
+        assert "could not be followed" in result.notes[0]
+
+
+def test_a_file_the_range_left_alone_keeps_its_numbers_without_a_note():
+    scope = _push(BEFORE, ["x", *BEFORE], filename="other.py")
+    assert followed_to_head(_kept(10), scope) == _kept(10)
+
+
+def test_a_finding_follows_a_renamed_file():
+    renamed = {
+        "filename": "sums.py",
+        "previous_filename": "calc.py",
+        "status": "renamed",
+    }
+    edited = followed_to_head(_kept(10), _push(BEFORE, ["x", *BEFORE], **renamed))
+    assert str(edited.unanchored[0][1].location) == "sums.py:11"
+    pure = _push(BEFORE, BEFORE, **renamed, patch=None, changes=0)
+    result = followed_to_head(_kept(10), pure)
+    assert str(result.unanchored[0][1].location) == "sums.py:10"
+    copied = _push(BEFORE, ["x", *BEFORE], **{**renamed, "status": "copied"})
+    assert copied.moves == {}
+
+
+# ------------------------------------------ findings about the description (#1426)
+
+
+def _described(quote: str) -> tuple[str, Finding]:
+    return "P1", Finding(PullBody(), Severity.MAJOR, Valence.DEFECT, Route.ENG,
+                         Attribution.INTRODUCED, "says CI is green", "", quote)  # fmt: skip
+
+
+def test_the_descriptions_location_parses_to_the_description():
+    found = parse_prior_line(_line("P1", "major", '"pull_request.body"', "is stale"))
+    assert found is not None and found[1].location == PullBody()
+
+
+@pytest.mark.parametrize(
+    ("quote", "description", "gate", "why"),
+    [
+        ("All tests pass", "Intro\nCI is red, see #12\n", "", ""),
+        ("All tests pass", "Intro\nAll tests pass\n", "", "are still in"),
+        # A reflow, emphasis, another case or a hidden character is no fix.
+        ("All tests pass", "Intro. all **tests**\r\n  pass.", "", "are still in"),
+        ("All tests pass", "All te\u200bsts pass", "", "are still in"),
+        ("One\nTwo", "One\n\nTwo", "", "are still in"),
+        ("**", "nothing like it", "", "are still in"),
+        ("", "Intro\n", "", "holds no quote"),
+        ("All tests pass", " \n", "", "was not available"),
+        ("All tests pass", "Intro\n", "the range is unknown", "range is unknown"),
+    ],
+)
+def test_a_description_finding_is_fixed_only_when_its_words_are_gone(
+    quote, description, gate, why
+):
+    """Issue #1426: the description is in no diff, so the proof of a fix is
+    that the words the earlier review verified are no longer in it."""
+    prior = [_described(quote)]
+    result = apply_carry(
+        prior,
+        [],
+        [],
+        [("P1", "the description was corrected", "All tests pass")],
+        frozenset(),
+        {},
+        gate,
+        description=description,
+    )
+    if why:
+        assert result.resolved == () and result.unanchored == tuple(prior)
+        assert why in result.notes[0]
+    else:
+        assert result.resolved == (
+            ("P1", "the description was corrected", prior[0][1]),
+        )
+        assert result.notes == ()
+
+
+def test_the_carry_turn_fences_the_description_after_the_rest():
+    block = UntrustedBlock("pull-request-description", RepoText("All tests pass"))
+    prior = UntrustedBlock("prior-findings", RepoText("P1"))
+    turn = carry_turn(EVENT, prior, None, NONCE, block)
+    assert turn.endswith(carry_turn(EVENT, block, None, NONCE).split("\n\n", 1)[1])
+    assert "pull-request-description" not in carry_turn(EVENT, prior, None, NONCE)
+
+
+def test_a_restatement_is_checked_at_the_runs_own_limits_and_description():
+    """Issue #1426: both reach the re-assessment judge. A finding on a file
+    the range left alone is read from the head tree, under the operator's
+    limits; one about the description is read against it."""
+    head = source_tarball({"calc.py": b"def total(xs):\n    return sum(xs)\n"})
+    prior = [("P1", _finding("rounds early")), _described("")]
+    prior[1] = ("P2", prior[1][1])
+    reply = parse_carry_reply(
+        _carry(
+            [
+                _restated(evidence="return sum(xs)"),
+                _restated(
+                    location="pull_request.body",
+                    evidence="All tests pass",
+                    revises="P2",
+                ),
+            ]
+        )
+    )
+    empty = SourceText({})
+
+    def verified(**kw: object) -> list[bool]:
+        checked, _revises = judged_carry(reply, prior, empty, head, 3, **kw)
+        return [c.verified for c in checked]
+
+    assert verified(pr_body="Intro\nAll tests pass\n") == [True, True]
+    assert verified() == [True, False]
+    assert verified(unpack=UnpackLimits(max_archive_bytes=1)) == [False, False]
