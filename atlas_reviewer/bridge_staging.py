@@ -23,8 +23,9 @@ import hashlib
 import posixpath
 import re
 import shlex
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from atlas_reviewer.bridge_args import Rev
@@ -126,6 +127,19 @@ _IDENTITY = (
 )
 
 
+# One tree's regular files and, apart from them, its symlinks' targets.
+TreeEntries = tuple[Mapping[str, bytes], Mapping[str, bytes]]
+
+
+@dataclass
+class _Unpacked:
+    """The trees of one review unpacked so far, and the lock that lets the
+    first lens to need one unpack it while the others wait for it."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    entries: dict[Rev, TreeEntries] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class SourceTrees:
     """GitHub tarballs (one top-level directory each) and the GitHub SHAs
@@ -137,6 +151,25 @@ class SourceTrees:
     head_sha: str
     default: bytes | None = None
     default_sha: str | None = None
+    _unpacked: _Unpacked = field(
+        default_factory=_Unpacked, init=False, repr=False, compare=False
+    )
+
+    def unpacked(
+        self,
+        rev: Rev,
+        unpack: Callable[[bytes], tuple[dict[str, bytes], dict[str, bytes]]],
+    ) -> TreeEntries:
+        """The staged tree at `rev`, unpacked once for the whole review and
+        read-only: every lens has its own bridge, and a copy for each took
+        about 50 MB a lens on this repository (issue #1371)."""
+        with self._unpacked.lock:
+            found = self._unpacked.entries.get(rev)
+            if found is None:
+                files, links = unpack(dict(self.staged())[rev])
+                found = MappingProxyType(files), MappingProxyType(links)
+                self._unpacked.entries[rev] = found
+            return found
 
     def staged(self) -> tuple[tuple[Rev, bytes], ...]:
         trees = (

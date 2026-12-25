@@ -123,6 +123,7 @@ from atlas_reviewer.bridge import (
     sweep_specs,
     tree_files,
 )
+from atlas_reviewer.bridge_args import Rev
 from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
@@ -1984,7 +1985,7 @@ def _start_background_sweep(
     if not selected:
         return None
     try:
-        files = tree_files(trees.head)
+        files = tree_files(trees, Rev.HEAD)
     except (tarfile.TarError, OSError, EOFError):
         return None
     specs = sweep_specs(diff, files, SWEEP_CAP)
@@ -2178,8 +2179,8 @@ def _grounding_preflight(
     bridge parses -- and a diff that touches a workflow backs nothing, as
     the pass itself rules."""
     try:
-        plan = grounding_plan(tree_files(trees.base))
-        head = tree_files(trees.head)
+        plan = grounding_plan(tree_files(trees, Rev.BASE))
+        head = tree_files(trees, Rev.HEAD)
     except (tarfile.TarError, OSError, EOFError):
         return None
     backing = {} if workflows_touched_in_diff(diff) else (ci_backing or {})
