@@ -281,6 +281,51 @@ def test_run_round_trips_through_json():
     assert back == run
 
 
+def _unstorable() -> ReviewRun:
+    """A finished review that carries what `jsonb` refuses."""
+    return ReviewRun(
+        True,
+        _report(lens_summaries=({"lens": "a\ud800b", "seconds": float("nan")},)),
+        sprites_failures=({"error": "HTTP 502: bad\x00gateway", "n": float("inf")},),
+        stderr_tail="tail \ud83d\ude00",
+        events_trail=({"ke\x00y": -float("inf"), "s": 1.5},),
+    )
+
+
+def test_a_result_holds_nothing_jsonb_refuses():
+    raw = sd.run_to_json(_unstorable())
+    text = json.dumps(raw, allow_nan=False)
+    assert "\\u0000" not in text
+    assert "\\ud800" not in text
+    # A whole pair is one character, and is kept.
+    assert raw["stderr_tail"] == "tail \U0001f600"
+    run = sd.run_from_json(json.loads(text))
+    assert run.sprites_failures == ({"error": "HTTP 502: bad\ufffdgateway", "n": None},)
+    assert run.events_trail == ({"ke\ufffdy": None, "s": 1.5},)
+    assert run.report is not None
+    assert run.report.lens_summaries == ({"lens": "a\ufffdb", "seconds": None},)
+
+
+@needs_db
+def test_the_server_takes_a_result_with_raw_text_in_it(tmp_path):
+    store = PgTestDispatch()
+    claim = _claimed(store, tmp_path)
+    store.finish(claim, sd.run_to_json(_unstorable()), [])
+    state = store.poll(claim.run_id, 0)
+    assert state.state == sd.DONE
+    assert sd.run_from_json(state.result).ok
+    store.close()
+
+
+@needs_db
+def test_the_server_refusing_data_is_told_from_an_outage(tmp_path):
+    store = PgTestDispatch()
+    claim = _claimed(store, tmp_path)
+    with pytest.raises(sd.DataRefused, match="22P05"):
+        store.finish(claim, {"error": "a\x00b"}, [])
+    store.close()
+
+
 def test_failed_run_round_trips():
     run = ReviewRun(False, error="review deadline")
     assert sd.run_from_json(json.loads(json.dumps(sd.run_to_json(run)))) == run
@@ -1111,6 +1156,68 @@ def test_the_default_runner_follows_the_switch(tmp_path, monkeypatch):
     )
     assert callable(runner)
     assert made == ["remote"]
+
+
+def _refusing(state: str, times: int) -> tuple[sd.PgDispatch, list[str]]:
+    """A store whose server refuses the first ``times`` results with
+    ``state``, and the results it was sent."""
+    sent: list[str] = []
+
+    class _Cursor(_ScriptedCursor):
+        def execute(self, query, params=()):
+            super().execute(query, params)
+            if "SET state = %s, result" in " ".join(query.split()):
+                sent.append(params[1])
+                if len(sent) <= times:
+                    raise _ServerError({"S": "ERROR", "C": state, "M": "secret text"})
+                self._one = (1,)
+
+    conn = _ScriptedConn([])
+    conn.cursor = lambda: _Cursor(conn)
+    return sd.PgDispatch("postgresql://u@db/x", connector=lambda dsn: conn), sent
+
+
+class _ServerError(Exception):
+    """pg8000's shape: the error's fields as the one argument."""
+
+
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_result_refused_as_data_is_not_sent_again(times):
+    """#1520: it was retried like an outage until the lease lapsed, and the
+    review ended as `the review worker stopped answering`."""
+    store, sent = _refusing("22P05", times)
+    lines: list[str] = []
+    slept: list[float] = []
+    sd._finish(
+        store,
+        sd.Claim(1, "lease", EVENT, b""),
+        ReviewRun(True, _report()),
+        [],
+        sleeper=slept.append,
+        log=lines.append,
+    )
+    assert slept == []
+    assert len(sent) == 2
+    failed = sd.run_from_json(json.loads(sent[1]))
+    assert not failed.ok
+    assert "SQLSTATE 22P05" in failed.error
+    assert not any("secret text" in text for text in [*lines, failed.error])
+    assert any("could not finish run 1" in line for line in lines) is (times == 2)
+
+
+def test_a_server_error_that_is_not_the_data_is_retried():
+    store, sent = _refusing("57P01", 1)
+    slept: list[float] = []
+    sd._finish(
+        store,
+        sd.Claim(1, "lease", EVENT, b""),
+        ReviewRun(True, _report()),
+        [],
+        sleeper=slept.append,
+        log=lambda line: None,
+    )
+    assert slept == [2.0]
+    assert len(sent) == 2 and json.loads(sent[1])["ok"] is True
 
 
 # -- the SQL, against a scripted connection ---------------------------------------------

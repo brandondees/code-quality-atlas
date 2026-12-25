@@ -48,6 +48,7 @@ from __future__ import annotations
 import contextvars
 import dataclasses
 import json
+import math
 import os
 import shutil
 import signal
@@ -159,6 +160,10 @@ class LeaseLost(DispatchError):
     """The worker no longer holds the run: it lapsed, or was abandoned."""
 
 
+class DataRefused(DispatchError):
+    """The server refused the data itself: sending it again cannot help."""
+
+
 @dataclass(frozen=True)
 class Chunk:
     name: str
@@ -221,9 +226,26 @@ def event_from_json(raw: object) -> PrEvent:
         raise DispatchError(f"a run's event is invalid: {exc}") from exc
 
 
+def _storable(value: object) -> object:
+    """``value`` as ``jsonb`` takes it. A NUL and half of a surrogate pair,
+    which a provider's or a runner's raw error text can hold, become
+    U+FFFD, and a number that is not finite becomes null: `json.dumps`
+    writes all three and the server refuses the whole document (#1520)."""
+    if isinstance(value, str):
+        paired = value.encode("utf-16-le", "surrogatepass")
+        return paired.decode("utf-16-le", "replace").replace("\x00", "\ufffd")
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(_storable(key)): _storable(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_storable(item) for item in value]
+    return value
+
+
 def run_to_json(run: ReviewRun) -> dict[str, object]:
     report = None if run.report is None else dataclasses.asdict(run.report)
-    return {
+    fields = {
         "ok": run.ok,
         "report": report,
         "error": run.error,
@@ -231,6 +253,7 @@ def run_to_json(run: ReviewRun) -> dict[str, object]:
         "stderr_tail": run.stderr_tail,
         "events_trail": [dict(item) for item in run.events_trail],
     }
+    return {name: _storable(value) for name, value in fields.items()}
 
 
 def _tupled(value: object) -> Any:
@@ -477,7 +500,13 @@ class PgDispatch:
                 "UPDATE atlas_runs SET state = %s, result = %s::jsonb,"
                 " lease_until = NULL, updated_at = now()"
                 " WHERE id = %s AND lease_id = %s AND state = %s RETURNING id",
-                (DONE, json.dumps(result), claim.run_id, claim.lease_id, CLAIMED),
+                (
+                    DONE,
+                    json.dumps(result, allow_nan=False),
+                    claim.run_id,
+                    claim.lease_id,
+                    CLAIMED,
+                ),
             )
             if cur.fetchone() is None:
                 raise LeaseLost(f"review run {claim.run_id} is no longer held")
@@ -514,12 +543,24 @@ class PgDispatch:
                 raise
             except Exception as exc:
                 self._drop()
-                raise DispatchError(f"could not {what}: {type(exc).__name__}") from exc
+                name = f"could not {what}: {type(exc).__name__}"
+                code = _sqlstate(exc)
+                if code.startswith("22"):
+                    raise DataRefused(f"{name} (SQLSTATE {code})") from exc
+                raise DispatchError(name) from exc
 
     def _drop(self) -> None:
         conn, self._conn = self._conn, None
         if conn is not None:
             _close_quietly(conn)
+
+
+def _sqlstate(exc: Exception) -> str:
+    """The server's error code, or "" for an error of the client's own.
+    pg8000 raises with the error's fields as the one argument, the code
+    under ``C``."""
+    fields = exc.args[0] if exc.args else None
+    return str(fields.get("C", "")) if isinstance(fields, dict) else ""
 
 
 # -- the files --------------------------------------------------------------------
@@ -1046,8 +1087,11 @@ def _finish(
     stays one chunk per file. A file that still has bytes to send but
     yields none (it cannot be opened) ends the sending: the result goes
     without the rest of that file, named in the log, rather than the
-    worker renewing a finished run for ever."""
+    worker renewing a finished run for ever. A result the server refuses as
+    data is not sent again: the run finishes at once as a failed review
+    that names the cause, before its lease lapses."""
     result = run_to_json(run)
+    refused = False
     for attempt in range(6):
         try:
             while True:
@@ -1065,6 +1109,16 @@ def _finish(
         except LeaseLost as exc:
             log(f"atlas-reviewer worker: {exc}; the result is dropped")
             return
+        except DataRefused as exc:
+            log(f"atlas-reviewer worker: {exc}")
+            if refused:
+                break
+            refused = True
+            result = run_to_json(
+                ReviewRun(False, error=f"the review's result was refused: {exc}")
+            )
+            for tail in tails:
+                tail.rewind()
         except DispatchError as exc:
             log(f"atlas-reviewer worker: {exc}")
             for tail in tails:
