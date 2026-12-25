@@ -53,7 +53,7 @@ _CLOSING_REF = re.compile(
 _MARK = re.compile(r"\\.|`+|<!--", re.DOTALL)
 _TICKS = re.compile(r"`+")
 _FENCE = re.compile(r"(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
-_LIST_ITEM = re.compile(r" *(?:[-*+]|\d{1,9}[.)])(?: +|$)")
+_LIST_ITEM = re.compile(r"(?P<mark> *(?:[-*+]|(?P<number>\d{1,9})[.)]))(?P<gap> +|$)")
 _HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
 MAX_ISSUE_REFS = 3
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -232,6 +232,22 @@ def _shown(text: str) -> str:
     return "\0".join(parts)
 
 
+def _holds_code(
+    line: str, item: re.Match[str] | None, *, sure: bool, left: bool
+) -> bool:
+    """Whether the item `line` starts holds code: of five blanks after its
+    mark one is the item's, and the rest make its text code. Only a `sure`
+    item counts, and in a paragraph the line has not `left`, a number starts
+    one only when it is 1."""
+    return bool(
+        item
+        and len(item["gap"]) > 4
+        and line[item.end() :]
+        and sure
+        and (left or int(item["number"] or 1) == 1)
+    )
+
+
 def _prose(body: str) -> str:
     """`body` without what GitHub shows as no reference: comments, code
     blocks and code spans. It reads as much Markdown as that takes, and
@@ -274,6 +290,13 @@ def _prose(body: str) -> str:
         base = columns[depth - 1] if depth else 0
         deep = indent >= base + 4
         item = _LIST_ITEM.match(line) if block or not deep else None
+        # In a paragraph the line may be no item.
+        code = _holds_code(
+            line,
+            item,
+            sure=not block or not deep,
+            left=not block or depth < len(columns),
+        )
         starts = not deep and (_FENCE.match(text) or text.startswith("<!--"))
         if block and (not text or item or starts or _HEADING.match(line)):
             end_block()
@@ -283,13 +306,14 @@ def _prose(body: str) -> str:
         if not text:
             continue
         if item:
-            columns[depth:] = [item.end()]
+            columns[depth:] = [item.end("mark") + 1 if code else item.end()]
             line = " " * item.end() + line[item.end() :]
             text = line.lstrip()
         elif not block:
             del columns[depth:]
-            if deep:
-                continue
+            code = deep
+        if code:
+            continue
         if not block and (opened := _FENCE.match(text)):
             fence, fence_column = opened["fence"], columns[-1] if columns else 0
             continue

@@ -254,6 +254,16 @@ def test_pull_parsing_keeps_only_a_usable_changed_file_count(value, parsed):
         ("- a\n  - b\n\n  ```\n  Closes #99\n  ```\n  Closes #1", (1,)),
         ("- a\n  - b\n\nText:\n\n    Closes #99", ()),
         ("1. foo\n   - bar\n\n       Closes #1\n\n           Closes #99", (1,)),
+        # Five blanks after an item's mark make its text code.
+        ("-     Closes o/r#99\n\nCloses #1", (1,)),
+        ("-    Closes #1", (1,)),
+        ("1. a\n2.     Closes #99", ()),
+        ("a\n-     Closes #99", ()),
+        ("-     a\n\n  Closes #1\n\n      Closes #99", (1,)),
+        ("-     \n  Closes #1", (1,)),
+        # In a paragraph, neither of these starts an item.
+        ("a\n2.     Closes #1", (1,)),
+        ("a\n      -     Closes #1", (1,)),
         # A fence left of a list item's text ends the list.
         ("- item\n```\nCloses #99\n```\nCloses #1", (1,)),
     ],

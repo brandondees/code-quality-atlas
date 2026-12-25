@@ -92,8 +92,11 @@ MAX_ALIASES = 10
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _REQ = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*"
-    r"([A-Za-z0-9!+_-]+(?:\.[A-Za-z0-9!+_-]+)*)(?![.*A-Za-z0-9!+_-])"
+    r"([A-Za-z0-9!+_-]+(?:\.[A-Za-z0-9!+_-]+)*)(?=[\s;,]|$)"
 )
+"""One requirement's exact version. A version with more to it than a plain
+one (`1.*`, or `===1.2~vendor`) is not matched: a part of it is another
+version."""
 _TOML_NAME = re.compile(r'^name\s*=\s*"([^"]+)"\s*$')
 _TOML_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"\s*$')
 _NPM_KEY = re.compile(r'^\s*"(?:[^"]*/)?node_modules/((?:@[^/"]+/)?[^/"]+)"\s*:\s*\{')
@@ -226,11 +229,7 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
     if ecosystem == "Go":
         found = _go_pins(lines)
     elif is_requirements_file(path):
-        found = [
-            (m.group(1), m.group(2), n)
-            for a, t, n in lines
-            if a and (m := _REQ.match(t))
-        ]
+        found = _requirement_pins(lines)
     elif ecosystem == "RubyGems":
         found = _gem_pins(lines)
     elif ecosystem == "npm":
@@ -242,6 +241,44 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
         # poetry.lock and pdm.lock name the index by leaving the source out.
         found = _whole_block_pins(lines)
     return [Pinned(ecosystem, name, version, path, n) for name, version, n in found]
+
+
+def _requirement_pins(
+    lines: list[tuple[bool, str, int]],
+) -> list[tuple[str, str, int]]:
+    """A requirements file's pins. pip joins a line that ends in a backslash
+    to the next one, so a name and its version can stand on two lines. The
+    pin is new when an added line holds a part of it, and stands at the
+    first one that does: an added `--hash` under an old pin changes none."""
+    out: list[tuple[str, str, int]] = []
+    joined = ""
+    # Where each joined line ends in `joined`, whether it was added, and its
+    # number.
+    parts: list[tuple[int, bool, int]] = []
+
+    def flush() -> None:
+        nonlocal joined
+        if m := _REQ.match(joined):
+            start = 0
+            for end, added, n in parts:
+                if added and start < m.end() and joined[start:end].strip():
+                    out.append((m.group(1), m.group(2), n))
+                    break
+                start = end
+        joined = ""
+        parts.clear()
+
+    for added, line, n in lines:
+        if n == 0:
+            flush()
+            continue
+        carries_on = line.endswith("\\")
+        joined += line[:-1] if carries_on else line
+        parts.append((len(joined), added, n))
+        if not carries_on:
+            flush()
+    flush()
+    return out
 
 
 def _gem_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:

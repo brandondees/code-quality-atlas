@@ -60,6 +60,39 @@ def test_every_pip_requirements_file_yields_its_pins(path):
     assert _pins(diff) == [("PyPI", "foo", "1.2.3", path, 2)]
 
 
+def test_a_requirement_carried_on_over_two_lines_is_one_pin():
+    diff = _diff(
+        "requirements/dev.txt",
+        "@@ -1,5 +1,9 @@\n"
+        "+foo \\\n+==1.2.3\n"
+        " bar \\\n-    ==1.0\n+    ==2.0 \\\n+    --hash=sha256:aa\n"
+        " baz==3.0 \\\n+    --hash=sha256:bb\n"
+        "+qux==4.0\n",
+    )
+    path = "requirements/dev.txt"
+    assert _pins(diff) == [
+        ("PyPI", "foo", "1.2.3", path, 1),
+        ("PyPI", "bar", "2.0", path, 4),
+        ("PyPI", "qux", "4.0", path, 8),
+    ]
+
+
+def test_a_name_at_a_hunks_end_takes_no_version_from_the_next():
+    diff = _diff(
+        "requirements.txt", "@@ -1 +1,2 @@\n+foo \\\n@@ -9 +10,2 @@\n+==1.2.3\n"
+    )
+    assert _pins(diff) == []
+
+
+def test_a_version_that_is_more_than_a_plain_one_pins_nothing():
+    """`===` takes any text, and a part of it is another version."""
+    diff = _diff(
+        "requirements.txt",
+        "@@ -0,0 +1,3 @@\n+foo===1.2~vendor\n+bar===1.3; python_version > '3'\n+baz==1.4,<2\n",
+    )
+    assert [pin[1:3] for pin in _pins(diff)] == [("bar", "1.3"), ("baz", "1.4")]
+
+
 def test_a_lockfile_bump_takes_its_name_from_a_context_line():
     diff = _diff(
         "uv.lock",

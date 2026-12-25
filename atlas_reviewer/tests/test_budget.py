@@ -539,14 +539,14 @@ _BOUNDS = pytest.mark.parametrize(
 )
 
 
-def _holding(tmp_path, monkeypatch, usd, budget, cap):
+def _holding(tmp_path, monkeypatch, usd, budget, cap, today=lambda: DAY):
     """A ledger that holds one bill the disk now has room for, and the retry
     that writes it."""
     spend = DailySpend(
         tmp_path,
         Decimal(budget),
         cap_for=_cap({"42": Decimal(cap)} if cap else {}),
-        today=lambda: DAY,
+        today=today,
         installation="42",
     )
 
@@ -585,8 +585,8 @@ def test_a_bill_on_its_way_to_the_file_is_not_missed(
     settling = _Meanwhile(spend, retry)
     real = getattr(DailySpend, read)
 
-    def total(self, name):
-        found = real(self, name)
+    def total(self, name, **of):
+        found = real(self, name, **of)
         settling.start()
         return found
 
@@ -594,6 +594,29 @@ def test_a_bill_on_its_way_to_the_file_is_not_missed(
     assert spend.refusal("o/r", "42") == (reached, "")
     assert settling.result() == (True, "")
     assert spend.committed("o/r") == (Decimal("100.0000"), "")
+
+
+@_BOUNDS
+def test_midnight_during_a_check_does_not_mix_two_days(
+    tmp_path, monkeypatch, budget, cap, read, reached
+):
+    """One bill is on the disk and one is held. A check that read the two for
+    different days would miss a part."""
+    days = [DAY]
+    spend, _ = _holding(
+        tmp_path,
+        monkeypatch,
+        "60.0000",
+        budget,
+        cap,
+        today=lambda: days.pop(0) if len(days) > 1 else days[0],
+    )
+    spend.record("o/r", Decimal("40.0000"), 1)
+    days[:] = [DAY, *[date(2026, 11, 20)] * 2]
+    if read == "committed":
+        assert spend._spent("o/r") == (Decimal("100.0000"), "")
+    else:
+        assert spend._installation_spent("42") == (Decimal("100.0000"), "")
 
 
 def test_a_torn_last_line_does_not_take_the_next_one_with_it(tmp_path):

@@ -695,17 +695,22 @@ class DailySpend:
     def file(self, repo: str) -> Path:
         return spend_file(self.state_root, repo, self.today())
 
-    def committed(self, repo: str) -> tuple[Decimal | None, str]:
+    def committed(
+        self, repo: str, *, day: date | None = None
+    ) -> tuple[Decimal | None, str]:
         """The day's committed spend for one repository, as
-        `(total, gap)`. No file reads as zero -- a lost file loses only
+        `(total, gap)`, today's unless `day` names another. No file reads as zero -- a lost file loses only
         the day's total (D81's stated degradation). A file this module
         cannot parse returns `(None, gap)`: the caller refuses, so a
         ledger this service cannot read never opens the budget."""
-        return _file_total(self.file(repo))
+        return _file_total(spend_file(self.state_root, repo, day or self.today()))
 
-    def installation_committed(self, installation: str) -> tuple[Decimal | None, str]:
+    def installation_committed(
+        self, installation: str, *, day: date | None = None
+    ) -> tuple[Decimal | None, str]:
         """The day's committed spend for one installation across every
         repository, as `(total, gap)`: the figure its daily cap bounds.
+        The day is today unless `day` names one.
 
         A line that names another installation is left out. A line that
         names none (written before lines did) counts, and so does every
@@ -714,7 +719,7 @@ class DailySpend:
         `(None, gap)` with the gap naming it, whichever repository it
         belongs to, because the installation's total is then unknown."""
         directory = self.state_root / "spend"
-        suffix = f"-{self.today().isoformat()}.jsonl"
+        suffix = f"-{(day or self.today()).isoformat()}.jsonl"
         try:
             names = sorted(n for n in os.listdir(directory) if n.endswith(suffix))
         except FileNotFoundError:
@@ -857,10 +862,12 @@ class DailySpend:
 
     def _spent(self, repo: str) -> tuple[Decimal | None, str]:
         """`committed`, plus the day's bills for the repository that no
-        append could write."""
-        path = self.file(repo)
+        append could write. The day is read once, so midnight between the
+        two can't take each from another day."""
+        day = self.today()
+        path = spend_file(self.state_root, repo, day)
         with self._ledger_lock:
-            total, gap = self.committed(repo)
+            total, gap = self.committed(repo, day=day)
             if total is None:
                 return None, gap
             held = (usd for (where, _), usd in self._unwritten.items() if where == path)
@@ -871,9 +878,10 @@ class DailySpend:
         repository that no append could write. They are bills of the
         installation this ledger writes for, so another one's cap leaves
         them out, as `installation_committed` leaves out its lines."""
-        suffix = f"-{self.today().isoformat()}.jsonl"
+        day = self.today()
+        suffix = f"-{day.isoformat()}.jsonl"
         with self._ledger_lock:
-            total, gap = self.installation_committed(installation)
+            total, gap = self.installation_committed(installation, day=day)
             if total is None:
                 return None, gap
             if self.installation and installation not in ("", self.installation):
