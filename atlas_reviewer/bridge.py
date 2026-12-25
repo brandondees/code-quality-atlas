@@ -354,9 +354,11 @@ DEFAULT_LIMITS: Mapping[str, ToolLimits] = MappingProxyType(
         # The read-only history tools (D80's git-history update): a log
         # and a blame are line-shaped reads, a show is byte-shaped; all
         # three are read-only over the staged repository's real history.
-        "git_log": ToolLimits(16 * 1024, 15, 200),
+        # The log's and the blame's room holds a full commit id on each of
+        # their 200 lines (issue #1455).
+        "git_log": ToolLimits(24 * 1024, 15, 200),
         "git_show": ToolLimits(16 * 1024, 15),
-        "git_blame": ToolLimits(16 * 1024, 15, 200),
+        "git_blame": ToolLimits(24 * 1024, 15, 200),
         # The bash tool (D80's bash-tool update): one bounded command in
         # the copy, the same output cap and a line cap like a read, and a
         # clock like the execution tools'.
