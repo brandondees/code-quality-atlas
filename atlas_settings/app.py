@@ -178,7 +178,7 @@ class SettingsApp:
             submitted.encode("utf-8"), session.csrf.encode("utf-8")
         ):
             return self._page(pages.error_page("Refused", CSRF_REFUSED), 403)
-        handler = self._action_handler(action)
+        handler = self.actions().get(action)
         if handler is None:
             return self._not_found()
         try:
@@ -198,12 +198,14 @@ class SettingsApp:
         except AuthorizationRefused as refused:
             return refused.response
 
-    def _action_handler(
-        self, action: str
-    ) -> Callable[[Session, dict[str, str], int], Response] | None:
+    def actions(self) -> dict[str, Callable[[Session, dict[str, str], int], Response]]:
+        """Every write the page takes, by the last part of its address:
+        the one table `post` serves from and the tests hold the page's
+        forms to."""
         # The `covered` argument is the allowlist count `post` verified
         # moments before the handler ran; part B2's actions take it too.
-        builtins: dict[str, Callable[[Session, dict[str, str], int], Response]] = {
+        return {
+            **self.write_actions,
             "consent": self._post_consent,
             "credentials": self._post_credentials,
             "revoke": self._post_revoke,
@@ -213,7 +215,6 @@ class SettingsApp:
             "mode-cap": self._post_mode_cap,
             "delete": self._post_delete,
         }
-        return builtins.get(action, self.write_actions.get(action))
 
     # ---- actions ---------------------------------------------------
 

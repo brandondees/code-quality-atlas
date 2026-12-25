@@ -14,9 +14,7 @@ from atlas_reviewer.installation_store import (
 from atlas_settings.phrases import GITHUB_CHECK_FAILED
 
 from .harness import (
-    FAKE_KEY,
-    GOOD_ENDPOINT,
-    GOOD_MODEL,
+    GOOD_VALUES,
     build_world,
     sign_in,
 )
@@ -46,6 +44,17 @@ class StoreBrokenOnWrite:
     def set_cap(self, installation: str, cap_usd: object) -> InstallationRecord:
         raise InstallationStoreError("the installation record could not be written")
 
+    def set_review_limits(
+        self, installation: str, ceiling_usd: object, wall_s: object
+    ) -> InstallationRecord:
+        raise InstallationStoreError("the installation record could not be written")
+
+    def set_tier_floor(self, installation: str, floor: object) -> InstallationRecord:
+        raise InstallationStoreError("the installation record could not be written")
+
+    def set_review_mode_cap(self, installation: str, cap: object) -> InstallationRecord:
+        raise InstallationStoreError("the installation record could not be written")
+
     def record_consent(
         self, installation: str, at: object = None
     ) -> InstallationRecord:
@@ -60,32 +69,17 @@ def test_a_store_that_cannot_write_refuses_the_credentials_save(
 ) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
     csrf = world.csrf()
     world.app.store = StoreBrokenOnWrite(world.app.store)  # type: ignore[assignment]
-    for path, fields in (
-        (
-            "/settings/credentials",
-            {
-                "base_url": GOOD_ENDPOINT,
-                "key": FAKE_KEY,
-                "model": GOOD_MODEL,
-            },
-        ),
-        ("/settings/revoke", {}),
-        ("/settings/cap", {"cap_usd": "5"}),
-        ("/settings/consent", {"acknowledge": "1"}),
-        ("/settings/delete", {"confirm": "DELETE"}),
-    ):
+    for action in world.app.actions():
         response = world.app.post(
-            path, {"csrf": csrf, **fields}, world.cookie, "1.2.3.4"
+            f"/settings/{action}",
+            {"csrf": csrf, **GOOD_VALUES[action]},
+            world.cookie,
+            "1.2.3.4",
         )
-        assert response.status == 503, (path, response.status)
+        assert response.status == 503, (action, response.status)
         assert "could not be" in response.body.decode()
 
 

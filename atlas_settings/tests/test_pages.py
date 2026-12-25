@@ -15,6 +15,8 @@ from atlas_settings.pages import (
     settings_page,
 )
 
+from .harness import forms_on
+
 NOW = datetime(2026, 11, 19, 12, 0, 0, tzinfo=UTC)
 CSRF = "csrf-token-value"
 
@@ -126,11 +128,7 @@ def test_every_state_changing_form_is_a_post_with_the_csrf_token() -> None:
             daily_cap_usd="5.25",
         ),
     ):
-        actions = [
-            name
-            for name in ("consent", "credentials", "revoke", "cap", "delete")
-            if f'action="/settings/{name}"' in page
-        ]
+        actions = _actions(page)
         assert actions
         for action in actions:
             form = _form_for(page, action)
@@ -149,16 +147,16 @@ def test_every_state_changing_form_is_a_post_with_the_csrf_token() -> None:
             csrf=quote_csrfs,
         ),
     ):
-        for action in (
-            name
-            for name in ("consent", "credentials", "revoke", "cap", "delete")
-            if f'action="/settings/{name}"' in page
-        ):
+        for action in _actions(page):
             form = _form_for(page, action)
             assert (
                 'name="csrf" value="tok&quot;en&amp;#x27;&#x27;&amp;&lt;csrf&gt;"'
                 in form
             ), action
+
+
+def _actions(page: str) -> list[str]:
+    return [form.action.removeprefix("/settings/") for form in forms_on(page)]
 
 
 def _form_for(page: str, action: str) -> str:
@@ -277,11 +275,7 @@ def test_the_hostile_payload_escapes_in_every_field() -> None:
     # "raw open-tag absent" check passes even when a text escaper ends
     # a value attribute early, and because one swapped call site must
     # fail alone, not only when every site swaps at once.
-    for action in (
-        name
-        for name in ("consent", "credentials", "revoke", "cap", "delete")
-        if f'action="/settings/{name}"' in page
-    ):
+    for action in _actions(page):
         form = _form_for(page, action)
         assert (
             'name="csrf" value="&lt;script&gt;&quot;&#x27;&amp; onsubmit=x"' in form
