@@ -1337,6 +1337,7 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
         "src/adrenaline.ts",
         "lib/decisions/engine.py",
         "docs/adrenaline.md",
+        "lib/decisions/test_engine.py",
     ],
 )
 def test_a_file_that_only_looks_like_a_decision_record_adds_no_lens(path):
@@ -1357,6 +1358,10 @@ def test_a_file_that_only_looks_like_a_decision_record_adds_no_lens(path):
         "notes/ADR0003.md",
         "docs/adr 4.txt",
         "rfcs/0005-auth-tokens.mdx",
+        "docs/ADR",
+        "docs/RFC",
+        # Its name puts it in the tests tier, ahead of the docs one.
+        "docs/decisions/test_strategy.md",
     ],
 )
 def test_a_decision_record_still_adds_its_lenses(path):

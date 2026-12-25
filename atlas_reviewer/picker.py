@@ -364,7 +364,8 @@ DECISIONS_LOG = "docs/open-questions.md"
 _DECISION_DIRS = frozenset(
     {"adr", "adrs", "decisions", "decision-records", "rfc", "rfcs"}
 )
-_DECISION_NAME = re.compile(r"(?:adr|rfc)(?:[-_. ]|\d)")
+_DECISION_NAME = re.compile(r"(?:adr|rfc)(?:[-_. ]|\d|$)")
+_PROSE_SUFFIXES = frozenset({".md", ".mdx", ".markdown", ".rst", ".adoc"})
 # Git's own rename records, extended-header lines before a section's first
 # hunk. A content line never starts with `rename`, so a multiline scan of
 # the raw diff reads only real records; a rename a diff serves as
@@ -377,7 +378,9 @@ _SHAPE_PATHS_SHOWN = 3
 def _is_decision_record(path: str) -> bool:
     lowered = path.lower()
     pure = PurePosixPath(lowered)
-    prose = _is_docs(path) or pure.suffix in (".mdx", ".markdown")
+    # The suffix is read first: the docs tier loses to the tests tier, which
+    # takes `test_strategy.md` by its name.
+    prose = pure.suffix in _PROSE_SUFFIXES or _is_docs(path)
     return prose and (
         lowered == DECISIONS_LOG
         or any(part in _DECISION_DIRS for part in pure.parts[:-1])
