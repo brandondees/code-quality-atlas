@@ -131,6 +131,7 @@ from atlas_reviewer.runner import (
     toolchain_python,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
+from atlas_reviewer.sweep_imports import importers
 from atlas_reviewer.telemetry import ERROR, Telemetry
 from atlas_reviewer.toolchain import ToolchainArchive
 
@@ -2742,10 +2743,11 @@ class Bridge:
         orders this bridge's own changed test paths -- the diff's test
         files that import the mutated module -- first among the importing
         test files, under the selector cap whose cut, and the changed
-        tests' share of it, is named on the group's verdicts. Specs no
-        test file imports report inconclusive with that reason -- the
-        sweep could not aim a run at them, and a lens must not read their
-        absence as "swept clean". Groups whose baseline does not pass report
+        tests' share of it, is named on the group's verdicts. Specs
+        whose module no test file could be matched to report inconclusive
+        with that reason -- the sweep could not aim a run at them, and a
+        lens must not read their absence as "swept clean". Groups whose
+        baseline does not pass report
         inconclusive (the named broken-environment shape), the wall
         budget bounds the whole pass, and the pass runs one exec per
         chunk -- the group's baseline, then one per mutant -- each
@@ -2779,6 +2781,10 @@ class Bridge:
                 )
                 for spec in specs
             )
+        budget_s = SWEEP_BUDGET_S if budget_s is None else budget_s
+        # Matching the tests to the modules reads every test file, so it
+        # is part of the pass the budget bounds (issue #1464).
+        started = clock.monotonic()
         contents = self._contents.get(Rev.HEAD, {})
         changed_tests = frozenset(path for path in self.changed if _is_test_path(path))
         groups = sweep_groups(specs, contents, changed_tests)
@@ -2788,15 +2794,13 @@ class Bridge:
                 spec,
                 "inconclusive",
                 note=(
-                    "no test file imports this module; the sweep could "
-                    "not aim a run at it"
+                    "the sweep could not match a test file to this module "
+                    "by its imports, so it ran none"
                 ),
             )
             for spec in specs
             if spec not in grouped
         ]
-        budget_s = SWEEP_BUDGET_S if budget_s is None else budget_s
-        started = clock.monotonic()
         limits = ToolLimits(16 * 1024, SWEEP_RUN_BOUND_S)
         groups_by_spec = {spec: group for group in groups for spec in group.specs}
         for group in groups:
@@ -4582,35 +4586,6 @@ def _is_test_path(path: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
-def _imports_module(source: str, module: str) -> bool:
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(alias.name == module for alias in node.names):
-                return True
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.module is not None
-            and (
-                # Both `import a.b.c`-style dotted modules and the
-                # `from a.b import c` form, whose imported name joined to
-                # the from-module is the dotted path -- the common test-file
-                # spelling of `from atlas_reviewer import bridge`.
-                node.module == module
-                or any(
-                    f"{node.module}.{alias.name}" == module
-                    for alias in node.names
-                    if alias.name != "*"
-                )
-            )
-        ):
-            return True
-    return False
-
-
 def _def_spans(tree: ast.AST) -> list[tuple[str, int, int]]:
     """Every function definition as `(name, first line, last line)`, the
     span its body's guards live in. `end_lineno` is never None on a
@@ -4872,31 +4847,25 @@ def sweep_groups(
     Within one tier the plan's own round-robin interleaves the files, so
     the best ranks ascend in path order and the execution order is the
     plan's own file order; the wall budget names whatever did not run,
-    never silently. A module no test file imports forms no group: its
-    mutants would run nothing, and the report says so instead of running
-    exit-5 suites."""
+    never silently. A module that no test file can be matched to
+    (`sweep_imports.importers`) forms no group: its mutants would run
+    nothing, and the report says so instead of running exit-5 suites."""
     by_module: dict[str, list[SweepSpec]] = {}
     for spec in specs:
         by_module.setdefault(spec.path, []).append(spec)
     tests = sorted(path for path in contents if _is_test_path(path))
     built: list[tuple[int, SweepGroup]] = []
-    for module in sorted(by_module):
-        dotted = module.removesuffix(".py").replace("/", ".")
-        importers = [
-            path
-            for path in tests
-            if _imports_module(contents[path].decode("utf-8", errors="replace"), dotted)
-        ]
-        if importers:
-            selectors = _sweep_selectors(importers, changed_tests)
-            changed_cut = sum(1 for path in importers if path in changed_tests) - sum(
+    for module, matched in importers(sorted(by_module), tests, contents).items():
+        if matched:
+            selectors = _sweep_selectors(matched, changed_tests)
+            changed_cut = sum(1 for path in matched if path in changed_tests) - sum(
                 1 for path in selectors if path in changed_tests
             )
             group = SweepGroup(
                 module,
                 selectors,
                 tuple(by_module[module]),
-                cut=len(importers) - len(selectors),
+                cut=len(matched) - len(selectors),
                 changed_cut=changed_cut,
             )
             best = min(specs.index(spec) for spec in group.specs)

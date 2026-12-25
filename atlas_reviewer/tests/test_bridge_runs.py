@@ -42,7 +42,6 @@ from atlas_reviewer.bridge import (
     SweepSpec,
     ToolLimits,
     _aim_refusal,
-    _imports_module,
     _MutBlock,
     _pytest_argv,
     _run_status,
@@ -3913,16 +3912,200 @@ def test_added_lines_counts_a_line_whose_content_starts_with_plus():
     assert added_lines(diff) == frozenset({2, 3})
 
 
+def _matched(module, test, source, tree=None):
+    """The test files the sweep would run for `module`, in a tree of that
+    module, one test file with this source, and the files in `tree`."""
+    contents = {module: SWEEP_MODULE, test: source.encode(), **(tree or {})}
+    groups = sweep_groups((SweepSpec(module, 2, "negate-condition"),), contents)
+    return groups[0].selectors if groups else ()
+
+
 def test_imports_module_matches_the_from_package_form():
-    assert _imports_module(
-        "from atlas_reviewer import bridge\n", "atlas_reviewer.bridge"
+    module = "atlas_reviewer/bridge.py"
+    test = "tests/test_bridge.py"
+    assert _matched(module, test, "from atlas_reviewer import bridge\n")
+    assert _matched(module, test, "from atlas_reviewer.bridge import run_bridge\n")
+    assert not _matched(module, test, "from atlas_reviewer import other\n")
+
+
+@pytest.mark.parametrize(
+    ("module", "test", "source", "tree"),
+    [
+        # The src layout, with and without a package file.
+        ("src/pkg/calc.py", "tests/test_calc.py", "from pkg.calc import f",
+         ("src/pkg/__init__.py",)),
+        ("src/pkg/calc.py", "tests/test_calc.py", "from pkg import calc", ()),
+        ("src/pkg/calc.py", "tests/test_calc.py", "from pkg.calc import f",
+         ("src/__init__.py", "src/pkg/__init__.py")),
+        ("src/calc.py", "tests/test_calc.py", "import calc", ()),
+        # A service of its own inside a monorepo.
+        ("services/api/app/x.py", "services/api/tests/test_x.py",
+         "import app.x", ("services/api/app/__init__.py",)),
+        ("services/api/src/app/x.py", "services/api/tests/test_x.py",
+         "from app.x import f", ()),
+        # A package's own code.
+        ("pkg/__init__.py", "tests/test_pkg.py", "from pkg import g", ()),
+        ("src/pkg/__init__.py", "tests/test_pkg.py", "import pkg", ()),
+        # Relative imports, resolved from the test's own package.
+        ("pkg/calc.py", "pkg/test_calc.py", "from .calc import f", ()),
+        ("pkg/calc.py", "pkg/tests/test_calc.py", "from ..calc import f", ()),
+        ("src/pkg/calc.py", "src/pkg/tests/test_calc.py", "from .. import calc",
+         ("src/pkg/__init__.py",)),
+        ("pkg/__init__.py", "pkg/tests/test_pkg.py", "from .. import g", ()),
+        # A plain directory whose files import each other by bare name.
+        ("tools/calc.py", "tools/test_calc.py", "from calc import f", ()),
+    ],
+)  # fmt: skip
+def test_the_sweep_matches_a_test_by_the_name_the_layout_gives(
+    module, test, source, tree
+):
+    """Issue #1464: a module was looked for by its whole repository path
+    only, so none of these layouts formed a group."""
+    others = dict.fromkeys(tree, b"")
+    assert _matched(module, test, source, tree=others) == (test,)
+
+
+@pytest.mark.parametrize(
+    ("module", "test", "source", "tree"),
+    [
+        # Another package's module of the same name.
+        ("src/pkg/calc.py", "tests/test_calc.py", "from other.calc import f", ()),
+        ("src/pkg/calc.py", "tests/test_calc.py", "from calc import f", ()),
+        # Relative to a package that is not this one. `level` used to be
+        # ignored, which read this as the root's own `calc.py`.
+        ("calc.py", "pkg/tests/test_calc.py", "from .calc import f", ()),
+        ("pkg/calc.py", "test_calc.py", "from ..calc import f", ()),
+        # The same name in another service, whose own tests these are.
+        ("services/web/app/x.py", "services/api/tests/test_x.py",
+         "from app.x import f", ("services/api/app/x.py",)),
+        # Two services, and a test that sits with neither.
+        ("services/web/app/x.py", "tests/test_x.py", "from app.x import f",
+         ("services/api/app/x.py",)),
+        # An installed package, and one of the standard library's.
+        ("app/clients/stripe.py", "tests/test_pay.py", "import stripe", ()),
+        ("src/platform/__init__.py", "tests/test_os.py", "import platform", ()),
+        # A package file means the directory is no root.
+        ("pkg/sub/calc.py", "pkg/sub/test_calc.py", "import calc",
+         ("pkg/__init__.py", "pkg/sub/__init__.py")),
+        ("pkg/calc.py", "test_broken.py", "from pkg.calc import (", ()),
+    ],
+)  # fmt: skip
+def test_the_sweep_matches_no_test_that_imports_another_module(
+    module, test, source, tree
+):
+    """A test matched to a module it does not import would pass and call
+    the module's guards unpinned."""
+    assert _matched(module, test, source, tree=dict.fromkeys(tree, b"")) == ()
+
+
+@pytest.mark.parametrize(
+    ("settings", "text"),
+    [
+        ("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = ["lib/py"]\n'),
+        ("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = "x lib/py"\n'),
+        ("pyproject.toml", '[tool.pytest]\npythonpath = ["lib/py"]\n'),
+        ("lib/pytest.toml", '[pytest]\npythonpath = ["./py"]\n'),
+        ("pytest.ini", "[pytest]\npythonpath = x lib/py\n"),
+        ("setup.cfg", "[tool:pytest]\npythonpath =\n    x\n    lib/py\n"),
+    ],
+)
+def test_the_sweep_reads_the_roots_a_pythonpath_setting_names(settings, text):
+    module, test = "lib/py/pkg/calc.py", "tests/test_calc.py"
+    source = "from pkg.calc import f"
+    # `lib/py` holds a package file, so only the setting makes it a root.
+    package = {"lib/__init__.py": b"", "lib/py/__init__.py": b""}
+    assert _matched(module, test, source, tree=package) == ()
+    found = _matched(module, test, source, tree={**package, settings: text.encode()})
+    assert found == (test,)
+
+
+@pytest.mark.parametrize(
+    ("settings", "text"),
+    [
+        ("pyproject.toml", "[tool.pytest"),
+        ("pyproject.toml", "tool = 3\n"),
+        ("pyproject.toml", "[tool.pytest.ini_options]\npythonpath = 3\n"),
+        ("pytest.ini", "pythonpath = lib\n"),
+        ("pytest.ini", "[pytest]\npythonpath = 'lib\n"),
+        ("tox.ini", "[testenv]\ndeps = pytest\n"),
+    ],
+)
+def test_settings_that_name_no_pythonpath_do_not_stop_the_match(settings, text):
+    tree = {settings: text.encode()}
+    source = "from pkg.calc import f"
+    test = "tests/test_calc.py"
+    assert _matched("src/pkg/calc.py", test, source, tree=tree) == (test,)
+
+
+def test_each_test_file_is_parsed_once_for_all_the_swept_modules(monkeypatch):
+    """Issue #1464: every test file was parsed again for each module."""
+    import ast
+
+    from atlas_reviewer import sweep_imports
+
+    parsed = []
+
+    def counted(source, *args, **kwargs):
+        parsed.append(source)
+        return ast.parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(sweep_imports, "ast", ast_with_parse(counted))
+    modules = [f"m{index}.py" for index in range(6)]
+    tests = {f"test_m{index}.py": f"import m{index}\n".encode() for index in range(6)}
+    groups = sweep_groups(
+        [SweepSpec(module, 2, "negate-condition") for module in modules],
+        {**dict.fromkeys(modules, SWEEP_MODULE), **tests},
     )
-    assert _imports_module(
-        "from atlas_reviewer.bridge import run_bridge\n", "atlas_reviewer.bridge"
-    )
-    assert not _imports_module(
-        "from atlas_reviewer import other\n", "atlas_reviewer.bridge"
-    )
+    assert [group.selectors for group in groups] == [(test,) for test in tests]
+    assert len(parsed) == len(tests)
+
+
+def test_matching_the_tests_spends_the_sweeps_own_budget(tmp_path, monkeypatch):
+    """The clock started after the tests were matched, so a slow match was
+    on top of the pass's budget (issue #1464)."""
+    import atlas_reviewer.bridge as bridge_module
+
+    clock = FakeClock()
+
+    def slow(*args):
+        clock.advance(SWEEP_BUDGET_S + 1.0)
+        return sweep_groups(*args)
+
+    monkeypatch.setattr(bridge_module, "sweep_groups", slow)
+    results = []
+
+    def body(bridge):
+        results.append(bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=clock))
+        return "done"
+
+    bridge_run(tmp_path, body, sprites=_sweep_sprites("", ""),
+               pytest_candidates=(PYENV_PYTHON,))  # fmt: skip
+    ((verdict,),) = results
+    assert "wall budget was spent before this mutant ran" in verdict.note
+
+
+def test_a_src_layout_module_is_swept_against_its_tests(tmp_path):
+    """The whole path of issue #1464: the unpinned guard the sweep missed
+    in a src layout, run for real."""
+    files = {
+        "conftest.py": (
+            b"import pathlib, sys\n"
+            b"sys.path.insert(0, str(pathlib.Path(__file__).parent / 'src'))\n"
+        ),
+        "src/pkg/__init__.py": b"",
+        "src/pkg/calc.py": CALC.encode(),
+        "tests/test_calc.py": TEST_TOTAL.replace("calc", "pkg.calc", 1).encode(),
+    }
+    results = []
+
+    def body(bridge):
+        spec = SweepSpec("src/pkg/calc.py", 2, "remove-guard")
+        results.append(bridge.sweep((spec,), clock=FakeClock()))
+        return "done"
+
+    bridge_run(tmp_path, body, source=trees(files))
+    ((verdict,),) = results
+    assert verdict.outcome == "survived", verdict.note
 
 
 CALC_SWEEP_DIFF = """diff --git a/calc.py b/calc.py
@@ -4404,7 +4587,7 @@ def test_the_sweep_reports_what_no_test_imports(tmp_path):
     (verdicts,) = results
     assert verdicts
     assert all(v.outcome == "inconclusive" for v in verdicts)
-    assert all("no test file imports this module" in v.note for v in verdicts)
+    assert all("could not match a test file" in v.note for v in verdicts)
 
 
 def test_a_raise_within_the_hard_cap_writes_past_the_soft_limit(tmp_path):
