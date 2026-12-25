@@ -88,10 +88,14 @@ read, or that met a full queue or an unusable store, is retried after
 30 s, 2 min, 10 min and 20 min, then dropped with the drop logged. Any
 other outcome is final and deletes the entry. Entries a stop left behind
 are admitted at the next boot; the queue's own dedupe makes a replayed
-entry a duplicate. More than 1,000 waiting entries answers 503, and an
-inbox that cannot be written answers 500, so GitHub records a failed
-delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off` admits
-inside the handler, as before.
+entry a duplicate. An entry the volume would not hand over for a moment
+stays and is read again at the next pass, at most 30 seconds later; only
+one whose content does not decode is set aside as `.bad`, with a log line.
+`/status` counts both (`inbox`, `inbox_bad`), and `/health` answers 503
+when the intake thread is gone. More than 1,000 waiting entries answers
+503, and an inbox that cannot be written answers 500, so GitHub records a
+failed delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off`
+admits inside the handler, as before.
 
 ### Request limits
 
