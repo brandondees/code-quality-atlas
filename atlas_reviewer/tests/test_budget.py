@@ -4,7 +4,6 @@ append-only per-repo-per-day ledger, its percent-encoded file names, the
 UTC reset, the stricter-of-the-two refusal, and the named, bounded
 check-then-act race. Offline: temp files only."""
 
-import contextlib
 import errno
 import json
 import os
@@ -16,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from atlas_reviewer import budget as budget_module
 from atlas_reviewer.budget import (
     BUDGET_REACHED,
     CAP_REACHED,
@@ -442,27 +442,129 @@ def test_a_once_only_bill_is_not_held_and_written_both(tmp_path, monkeypatch):
     assert spend.committed("o/r") == (Decimal("60.0000"), "")
 
 
+class _Meanwhile:
+    """Runs `work` on a second thread from inside the first one's call. The
+    first goes on once the second is done or is waiting for the ledger's
+    lock, so the interleaving is the same on every run."""
+
+    def __init__(self, spend, work):
+        self._lock = threading.RLock()
+        self._first = threading.get_ident()
+        self._settled = threading.Event()
+        self._pool = ThreadPoolExecutor(1)
+        self._work = work
+        self._running = None
+        object.__setattr__(spend, "_ledger_lock", self)
+
+    def __enter__(self):
+        if self.on_second_thread():
+            self._settled.set()
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self._lock.__exit__(*exc)
+
+    def on_second_thread(self):
+        return threading.get_ident() != self._first
+
+    def start(self):
+        if self.on_second_thread() or self._running is not None:
+            return
+        self._running = self._pool.submit(self._work)
+        self._running.add_done_callback(lambda _: self._settled.set())
+        assert self._settled.wait(timeout=30)
+
+    def result(self):
+        assert self._running is not None, "the second thread never started"
+        with self._pool:
+            return self._running.result(timeout=30)
+
+
 def test_two_workers_settling_one_attempt_write_it_once(tmp_path, monkeypatch):
     spend = _spend(tmp_path)
-    both = threading.Barrier(2)
+
+    def settle():
+        return spend.record_once("o/r", Decimal("60.0000"), 1, "attempt")
+
+    other = _Meanwhile(spend, settle)
     real = DailySpend._has_key
 
     def has_key(self, repo, key):
         found = real(self, repo, key)
-        # Without the lock both workers get here before either appends.
-        with contextlib.suppress(threading.BrokenBarrierError):
-            both.wait(timeout=0.3)
+        other.start()
         return found
 
     monkeypatch.setattr(DailySpend, "_has_key", has_key)
-    with ThreadPoolExecutor(2) as pool:
-        settled = [
-            pool.submit(spend.record_once, "o/r", Decimal("60.0000"), 1, "attempt")
-            for _ in range(2)
-        ]
-        wrote = sorted(done.result()[0] for done in settled)
-    assert wrote == [False, True]
+    assert settle() == (True, "")
+    assert other.result() == (False, "")
     assert spend.committed("o/r") == (Decimal("60.0000"), "")
+
+
+# The two bounds a held bill counts against, $100 either way.
+_BOUNDS = pytest.mark.parametrize(
+    ("budget", "cap", "read", "reached"),
+    [
+        ("100.00", None, "committed", BUDGET_REACHED),
+        ("900.00", "100.00", "installation_committed", CAP_REACHED),
+    ],
+)
+
+
+def _holding(tmp_path, monkeypatch, usd, budget, cap):
+    """A ledger that holds one bill the disk now has room for, and the retry
+    that writes it."""
+    spend = DailySpend(
+        tmp_path,
+        Decimal(budget),
+        cap_for=_cap({"42": Decimal(cap)} if cap else {}),
+        today=lambda: DAY,
+        installation="42",
+    )
+
+    def retry():
+        return spend.record_once("o/r", Decimal(usd), 1, "attempt")
+
+    undo = _failing_write(monkeypatch)
+    with pytest.raises(OSError):
+        retry()
+    undo()
+    return spend, retry
+
+
+@_BOUNDS
+def test_a_bill_on_its_way_to_the_file_is_not_counted_twice(
+    tmp_path, monkeypatch, budget, cap, read, reached
+):
+    spend, retry = _holding(tmp_path, monkeypatch, "60.0000", budget, cap)
+    admission = _Meanwhile(spend, lambda: spend.refusal("o/r", "42"))
+    real = budget_module._append_line
+
+    def append(path, line):
+        real(path, line)
+        admission.start()
+
+    monkeypatch.setattr(budget_module, "_append_line", append)
+    assert retry() == (True, "")
+    assert admission.result() == ("", "")
+
+
+@_BOUNDS
+def test_a_bill_on_its_way_to_the_file_is_not_missed(
+    tmp_path, monkeypatch, budget, cap, read, reached
+):
+    spend, retry = _holding(tmp_path, monkeypatch, "100.0000", budget, cap)
+    settling = _Meanwhile(spend, retry)
+    real = getattr(DailySpend, read)
+
+    def total(self, name):
+        found = real(self, name)
+        settling.start()
+        return found
+
+    monkeypatch.setattr(DailySpend, read, total)
+    assert spend.refusal("o/r", "42") == (reached, "")
+    assert settling.result() == (True, "")
+    assert spend.committed("o/r") == (Decimal("100.0000"), "")
 
 
 def test_a_torn_last_line_does_not_take_the_next_one_with_it(tmp_path):

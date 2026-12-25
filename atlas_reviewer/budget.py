@@ -677,13 +677,12 @@ class DailySpend:
     _unwritten: dict[tuple[Path, str], Decimal] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
-    _unwritten_lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False, repr=False, compare=False
-    )
-    # Held over the key check and the append of `record_once`, so two workers
-    # settling one attempt can't both write it, or hold it and write it.
-    _once_lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False, repr=False, compare=False
+    # Held over an append and what it does to `_unwritten`, over the key check
+    # before it, and over every read of the file and `_unwritten` together, so
+    # two workers settling one attempt write it once, and a total counts a
+    # bill that is moving from the one to the other once.
+    _ledger_lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False, repr=False, compare=False
     )
     today: Callable[[], date] = field(default_factory=lambda: _utc_today)
     installation: str = ""
@@ -808,7 +807,7 @@ class DailySpend:
             **self._installation_fields(),
             **_source_fields(source),
         }
-        with self._once_lock:
+        with self._ledger_lock:
             if self._has_key(repo, key):
                 return False, ""
             self._append(repo, record)
@@ -843,45 +842,47 @@ class DailySpend:
         path = self.file(repo)
         key = str(record.get("key", ""))
         amount = Decimal(str(record["committed_usd"]))
-        try:
-            make_private_dirs(path.parent)
-            _append_line(path, (json.dumps(record) + "\n").encode("utf-8"))
-        except OSError:
-            with self._unwritten_lock:
+        with self._ledger_lock:
+            try:
+                make_private_dirs(path.parent)
+                _append_line(path, (json.dumps(record) + "\n").encode("utf-8"))
+            except OSError:
                 if not key:
                     amount += self._unwritten.get((path, ""), Decimal(0))
                 self._unwritten[path, key] = amount
-            raise
-        if key:
-            with self._unwritten_lock:
+                raise
+            if key:
                 self._unwritten.pop((path, key), None)
 
-    def _held(self, repo: str) -> Decimal:
-        """The day's bills for one repository that no append could write."""
+    def _spent(self, repo: str) -> tuple[Decimal | None, str]:
+        """`committed`, plus the day's bills for the repository that no
+        append could write."""
         path = self.file(repo)
-        with self._unwritten_lock:
-            return sum(
-                (usd for (where, _), usd in self._unwritten.items() if where == path),
-                Decimal(0),
-            )
+        with self._ledger_lock:
+            total, gap = self.committed(repo)
+            if total is None:
+                return None, gap
+            held = (usd for (where, _), usd in self._unwritten.items() if where == path)
+            return sum(held, total), ""
 
-    def _held_today(self, installation: str) -> Decimal:
-        """The day's bills for every repository that no append could write.
-        They are bills of the installation this ledger writes for, so
-        another one's cap leaves them out, as `installation_committed`
-        leaves out its lines."""
-        if self.installation and installation not in ("", self.installation):
-            return Decimal(0)
+    def _installation_spent(self, installation: str) -> tuple[Decimal | None, str]:
+        """`installation_committed`, plus the day's bills for every
+        repository that no append could write. They are bills of the
+        installation this ledger writes for, so another one's cap leaves
+        them out, as `installation_committed` leaves out its lines."""
         suffix = f"-{self.today().isoformat()}.jsonl"
-        with self._unwritten_lock:
-            return sum(
-                (
-                    usd
-                    for (where, _), usd in self._unwritten.items()
-                    if where.name.endswith(suffix)
-                ),
-                Decimal(0),
+        with self._ledger_lock:
+            total, gap = self.installation_committed(installation)
+            if total is None:
+                return None, gap
+            if self.installation and installation not in ("", self.installation):
+                return total, ""
+            held = (
+                usd
+                for (where, _), usd in self._unwritten.items()
+                if where.name.endswith(suffix)
             )
+            return sum(held, total), ""
 
     def refusal(self, repo: str, installation: str) -> tuple[str, str]:
         """The bounds' refusal for one admission, as `(message, gap)`.
@@ -897,10 +898,9 @@ class DailySpend:
         the two governs: a refusal on either refuses, and an unset cap
         (`cap_for` returns None) means none applies. Another repo's
         unreadable file holds the cap check only."""
-        total, gap = self.committed(repo)
+        total, gap = self._spent(repo)
         if total is None:
             return LEDGER_UNREADABLE, gap
-        total += self._held(repo)
         if total >= self.daily_budget_usd:
             return BUDGET_REACHED, ""
         try:
@@ -911,10 +911,9 @@ class DailySpend:
             )
         if cap is None:
             return "", ""
-        spent, gap = self.installation_committed(installation)
+        spent, gap = self._installation_spent(installation)
         if spent is None:
             return LEDGER_UNREADABLE, gap
-        spent += self._held_today(installation)
         return (CAP_REACHED, "") if spent >= cap else ("", "")
 
     def by_source(
