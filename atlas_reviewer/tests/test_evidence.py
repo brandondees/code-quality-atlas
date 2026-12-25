@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+import time
+
 import pytest
 
 from atlas_reviewer.archive import ArchiveMember, ArchiveRead
@@ -227,12 +229,39 @@ def test_pull_parsing_keeps_only_a_usable_changed_file_count(value, parsed):
         ("Use `a\nCloses #99\nb` here", ()),
         ("A <!-- note\n\nCloses #99\n--> Closes #1", (1,)),
         ("Mind the `<!--` mark.\n\nCloses #1", (1,)),
+        ("Use `<!--\nx` here.\n\nCloses #1", (1,)),
+        ("Mind the \\<!-- mark.\n\nCloses #1", (1,)),
+        # A comment that starts a line is no part of the text before it.
+        ("It`s\n<!-- don`t\nCloses #99\n-->\nCloses #1", (1,)),
+        ("<!-- a\n\n```\n- b\n-->\nCloses #1", (1,)),
+        ("Closes #1 <!-- never closed\n\nCloses #99", (1,)),
+        # No reference spans what stood between its two halves.
+        ("Closes\n```\nexample\n```\n#99", ()),
+        ("Closes\n\n    example\n\n#99", ()),
+        ("Closes\n\n#99", ()),
+        ("Closes\n#1", (1,)),
+        # A fence left of a list item's text ends the list.
+        ("- item\n```\nCloses #99\n```\nCloses #1", (1,)),
     ],
 )
 def test_closing_references_are_read_as_github_reads_them(body, refs):
     """Issue #1537: every form but `Closes #12` was passed over, and the
     linked-issue check then did not run, with no word of it."""
     assert issue_refs(body, "o/r") == refs
+
+
+@pytest.mark.parametrize(
+    "piece",
+    ["a\n", "<!-- ", "<!--\n- ", "`a\n", " ".join("`" * n for n in range(1, 362))],
+    ids=["lines", "comments", "comment-lines", "code-spans", "unlike-backticks"],
+)
+def test_a_body_as_long_as_github_takes_is_read_in_linear_time(piece):
+    """The author writes the body and every review reads it: 64 K of short
+    lines in one block took 54 s, and takes under 0.1 s read once."""
+    body = (piece * (65_536 // len(piece) + 1))[:65_536]
+    started = time.process_time()
+    issue_refs(body, "o/r")
+    assert time.process_time() - started < 2
 
 
 def test_a_pull_says_how_many_closed_issues_it_left_out():

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -47,13 +48,10 @@ _CLOSING_REF = re.compile(
     r"(?:https?://(?:www\.)?github\.com/(?P<url>[\w.-]+/[\w.-]+)/issues/"
     r"|(?P<repo>[\w.-]+/[\w.-]+)?#)(?P<number>\d{1,9})\b"
 )
-# What hides text inside a paragraph: a comment, and a code span, which an
-# escaped backtick doesn't open.
-_NOT_SHOWN = re.compile(
-    r"<!--.*?-->"
-    r"|(?<![`\\])(?:\\\\)*(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)",
-    re.DOTALL,
-)
+# What can hide text inside a block: a code span or a comment. An escaped
+# character opens neither.
+_MARK = re.compile(r"\\.|`+|<!--", re.DOTALL)
+_TICKS = re.compile(r"`+")
 _FENCE = re.compile(r"(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
 _LIST_ITEM = re.compile(r" *(?:[-*+]|\d{1,9}[.)])(?: +|$)")
 _HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
@@ -201,11 +199,44 @@ def _in_fence(line: str, fence: str, column: int) -> tuple[bool, str]:
     return True, "" if closes else fence
 
 
+def _shown(text: str) -> tuple[str, bool]:
+    """One block's text with a NUL for each comment and code span, and
+    whether a comment is still open at its end. The text is read once, left
+    to right, however many marks have no end: a pull request's author writes
+    it, and every review reads it."""
+    runs: dict[int, list[int]] = {}
+    for run in _TICKS.finditer(text):
+        runs.setdefault(len(run[0]), []).append(run.start())
+    parts: list[str] = []
+    start = at = 0
+    while mark := _MARK.search(text, at):
+        at = mark.end()
+        if mark[0] == "<!--":
+            end = text.find("-->", at)
+            if end < 0:
+                parts.append(text[start : mark.start()])
+                return "\0".join(parts), True
+            end += len("-->")
+        elif mark[0][0] == "`":
+            same = runs.get(len(mark[0]), [])
+            closing = bisect_left(same, at)
+            if closing == len(same):
+                continue
+            end = same[closing] + len(mark[0])
+        else:
+            continue
+        parts.append(text[start : mark.start()])
+        start = at = end
+    parts.append(text[start:])
+    return "\0".join(parts), False
+
+
 def _prose(body: str) -> str:
     """`body` without what GitHub shows as no reference: comments, code
     blocks and code spans. It reads as much Markdown as that takes, and
     where the two could differ it keeps the text: a reference too many costs
-    one lookup, and one too few leaves the issue unread."""
+    one lookup, and one too few leaves the issue unread. A NUL stands
+    between two blocks, so no reference spans them."""
     shown: list[str] = []
     block: list[str] = []
     # The fence a code block is in, and the column its list item starts at.
@@ -213,53 +244,59 @@ def _prose(body: str) -> str:
     in_comment = False
     column = 0
 
-    def end_block() -> None:
-        shown.append(_NOT_SHOWN.sub("\0", "\n".join(block)))
+    def end_block() -> bool:
+        """Show the block; is a comment still open after it?"""
+        text, open_comment = _shown("\n".join(block))
+        shown.append(text)
         block.clear()
+        return open_comment
+
+    def after_comment(line: str) -> bool:
+        """Show what follows the comment's end in `line`; is one still open?"""
+        _, closed, rest = line.partition("-->")
+        block.append(rest)
+        return end_block() or not closed
 
     for raw in body.splitlines():
         line = raw.expandtabs(4)
-        indent = len(line) - len(line.lstrip())
+        text = line.lstrip()
+        indent = len(line) - len(text)
         if fence:
             inside, fence = _in_fence(line, fence, fence_column)
             if inside:
                 continue
+        # The column of the block this line would start, and whether the line
+        # is too far in to start any but indented code.
+        base = column if indent >= column else 0
+        deep = indent >= base + 4
+        item = _LIST_ITEM.match(line) if block or not deep else None
+        starts = not deep and (_FENCE.match(text) or text.startswith("<!--"))
+        if block and (not text or item or starts or _HEADING.match(line)):
+            in_comment = end_block()
         if in_comment:
-            # With no end in it, nothing of the line is left.
-            _, closed, line = line.partition("-->")
-            in_comment = not closed
-        if not line.strip():
-            end_block()
+            in_comment = after_comment(line)
             continue
-        if item := _LIST_ITEM.match(line):
-            if block or indent < column + 4:
-                end_block()
-                column = item.end()
-                line = " " * column + line[column:]
-                indent = len(line) - len(line.lstrip()) if line.strip() else column
-        elif not block and indent < column:
-            column = 0
-        if not block and indent >= column + 4:
+        if not text:
             continue
-        opened = _FENCE.match(line.lstrip())
-        if opened and indent < column + 4:
-            end_block()
+        if item:
+            column = item.end()
+            line = " " * column + line[column:]
+            text = line.lstrip()
+        elif not block:
+            column = base
+            if deep:
+                continue
+        if not block and (opened := _FENCE.match(text)):
             fence, fence_column = opened["fence"], column
             continue
-        if _HEADING.match(line):
-            end_block()
+        if not block and text.startswith("<!--"):
+            in_comment = after_comment(text)
+            continue
         block.append(line)
-        before, opened_comment, _ = _NOT_SHOWN.sub("\0", "\n".join(block)).partition(
-            "<!--"
-        )
-        if opened_comment:
-            shown.append(before)
-            block.clear()
-            in_comment = True
-        elif _HEADING.match(line):
-            end_block()
+        if _HEADING.match(line):
+            in_comment = end_block()
     end_block()
-    return "\n".join(shown)
+    return "\0".join(shown)
 
 
 def _closing_refs(body: str, repo: str) -> tuple[int, ...]:
