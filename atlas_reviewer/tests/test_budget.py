@@ -500,6 +500,35 @@ def test_two_workers_settling_one_attempt_write_it_once(tmp_path, monkeypatch):
     assert spend.committed("o/r") == (Decimal("60.0000"), "")
 
 
+def test_a_bill_settled_while_another_append_is_undone_is_not_lost(
+    tmp_path, monkeypatch
+):
+    """The part-written line read as an unreadable ledger, and the bill was
+    neither written nor held."""
+    spend = _spend(tmp_path)
+
+    def settle():
+        return spend.record_once("o/r", Decimal("60.0000"), 1, "second")
+
+    other = _Meanwhile(spend, settle)
+    real = os.write
+
+    def write(fd, data):
+        if other.on_second_thread():
+            return real(fd, data)
+        if os.fstat(fd).st_size:
+            other.start()
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(fd, bytes(data)[:20])
+
+    monkeypatch.setattr("atlas_reviewer.budget.os.write", write)
+    with pytest.raises(OSError, match="No space left"):
+        spend.record_once("o/r", Decimal("50.0000"), 1, "first")
+    assert other.result() == (True, "")
+    assert spend.committed("o/r") == (Decimal("60.0000"), "")
+    assert spend.refusal("o/r", "") == (BUDGET_REACHED, "")
+
+
 # The two bounds a held bill counts against, $100 either way.
 _BOUNDS = pytest.mark.parametrize(
     ("budget", "cap", "read", "reached"),

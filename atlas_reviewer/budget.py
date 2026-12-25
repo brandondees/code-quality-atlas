@@ -677,10 +677,11 @@ class DailySpend:
     _unwritten: dict[tuple[Path, str], Decimal] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
-    # Held over an append and what it does to `_unwritten`, over the key check
-    # before it, and over every read of the file and `_unwritten` together, so
-    # two workers settling one attempt write it once, and a total counts a
-    # bill that is moving from the one to the other once.
+    # Held over an append and what it does to `_unwritten`, over the reads
+    # `record_once` makes before it, and over every read of the file and
+    # `_unwritten` together. So two workers settling one attempt write it once,
+    # no read here sees a line that is being undone, and a total counts a bill
+    # that is moving from the one to the other once.
     _ledger_lock: threading.RLock = field(
         default_factory=threading.RLock, init=False, repr=False, compare=False
     )
@@ -796,9 +797,6 @@ class DailySpend:
             raise ValueError("a settled spend cannot be negative")
         if calls < 0:
             raise ValueError("a call count cannot be negative")
-        total, gap = self.committed(repo)
-        if total is None:
-            return False, gap
         record: dict[str, str | int] = {
             "recorded_at": (at if at is not None else datetime.now(UTC)).isoformat(),
             "calls": calls,
@@ -808,6 +806,9 @@ class DailySpend:
             **_source_fields(source),
         }
         with self._ledger_lock:
+            total, gap = self.committed(repo)
+            if total is None:
+                return False, gap
             if self._has_key(repo, key):
                 return False, ""
             self._append(repo, record)
