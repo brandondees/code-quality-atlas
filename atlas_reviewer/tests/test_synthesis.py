@@ -604,8 +604,8 @@ def test_a_cluster_whose_representative_does_not_carry_a_same_file_member_keeps_
     assert kept[0].finding.location == LineRange("toolchain.py", 406, 406)
     assert kept[0].lenses == ("naming", "sweeping-for-security", "tracing")
     assert kept[0].also_cited == (
-        CoCitation("L2-F1", env.finding.location, env.finding.finding),
-        CoCitation("L3-F1", kill.finding.location, kill.finding.finding),
+        CoCitation("L2-F1", env.finding.location, env.finding.finding, "head"),
+        CoCitation("L3-F1", kill.finding.location, kill.finding.finding, "head"),
     )
     assert result.merged == (("L1-F1", ("L2-F1", "L3-F1")),)
     assert result.clusters == 1
@@ -648,6 +648,7 @@ def test_one_defect_anchored_at_distant_lines_of_one_file_merges():
             "L9-F1",
             LineRange("app.py", 353, 353),
             "operators cannot tell why the write returned 500",
+            "head",
         ),
     )
     assert result.merged == (("L7-F1", ("L9-F1",)),)

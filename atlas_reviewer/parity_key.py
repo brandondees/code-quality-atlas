@@ -20,7 +20,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -145,6 +145,16 @@ class CitedFinding:
     defect shape turned up -- or `None` when the run file omitted it. The
     grader reads it through `expand_siblings`: a line the note names in
     the finding's file is a candidate of its own."""
+    also_cited: tuple[CitedFinding, ...] = ()
+    """The locations of the findings the merge step folded into this one,
+    each quote-checked under its own id (the draft's "Also cited", D1210).
+    Empty for a run file recorded before the field existed."""
+
+    @property
+    def places(self) -> tuple[CitedFinding, ...]:
+        """Everywhere the finding was verified: itself, then each location
+        it also cites. One posted finding, however many places it has."""
+        return (self, *self.also_cited)
 
 
 _SIBLING_NONE = re.compile(r"^\W*(none|no (other|further)|nothing)\b", re.IGNORECASE)
@@ -487,16 +497,18 @@ def grade_findings(
     verified citation that sits inside the defect span. A citation of the
     whole function overlaps and is partial. ``extra_majors`` counts unused
     majors only, in any capitalization. ``duplicates`` counts unused
-    candidates that cite a key finding another candidate already took.
+    candidates that cite a key finding another candidate already took. A
+    location a merged finding also cites is a candidate too, and never an
+    extra or a duplicate: the finding that carries it is the one posted.
     """
-    candidates = expand_siblings(candidates)
+    posted = expand_siblings(candidates)
+    merged = [place for item in candidates for place in item.also_cited]
+    candidates = [*posted, *merged]
     used: set[int] = set()
     grades = [LOST for _finding in findings]
     _assign(findings, candidates, grades, used, FOUND, _is_found)
     _assign(findings, candidates, grades, used, PARTIAL, _is_partial)
-    unused = [
-        candidates[index] for index in range(len(candidates)) if index not in used
-    ]
+    unused = [candidates[index] for index in range(len(posted)) if index not in used]
     majors = sum(_rank(item) == _RANK["major"] for item in unused)
     taken = [finding for finding, grade in zip(findings, grades) if grade != LOST]
     duplicates = sum(
@@ -903,8 +915,10 @@ _CANDIDATE_KEYS = frozenset(
         "message",
         "source",
         "siblings",
+        "also_cited",
     }
 )
+_ALSO_CITED_KEYS = frozenset({"id", "path", "line", "end_line", "message", "source"})
 
 
 def load_runs(path: Path) -> tuple[ParityRun, ...]:
@@ -996,10 +1010,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
     quote = body.get("quote")
     if not isinstance(quote, str):
         raise EvalFormatError(f"{name} quote must be a string")
-    line = _optional_line(body.get("line"), f"{name} line")
-    end = _optional_line(body.get("end_line"), f"{name} end_line")
-    if end is not None and (line is None or end < line):
-        raise EvalFormatError(f"{name} end_line must be at or after line")
+    line, end = _line_range(body, name)
     lens_value = body.get("lens")
     lens = None if lens_value is None else _text(lens_value, f"{name} lens")
     confidence = _optional_confidence(body, "confidence", name)
@@ -1011,7 +1022,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
     siblings = (
         None if siblings_value is None else _text(siblings_value, f"{name} siblings")
     )
-    return CitedFinding(
+    finding = CitedFinding(
         _text(body.get("path"), f"{name} path"),
         quote,
         severity,
@@ -1024,6 +1035,49 @@ def _candidate(value: object, name: str) -> CitedFinding:
         source,
         siblings,
     )
+    return replace(finding, also_cited=_also_cited(body, finding, name))
+
+
+def _line_range(body: Mapping[str, object], name: str) -> tuple[int | None, int | None]:
+    line = _optional_line(body.get("line"), f"{name} line")
+    end = _optional_line(body.get("end_line"), f"{name} end_line")
+    if end is not None and (line is None or end < line):
+        raise EvalFormatError(f"{name} end_line must be at or after line")
+    return line, end
+
+
+def _also_cited(
+    body: Mapping[str, object], finding: CitedFinding, name: str
+) -> tuple[CitedFinding, ...]:
+    """The finding's `also_cited` entries: optional, so a run file from
+    before the field loads. An entry has no severity, lens or verified flag
+    of its own: a merge joins findings of one standing (D1287)."""
+    raw = body.get("also_cited", [])
+    if not isinstance(raw, list):
+        raise EvalFormatError(f"{name} also_cited must be a list")
+    places = []
+    for index, value in enumerate(raw):
+        where = f"{name} also_cited[{index}]"
+        entry = _object(value, where)
+        _unknown(entry, _ALSO_CITED_KEYS, where)
+        _text(entry.get("id"), f"{where} id")
+        line, end = _line_range(entry, where)
+        source = entry.get("source")
+        places.append(
+            CitedFinding(
+                _text(entry.get("path"), f"{where} path"),
+                "",
+                finding.severity,
+                finding.verified,
+                line,
+                end,
+                finding.lens,
+                finding.confidence,
+                _text(entry.get("message"), f"{where} message"),
+                None if source is None else _text(source, f"{where} source"),
+            )
+        )
+    return tuple(places)
 
 
 def _json_files(path: Path, kind: str) -> list[Path]:

@@ -5545,6 +5545,110 @@ def test_the_run_files_clean_count_is_per_lens_not_per_entry():
     payload = cli._run_file_from(planned, event, "recorded-fixture", 1, 0.0, ())
     assert payload["lenses_planned"] == 2
     assert payload["lenses_clean"] == 2
+    # The gate fails every lens named not run, so the recovered lens is not
+    # one (#1442), and each lens that ran is named once.
+    assert payload["lenses_run"] == ["lens-a", "lens-b"]
+    assert payload["lenses_not_run"] == []
+    assert payload["lenses_failed"] == []
+
+
+def test_the_run_file_still_names_a_lens_that_never_recovered():
+    """The other side of #1442: without a clean entry of its own a lens
+    keeps every gap it had, whatever a sibling lens did."""
+    from atlas_reviewer.attestation import AttemptOutcome, Attestation
+    from atlas_reviewer.coordinator import AgenticReview, LensResult, Verdict
+
+    clean = AttemptOutcome(Attestation.ATTESTED)
+    failed = AttemptOutcome(Attestation.NOT_DELIVERED)
+    review = AgenticReview(
+        (
+            LensResult("lens-a", 1, None, clean),
+            LensResult("lens-b", 1, None, None),
+            LensResult("lens-b", 2, None, None),
+            LensResult("lens-c", 1, None, None),
+            LensResult("lens-c", 2, None, failed),
+        ),
+        (),
+        Verdict.APPROVE,
+    )
+    event = PrEvent("example-org/example-app", 7, "a" * 40)
+    payload = cli._run_file_from(review, event, "recorded-fixture", 1, 0.0, ())
+    assert payload["lenses_run"] == ["lens-a"]
+    assert payload["lenses_not_run"] == ["lens-b", "lens-c"]
+    assert payload["lenses_failed"] == ["lens-c"]
+
+
+def test_a_merged_findings_other_location_is_still_found(tmp_path):
+    """Issue #1442: the merge step folds two findings in one file into one,
+    and the run file wrote only the survivor's location, so the better the
+    merge, the more key findings read as lost. The run file is written from
+    a real merge and read by the loader. Mutant: `also_cited` left out."""
+    from atlas_reviewer.coordinator import AgenticReview, Verdict
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        LineRange,
+        Route,
+        Severity,
+        Valence,
+    )
+    from atlas_reviewer.parity_key import (
+        KeyFinding,
+        Span,
+        grade_findings,
+        load_run,
+    )
+    from atlas_reviewer.synthesis import parse_merge_reply, reconcile
+
+    def minted(finding_id: str, line: int, says: str) -> MintedFinding:
+        return MintedFinding(
+            id=finding_id,
+            lens="hunting-silent-failures",
+            finding=Finding(
+                LineRange("app.py", line, line),
+                Severity.MINOR,
+                Valence.DEFECT,
+                Route.ENG,
+                Attribution.INTRODUCED,
+                says,
+                "",
+                evidence="the line",
+            ),
+            verified=True,
+            source="head",
+        )
+
+    kept, _result = reconcile(
+        parse_merge_reply(
+            json.dumps(
+                {"clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": "one cause"}]}
+            )
+        ),
+        [minted("L1-F1", 353, "the 500 has no cause"), minted("L2-F1", 402, "dropped")],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    review = AgenticReview((), kept, Verdict.APPROVE)
+    event = PrEvent("example-org/example-app", 7, "a" * 40)
+    payload = cli._run_file_from(review, event, "recorded-fixture", 1, 0.0, ())
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    (finding,) = load_run(path).findings
+    (cited,) = finding.also_cited
+    assert (cited.path, cited.line, cited.message) == ("app.py", 402, "dropped")
+    assert (cited.source, cited.verified) == ("head", True)
+
+    def key(name: str, start: int, end: int) -> KeyFinding:
+        span = Span("app.py", start, end)
+        return KeyFinding(name, 7, "a" * 40, "s", "minor", "d", (span,), (), (), (), ())
+
+    graded = grade_findings([key("k1", 400, 404)], [finding])
+    assert graded.grades == ("found",)
+    both = grade_findings([key("k1", 350, 354), key("k2", 400, 404)], [finding])
+    assert both.grades == ("found", "found")
+    # One posted finding: its second place is no extra and no duplicate.
+    twice = grade_findings([key("k1", 350, 410)], [finding])
+    assert (twice.extras, twice.duplicates) == (0, 0)
 
 
 def test_the_run_files_findings_carry_the_lens_confidence():

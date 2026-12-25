@@ -650,3 +650,22 @@ def test_run_from_parity_carries_the_recorded_usage():
     assert bench_run.input_tokens == 41_000
     assert bench_run.output_tokens == 990
     assert bench_run.wall_seconds == 60.0
+
+
+def test_a_merged_findings_other_location_counts_once(tmp_path: Path):
+    """A location the merge step folded away still covers its golden
+    (#1442), and the finding stays one: a merged location is neither a
+    second hit nor an unattributed finding."""
+    golden = next(r for r in _rows(tmp_path) if r.label == bench_key.CORRECT)
+    line = golden.line_start
+    inside = CitedFinding(golden.path, "", "minor", True, line, line)
+    merged = replace(inside, line=900, end_line=900, also_cited=(inside,))
+    twice = replace(inside, also_cited=(inside, merged))
+    for findings, hits, unattributed in (
+        ((merged,), 1, 0),
+        ((twice,), 1, 0),
+        ((replace(merged, also_cited=(replace(inside, path="other.py"),)),), 0, 1),
+    ):
+        own = bench_score.score_run(_run(findings=findings), [golden], "v1")
+        assert own["own_score"]["hits_on_correct"] == hits
+        assert own["own_score"]["unattributed_findings"] == unattributed

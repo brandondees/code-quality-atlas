@@ -219,7 +219,12 @@ def co_citations(
         if member.id in away:
             kept.setdefault(
                 member.id,
-                CoCitation(member.id, member.finding.location, member.finding.finding),
+                CoCitation(
+                    member.id,
+                    member.finding.location,
+                    member.finding.finding,
+                    member.source,
+                ),
             )
     return tuple(kept.values())
 

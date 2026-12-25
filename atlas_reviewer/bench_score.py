@@ -214,7 +214,8 @@ def _split_rows(
 def _grade(
     rows: Sequence[BenchRow], findings: Sequence[CitedFinding]
 ) -> tuple[tuple[int, ...], int]:
-    """One label's grade: every verified finding whose span sits inside
+    """One label's grade: every verified finding whose span, or a span it
+    also cites, sits inside
     any of the label's golden spans is a hit on that label -- several
     findings inside one golden are several hits, not one -- and a
     golden with at least one hit is covered, which is what recall
@@ -230,7 +231,7 @@ def _grade(
             index
             for index, finding in enumerate(findings)
             if finding.verified
-            and hits(row, finding.path, finding.line, finding.end_line)
+            and any(hits(row, p.path, p.line, p.end_line) for p in finding.places)
         ]
         if row_hits:
             covered += 1

@@ -221,7 +221,7 @@ from atlas_reviewer.ledger import (
     make_private_dirs,
     single_review_lock,
 )
-from atlas_reviewer.lens_contract import LineRange, finding_message
+from atlas_reviewer.lens_contract import LineRange, Location, finding_message
 from atlas_reviewer.lens_loop import (
     ROUTINE_FRAMING,
     SIBLING_FRAMING,
@@ -6513,6 +6513,19 @@ class TokenTotals:
             self.output_tokens = (self.output_tokens or 0) + facts.completion_tokens
 
 
+def _run_file_location(location: Location) -> dict[str, object]:
+    """A location as the grader matches it, by path and line: a line range
+    is its path and range, and every other form -- including the body's own
+    fixed path and a design reference -- its rendered string."""
+    if isinstance(location, LineRange):
+        return {
+            "path": location.path,
+            "line": location.start,
+            "end_line": location.end,
+        }
+    return {"path": str(location)}
+
+
 def _run_file_from(
     review: AgenticReview,
     event: PrEvent,
@@ -6540,28 +6553,25 @@ def _run_file_from(
     whether a raised Major was a false positive is the kit's judgment
     against the key, not the run's own."""
     lenses_run, lenses_not_run, lenses_failed = [], [], []
-    for lens in review.lenses:
-        name = lens.lens
-        state = lens.state
-        if state is LensState.CLEAN or state is LensState.PARTIAL:
+    entries = _entries_by_lens(review.lenses)
+    for name, runs in entries.items():
+        states = {entry.state for entry in runs}
+        if states & {LensState.CLEAN, LensState.PARTIAL}:
             lenses_run.append(name)
-        elif state is LensState.NOT_RUN:
+        # A clean entry supersedes the lens's other ones (D76): the gate
+        # fails every lens named below. A lens held partial by a timeout
+        # alone (#940) has no entry in either state.
+        if LensState.CLEAN in states:
+            continue
+        if LensState.NOT_RUN in states:
             lenses_not_run.append(name)
-        else:
+        if LensState.FAILED in states:
             lenses_failed.append(name)
     findings = []
     for minted in review.verified:
-        location = minted.finding.location
-        # The grader matches a span by path and line: a line-range
-        # location maps to its path and range; every other form --
-        # including the body's own fixed path and a design reference --
-        # maps to its rendered string.
-        location_path = (
-            location.path if isinstance(location, LineRange) else str(location)
-        )
         finding: dict[str, object] = {
             "severity": minted.finding.severity.value,
-            "path": location_path,
+            **_run_file_location(minted.finding.location),
             "quote": minted.finding.evidence,
             "verified": True,
             "lens": minted.lens,
@@ -6583,9 +6593,19 @@ def _run_file_from(
             # The sweep note: the grader reads the lines it names as
             # candidates of their own (`parity_key.expand_siblings`).
             finding["siblings"] = minted.finding.siblings
-        if isinstance(location, LineRange):
-            finding["line"] = location.start
-            finding["end_line"] = location.end
+        if minted.also_cited:
+            # The findings merged into this one, each at its own verified
+            # location, as the post shows them. Without them the grader reads
+            # a merged location as never reported (#1442).
+            finding["also_cited"] = [
+                {
+                    "id": citation.id,
+                    **_run_file_location(citation.location),
+                    "message": citation.finding,
+                    "source": citation.source or None,
+                }
+                for citation in minted.also_cited
+            ]
         findings.append(finding)
     # The comparison fields the gate's report reads (D71's run-file
     # fields): the plan's size, the planned lenses that ran clean by
@@ -6594,7 +6614,6 @@ def _run_file_from(
     # misses straight from `CacheSession.misses`' definition.
     clean = 0
     if review.planned_lenses:
-        entries = _entries_by_lens(review.lenses)
         clean = sum(
             1
             for name in review.planned_lenses

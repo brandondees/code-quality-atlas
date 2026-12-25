@@ -32,6 +32,9 @@ class CoCitation:
     id: str
     location: Location
     finding: str
+    source: str = ""
+    """Where the member's own quote verified, as `MintedFinding.source`: a
+    removed-lines quote's line numbers belong to the old file."""
 
 
 @dataclass(frozen=True)
