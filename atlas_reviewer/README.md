@@ -2049,7 +2049,8 @@ reference findings is below 1, a selected lens was NOT RUN or failed,
 a lens named by a reference finding was not run, or file coverage is
 incomplete. An extra finding, a different verdict,
 and a different severity do not fail it. A match is the same path and
-a line within five. The hand-built fixture is expected to fail the
+a line within five, and a citation much wider than the reference finding's
+matches nothing. The hand-built fixture is expected to fail the
 gate. The reference directory holds protocol rounds from
 PRs #602–#637 and has no candidates, so the gate fails closed. Exit 2
 is a fixture that does not parse, including one that is not UTF-8 or

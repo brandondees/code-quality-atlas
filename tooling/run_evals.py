@@ -329,11 +329,29 @@ class ScenarioRun:
     error: str | None = None
 
 
+# A severity used as a label. In lower case the words are ordinary ones ("a
+# minor refactor") unless they follow a colon or an opening bracket.
+_SEVERITY_LABEL = re.compile(
+    r"\b(?:Blocker|Major|Minor|Nit|BLOCKER|MAJOR|MINOR|NIT)s?\b"
+    r"|[:(\[]\s*(?:blocker|major|minor|nit)s?\b"
+)
+# "no Blocker or Major", "at or above Minor": a severity ruled out, or the
+# round's floor.
+_SEVERITY_ABSENT = re.compile(
+    r"\b(?:no|above|below)\s+(?:blocker|major|minor|nit)s?\b"
+    r"(?:(?:\s*[,/]\s*|\s+)(?:(?:or|and|nor)\s+)?(?:blocker|major|minor|nit)s?\b)*",
+    re.IGNORECASE,
+)
+
+
 def is_no_findings(text: str) -> bool:
     """Whether a scenario response amounts to "no findings", across the
     headline formats models actually use: `**No findings**`, `## No
     findings`, or `No findings:` with the lens's own healthy-scan sentence
-    appended. The runbook's own naive baseline (case-sensitive
+    appended, also as a list item, a quote or in backticks. A sentence that
+    opens that way and then names a severity ("No findings on concurrency,
+    but the SQL is injectable: Blocker") reports a finding (#1441). The
+    runbook's own naive baseline (case-sensitive
     `response.startswith("no findings")`) misses all three; a
     case-insensitive `text.lower().startswith("no findings")` catches the
     plain form but still misses the two markdown-prefixed ones.
@@ -343,12 +361,12 @@ def is_no_findings(text: str) -> bool:
     leading space that breaks `startswith` a second time) -- moved here, with
     tests over the observed formattings, so it stops being retyped.
     """
-    return (
-        re.sub(r"[*_#\s]+", " ", text.strip())
-        .strip()[:60]
-        .lower()
-        .startswith("no findings")
-    )
+    plain = re.sub(r"^[\s*_#>`+-]+", "", text)
+    first = re.split(r"[.!?](?=\W*(?:\s|$))|\n", plain, maxsplit=1)[0]
+    first = re.sub(r"[*_#`\s]+", " ", first).strip()
+    if not first.lower().startswith("no findings"):
+        return False
+    return _SEVERITY_LABEL.search(_SEVERITY_ABSENT.sub("", first)) is None
 
 
 DEFAULT_HOSTS = {"ollama": OLLAMA_HOST, "openai": OPENAI_HOST}

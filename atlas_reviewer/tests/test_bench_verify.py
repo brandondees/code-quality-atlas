@@ -7,6 +7,8 @@ import json
 from dataclasses import replace
 from decimal import Decimal
 
+import pytest
+
 from atlas_reviewer import bench_judge, bench_verify
 from atlas_reviewer.aacr import parse_row
 from atlas_reviewer.coordinator import _with_merge, synthesize
@@ -862,3 +864,33 @@ def test_a_run_file_from_before_the_message_field_still_sends_its_quote():
     metric = bench_judge.vendor_metric(rows, generated, judge)
     assert metric["generated_notes"] == 1
     assert metric["matched_generated_notes"] == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "usable"),
+    [
+        ("1. No match\n[]", True),
+        ("[1]", True),
+        ("[1, 9]", True),
+        ("[9]", False),
+        ("I cannot help", False),
+        ("matches: 1 and 3", False),
+        ("", False),
+    ],
+)
+def test_a_judge_that_never_answered_is_counted(reply, usable):
+    """A refusal read as "no match", so a broken judge looked like a review
+    that found nothing (#1441). The vendor's number is unchanged."""
+
+    from atlas_reviewer.parity_key import CitedFinding
+
+    class Refusing:
+        def complete(self, prompt, **_settings):
+            return reply
+
+    judge = bench_judge.OpenRouterJudge("m", Refusing())  # type: ignore[arg-type]
+    finding = CitedFinding("app.py", "q", "minor", True, 3, 3, "lens")
+    metric = bench_judge.vendor_metric([_row()], [finding], judge)
+    assert metric["unusable_replies"] == (0 if usable else 1)
+    assert metric["unusable_reply_paths"] == ([] if usable else ["app.py"])
+    assert metric["matched_generated_notes"] == len(bench_judge.parse_matched(reply, 1))

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from atlas_reviewer.eval_harness import EvalFormatError
+from atlas_reviewer.quotes import QuoteSource
 
 KEY_DIR = Path(__file__).resolve().parent / "fixtures" / "parity-key"
 BODY = "pull_request.body"
@@ -156,13 +157,34 @@ class CitedFinding:
         it also cites. One posted finding, however many places it has."""
         return (self, *self.also_cited)
 
+    @property
+    def head_span(self) -> tuple[int | None, int | None]:
+        """The finding's lines in the reviewed tree, which is what every
+        reference span names. A quote of removed lines has none: its numbers
+        are the old file's (#1441)."""
+        if self.source == QuoteSource.REMOVED.value:
+            return None, None
+        return self.line, self.end_line
 
-_SIBLING_NONE = re.compile(r"^\W*(none|no (other|further)|nothing)\b", re.IGNORECASE)
-_SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")
-_SIBLING_LINE_RANGE = re.compile(r"\blines?\s+(\d+)\s*[-\u2013]\s*(\d+)")
-_SIBLING_LINE = re.compile(
-    r"(?:\blines?\s+|(?<![\w./-]):)(\d+(?:\s*(?:,|and)\s*:?\d+)*)"
+
+# The clause a note opens with when the sweep found nothing: a line inside it
+# ("none beyond line 267") names no sibling, and one after it does (#1441).
+_SIBLING_NONE = re.compile(
+    r"^\W*(?:none|no (?:other|further)|nothing)\b.*?(?:[:;.](?=\s)|$)",
+    re.IGNORECASE | re.DOTALL,
 )
+_SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")
+_SIBLING_RANGE = re.compile(r"(\d+)(?:\s*[-\u2013]\s*(\d+))?")
+_SIBLING_LINES = re.compile(
+    r"(?:\blines?\s+|(?<![\w./-]):)"
+    rf"({_SIBLING_RANGE.pattern}(?:\s*(?:,\s*and\b|,|and\b)\s*:?{_SIBLING_RANGE.pattern})*)"
+)
+
+
+def _five(span: Sequence[str | None]) -> range:
+    """A range's first five lines, or the one line of a bare number."""
+    start = int(span[0] or 0)
+    return range(start, min(int(span[1] or start), start + 4) + 1)
 
 
 def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
@@ -171,8 +193,9 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
     A sibling inherits the finding's severity, verification, and lens, and
     carries ``source`` "sibling". ``path:line`` names a line in that path;
     a bare ``line N``, ``lines N, M`` or ``:N`` names one in the finding's
-    own file; ``lines A-B`` and ``path:A-B`` name up to five lines. A note
-    that opens with "none" adds nothing, and a line inside the finding's
+    own file; a range, such as ``lines A-B`` or ``path:A-B``, names up to
+    five lines, also inside a list. The clause a note opens "none" with adds
+    nothing, and a line inside the finding's
     own cited range is not repeated. This reads free text, so a note that
     names a line it did not mean to cite adds an extra, which the gate
     never fails on. A sibling inherits ``verified`` from its finding but
@@ -183,30 +206,24 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
     """
     expanded = list(candidates)
     for item in candidates:
-        note = item.siblings
-        if not note or _SIBLING_NONE.match(note):
+        if not item.siblings:
             continue
+        note = _SIBLING_NONE.sub("", item.siblings)
         seen: set[tuple[str, int]] = set()
         hits: list[tuple[str, int]] = []
-        for match in _SIBLING_LINE_RANGE.finditer(note):
-            first, last = int(match.group(1)), int(match.group(2))
-            hits.extend((item.path, n) for n in range(first, min(last, first + 4) + 1))
-        note = _SIBLING_LINE_RANGE.sub(" ", note)
+
         for match in _SIBLING_PATH_LINE.finditer(note):
-            first = int(match.group(2))
-            last = int(match.group(3) or first)
-            hits.extend(
-                (match.group(1), n) for n in range(first, min(last, first + 4) + 1)
-            )
-        bare = _SIBLING_PATH_LINE.sub(" ", note)
-        for match in _SIBLING_LINE.finditer(bare):
-            hits.extend(
-                (item.path, int(number))
-                for number in re.findall(r"\d+", match.group(1))
-            )
+            hits.extend((match.group(1), n) for n in _five(match.group(2, 3)))
+        for match in _SIBLING_LINES.finditer(_SIBLING_PATH_LINE.sub(" ", note)):
+            for spans in _SIBLING_RANGE.finditer(match.group(1)):
+                hits.extend((item.path, n) for n in _five(spans.groups()))
+        own_start, own_end = item.head_span
         for path, line in hits:
-            own = item.line is not None and path == item.path
-            if own and item.line <= line <= (item.end_line or item.line):  # type: ignore[operator]
+            if (
+                path == item.path
+                and own_start is not None
+                and own_start <= line <= (own_end or own_start)
+            ):
                 continue
             if line < 1 or (path, line) in seen:
                 continue
@@ -598,7 +615,7 @@ def span_contains(
 def _contains(span: Span, candidate: CitedFinding) -> bool:
     if not _overlaps(span, candidate):
         return False
-    return span_contains(span, candidate.path, candidate.line, candidate.end_line)
+    return span_contains(span, candidate.path, *candidate.head_span)
 
 
 def _overlaps_any(spans: Sequence[Span], candidate: CitedFinding) -> bool:
@@ -606,13 +623,14 @@ def _overlaps_any(spans: Sequence[Span], candidate: CitedFinding) -> bool:
 
 
 def _overlaps(span: Span, candidate: CitedFinding) -> bool:
-    if span.path != candidate.path or span.line_start is None or candidate.line is None:
+    line, end = candidate.head_span
+    if span.path != candidate.path or span.line_start is None or line is None:
         return False
-    cand_end = candidate.line if candidate.end_line is None else candidate.end_line
-    if cand_end < candidate.line:
+    cand_end = line if end is None else end
+    if cand_end < line:
         return False
     return span.line_start - SPAN_SLACK <= cand_end and (
-        candidate.line <= cast(int, span.line_end) + SPAN_SLACK
+        line <= cast(int, span.line_end) + SPAN_SLACK
     )
 
 

@@ -226,7 +226,7 @@ def _grade(
             index
             for index, finding in enumerate(findings)
             if finding.verified
-            and any(hits(row, p.path, p.line, p.end_line) for p in finding.places)
+            and any(hits(row, p.path, *p.head_span) for p in finding.places)
         ]
         if row_hits:
             covered += 1

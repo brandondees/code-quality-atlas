@@ -124,7 +124,10 @@ class EvalFinding:
     lenses: tuple[str, ...] = ()
 
     def same_issue(self, other: EvalFinding) -> bool:
-        """Same path and a nearby line. Severity is ignored."""
+        """Same path and a nearby line. Severity is ignored. ``other`` is
+        the candidate: one that cites more lines than this span and
+        ``PLACE_LINES`` on either side names no place, so it is no match
+        (#1441)."""
         if self.path != other.path:
             return False
         if self.line_start is None:
@@ -133,6 +136,8 @@ class EvalFinding:
             return False
         end = self.line_end or self.line_start
         other_end = other.line_end or other.line_start
+        if other_end - other.line_start > end - self.line_start + 2 * PLACE_LINES:
+            return False
         return self.line_start - PLACE_LINES <= other_end and (
             other.line_start <= end + PLACE_LINES
         )
@@ -537,13 +542,15 @@ def _heading_fields(first: str) -> tuple[str, tuple[str, ...], str] | None:
 
 
 def _span(comment: Mapping[str, Any]) -> tuple[int | None, int | None]:
-    end = _pos(comment.get("line")) or _pos(comment.get("original_line"))
-    start = (
-        _pos(comment.get("start_line"))
-        or _pos(comment.get("original_start_line"))
-        or end
-    )
-    return start, end
+    """The lines the comment was written on, in the commit it reviewed,
+    which is the one a reference row stores. GitHub moves ``line`` and
+    ``start_line`` as later commits land, so they are read only when the
+    original ones are missing (#1441)."""
+    end = _pos(comment.get("original_line"))
+    if end is not None:
+        return _pos(comment.get("original_start_line")) or end, end
+    end = _pos(comment.get("line"))
+    return _pos(comment.get("start_line")) or end, end
 
 
 def _pos(value: object) -> int | None:

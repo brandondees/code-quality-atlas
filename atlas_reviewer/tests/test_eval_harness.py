@@ -1171,3 +1171,40 @@ def _cli(*argv):
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(list(argv), env={}, out=out, err=err)
     return code, out.getvalue(), err.getvalue()
+
+
+def _lines_of(**fields):
+    comment = {**COMMENT, "line": None, "original_line": None, **fields}
+    parsed = protocol_review(PROTOCOL, [comment])
+    assert parsed is not None
+    (finding,) = parsed[1].findings
+    return finding.line_start, finding.line_end
+
+
+def test_a_reference_finding_keeps_the_lines_the_review_read():
+    """GitHub moves `line` as later commits land, while the row stores the
+    commit that was reviewed (#1441)."""
+    moved = {"start_line": 140, "line": 150}
+    original = {"original_start_line": 90, "original_line": 100}
+    assert _lines_of(**moved, **original) == (90, 100)
+    assert _lines_of(**moved, original_line=100) == (100, 100)
+    assert _lines_of(**moved) == (140, 150)
+    assert _lines_of(line=150) == (150, 150)
+
+
+def test_a_candidate_that_cites_a_whole_file_matches_nothing_in_it():
+    """Two such candidates scored full recall over any two findings (#1441).
+    A citation a little wider than the reference still matches."""
+    reference = EvalReview(
+        "COMMENT",
+        (EvalFinding("major", "a.py", "x", 100, 102, ()),
+         EvalFinding("minor", "a.py", "y", 400, 400, ())),
+    )  # fmt: skip
+
+    def recall(*spans):
+        found = tuple(EvalFinding("minor", "a.py", "z", a, b, ()) for a, b in spans)
+        return score(reference, EvalReview("COMMENT", found)).recall
+
+    assert recall((1, 1000), (1, 1000)) == 0.0
+    assert recall((96, 108), (396, 406)) == 1.0
+    assert recall((95, 108), (396, 407)) == 0.0

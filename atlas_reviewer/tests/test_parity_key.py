@@ -3,6 +3,7 @@
 Majors, and the loader that refuses a bad record."""
 
 import json
+from dataclasses import replace
 from itertools import count
 from pathlib import Path
 
@@ -914,3 +915,43 @@ def test_a_sibling_inside_the_findings_own_cited_range_is_not_a_new_candidate():
 def test_sibling_credit_is_marked_and_not_independently_verified():
     (_, sibling) = expand_siblings([_noted("line 267", line=1)])
     assert (sibling.source, sibling.quote) == ("sibling", "")
+
+
+@pytest.mark.parametrize(
+    ("note", "lines"),
+    [
+        (
+            "None of the other call sites guard it: lines 40, 52, 60 share the bug",
+            {40, 52, 60},
+        ),
+        ("No other site is guarded. See lines 40 and 52", {40, 52}),
+        ("lines 10-12 and 60", {10, 11, 12, 60}),
+        ("lines 40, 52-53, and 60", {40, 52, 53, 60}),
+        ("Hits: :40, :52-90", {40, 52, 53, 54, 55, 56}),
+        ("none", set()),
+        ("Nothing beyond line 40", set()),
+        ("none found in funding.py", set()),
+    ],
+)
+def test_a_note_names_every_line_it_lists(note, lines):
+    """Issue #1441: a note that opened with "none" lost every line it went on
+    to name, and a number after a range was dropped."""
+    expanded = expand_siblings([_noted(note)])
+    assert {item.line for item in expanded[1:]} == lines
+    assert {item.path for item in expanded} == {_FUNDING}
+
+
+def test_a_finding_about_removed_lines_has_no_place_on_the_new_side():
+    """Issue #1441: its line numbers are the old file's, so it was credited
+    with whatever key finding sits at that number now. The same number in a
+    note is the new file's, and is a candidate of its own. Mutant: the
+    source check dropped, which grades `found` and `partial`."""
+    finding = _span_finding("a", 10, 20)
+    here = _cite("a.py", 12)
+    removed = replace(here, source="removed lines")
+    assert grade_findings([finding], [here]).grades == (FOUND,)
+    assert grade_findings([finding], [removed]).grades == (LOST,)
+    wide = replace(removed, line=5, end_line=30)
+    assert grade_findings([finding], [wide]).grades == (LOST,)
+    noted = replace(removed, siblings="line 12")
+    assert grade_findings([finding], [noted]).grades == (FOUND,)

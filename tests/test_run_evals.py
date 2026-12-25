@@ -170,6 +170,14 @@ def test_assemble_context_raises_when_reference_dir_is_only_deeper_files(tmp_pat
         "No findings: the change looks correct and no defects were spotted.",
         "no findings",
         "  No findings  ",
+        "- No findings",
+        "> No findings",
+        "> **No findings.** The change is a minor refactor.",
+        "`No findings`",
+        "No findings at or above this round's floor (at or above Minor).",
+        "No findings: no Blocker, Major or Minor issues.",
+        "No findings on concurrency: it is a minor, contained change.",
+        "**No findings.**\n\nBlocker: none.",
     ],
 )
 def test_is_no_findings_true_for_observed_formattings(text):
@@ -188,6 +196,9 @@ def test_is_no_findings_true_for_observed_formattings(text):
         "Not no findings, just kidding -- here's a real one.",
         "",
         "Findings: none of the above apply, but see the note below.",
+        # The sentence goes on to report one (#1441).
+        "No findings on concurrency, but the SQL is injectable: Blocker",
+        "No findings on naming, one on SQL (blocker).",
     ],
 )
 def test_is_no_findings_false_for_real_findings(text):
