@@ -2,6 +2,7 @@
 # tests/test_run_evals.py
 import http.client
 import json
+import time
 import urllib.error
 from pathlib import Path
 
@@ -178,6 +179,14 @@ def test_assemble_context_raises_when_reference_dir_is_only_deeper_files(tmp_pat
         "No findings: no Blocker, Major or Minor issues.",
         "No findings on concurrency: it is a minor, contained change.",
         "**No findings.**\n\nBlocker: none.",
+        "No findings.\n\n### Blocker\nNone\n\n### Major\n- No issues",
+        "No findings. Minor version bump only.",
+        # A severity ruled out, or an adjective.
+        "No findings: minor version bump only, behaviour unchanged.",
+        "No findings at Major or above.",
+        "No findings at Major severity.",
+        "No findings: nothing reaches Minor or higher.",
+        "No findings \u2014 nothing here is Major.",
     ],
 )
 def test_is_no_findings_true_for_observed_formattings(text):
@@ -199,10 +208,33 @@ def test_is_no_findings_true_for_observed_formattings(text):
         # The sentence goes on to report one (#1441).
         "No findings on concurrency, but the SQL is injectable: Blocker",
         "No findings on naming, one on SQL (blocker).",
+        "No findings on naming, but the SQL is injectable: major.",
+        "No findings on naming, but the SQL is injectable: blocker in line 3.",
+        "No findings: nothing here is slow but the SQL is Major",
+        # An abbreviation ends no sentence.
+        "No findings: the diff handles errors e.g. retries, but Blocker: SQLi",
+        "No findings: it handles errors, e.g. HTTP 500, but Blocker: SQLi",
+        # The finding comes after the headline.
+        "- No findings on naming.\n\nMajor: retry loop drops errors.",
+        "No findings on naming. Major: retry loop drops errors.",
+        "No findings on naming.\n\n- **Major** retry loop drops errors.",
+        "No findings on naming.\n\n### Major\n\n- retry loop drops errors.",
+        "No findings on naming.\n\nMajor: no timeout on the retry loop.",
     ],
 )
 def test_is_no_findings_false_for_real_findings(text):
     assert not run_evals.is_no_findings(text)
+
+
+@pytest.mark.parametrize(
+    "unit", [". ", "\n", "_", "- ", "Major ", "Major\n", "nothing "]
+)
+def test_is_no_findings_reads_a_long_response_in_linear_time(unit):
+    """Mutant: a whole severity list matched ahead of "or above", which is
+    read again from each of its words."""
+    started = time.process_time()
+    run_evals.is_no_findings("No findings" + unit * 50_000)
+    assert time.process_time() - started < 2
 
 
 def test_run_skill_evals_openai_backend(tmp_path, monkeypatch):

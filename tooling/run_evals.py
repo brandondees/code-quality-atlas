@@ -329,18 +329,38 @@ class ScenarioRun:
     error: str | None = None
 
 
+_SEVERITY = r"(?:blocker|major|minor|nit)s?\b"
 # A severity used as a label. In lower case the words are ordinary ones ("a
-# minor refactor") unless they follow a colon or an opening bracket.
+# minor refactor") unless they follow a colon or an opening bracket, where
+# "minor version bump" is still an adjective.
 _SEVERITY_LABEL = re.compile(
     r"\b(?:Blocker|Major|Minor|Nit|BLOCKER|MAJOR|MINOR|NIT)s?\b"
-    r"|[:(\[]\s*(?:blocker|major|minor|nit)s?\b"
+    r"|[:(\[]\s*(?:(?:blocker|nit)s?\b|(?:major|minor)s?\b(?!-?\s*\w))"
 )
-# "no Blocker or Major", "at or above Minor": a severity ruled out, or the
-# round's floor.
+_SEVERITIES = (
+    rf"{_SEVERITY}(?:(?:\s*[,/]\s*|\s+)(?:(?:or|and|nor)\s+)?{_SEVERITY})*"
+    r"(?:\s+severity\b)?"
+)
+# A severity ruled out, or the round's floor: "no Blocker or Major", "at or
+# above Minor", "no findings at Major", "Major or above", "nothing is Major".
 _SEVERITY_ABSENT = re.compile(
-    r"\b(?:no|above|below)\s+(?:blocker|major|minor|nit)s?\b"
-    r"(?:(?:\s*[,/]\s*|\s+)(?:(?:or|and|nor)\s+)?(?:blocker|major|minor|nit)s?\b)*",
+    r"\b(?:no|above|below|no findings (?:at|of)"
+    r"|nothing(?: (?!but\b|except\b)\w+){0,3} is(?: an?)?)"
+    rf"\s+{_SEVERITIES}|\b{_SEVERITY}(?:\s+severity)?\s+(?:or|and)\s+(?:above|higher)\b",
     re.IGNORECASE,
+)
+# A sentence's end. "e.g. HTTP" and a stop before a lower-case word are not.
+_SENTENCE_END = re.compile(
+    r"(?<!\be\.g)(?<!\bi\.e)[.!?][*_`\"')\]]{0,4}(?:\s+(?![a-z\s])|\s*$)|\n"
+)
+# A severity that opens a line or a sentence, set off from what it reports:
+# "Major: retry loop", "- **Major** retry loop", "### Major" over a list.
+# "Blocker: none" reports nothing.
+_FINDING_OPENS = re.compile(
+    rf"(?:^|[.!?])[^a-z\n]{{0,12}}{_SEVERITY}(?:[ \t]*[\]):*`\u2014\u2013|\n]|[ \t]+-)"
+    r"[\W_]*(?=[^\W_])"
+    rf"(?!(?:none|n/a|0|no (?:findings?|issues?|defects?|problems?))\b|{_SEVERITY})",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -350,7 +370,8 @@ def is_no_findings(text: str) -> bool:
     findings`, or `No findings:` with the lens's own healthy-scan sentence
     appended, also as a list item, a quote or in backticks. A sentence that
     opens that way and then names a severity ("No findings on concurrency,
-    but the SQL is injectable: Blocker") reports a finding (#1441). The
+    but the SQL is injectable: Blocker") reports a finding (#1441), and so
+    does one with a labelled finding below it ("Major: retry loop"). The
     runbook's own naive baseline (case-sensitive
     `response.startswith("no findings")`) misses all three; a
     case-insensitive `text.lower().startswith("no findings")` catches the
@@ -362,11 +383,13 @@ def is_no_findings(text: str) -> bool:
     tests over the observed formattings, so it stops being retyped.
     """
     plain = re.sub(r"^[\s*_#>`+-]+", "", text)
-    first = re.split(r"[.!?](?=\W*(?:\s|$))|\n", plain, maxsplit=1)[0]
+    first = _SENTENCE_END.split(plain, maxsplit=1)[0]
     first = re.sub(r"[*_#`\s]+", " ", first).strip()
     if not first.lower().startswith("no findings"):
         return False
-    return _SEVERITY_LABEL.search(_SEVERITY_ABSENT.sub("", first)) is None
+    if _SEVERITY_LABEL.search(_SEVERITY_ABSENT.sub("", first)):
+        return False
+    return _FINDING_OPENS.search(plain.replace("_", " ")) is None
 
 
 DEFAULT_HOSTS = {"ollama": OLLAMA_HOST, "openai": OPENAI_HOST}
