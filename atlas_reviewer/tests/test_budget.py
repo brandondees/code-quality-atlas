@@ -442,6 +442,37 @@ def test_a_once_only_bill_is_not_held_and_written_both(tmp_path, monkeypatch):
     assert spend.committed("o/r") == (Decimal("60.0000"), "")
 
 
+def test_a_retry_that_knows_less_does_not_lower_a_held_bill(tmp_path, monkeypatch):
+    """The review's final bill could not be written. A recovery then settles
+    the same attempt from its last progress record, which is smaller."""
+    spend = _spend(tmp_path)
+    undo = _failing_write(monkeypatch)
+    for usd in ("100.0000", "40.0000"):
+        with pytest.raises(OSError):
+            spend.record_once("o/r", Decimal(usd), 1, "attempt")
+        assert spend.refusal("o/r", "") == (BUDGET_REACHED, "")
+    undo()
+    assert spend.record_once("o/r", Decimal("40.0000"), 1, "attempt") == (True, "")
+    assert spend.committed("o/r") == (Decimal("100.0000"), "")
+
+
+def test_a_bill_whose_write_failed_when_whole_is_counted_once_after_a_retry(
+    tmp_path, monkeypatch
+):
+    spend = _spend(tmp_path)
+    real = budget_module._append_line
+
+    def append(path, line):
+        real(path, line)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(budget_module, "_append_line", append)
+    with pytest.raises(OSError):
+        spend.record_once("o/r", Decimal("60.0000"), 1, "attempt")
+    assert spend.record_once("o/r", Decimal("60.0000"), 1, "attempt") == (False, "")
+    assert spend.refusal("o/r", "") == ("", "")
+
+
 class _Meanwhile:
     """Runs `work` on a second thread from inside the first one's call. The
     first goes on once the second is done or is waiting for the ledger's

@@ -815,6 +815,8 @@ class DailySpend:
             if total is None:
                 return False, gap
             if self._has_key(repo, key):
+                # A write can fail after the line is whole.
+                self._unwritten.pop((self.file(repo), key), None)
                 return False, ""
             self._append(repo, record)
         return True, ""
@@ -842,13 +844,18 @@ class DailySpend:
 
     def _append(self, repo: str, record: dict[str, str | int]) -> None:
         """Write one ledger line, and keep its amount in `_unwritten` when
-        the write fails, so the bounds still count it."""
+        the write fails, so the bounds still count it. A second try under the
+        same key counts the larger amount: a recovery may know only a part of
+        the bill that the first one had whole."""
         if int(record["calls"]) < 0:
             raise ValueError("a call count cannot be negative")
         path = self.file(repo)
         key = str(record.get("key", ""))
         amount = Decimal(str(record["committed_usd"]))
         with self._ledger_lock:
+            if key:
+                amount = max(amount, self._unwritten.get((path, key), amount))
+                record = {**record, "committed_usd": str(amount)}
             try:
                 make_private_dirs(path.parent)
                 _append_line(path, (json.dumps(record) + "\n").encode("utf-8"))
