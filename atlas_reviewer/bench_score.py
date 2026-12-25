@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from atlas_reviewer.aacr import skip_reason
-from atlas_reviewer.bench_key import CORRECT, BenchRow, hits
+from atlas_reviewer.bench_key import CORRECT, BenchRow, hits, other_head_reason
 from atlas_reviewer.parity_key import CitedFinding, ParityRun
 
 GATE_POLICY = "none -- external benchmark results never gate a merge"
@@ -198,12 +198,7 @@ def _split_rows(
     in_scope: list[BenchRow] = []
     skipped: list[tuple[BenchRow, str]] = []
     for row in rows:
-        reason = skip_reason(row)
-        if reason is None and row.head_commit and row.head_commit != run.head_sha:
-            reason = (
-                f"the golden was annotated at {row.head_commit}, the run "
-                f"reviewed {run.head_sha}"
-            )
+        reason = skip_reason(row) or other_head_reason(row, run.head_sha)
         if reason is None:
             in_scope.append(row)
         else:

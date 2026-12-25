@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from atlas_reviewer.aacr import verify_skip_reason
-from atlas_reviewer.bench_key import CORRECT, RIGHT, BenchRow
+from atlas_reviewer.bench_key import CORRECT, RIGHT, BenchRow, other_head_reason
 from atlas_reviewer.diffs import split_files
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.findings import MintedFinding
@@ -149,7 +149,8 @@ def verify_rows(
     every left-side golden ungrounded.
 
     Rows the quote check cannot grade -- outside the Python slice, no
-    line span -- are skipped here with their reason, as is a row that
+    line span, annotated at a commit other than the event's head -- are
+    skipped here with their reason, as is a row that
     repeats an earlier row of another dataset version (the pooled merge
     call would fold the twin into it and count one golden twice). A left-side span is
     not a gap here: with the diff's old-side line numbers, the golden's
@@ -169,7 +170,7 @@ def verify_rows(
     names the refusal, and the survivors are the findings the quote
     check verified."""
     old_lines = old_lines_from_diff(diff)
-    reasons = _skip_reasons(rows)
+    reasons = _skip_reasons(rows, event.head_sha)
     in_scope = [row for row, reason in reasons if reason is None]
     skipped = [
         {"row_id": row.row_id, "reason": reason}
@@ -215,9 +216,11 @@ def verify_rows(
     return _score(final, refusal, skipped, called, not_run)
 
 
-def _skip_reasons(rows: Sequence[BenchRow]) -> list[tuple[BenchRow, str | None]]:
+def _skip_reasons(
+    rows: Sequence[BenchRow], head_sha: str
+) -> list[tuple[BenchRow, str | None]]:
     """Each row with the reason it is left out, or None. Beyond
-    `verify_skip_reason`, a row identical to an earlier row of another
+    `verify_skip_reason` and `other_head_reason`, a row identical to an earlier row of another
     dataset version (same path, side, span, note and label) is left out:
     the pooled merge call would fold the twin into the first, and the
     rates would count one golden twice. The
@@ -228,7 +231,7 @@ def _skip_reasons(rows: Sequence[BenchRow]) -> list[tuple[BenchRow, str | None]]
     first: dict[tuple[object, ...], BenchRow] = {}
     out: list[tuple[BenchRow, str | None]] = []
     for row in rows:
-        reason = verify_skip_reason(row)
+        reason = verify_skip_reason(row) or other_head_reason(row, head_sha)
         if reason is None:
             key = (
                 row.pr,
@@ -336,7 +339,7 @@ def planned_verify_prompt(
     it."""
     old_lines = old_lines_from_diff(diff)
     staged = _stage(
-        [row for row, reason in _skip_reasons(rows) if reason is None],
+        [r for r, reason in _skip_reasons(rows, event.head_sha) if reason is None],
         sources,
         old_lines,
     )

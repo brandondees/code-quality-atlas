@@ -585,7 +585,8 @@ def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
     review that fails before writing its own: the probe unlinks it
     first, so a failed review leaves nothing to score and no report is
     written from what the previous probe left. The review here fails
-    before any review work -- the fixture's event does not parse -- so
+    before any review work -- the fixture's pull request names no base
+    ref, which the probe's own front pass does not read -- so
     a pre-fix probe would have scored the stale file (this test fails
     with the unlink removed)."""
     rows = tmp_path / "rows"
@@ -596,19 +597,11 @@ def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
     fixture = tmp_path / "fixture"
     shutil.copytree(FIXTURE, fixture)
     _leak_cut(fixture)
-    # The review's own failure, before any review work: the event does
-    # not parse, so eval-run exits its usage code with no review, no
-    # draft and no run file of its own.
-    (fixture / "event.json").write_text(
-        json.dumps(
-            {
-                "repo": "not an owner/name shape",
-                "pr_number": 42,
-                "head_sha": "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4",
-            }
-        ),
-        encoding="utf-8",
-    )
+    # The review's own failure, before any review work: eval-run exits its
+    # usage code with no review, no draft and no run file of its own.
+    pull = json.loads((fixture / "pull.json").read_text(encoding="utf-8"))
+    del pull["base"]
+    (fixture / "pull.json").write_text(json.dumps(pull), encoding="utf-8")
     (fixture / "source.tar.gz").write_bytes(
         source_tarball(
             {
@@ -677,7 +670,7 @@ def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
     # file was written, the stale one did not survive to be scored, and
     # no report claims a score for a review that never happened.
     assert code == cli.EXIT_USAGE, err.getvalue()
-    assert "invalid event" in err.getvalue()
+    assert "has no base ref" in err.getvalue()
     assert not run_file.exists()
     assert not report_file.exists()
 
@@ -1591,10 +1584,13 @@ def test_probe_live_review_carries_the_provider_the_live_branch_needs(
     ]
 
 
-def _stubbed_probe(tmp_path, monkeypatch, before=(), extra=(), env=None):
+def _stubbed_probe(tmp_path, monkeypatch, before=(), extra=(), env=None, rows_in=None):
     """An offline probe whose review is stubbed: its exit code, its stderr
-    and the state directory each review ran in."""
+    and the state directory each review ran in. `rows_in` replaces the
+    harness's rows."""
     rows, judge_script, _verify, fixture = _live_probe_harness(tmp_path)
+    if rows_in is not None:
+        (rows / "v1.json").write_text(json.dumps(rows_in), encoding="utf-8")
     states: list[str] = []
 
     def review(args, run):
@@ -1613,6 +1609,60 @@ def _stubbed_probe(tmp_path, monkeypatch, before=(), extra=(), env=None):
         env=env or {}, out=io.StringIO(), err=err,
     )  # fmt: skip
     return code, err.getvalue(), states
+
+
+# The probe harness's head tree has two lines.
+_OWN = {**_ROWS[0], "from_line": 2, "to_line": 2}
+_FOREIGN = {
+    **_OWN,
+    "pr_url": "https://github.com/other-org/other-app/pull/42",
+    "pr_target_commit": "f" * 40,
+}
+_OTHER_HEAD = {**_OWN, "note": "an earlier push", "pr_target_commit": "e" * 40}
+
+
+def test_probe_grades_only_the_fixtures_own_pull_request(tmp_path, monkeypatch):
+    """Rows were picked by number alone (#1439), so another repository's
+    pull request 42 lowered this one's recall. Its rows are left out, and a
+    row of this pull request at another commit is skipped by name in every
+    section. Mutants: the repository check dropped; the head check dropped
+    from the vendor metric or from the verify step."""
+    verify = tmp_path / "keep.json"
+    verify.write_text('{"drop": {}}', encoding="utf-8")
+    code, err, _states = _stubbed_probe(
+        tmp_path,
+        monkeypatch,
+        extra=("--verify-script", str(verify)),
+        rows_in=[_OWN, _FOREIGN, _OTHER_HEAD],
+    )
+    assert code == cli.EXIT_OK, err
+    report = json.loads((tmp_path / "reports" / "new" / "report.json").read_text())
+    earlier = aacr.parse_row(_OTHER_HEAD, "v1.json", 2).row_id
+    (benchmark,) = report["benchmarks"]
+    vendor, verification = benchmark["vendor_metric"], report["verification"]
+    assert vendor["expected_notes"] == 1
+    assert verification["rows_scored"] == 1
+    assert verification["survivor_recall"] == 1.0
+    (result,) = benchmark["results"]
+    for section in (vendor, verification, result):
+        (skipped,) = section["rows_skipped"]
+        assert skipped["row_id"] == earlier
+        assert f"annotated at {'e' * 40}" in skipped["reason"]
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        (_FOREIGN, "no rows for pull request 42 of example-org/example-app"),
+        (_OTHER_HEAD, "was annotated at the fixture's head"),
+    ],
+)
+def test_probe_refuses_rows_it_could_not_grade_before_the_review(
+    row, message, tmp_path, monkeypatch
+):
+    code, err, states = _stubbed_probe(tmp_path, monkeypatch, rows_in=[row])
+    assert (code, states) == (cli.EXIT_USAGE, [])
+    assert message in err
 
 
 @pytest.mark.parametrize("named_by", ["global", "own", "variable", "nothing"])

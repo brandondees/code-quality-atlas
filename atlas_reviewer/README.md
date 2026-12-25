@@ -2068,8 +2068,8 @@ golden comment's span, never marker-word grepping. On a mixed set
 correct/incorrect attribution; on a positive-only set it reads recall.
 A finding the golden set cannot grade is named unattributed, never
 judged. Every row the scorer leaves out is named with the reason -- the
-scored slice's scope (Python first), a left-side span, no line span --
-and the per-review cost readout (dollars, tokens, wall time) comes from
+scored slice's scope (Python first), a left-side span, no line span, a
+comment made at another commit than the run reviewed -- and the per-review cost readout (dollars, tokens, wall time) comes from
 the run file's own recorded usage. Exit 2 is a run or row file that does
 not parse, or an empty `REVISION` file beside the rows (below); every
 report exits 0.

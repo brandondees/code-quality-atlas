@@ -5271,6 +5271,65 @@ def test_eval_bench_names_a_run_the_rows_do_not_cover(tmp_path):
         assert "no rows" in skipped["reason"]
 
 
+def _bench_runs(tmp_path, *runs):
+    """`eval-bench` over run files of (pull request, head, path, line) and a
+    dataset of two repositories that both have a pull request 7952."""
+    ours = json.loads((aacr.FIXTURE_DIR / "v1.json").read_text("utf-8"))
+    (first, *_rest) = [r for r in ours if r["pr_url"].endswith("ComfyUI/pull/7952")]
+    foreign = {
+        **first,
+        "pr_url": "https://github.com/other-org/other-app/pull/7952",
+        "pr_target_commit": "f" * 40,
+        "path": "other.py",
+    }
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps([first, foreign]), encoding="utf-8")
+    directory = tmp_path / "runs"
+    directory.mkdir()
+    for index, (pr, head, path) in enumerate(runs):
+        body = {
+            "pr": pr, "model": "m", "repetition": 1, "head_sha": head,
+            "coverage_complete": True, "lenses_run": [], "lenses_not_run": [],
+            "lenses_failed": [], "limit_stops": [],
+            "findings": [{"severity": "minor", "path": path, "quote": "q",
+                          "verified": True, "line": first["from_line"],
+                          "end_line": first["from_line"], "lens": None}],
+        }  # fmt: skip
+        (directory / f"run-{index}.json").write_text(json.dumps(body), "utf-8")
+    code, out, err = run_cli(
+        "eval-bench", "--runs", str(directory), "--rows", str(rows)
+    )
+    return first, code, out, err
+
+
+def test_eval_bench_tells_two_repositories_with_one_number_apart(tmp_path):
+    """Two run files of one number were refused, and each run was given both
+    repositories' rows (#1439). The commit a run reviewed says which it is."""
+    ours = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+    first, code, out, err = _bench_runs(
+        tmp_path,
+        (7952, ours, "comfy_extras/nodes_string.py"),
+        (7952, "f" * 40, "other.py"),
+        (7952, "0" * 40, "other.py"),
+    )
+    assert code == cli.EXIT_OK, err
+    (report,) = json.loads(out)["benchmarks"]
+    assert first["path"] == "comfy_extras/nodes_string.py"
+    assert [r["own_score"]["recall_on_correct"] for r in report["results"]] == [1, 1]
+    assert [r["rows_skipped"] for r in report["results"]] == [[], []]
+    (skipped,) = report["runs_skipped"]
+    assert skipped["run"] == "run-2.json"
+    assert "at the commit the run reviewed" in skipped["reason"]
+
+
+def test_eval_bench_still_refuses_one_repetition_twice(tmp_path):
+    run = (7952, "f" * 40, "other.py")
+    _first, code, _out, err = _bench_runs(tmp_path, run, run)
+    assert code == cli.EXIT_USAGE
+    assert "run-1.json and run-0.json are both repetition 1 of head" in err
+
+
 def test_eval_bench_refuses_an_unknown_version(tmp_path):
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(

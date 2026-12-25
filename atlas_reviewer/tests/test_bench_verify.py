@@ -258,6 +258,24 @@ def test_a_v2_golden_that_differs_from_its_v1_row_is_still_scored():
     assert report["rows_scored"] == 2
 
 
+def test_a_golden_annotated_at_another_commit_is_skipped_by_name():
+    """Its lines are another tree's -- another push's, or another
+    repository's with the same pull request number (#1439) -- so it scored
+    as a golden the step dropped, and lowered the recall."""
+    here = _row(note="    return flag", from_line=5, to_line=5)
+    elsewhere = _row(note="another tree", from_line=50, pr_target_commit="f" * 40)
+    report = bench_verify.verify_rows(
+        [here, elsewhere], _EVENT, _sources(), ScriptedMerge(), _NONCE, diff=""
+    )
+    assert report["rows_scored"] == 1
+    assert report["survivor_recall"] == 1.0
+    (skipped,) = report["rows_skipped"]
+    assert skipped["row_id"] == elsewhere.row_id
+    assert skipped["reason"] == (
+        f"the golden was annotated at {'f' * 40}, the run reviewed {_HEAD}"
+    )
+
+
 def test_the_merge_turn_carries_the_findings_and_not_the_labels():
     model = ScriptedMerge()
     bench_verify.verify_rows(

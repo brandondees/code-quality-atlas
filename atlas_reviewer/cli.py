@@ -74,6 +74,7 @@ from atlas_reviewer.bench_judge import (
 from atlas_reviewer.bench_key import (
     BenchRow,
     before_first_remark,
+    other_head_reason,
 )
 from atlas_reviewer.bench_key import (
     load_rows as bench_load_rows,
@@ -4789,7 +4790,9 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
         raise UsageError(f"--version must be one of {list(AACR_VERSIONS)}")
     try:
         rows = bench_load_rows(Path(args.rows), aacr_parse_row)
-        recorded = load_runs(Path(args.runs))
+        # Not the parity gate's loader, which refuses two runs of one pull
+        # request number: a benchmark's repositories share numbers.
+        recorded = reviewbench_runs(Path(args.runs))
         # The revision of the rows that were actually supplied -- a
         # fetched scratch directory names its own fetch's pin; a
         # directory with no marker is the checked-in fixture slice,
@@ -4798,6 +4801,15 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
         revision = bench_supplied_revision(Path(args.rows))
     except EvalFormatError as exc:
         raise UsageError(str(exc)) from exc
+    taken: dict[tuple[str, int], str] = {}
+    for recorded_run in recorded:
+        slot = (recorded_run.head_sha, recorded_run.repetition)
+        if slot in taken:
+            raise UsageError(
+                f"{recorded_run.name} and {taken[slot]} are both repetition "
+                f"{recorded_run.repetition} of head {recorded_run.head_sha}"
+            )
+        taken[slot] = recorded_run.name
     versions = (args.version,) if args.version else _row_versions(rows)
     benchmarks = []
     for version in versions:
@@ -4805,14 +4817,14 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
         scored = []
         skipped_runs = []
         for recorded_run in recorded:
-            pr_rows = [row for row in version_rows if row.pr == recorded_run.pr]
+            pr_rows = _rows_of_run(version_rows, recorded_run)
             if not pr_rows:
                 skipped_runs.append(
                     {
                         "run": recorded_run.name,
                         "pr": recorded_run.pr,
                         "reason": f"the {version} rows carry no rows for "
-                        "this pull request",
+                        "this pull request at the commit the run reviewed",
                     }
                 )
                 continue
@@ -4830,6 +4842,17 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
     payload = {"benchmarks": benchmarks}
     run.out.write(json.dumps(payload, indent=2) + "\n")
     return EXIT_OK
+
+
+def _rows_of_run(rows: Sequence[BenchRow], run: ParityRun) -> list[BenchRow]:
+    """The run's own pull request's rows. A run file records no repository,
+    and two of them can share a number, so the repository is the one with a
+    row annotated at the commit the run reviewed (#1439)."""
+    numbered = [row for row in rows if row.pr == run.pr]
+    repos = {
+        row.repo for row in numbered if other_head_reason(row, run.head_sha) is None
+    }
+    return [row for row in numbered if row.repo in repos]
 
 
 def _row_versions(rows: Sequence[BenchRow]) -> tuple[str, ...]:
@@ -4905,12 +4928,8 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         revision = bench_supplied_revision(Path(args.rows))
     except EvalFormatError as exc:
         raise UsageError(f"--rows {args.rows}: {exc}") from exc
-    pr_rows = [row for row in rows if row.pr == args.pr]
-    if not pr_rows:
-        raise UsageError(f"the rows carry no rows for pull request {args.pr}")
     fixture = Path(args.fixture)
-    if not (fixture / "event.json").is_file():
-        raise UsageError(f"the fixture carries no event.json: {fixture}")
+    pr_rows, head_rows = _probe_rows(rows, args.pr, fixture)
     _probe_leak_guard(fixture)
     # The grounding inputs are checked before any review or judge work:
     # on a live probe the refusal must fire before anything spends, so
@@ -4963,7 +4982,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     # an over-ceiling probe is refused here, so no review attempt is
     # wasted on one the judge and verify steps could not then afford.
     _check_probe_plan_before_review(
-        ceiling, judge_provider, verify_provider, pr_rows, fixture, limits
+        ceiling, judge_provider, verify_provider, head_rows, fixture, limits
     )
     run_file = Path(args.run_file)
     run_file.parent.mkdir(parents=True, exist_ok=True)
@@ -4992,7 +5011,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
             ceiling,
             judge_provider,
             verify_provider,
-            pr_rows,
+            head_rows,
             fixture,
             recorded,
             limits,
@@ -5051,6 +5070,34 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     report_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     run.out.write(f"probe report written to {args.report}\n")
     return code
+
+
+def _probe_rows(
+    rows: Sequence[BenchRow], pr: int, fixture: Path
+) -> tuple[list[BenchRow], list[BenchRow]]:
+    """The probed pull request's rows, and those of them annotated at the
+    fixture's head, which the judge and the verify step can grade. The
+    fixture's event says which repository's pull request it is: the rows
+    cover many, and their numbers collide (#1439)."""
+    numbered = [row for row in rows if row.pr == pr]
+    if not numbered:
+        raise UsageError(f"the rows carry no rows for pull request {pr}")
+    if not (fixture / "event.json").is_file():
+        raise UsageError(f"the fixture carries no event.json: {fixture}")
+    event = load_event(fixture / "event.json")
+    own = [row for row in numbered if row.repo.casefold() == event.repo.casefold()]
+    if not own:
+        raise UsageError(
+            f"the rows carry no rows for pull request {pr} of {event.repo}, the "
+            "fixture's repository"
+        )
+    at_head = [r for r in own if other_head_reason(r, event.head_sha) is None]
+    if not at_head:
+        raise UsageError(
+            f"no row for pull request {pr} of {event.repo} was annotated at the "
+            f"fixture's head {event.head_sha}, so nothing could be graded"
+        )
+    return own, at_head
 
 
 def _probe_verify_section(
@@ -5224,15 +5271,29 @@ def _probe_vendor(
     judge's calls are already paid for, and the report keeps the
     span-graded score it priced alongside.
 
+    A row annotated at another commit than the run reviewed is left out of
+    the reference side and named, as the span score names it: its lines are
+    another tree's, or another repository's (#1439).
+
     Every branch carries `_step_spend`'s cost and token counts: the live
     judge's own calls during this dataset version's metric (counted from
     where the previous version's ended, as one judge provider serves
     every version), a failed run's included, and None when no live judge
     ran."""
+    reasons = [(r, other_head_reason(r, recorded.head_sha)) for r in version_rows]
+    head_rows = [row for row, reason in reasons if reason is None]
+    skipped = {
+        "rows_skipped": [
+            {"row_id": row.row_id, "reason": reason}
+            for row, reason in reasons
+            if reason is not None
+        ]
+    }
     if judge_script is not None:
         judge = ScriptedJudge(judge_script)
         return {
-            **bench_vendor_metric(version_rows, recorded.findings, judge),
+            **bench_vendor_metric(head_rows, recorded.findings, judge),
+            **skipped,
             **_step_spend(None),
         }
     if args.judge_model:
@@ -5242,7 +5303,7 @@ def _probe_vendor(
         before = len(judge_provider.budget.calls)
         try:
             metric = bench_vendor_metric(
-                version_rows,
+                head_rows,
                 recorded.findings,
                 OpenRouterJudge(args.judge_model, judge_provider),
             )
@@ -5253,6 +5314,7 @@ def _probe_vendor(
             }
         return {
             **metric,
+            **skipped,
             **_step_spend(judge_provider, since=before),
         }
     return {
