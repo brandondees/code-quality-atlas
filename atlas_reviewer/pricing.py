@@ -181,7 +181,10 @@ def parse_key_status(data: Json, *, allow_unlimited: bool = False) -> KeyStatus:
     key = data.get("data")
     if not isinstance(key, Mapping):
         raise PricingUnknownError("key status response has no data object")
-    if key.get("limit") is None:
+    if "limit" not in key:
+        # Only an explicit null is OpenRouter's word for "no limit".
+        raise PricingUnknownError("the key status has no limit field")
+    if key["limit"] is None:
         if not allow_unlimited:
             raise PricingUnknownError(
                 "the OpenRouter key has no credit limit (unlimited)"

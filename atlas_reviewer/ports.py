@@ -71,6 +71,10 @@ class BoundaryError(RuntimeError):
     server's verdict is known even though its words are not, so a caller
     that decides on the status reads it here (`http.known_answer`)."""
 
+    retry_after_s: float | None = None
+    """The wait a refused model call's Retry-After named, already capped
+    (`completions.named_wait`), for the lens loop's own retry."""
+
     request_id: str = ""
     """The request id the failed response's headers named, when it sent
     one -- the handle a provider's own logs are searched by."""

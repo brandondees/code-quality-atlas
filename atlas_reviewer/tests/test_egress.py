@@ -221,6 +221,23 @@ def test_a_host_that_does_not_resolve_refuses_with_the_reason_named(
     assert "does not resolve" in str(exc.value)
 
 
+def test_a_lookup_that_failed_for_now_is_a_lost_connection_to_a_call(monkeypatch):
+    """A busy resolver is no verdict on the address: the settings page still
+    refuses it, and a model call may be tried again."""
+
+    def busy(*_args, **_kw):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure")
+
+    monkeypatch.setattr("atlas_reviewer.egress.socket.getaddrinfo", busy)
+    with pytest.raises(EgressRefused):
+        resolve_and_check("api.example.invalid", 443)
+    with pytest.raises(BoundaryError, match="does not resolve") as exc:
+        TenantEndpointTransport(1024).request(
+            "POST", "https://api.example.invalid/v1", {}, b"{}", 30.0
+        )
+    assert not isinstance(exc.value, EgressRefused)
+
+
 def test_an_empty_host_refuses():
     with pytest.raises(EgressRefused):
         resolve_and_check("", 443)

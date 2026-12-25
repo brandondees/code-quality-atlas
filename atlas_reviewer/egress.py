@@ -86,6 +86,12 @@ class EgressRefused(BoundaryError):
     HTTPS. The review fails with this named; nothing falls back."""
 
 
+class LookupUnavailable(EgressRefused):
+    """The name lookup could not be made just now, which says nothing about
+    the address. The transport raises it as a plain `BoundaryError`, so a
+    model call that met it is tried again like a lost connection."""
+
+
 @dataclass(frozen=True)
 class Pinned:
     """One validated, resolved address: the family and socket address a
@@ -124,7 +130,8 @@ def resolve_and_check(host: str, port: int) -> Pinned:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        raise EgressRefused(
+        passing = exc.errno == socket.EAI_AGAIN
+        raise (LookupUnavailable if passing else EgressRefused)(
             f"egress refused: the endpoint's host does not resolve ({exc})"
         ) from exc
     allowed: list[Pinned] = []
@@ -234,7 +241,10 @@ class TenantEndpointTransport:
         port = parts.port if parts.port is not None else 443
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)
         with WallClock(timeout_s) as clock:
-            pinned = resolve_and_check(host, port)
+            try:
+                pinned = resolve_and_check(host, port)
+            except LookupUnavailable as exc:
+                raise BoundaryError(str(exc)) from exc
             conn = self._connect(host, port, timeout_s, pinned)
             clock.watch(conn)
             return self._exchange(

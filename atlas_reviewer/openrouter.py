@@ -181,6 +181,10 @@ from atlas_reviewer.budget import (
     worst_case_usd,
 )
 from atlas_reviewer.completions import (
+    RETRYABLE,
+    read_again,
+)
+from atlas_reviewer.completions import (
     completion_message as _message,
 )
 from atlas_reviewer.completions import (
@@ -244,7 +248,6 @@ PINNED_PROVIDERS = (
 ANTHROPIC_PINNED_PROVIDERS = ("google-vertex/global",)
 _MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$")
 _PROVIDER_SLUG = re.compile(r"^[a-z0-9][a-z0-9._+-]*(?:/[a-z0-9][a-z0-9._+-]*)*$")
-RETRYABLE = frozenset({408, 429, 500, 502, 503, 504})
 # The statuses that refuse the key itself (D92, as its fix round 3
 # settles the mapping): credit exhausted and the authentication refusal.
 # A 403 is NOT here: OpenRouter also returns it for a request whose input
@@ -274,9 +277,10 @@ _LIMIT_SOURCE_SCAN_BYTES = 64 * 1024
 
 
 def limit_source(body: bytes | None) -> str:
-    """The error body's `error.metadata.limit_source`, or empty. Only the
-    first `_LIMIT_SOURCE_SCAN_BYTES` are parsed; the body is discarded
-    after the check and never reaches an error message."""
+    """The error body's `error.metadata.limit_source`, or empty. A body
+    over `_LIMIT_SOURCE_SCAN_BYTES` is not parsed at all, and the caller
+    says so; the body is discarded after the check and never reaches an
+    error message."""
     if not body or len(body) > _LIMIT_SOURCE_SCAN_BYTES:
         return ""
     try:
@@ -333,6 +337,8 @@ def key_refusal_or_boundary(
             KeyRefusedError(message, review_error=KEY_OUT_OF_CREDIT), excerpt
         )
     source = limit_source(body) if status in {402, 403} else ""
+    if status in {402, 403} and body and len(body) > _LIMIT_SOURCE_SCAN_BYTES:
+        message += " (the answer was too long to check for a spent key limit)"
     if status == 403 and source in SPENT_LIMIT_SOURCES:
         # D1254: a spent key limit or budget refuses every later call
         # too, so it stops the review and advances the funding source the
@@ -1382,14 +1388,15 @@ class OpenRouterProvider:
 
     def _get_json(self, path: str, *, authed: bool = False) -> Json:
         url = f"{self._api_url}{path}"
-        resp = answered(
+        resp = read_again(
             lambda: self._transport.request(
                 "GET", url, self._headers(authed=authed), None, self._timeout_s
-            )
+            ),
+            self._sleep,
         )
-        if resp.status >= 500:
-            # A server error, not a refusal (#689): the completion POST
-            # path (`_send`) already keeps a 5xx as plain `BoundaryError`,
+        if resp.status >= 500 or resp.status in RETRYABLE:
+            # A passing error, not a refusal (#689, #1393): the completion
+            # POST path (`_send`) already keeps these as plain `BoundaryError`,
             # which `_refusal_cause` classifies as `MODEL_ERROR`. This GET
             # (the ZDR list, the model catalog, or the key preflight) used
             # to raise `PricingUnknownError` for any non-200, which
@@ -1717,27 +1724,16 @@ def parse_noul_decision(data: Json, provider: str) -> NoulDecision:
     response names `TypeSafe` for the `typesafe` slug), the usage reports
     a cost, and `is_byok` is exactly false. A refusal, a missing answer or
     a probability outside [0, 1] is "not answered"."""
-    served = data.get("provider")
-    if (
-        not isinstance(served, str)
-        or served.lower() != provider.split("/", maxsplit=1)[0].lower()
-    ):
-        raise BoundaryError(f"the decision came from {served!r}, not {provider!r}")
     usage = data.get("usage")
-    if not isinstance(usage, dict):
-        raise BoundaryError("the decision carries no usage")
-    reason = _no_byok_reason(usage)
-    if reason is not None:
-        raise BoundaryError(f"refused decision: {reason}")
-    cost = usage.get("cost")
-    if (
-        isinstance(cost, bool)
-        or not isinstance(cost, (int, float))
-        or not math.isfinite(cost)
-        or cost < 0
-    ):
-        raise BoundaryError("the decision reports no cost")
-    billed = Decimal(str(cost))
+    cost = usage.get("cost") if isinstance(usage, dict) else None
+    billed = (
+        Decimal(str(cost))
+        if isinstance(cost, (int, float))
+        and not isinstance(cost, bool)
+        and math.isfinite(cost)
+        and cost >= 0
+        else None
+    )
 
     def unanswered(message: str) -> BoundaryError:
         # The call was billed even though its answer is unusable: the
@@ -1746,6 +1742,19 @@ def parse_noul_decision(data: Json, provider: str) -> NoulDecision:
         error.reported_cost = billed
         return error
 
+    served = data.get("provider")
+    if (
+        not isinstance(served, str)
+        or served.lower() != provider.split("/", maxsplit=1)[0].lower()
+    ):
+        raise unanswered(f"the decision came from {served!r}, not {provider!r}")
+    if not isinstance(usage, dict):
+        raise BoundaryError("the decision carries no usage")
+    reason = _no_byok_reason(usage)
+    if reason is not None:
+        raise unanswered(f"refused decision: {reason}")
+    if billed is None:
+        raise BoundaryError("the decision reports no cost")
     answers = data.get("answers")
     answer = answers.get("q") if isinstance(answers, dict) else None
     if not isinstance(answer, dict) or answer.get("type") != "noul":

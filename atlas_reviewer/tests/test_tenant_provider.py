@@ -504,7 +504,7 @@ def test_a_price_table_refusal_with_a_cut_body_is_an_unknown_price(monkeypatch):
 
     monkeypatch.setattr(tenant_provider, "UrllibTransport", Table)
     with pytest.raises(PricingUnknownError, match="HTTP 404"):
-        tenant_provider._catalog_document("/model/x")
+        tenant_provider._catalog_document("/model/x", lambda _s: None)
 
 
 def test_the_adapters_status_refusal_keeps_the_body_excerpt():
@@ -660,6 +660,21 @@ def test_an_egress_refusal_fails_the_call_named():
     with pytest.raises(BoundaryError) as exc:
         provider.complete(PROMPT)
     assert "egress refused" in str(exc.value)
+
+
+def test_an_unsent_request_costs_nothing_and_is_not_sent_again():
+    """Issue #1393: a blocked address was read as a lost connection: three
+    requests, two waits, and three reservations held as possible spend."""
+    waits: list[float] = []
+    provider, transport = _provider(
+        [EgressRefused("egress refused: the endpoint's address is in 10.0.0.0/8")],
+        sleep=waits.append,
+    )
+    provider.preflight()
+    with pytest.raises(EgressRefused):
+        provider.complete(PROMPT)
+    assert (len(transport.calls), waits) == (1, [])
+    assert provider.budget.held_usd() == Decimal(0)
 
 
 def test_a_retryable_status_retries_within_the_call_cap():
@@ -830,7 +845,7 @@ def test_a_price_table_python_cannot_load_is_an_unknown_price(monkeypatch, raw):
 
     monkeypatch.setattr(tenant_provider, "UrllibTransport", Table)
     with pytest.raises(PricingUnknownError, match="non-JSON"):
-        tenant_provider._catalog_document("/model/x")
+        tenant_provider._catalog_document("/model/x", lambda _s: None)
 
 
 def test_a_response_too_large_on_the_tenant_adapter_is_served_and_unpriced():
@@ -936,15 +951,28 @@ def test_the_adapter_names_an_auth_error_and_keeps_the_key_out():
     assert CREDENTIALS.key not in str(exc.value)
 
 
-def test_the_adapter_wraps_an_egress_refusal_as_the_named_failure():
-    provider, _transport = _provider(
+def test_an_unsent_lens_turn_is_not_held_or_sent_again(tmp_path):
+    """Issue #1393: a request the egress check refused never left, so it is
+    no transport failure (which holds the reservation as possible spend)
+    and the loop does not resend it."""
+    from atlas_reviewer.attestation import Cause
+
+    from .test_lens_loop import attempt
+
+    provider, transport = _provider(
         [EgressRefused("egress refused: the endpoint's address is in 10.0.0.0/8")]
     )
     provider.preflight()
     model = TenantLensModel(provider, per_call=_resolved())
-    with pytest.raises(TransportError) as exc:
+    with pytest.raises(BoundaryError, match="egress refused") as exc:
         model.turn(_request(UserText("go")))
-    assert "egress refused" in str(exc.value)
+    assert not isinstance(exc.value, TransportError)
+    transport.calls.clear()
+    spend = Spend(AgenticLimits().resolve())
+    outcome, _model, _spend = attempt(tmp_path, [], model=model, spend=spend)
+    assert len(transport.calls) == 1
+    assert Cause.MODEL_REFUSED in outcome.causes
+    assert spend.snapshot()[1:] == (Decimal(0), Decimal(0))
 
 
 def test_the_adapter_worst_case_comes_from_operator_inputs():
@@ -1244,3 +1272,102 @@ def test_a_timed_out_turn_is_retried_only_when_another_timeout_fits(
     )
     assert Cause.TRANSPORT_ERROR in outcome.causes
     assert len(conn.calls) == requests
+
+
+# ------------------------------------------ the price table read, #1393
+
+
+@pytest.mark.parametrize(
+    ("steps", "reads", "error"),
+    [
+        ([(404, {})], 1, PricingUnknownError),
+        ([(408, {})], 3, BoundaryError),
+        ([(429, {})], 3, BoundaryError),
+        ([(503, {})], 3, BoundaryError),
+        ([BoundaryError("reset"), (200, {})], 2, None),
+    ],
+)
+def test_the_price_table_read_is_repeated_only_for_a_passing_error(
+    monkeypatch, steps, reads, error
+):
+    from atlas_reviewer import tenant_provider
+
+    asked = []
+
+    class Table:
+        def request(self, *_args, **_kw):
+            asked.append(1)
+            step = steps[min(len(asked), len(steps)) - 1]
+            if isinstance(step, Exception):
+                raise step
+            return HttpResponse(step[0], step[1], json.dumps(_catalog_doc()).encode())
+
+    monkeypatch.setattr(tenant_provider, "UrllibTransport", Table)
+    provider = TenantEndpointProvider(None, CREDENTIALS, sleep=lambda _s: None)
+    if error is None:
+        assert provider.preflight().model_id == CREDENTIALS.model
+    else:
+        with pytest.raises(error) as caught:
+            provider.preflight()
+        assert type(caught.value) is error
+    assert len(asked) == reads
+
+
+def test_cache_writes_with_no_listed_price_are_not_free():
+    """Issue #1393: a catalog entry without the rate gave 0, a real price,
+    so 100,000 tokens written to the cache settled at $0."""
+    terms = terms_from_catalog(_catalog_doc(prompt="0.000001"), CREDENTIALS.model)
+    assert terms.cache_write_rate is None
+    provider, _transport = _provider(
+        [
+            (
+                200,
+                _completion_body(
+                    prompt_tokens=100_000,
+                    completion_tokens=0,
+                    cache={"cached_tokens": 0, "cache_write_tokens": 100_000},
+                ),
+            )
+        ],
+        catalog=lambda _path: _catalog_doc(prompt="0.000001"),
+    )
+    provider.preflight()
+    provider.complete(PROMPT)
+    assert provider.budget.calls[0].actual_usd == Decimal("0.1")
+
+
+def _tenant_adapter(status, headers):
+    provider, _transport = _provider([(status, b"{}", headers)])
+    return TenantLensModel(provider)
+
+
+def _operator_adapter(status, headers):
+    from .test_tool_model import model
+
+    return model(*[HttpResponse(status, headers, b"{}")] * 2)[0]
+
+
+@pytest.mark.parametrize("adapter", [_tenant_adapter, _operator_adapter])
+@pytest.mark.parametrize(
+    ("named", "left", "wait"),
+    [("5", 600, 5.0), ("1", 600, 2.0), ("90", 600, 8.0), ("5", 3, 3.0)],
+)
+def test_the_loop_waits_as_long_as_a_refused_call_asked(
+    tmp_path, adapter, named, left, wait
+):
+    """Issue #1393: the longer of the loop's own two seconds and the
+    Retry-After, capped at 8 and at what the review has left."""
+    from dataclasses import replace
+
+    from .test_lens_loop import LIMITS, attempt
+
+    waits: list[float] = []
+    attempt(
+        tmp_path,
+        [],
+        model=adapter(429, {"Retry-After": named}),
+        deadline=left,
+        sleep=waits.append,
+        spend=Spend(replace(LIMITS, reservation_usd=Decimal(5)).resolve()),
+    )
+    assert waits == [wait]

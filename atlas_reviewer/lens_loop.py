@@ -76,8 +76,8 @@ model call
 that failed on the
 transport is a `TRANSPORT_ERROR` cause, retryable on its own -- the
 unread-file veto below still applies -- while a model error is not. A
-provider that refuses the call before any request -- a zero-data-retention
-or pricing refusal -- is its own `MODEL_REFUSED` cause, also not retried. A
+provider that refuses the call before any request -- a zero-data-retention,
+pricing or egress refusal -- is its own `MODEL_REFUSED` cause, also not retried. A
 timed-out request is retried once as its own reserved, counted call, only
 while the clocks leave room for one more timeout. Once `no_progress_turns`
 consecutive turns have brought the lens nothing new -- no successful call
@@ -193,6 +193,7 @@ from atlas_reviewer.call_facts import (
 )
 from atlas_reviewer.diffs import scope_text, split_files
 from atlas_reviewer.domain import Conclusion
+from atlas_reviewer.egress import EgressRefused
 from atlas_reviewer.grounding import (
     GroundingCommand,
     GroundingOutcome,
@@ -2496,6 +2497,8 @@ class _Progress:
     # per-call size the dollar reserve's two-call estimate uses, recorded
     # by `_place_call` so the reserve never re-prices a request itself.
     last_worst: Decimal | None = None
+    # The wait the newest failed call's answer named, 0 for none.
+    retry_after_s: float = 0.0
 
     def unread(self) -> tuple[str, ...]:
         """The changed files this attempt has not read the whole diff of.
@@ -2612,10 +2615,10 @@ def _stopped(found: LimitHit) -> tuple[Cause, str, LimitHit]:
 
 
 def _refusal_cause(exc: BoundaryError) -> Cause:
-    """A ZDR or pricing refusal the provider raised before any request
-    (#664) is its own cause, so a report can tell it from a model failure.
+    """A ZDR, pricing or egress refusal raised before any request was sent
+    (#664, #1393) is its own cause, so a report can tell it from a model failure.
     Any other boundary error stays `MODEL_ERROR`."""
-    if isinstance(exc, BudgetRefusedError | PricingUnknownError):
+    if isinstance(exc, BudgetRefusedError | PricingUnknownError | EgressRefused):
         return Cause.MODEL_REFUSED
     return Cause.MODEL_ERROR
 
@@ -2850,9 +2853,10 @@ def _place_call(
             # a fresh attempt with the retry preamble.
             return p.cut(Cause.CONTENT_FILTER, _failure_detail(exc))
         if _refusal_cause(exc) == Cause.MODEL_REFUSED:
-            # A ZDR or a worst-case pricing refusal is a decision, not a
-            # failure: it is not retried (D49).
+            # A ZDR, a worst-case pricing or an egress refusal is a
+            # decision, not a failure: it is not retried (D49).
             return p.cut(Cause.MODEL_REFUSED, str(exc))
+        p.retry_after_s = exc.retry_after_s or 0.0
         return f"{_failure_detail(exc)}{reserved.note}"
     spend.settle(worst, reply.cost_usd)
     usage(reply.cost_usd if valid_cost(reply.cost_usd) else worst)
@@ -4015,9 +4019,11 @@ def run_attempt(
             if len(failures) > limits.call_retries:
                 return _finish(p.cut(Cause.MODEL_ERROR, _failed_calls(failures)), p)
             # The same request is sent again after a backoff of 2s times
-            # the failed calls so far, once the clocks still allow a turn
-            # (D49). The resend's span names which attempt it is.
-            sleep(CALL_RETRY_BACKOFF_S * len(failures))
+            # the failed calls so far, or the longer wait the provider named
+            # (#1393), once the clocks still allow a turn (D49). The resend's
+            # span names which attempt it is.
+            wait = max(CALL_RETRY_BACKOFF_S * len(failures), p.retry_after_s)
+            sleep(min(wait, max(wait_until - clock.monotonic(), 0.0)))
             stopped = _time_up(
                 p, clock, limits, review_deadline, review_started,
                 lens_deadline, attempt_start,

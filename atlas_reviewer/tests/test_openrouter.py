@@ -3232,3 +3232,77 @@ def test_a_flagged_403_and_an_in_flight_402_stay_per_call_errors():
     assert limit_source(b"[" * 60_000) == ""
     assert limit_source(b'{"error": {"metadata": {"limit_source": 3}}}') == ""
     assert limit_source(b" " * (64 * 1024 + 1)) == ""
+
+
+class _Reads(OpenRouterFake):
+    """Answers the reads of one path from `steps`, repeating the last."""
+
+    def __init__(self, path, *steps):
+        super().__init__(reply(completion()))
+        self.path, self.steps, self.reads = path, list(steps), 0
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        if not str(url).endswith(self.path):
+            return super().request(method, url, headers, body, timeout_s, max_bytes)
+        self.reads += 1
+        step = self.steps.pop(0) if len(self.steps) > 1 else self.steps[0]
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+READ_FAILURES = [
+    # status, reads made, whether it reads as a refusal
+    (404, 1, True),
+    (408, 3, False),
+    (429, 3, False),
+    (503, 3, False),
+]
+
+
+@pytest.mark.parametrize("path", ["/key", f"/model/{MODEL_ID}", "/endpoints/zdr"])
+@pytest.mark.parametrize(("status", "reads", "refusal"), READ_FAILURES)
+def test_a_price_or_key_read_is_repeated_only_for_a_passing_error(
+    path, status, reads, refusal
+):
+    """Issue #1393: a 408 or a 429 read as a pricing refusal, and one blip
+    ended the review before its first model call."""
+    fake = _Reads(path, reply({}, status=status))
+    with pytest.raises(BoundaryError, match=f"HTTP {status}") as caught:
+        provider(fake).load_terms()
+    assert isinstance(caught.value, PricingUnknownError) is refusal
+    assert fake.reads == reads
+
+
+def test_a_read_waits_as_told_and_takes_the_answer_that_follows():
+    waits: list[float] = []
+    busy = HttpResponse(429, {"Retry-After": "5"}, b"")
+    fake = _Reads("/key", BoundaryError("reset"), busy, reply(key_status()))
+    OpenRouterProvider(fake, KEY, sleep=waits.append).preflight()
+    assert waits == [2.0, 5.0]
+
+
+def test_a_read_that_timed_out_is_not_repeated():
+    fake = _Reads("/key", TransportTimeoutError("timed out"))
+    with pytest.raises(TransportTimeoutError):
+        provider(fake)
+    assert fake.reads == 1
+
+
+def test_a_key_status_with_no_limit_field_is_not_an_unlimited_key():
+    """Issue #1393: only an explicit null means unlimited."""
+    with pytest.raises(PricingUnknownError, match="no limit field"):
+        parse_key_status({"data": {"usage": 0}}, allow_unlimited=True)
+    status = parse_key_status(
+        {"data": {"limit": None, "usage": 0}}, allow_unlimited=True
+    )
+    assert status.limit is None
+
+
+def test_an_answer_too_long_to_check_for_a_spent_limit_says_so():
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+
+    body = _limit_body(403, "openrouter_key_limit") + b" " * (64 * 1024)
+    error = key_refusal_or_boundary(403, "OpenRouter HTTP 403 for https://x", body=body)
+    assert not isinstance(error, KeyRefusedError)
+    assert "too long to check for a spent key limit" in str(error)
