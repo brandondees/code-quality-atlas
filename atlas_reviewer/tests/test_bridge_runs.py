@@ -638,6 +638,41 @@ def test_an_all_skipping_baseline_is_inconclusive(tmp_path):
     assert result.outcome_reason == "no test ran in the baseline run"
 
 
+def test_a_suite_with_subtests_gets_a_verdict(tmp_path):
+    """Issue #1461: pytest 9 counts subtests in two words on its summary
+    line ("1 passed, 2 subtests passed"), and that line is still the
+    summary a verdict reads."""
+    source = trees(
+        {
+            "calc.py": (
+                b"def total(xs):\n"
+                b"    if not xs:\n"
+                b"        return 0\n"
+                b"    if xs is None:\n"
+                b"        return -1\n"
+                b"    return sum(xs)\n"
+            ),
+            "test_calc.py": (
+                b"import unittest\n\nfrom calc import total\n\n\n"
+                b"class TestTotal(unittest.TestCase):\n"
+                b"    def test_totals(self):\n"
+                b"        for xs in ([1, 2], [3]):\n"
+                b"            with self.subTest(xs=xs):\n"
+                b"                self.assertEqual(total(xs), sum(xs))\n"
+            ),
+        }
+    )
+    (pinned, unpinned), _ = calls(
+        tmp_path,
+        ("mutate", {"path": "calc.py", "line": 2, "operator": "negate-condition"}),
+        ("mutate", {"path": "calc.py", "line": 4, "operator": "remove-guard"}),
+        source=source,
+    )
+    assert pinned.outcome is MutantOutcome.KILLED, pinned.outcome_reason
+    assert unpinned.outcome is MutantOutcome.SURVIVED, unpinned.outcome_reason
+    assert "1 passed" in render(unpinned)
+
+
 def test_a_baseline_with_nothing_collected_is_inconclusive(tmp_path):
     result = one(
         tmp_path,
@@ -1268,6 +1303,58 @@ class TestParseSummary:
         summary = parse_summary("1 failed, 2 passed, 3 skipped, 1 warning in 1s")
         assert summary.render() == "2 passed, 1 failed, 3 skipped, 1 warnings"
 
+    @pytest.mark.parametrize(
+        ("line", "counts", "failures"),
+        [
+            # pytest 8
+            ("1 passed in 0.01s", {"passed": 1}, 0),
+            ("2 passed, 1 warning in 0.02s", {"passed": 2, "warnings": 1}, 0),
+            (
+                "1 failed, 3 passed, 2 errors in 1.50s",
+                {"failed": 1, "passed": 3, "errors": 2},
+                3,
+            ),
+            ("9 passed in 75.04s (0:01:15)", {"passed": 9}, 0),
+            ("===== 1 failed, 1 passed in 75.04s (0:01:15) =====",
+             {"failed": 1, "passed": 1}, 1),
+            # pytest 9, whose subtests are counted in two words
+            (
+                "1 passed, 2 subtests passed in 0.01s",
+                {"passed": 1, "subtests passed": 2},
+                0,
+            ),
+            (
+                "1 failed, 3 passed, 1 subtests failed in 0.1s",
+                {"failed": 1, "passed": 3, "subtests failed": 1},
+                2,
+            ),
+            (
+                "1 passed, 1 skipped, 1 subtests skipped in 0.1s",
+                {"passed": 1, "skipped": 1, "subtests skipped": 1},
+                0,
+            ),
+            (
+                "4 passed, 1 warning, 6 subtests passed in 75.04s (0:01:15)",
+                {"passed": 4, "warnings": 1, "subtests passed": 6},
+                0,
+            ),
+        ],
+    )  # fmt: skip
+    def test_the_shapes_pytest_8_and_9_print(self, line, counts, failures):
+        summary = parse_summary(line)
+        assert summary is not None
+        assert dict(summary.counts) == counts
+        assert summary.failures == failures
+        assert summary.ran_any
+
+    def test_a_sentence_with_a_time_in_it_is_no_summary(self):
+        text = "1 passed in 0.01s\n3 rows were written in 0.2s\n"
+        assert parse_summary(text).count("passed") == 1
+
+    def test_subtests_alone_are_not_a_test_that_ran(self):
+        summary = parse_summary("1 skipped, 2 subtests passed in 0.01s")
+        assert summary is not None and not summary.ran_any
+
     def test_an_empty_summary_renders_as_no_counts(self):
         assert parse_summary("no tests ran in 0.01s").render() == "no test ran"
 
@@ -1338,6 +1425,17 @@ class TestMutantOutcome:
         assert (outcome, reason) == (
             MutantOutcome.KILLED,
             "the mutated run failed 7 tests against the baseline's 1",
+        )
+
+    def test_one_more_failing_subtest_kills_against_a_failing_baseline(self):
+        outcome, reason = self.judged(
+            baseline_code=1, baseline_text=b"1 failed, 2 subtests passed in 0.5s\n",
+            mutated_code=1,
+            mutated_text=b"1 failed, 1 subtests failed, 1 subtests passed in 0.5s\n",
+        )  # fmt: skip
+        assert (outcome, reason) == (
+            MutantOutcome.KILLED,
+            "the mutated run failed 2 tests against the baseline's 1",
         )
 
     def test_a_mutant_that_passes_against_a_failing_baseline_survives(self):
@@ -3660,6 +3758,12 @@ def test_a_failing_baseline_is_the_bar_a_mutant_must_beat():
     ).decode()
     assert parse_sweep_spec("atlas-sweep:0:1:" + noisy + "\n", spec, 2).outcome == (
         "survived"
+    )
+    # A failing subtest is a failure the baseline did not have (#1461).
+    subtest = "2 failed, 40 passed, 1 subtests failed in 1s"
+    assert (
+        parse_sweep_spec("atlas-sweep:0:1:" + tail(subtest) + "\n", spec, 2).outcome
+        == "killed"
     )
     unreadable = "atlas-sweep:0:1:" + tail("collected nothing") + "\n"
     assert parse_sweep_spec(unreadable, spec, 2).outcome == "inconclusive"

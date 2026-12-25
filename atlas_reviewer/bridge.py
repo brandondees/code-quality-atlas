@@ -212,11 +212,14 @@ _REPLY = re.compile(
 )
 # The final pytest summary line, `-q`'s last line of output: counts and
 # labels, or "no tests ran", then the elapsed seconds. Nothing else in the
-# output is parsed for anything.
+# output is parsed for anything. A label is one word, or one of pytest 9's
+# `subtests <outcome>` pairs (issue #1461); no other two words are one, so a
+# sentence that ends in a time is not a summary.
+_LABEL = r"(?:subtests )?[a-z]+"
 _SUMMARY = re.compile(
-    r"^[= ]*((?:\d+ [a-z]+(?:, )?)+|no tests ran) in \d+(?:\.\d+)?s.*[= ]*$"
+    rf"^[= ]*((?:\d+ {_LABEL}(?:, )?)+|no tests ran) in \d+(?:\.\d+)?s.*[= ]*$"
 )
-_SUMMARY_TOKENS = re.compile(r"(\d+) ([a-z]+)")
+_SUMMARY_TOKENS = re.compile(rf"(\d+) ({_LABEL})")
 _PLURAL = {"error": "errors", "warning": "warnings"}
 _DIGIT = re.compile(r"\d+", re.ASCII)
 _MUT_COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -781,12 +784,20 @@ class TestSummary:
         return sum(n for name, n in self.counts if name == label)
 
     @property
+    def failures(self) -> int:
+        """The failures one run is compared by (D1295, D1315): failed and
+        errored tests, and failed subtests, so one more failing subtest is
+        one more failure."""
+        return sum(
+            self.count(label) for label in ("failed", "errors", "subtests failed")
+        )
+
+    @property
     def ran_any(self) -> bool:
         """Whether a test is reported to have run to a pass or a failure:
-        skips and deselections are not runs."""
-        return self.ran and any(
-            self.count(label) for label in ("passed", "failed", "errors")
-        )
+        skips and deselections are not runs, and a subtest that passed
+        does not speak for the test around it."""
+        return self.ran and bool(self.count("passed") or self.failures)
 
     def render(self) -> str:
         """The counts as one controller-written fragment, in the order a
@@ -2142,7 +2153,7 @@ def _against_failing_baseline(
     sweep's own rule, D1295): the mutant lives when its run fails no more
     tests than the baseline did, and is killed only by a failure the
     baseline did not have."""
-    failed = summary_mutated.count("failed") + summary_mutated.count("errors")
+    failed = summary_mutated.failures
     if failed <= baseline_failed:
         return (
             MutantOutcome.SURVIVED,
@@ -2185,9 +2196,7 @@ def mutant_outcome(
             MutantOutcome.INCONCLUSIVE,
             "the baseline run's output carries no summary",
         )
-    baseline_failed = summary_baseline.count("failed") + summary_baseline.count(
-        "errors"
-    )
+    baseline_failed = summary_baseline.failures
     if baseline.code == 1 and not baseline_failed:
         return (
             MutantOutcome.INCONCLUSIVE,
@@ -5082,12 +5091,6 @@ def parse_sweep_baseline(text: str, group: SweepGroup) -> int | None:
     return baselines.get(group.module)
 
 
-_FAILED_COUNT_RE = re.compile(r"(\d+) (?:failed|errors?)\b")
-# A pytest summary line ends "... in 1.23s" (or "in 0:00:01"); diagnostics
-# that merely mention a count do not.
-_SUMMARY_LINE_RE = re.compile(r"\bin \d[\d:.]*s?(?: \(\d+:\d+:\d+\))?\W*$")
-
-
 def _last_line(tail_b64: str) -> str:
     """The last non-empty line of a sweep run's captured tail, cut to 80
     characters, for a verdict note that says what the count was read from."""
@@ -5100,21 +5103,15 @@ def _last_line(tail_b64: str) -> str:
 
 
 def _failed_count(tail_b64: str) -> int | None:
-    """Failed plus errored tests named by a pytest summary tail (the
-    base64 of the run's last bytes), or None when the tail names none."""
+    """The failures named by a pytest summary tail (the base64 of the
+    run's last bytes), read by the same parser a `mutate` run's output is,
+    or None when the tail names none."""
     try:
         tail = base64.b64decode(tail_b64).decode("utf-8", errors="replace")
     except ValueError:
         return None
-    # Only the summary line (the last non-empty one): a failure's own
-    # assertion text may name numbers and the word "errors" too.
-    lines = [line for line in tail.splitlines() if line.strip()]
-    if not lines:
-        return None
-    if not _SUMMARY_LINE_RE.search(lines[-1]):
-        return None
-    counts = [int(n) for n in _FAILED_COUNT_RE.findall(lines[-1])]
-    return sum(counts) if counts else None
+    summary = parse_summary(tail)
+    return (summary.failures or None) if summary is not None else None
 
 
 def parse_sweep_baseline_failed(text: str, group: SweepGroup) -> int | None:
