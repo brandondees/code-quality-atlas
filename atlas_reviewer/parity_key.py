@@ -177,7 +177,8 @@ _SIBLING_LOOKED = re.compile(
     r"(?:checked|searched|swept|scanned|reviewed|read|looked)\b"
     # "lines 10 and 20 are guarded", and never "are never guarded".
     r"|^(?!.*(?:\b(?:not|never|none|neither|nor|no)\b|n['\u2019]t\b))"
-    r".*\b(?:all|both|each|is|are)(?:\s+\w+)?\s+guarded\W*$",
+    r".*(?:\b(?:all|both|each|is|are)(?:\s+\w+)?\s+|^\W*)"
+    r"guarded(?:\s+(?:by|at|in|with)\b.*)?\W*$",
     re.IGNORECASE | re.DOTALL,
 )
 _SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")

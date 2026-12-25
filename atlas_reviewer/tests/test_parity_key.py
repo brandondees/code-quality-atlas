@@ -955,6 +955,8 @@ def test_sibling_credit_is_marked_and_not_independently_verified():
         ("No other site. I checked foo.py:3 and lines 10-12.", set()),
         ("none; lines 10 and 20 are guarded", set()),
         ("none; lines 10 and 20 are already guarded.", set()),
+        ("none; lines 10 and 20 are guarded by the check above", set()),
+        ("none; guarded at lines 10 and 20", set()),
         ("None else is safe: lines 40 and 52 are never guarded", {40, 52}),
         ("None else is safe: lines 40 and 52 aren't guarded", {40, 52}),
         ("No other caller does it: lines 40, 52 are not yet guarded", {40, 52}),
