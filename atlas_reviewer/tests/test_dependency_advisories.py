@@ -84,6 +84,27 @@ def test_a_name_at_a_hunks_end_takes_no_version_from_the_next():
     assert _pins(diff) == []
 
 
+def test_a_comment_line_is_not_carried_on_to_the_pin_below_it():
+    diff = _diff(
+        "requirements.txt",
+        "@@ -0,0 +1,4 @@\n+# see C:\\pins\\\n+foo==1.2.3\n+bar==1.3\\\n+# why\\\n",
+    )
+    assert [pin[1:3] for pin in _pins(diff)] == [("foo", "1.2.3"), ("bar", "1.3")]
+
+
+def test_a_requirement_over_very_many_lines_is_read_in_linear_time():
+    """The author picks how many lines carry on: 80,000 of them took 25 s
+    when each was joined to all those before it."""
+    lines = 40_000
+    diff = _diff(
+        "requirements.txt",
+        f"@@ -0,0 +1,{lines} @@\n" + ("+" + "a" * 60 + "\\\n") * lines,
+    )
+    started = time.process_time()
+    assert _pins(diff) == []
+    assert time.process_time() - started < 2
+
+
 def test_a_version_that_is_more_than_a_plain_one_pins_nothing():
     """`===` takes any text, and a part of it is another version."""
     diff = _diff(

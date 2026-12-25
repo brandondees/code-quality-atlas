@@ -251,30 +251,30 @@ def _requirement_pins(
     pin is new when an added line holds a part of it, and stands at the
     first one that does: an added `--hash` under an old pin changes none."""
     out: list[tuple[str, str, int]] = []
-    joined = ""
-    # Where each joined line ends in `joined`, whether it was added, and its
-    # number.
-    parts: list[tuple[int, bool, int]] = []
+    # Each line of the requirement, whether it was added, and its number. They
+    # are joined once, at its end: the author picks how many there are.
+    parts: list[tuple[str, bool, int]] = []
 
     def flush() -> None:
-        nonlocal joined
-        if m := _REQ.match(joined):
+        if m := _REQ.match("".join(text for text, _, _ in parts)):
             start = 0
-            for end, added, n in parts:
-                if added and start < m.end() and joined[start:end].strip():
+            for text, added, n in parts:
+                if added and start < m.end() and text.strip():
                     out.append((m.group(1), m.group(2), n))
                     break
-                start = end
-        joined = ""
+                start += len(text)
         parts.clear()
 
     for added, line, n in lines:
         if n == 0:
             flush()
             continue
-        carries_on = line.endswith("\\")
-        joined += line[:-1] if carries_on else line
-        parts.append((len(joined), added, n))
+        comment = line.lstrip().startswith("#")
+        # pip ends the requirement at a comment line, backslash or not.
+        carries_on = line.endswith("\\") and not comment
+        if comment:
+            line = " " + line
+        parts.append((line[:-1] if carries_on else line, added, n))
         if not carries_on:
             flush()
     flush()
