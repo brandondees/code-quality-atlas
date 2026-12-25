@@ -3,13 +3,16 @@
 lenses that name the same defect collapse into one representative that
 carries every lens attribution. Pure: no bridge, no model, no ledger."""
 
+from dataclasses import replace
+
 from atlas_reviewer.dedupe import (
     SPAN_PROXIMITY_LINES,
     claim_key,
     dedupe,
+    dedupe_with_folds,
     same_target,
 )
-from atlas_reviewer.findings import MintedFinding
+from atlas_reviewer.findings import CoCitation, MintedFinding
 from atlas_reviewer.lens_contract import (
     Attribution,
     DesignRef,
@@ -185,3 +188,70 @@ def test_distinct_findings_keep_their_mint_order():
         minted("c", 3, finding=a_finding(location=WholeFile("config/keys.py"))),
     ]
     assert [f.id for f in dedupe(findings)] == ["L1-F1", "L2-F1", "L3-F1"]
+
+
+def cited(finding: MintedFinding) -> list[tuple[str, str, str]]:
+    return [(c.id, str(c.location), c.finding) for c in finding.also_cited]
+
+
+def test_a_second_site_from_one_lens_stays_on_the_kept_finding():
+    """Issue #1424: one lens reports the same defect at two lines inside
+    the window. One finding stands, and the other line stays on it."""
+    text = "SQL built by string concatenation"
+    (kept,) = dedupe(
+        [
+            minted("security", 1, finding=a_finding(finding=text)),
+            minted(
+                "security",
+                1,
+                2,
+                finding=a_finding(finding=text, location=LineRange("calc.py", 9, 9)),
+            ),
+        ]
+    )
+    assert (kept.id, str(kept.finding.location)) == ("L1-F1", "calc.py:2")
+    assert cited(kept) == [("L1-F2", "calc.py:9", text)]
+    assert kept.lenses == ()
+
+
+def test_the_stronger_finding_keeps_the_first_reported_line():
+    """The representative is the more severe finding even when it was
+    minted second; the line that opened the cluster is the kept citation."""
+    weak = minted("naming", 1)
+    strong = minted(
+        "tracing", 2, severity=Severity.MAJOR, location=LineRange("calc.py", 9, 9)
+    )
+    (kept,) = dedupe([weak, strong])
+    assert kept.id == "L2-F1"
+    assert cited(kept) == [("L1-F1", "calc.py:2", weak.finding.finding)]
+    assert kept.lenses == ("naming", "tracing")
+
+
+def test_a_carried_copy_keeps_a_merged_findings_citations_and_lenses():
+    """Issue #1424: the follow-up review's second pass meets a finding the
+    merge call already built. Its kept citations and all its lenses move to
+    the carried copy that stands for it."""
+    held = CoCitation("L2-F1", LineRange("calc.py", 40, 40), "the total is wrong")
+    merged = replace(minted("a", 1), lenses=("a", "b"), also_cited=(held,))
+    prior = replace(minted("c", 9), id="P1", carried=True)
+    kept, folds = dedupe_with_folds([prior, merged])
+    assert [f.id for f in kept] == ["P1"]
+    assert kept[0].lenses == ("c", "a", "b")
+    assert kept[0].also_cited == (held,)
+    assert folds == {"L1-F1": "P1"}
+
+
+def test_a_citation_two_members_hold_is_kept_once():
+    held = CoCitation("L3-F1", LineRange("calc.py", 40, 40), "the total is wrong")
+    one = replace(minted("a", 1), also_cited=(held,))
+    two = replace(minted("b", 2), also_cited=(held,))
+    (kept,) = dedupe([one, two])
+    assert kept.also_cited == (held,)
+
+
+def test_a_line_the_kept_range_covers_adds_no_citation():
+    wide = minted("a", 1, location=LineRange("calc.py", 1, 5))
+    (kept,) = dedupe([wide, minted("b", 2)])
+    assert kept.also_cited == ()
+    (same,) = dedupe([minted("a", 1), minted("b", 2)])
+    assert same.also_cited == ()

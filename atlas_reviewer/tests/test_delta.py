@@ -7,6 +7,7 @@ each kills is named. The quote check itself is the re-assessment judge's
 (shared, not re-pinned here); what is pinned here is what the delta
 review does around it."""
 
+import difflib
 import json
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from atlas_reviewer.attestation import CheckedFinding
 from atlas_reviewer.delta import (
     DELTA_DIFF_CHARS,
+    CarryResult,
     DeltaScope,
     _patch_removed,
     apply_carry,
@@ -25,6 +27,8 @@ from atlas_reviewer.delta import (
     delta_block,
     delta_scope,
     fallback_decisions,
+    followed_to_head,
+    judged_carry,
     parse_carry_reply,
     parse_decision_reply,
     parse_prior_line,
@@ -35,6 +39,7 @@ from atlas_reviewer.lens_contract import (
     ContractError,
     Finding,
     LineRange,
+    PullBody,
     Route,
     Severity,
     Valence,
@@ -42,8 +47,11 @@ from atlas_reviewer.lens_contract import (
 )
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
-from atlas_reviewer.quotes import QuoteSource
-from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
+from atlas_reviewer.quotes import QuoteSource, SourceText
+from atlas_reviewer.redact import TRUNCATION_MARKER
+from atlas_reviewer.source_archive import UnpackLimits
+
+from .helpers import source_tarball
 
 OLD = "a" * 40
 NEW = "b" * 40
@@ -478,6 +486,7 @@ def test_the_delta_scope_is_the_ranges_touched_paths():
     # removal evidence lives. A gate path with no patch still refuses
     # on evidence, so the wider set cannot accept more.
     assert scope.resolution_paths == frozenset({"calc.py", "docs/from-main.md"})
+    assert scope.patchless == scope.resolution_paths
     assert scope.note == ""
     assert github.calls == [
         ("get_compare", "example-org/example-app", f"{OLD}...{NEW}"),
@@ -579,6 +588,126 @@ def test_a_comparison_without_a_files_array_is_untrusted():
     # shrink the review (round-1 m3).
     assert scope.resolution_paths == frozenset()
     assert "could not be fetched" in scope.note
+
+
+# ------------------------------------------- a push that merged the base
+
+
+def _changed_file(name: str, sha: str, patch: str | None, **more: object) -> dict:
+    entry = {"filename": name, "status": "modified", "sha": sha, **more}
+    return entry if patch is None else {**entry, "patch": patch}
+
+
+def _merged_base(
+    range_files: list[dict],
+    before: list[dict],
+    after: list[dict],
+    pull_paths: tuple[str, ...] = ("calc.py",),
+) -> DeltaScope:
+    """The scope of a push that merged `main`: GitHub's answers for the
+    range, and for the pull request's own diff at each of the two heads."""
+    answers = {
+        f"{OLD}...{NEW}": range_files,
+        f"main...{OLD}": before,
+        f"main...{NEW}": after,
+    }
+
+    class Compares(_FakeGitHub):
+        def get_compare(self, repo: str, base: str, head: str) -> dict[str, object]:
+            files = answers[f"{base}...{head}"]
+            if files is UNREADABLE:
+                raise BoundaryError("the comparison could not be read")
+            return {"merge_base_commit": {"sha": OLD}, "files": files}
+
+    return delta_scope(Compares({}), EVENT, "main", pull_paths)
+
+
+UNREADABLE: list[dict] = []
+OWN = _changed_file("calc.py", "b1", "@@ -1 +1 @@\n-old\n+new")
+OWN_AGAIN = _changed_file("calc.py", "b2", "@@ -1 +1 @@\n-old\n+newer")
+OWN_PUSHED = _changed_file("calc.py", "b2", "@@ -1 +1 @@\n-new\n+newer")
+FROM_BASE = _changed_file("base.py", "c2", "@@ -4 +4 @@\n-x = 1\n+x = 2")
+
+
+def test_a_merge_of_the_base_with_its_files_in_the_range_is_an_empty_delta():
+    """Issue #1479: the comparison of the two heads holds the merged code."""
+    scope = _merged_base([FROM_BASE], [OWN], [OWN])
+    assert scope.note == ""
+    assert scope.range_diff == "" and scope.shown() == ""
+    assert delta_block(scope, None) == (None, ())
+    # The evidence for a fixed finding is still the whole range.
+    assert scope.resolution_paths == frozenset({"base.py"})
+    assert scope.removed == {"base.py": ((4, "x = 1"),)}
+
+
+def test_a_merge_with_one_own_commit_shows_only_the_own_file():
+    scope = _merged_base([FROM_BASE, OWN_PUSHED], [OWN], [OWN_AGAIN])
+    assert "+newer" in scope.range_diff and "base.py" not in scope.range_diff
+    left_out = "(1 file(s) that only the merged base branch changed are left out.)"
+    assert scope.shown().startswith(left_out)
+    block, _omissions = delta_block(scope, None)
+    assert block is not None and left_out in block.content.text
+    # A finding on the merged file may have been fixed by the merge: the
+    # carry-forward, which cites that file, is shown its patch.
+    assert "-x = 1" in scope.shown({"base.py"})
+    assert "left out" not in scope.shown({"base.py"})
+
+
+def test_a_file_the_push_took_out_of_the_pull_request_still_shows():
+    gone = _changed_file("new.py", "d1", "@@ -1 +0,0 @@\n-v = 1", status="removed")
+    added = _changed_file("new.py", "d1", "@@ -0,0 +1 @@\n+v = 1", status="added")
+    scope = _merged_base([FROM_BASE, gone], [OWN, added], [OWN])
+    assert "-v = 1" in scope.range_diff and "base.py" not in scope.range_diff
+    assert scope.removed["new.py"] == ((1, "v = 1"),)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (UNREADABLE, [OWN]),
+        ([OWN], UNREADABLE),
+        # Past the cap, the pull request's own files are not all known.
+        ([OWN], [OWN] * 300),
+        # The merge kept the branch's `config.py` over a change on the base:
+        # the pull request changed, and the range does not name the file.
+        ([OWN], [OWN, _changed_file("config.py", "e1", "@@ -1 +1 @@\n-b\n+a")]),
+        # The same for a file that was already in the pull request.
+        ([OWN], [_changed_file("calc.py", "b1", "@@ -1 +1 @@\n-main\n+new")]),
+    ],
+)
+def test_nothing_is_left_out_when_the_own_files_are_not_proved(before, after):
+    scope = _merged_base([FROM_BASE], before, after)
+    assert "+x = 2" in scope.range_diff and not scope.base_diffs
+
+
+def test_a_big_merge_does_not_turn_the_follow_up_into_a_full_review():
+    """A range at GitHub's cap may be cut, but the pull request's own diff at
+    the two heads shows which of its files the push changed."""
+    merged = [
+        _changed_file(f"base{i}.py", "c", "@@ -1 +1 @@\n-a\n+b") for i in range(299)
+    ]
+    scope = _merged_base([*merged, OWN_PUSHED], [OWN], [OWN_AGAIN])
+    assert scope.note == "" and "+newer" in scope.range_diff
+    assert "base7.py" not in scope.range_diff
+    # The own change is past the cut, or the list is also malformed: refused.
+    for files in ([*merged, FROM_BASE], [*merged, OWN_PUSHED, {"status": "added"}]):
+        refused = _merged_base(files, [OWN], [OWN_AGAIN])
+        assert "not fully known" in refused.note
+        assert refused.resolution_paths == frozenset()
+
+
+def test_a_push_inside_the_pull_request_reads_no_other_comparison():
+    github = _FakeGitHub({"merge_base_commit": {"sha": OLD}, "files": [OWN_PUSHED]})
+    delta_scope(github, EVENT, "main", ("calc.py",))
+    assert len(github.calls) == 1
+
+
+def test_the_highlight_block_carries_repository_text_unredacted():
+    """D33: regex redaction of code mangles review input, and the other two
+    turns that carry this diff send it as it is."""
+    code = 'token = "ghp_' + "a" * 36 + '"'
+    block, _omissions = delta_block(_delta(range_diff=RANGE_DIFF + "+" + code), None)
+    assert block is not None and code in block.content.text
 
 
 # ------------------------------------------------------------- the turn
@@ -1190,7 +1319,7 @@ def _delta(**overrides: object) -> DeltaScope:
 
 
 def test_the_delta_highlight_block_is_the_incremental_diff():
-    block, omissions = delta_block(_delta(), None, Redactor())
+    block, omissions = delta_block(_delta(), None)
     assert block is not None and block.label == "delta-diff"
     assert "+new" in block.content.text
     assert "-old" in block.content.text
@@ -1200,7 +1329,7 @@ def test_the_delta_highlight_block_is_the_incremental_diff():
 
 def test_a_delta_highlight_block_over_its_cap_is_cut_with_the_marker():
     delta = _delta(range_diff="x" * (DELTA_DIFF_CHARS + 100))
-    block, omissions = delta_block(delta, None, Redactor())
+    block, omissions = delta_block(delta, None)
     assert block is not None
     assert len(block.content.text) == DELTA_DIFF_CHARS + len(TRUNCATION_MARKER)
     assert block.content.text.endswith(TRUNCATION_MARKER)
@@ -1209,22 +1338,252 @@ def test_a_delta_highlight_block_over_its_cap_is_cut_with_the_marker():
 
 def test_a_delta_highlight_block_the_room_cannot_hold_is_omitted_whole():
     delta = _delta()
-    block, omissions = delta_block(delta, 10, Redactor())
+    block, omissions = delta_block(delta, 10)
     assert block is None
     assert any("left out" in omission.detail for omission in omissions)
     # A room that holds the block yields it whole.
-    block, omissions = delta_block(delta, 4_096, Redactor())
+    block, omissions = delta_block(delta, 4_096)
     assert block is not None
     assert omissions == ()
 
 
 def test_an_empty_or_unestablished_delta_builds_no_highlight_block():
     # A merge-only push: established, but no material to highlight.
-    block, omissions = delta_block(_delta(range_diff=""), None, Redactor())
+    block, omissions = delta_block(_delta(range_diff=""), None)
     assert block is None and omissions == ()
     # The delta that could not be established: the review is an ordinary
     # full review, with no incremental payload to send.
     block, omissions = delta_block(
-        _delta(note="the delta range could not be established"), None, Redactor()
+        _delta(note="the delta range could not be established"), None
     )
     assert block is None and omissions == ()
+
+
+# ------------------------------------------ marked quotes, moved lines (#1476)
+
+
+@pytest.mark.parametrize(
+    ("quote", "accepted"),
+    [
+        ("    eval(x)", True),
+        ("-    eval(x)", True),
+        ("-    eval(x)\n-    log(x)", True),
+        ("- item", True),
+        ("-- a comment", True),
+        ("--- a comment", True),
+        ("    keep(x)", False),
+        ("-    keep(x)", False),
+        ("-    eval(x)\n     keep(x)", False),
+        ("--    eval(x)", False),
+        ("-", False),
+        ("-\n\n", False),
+        ("+    eval(x)", False),
+    ],
+)
+def test_a_quote_that_keeps_the_diffs_marker_is_read_without_it(quote, accepted):
+    """Issue #1476: the turn shows removed lines with their `-`, and a line
+    copied that way is the same evidence. A line the range did not remove is
+    refused either way, and a bare marker quotes nothing."""
+    pool = _removed(
+        (2, "    eval(x)"), (3, "    log(x)"), (3, ""), (4, "- item"), (4, "-- a comment")
+    )  # fmt: skip
+    result = apply_carry(
+        [_prior("P1", "evaluates input")],
+        [],
+        [],
+        [("P1", "removed", quote)],
+        frozenset({"calc.py"}),
+        pool,
+        tolerance=3,
+    )
+    assert bool(result.resolved) is accepted
+
+
+def _push(old: list[str], new: list[str], **entry: object) -> DeltaScope:
+    """The delta scope of one push that rewrote calc.py's lines."""
+    patch = "".join(
+        f"{line}\n" for line in list(difflib.unified_diff(old, new, lineterm=""))[2:]
+    )
+    item = {"filename": "calc.py", "status": "modified", "patch": patch, **entry}
+    return delta_scope(
+        _FakeGitHub({"merge_base_commit": {"sha": OLD}, "files": [item]}), EVENT
+    )
+
+
+def _kept(start: int, end: int | None = None) -> CarryResult:
+    place = LineRange("calc.py", start, end or start)
+    found = Finding(place, Severity.MAJOR, Valence.DEFECT, Route.ENG,
+                    Attribution.INTRODUCED, "evaluates input", "")  # fmt: skip
+    return CarryResult((), (("P1", found),), ())
+
+
+BEFORE = [f"line {n}" for n in range(1, 31)]
+
+
+def test_a_finding_a_push_moved_can_be_resolved_by_the_next_one():
+    """Issue #1476: a finding at line 10 is carried unanchored through a push
+    that adds 40 lines above it. The next push removes the line, now 50."""
+    shifted = [f"new {n}" for n in range(40)] + BEFORE
+    carried = followed_to_head(_kept(10), _push(BEFORE, shifted))
+    ((_label, finding),) = carried.unanchored
+    assert str(finding.location) == "calc.py:50"
+    assert carried.notes == ()
+    second = _push(shifted, [line for line in shifted if line != "line 10"])
+    result = apply_carry(
+        [("P1", finding)],
+        [],
+        [],
+        [("P1", "removed", "-line 10")],
+        second.resolution_paths,
+        second.removed,
+        tolerance=3,
+    )
+    assert [label for label, _reason, _finding in result.resolved] == ["P1"]
+
+
+@pytest.mark.parametrize(
+    ("after", "span", "place"),
+    [
+        # Below the change, and above it.
+        ([*BEFORE[:4], *BEFORE[6:]], (20, 21), "calc.py:18-19"),
+        ([*BEFORE[:24], "x", *BEFORE[24:]], (3, 3), "calc.py:3"),
+        # A kept line beside an added one, inside the same hunk.
+        ([*BEFORE[:9], "x", *BEFORE[9:]], (10, 11), "calc.py:11-12"),
+        # Two hunks add up.
+        (["x", *BEFORE[:14], "y", *BEFORE[14:]], (28, 28), "calc.py:30"),
+        # The cited line itself changed; the citation was split.
+        ([*BEFORE[:9], "x", *BEFORE[10:]], (10, 10), None),
+        ([*BEFORE[:10], "x", *BEFORE[10:]], (10, 11), None),
+    ],
+)
+def test_the_ranges_hunks_say_where_a_cited_line_went(after, span, place):
+    result = followed_to_head(_kept(*span), _push(BEFORE, after))
+    ((_label, finding),) = result.unanchored
+    if place is None:
+        assert (finding.location.start, finding.location.end) == span
+        assert "P1: the cited lines could not be followed" in result.notes[0]
+    else:
+        assert (str(finding.location), result.notes) == (place, ())
+
+
+def test_a_line_that_cannot_be_followed_keeps_its_number_and_says_so():
+    moved = ["x", *BEFORE]
+    cut = _push(BEFORE, moved, patch="@@ -1,30 +1,31 @@\n+x\n line 1\n")
+    absent = _push(BEFORE, moved, patch=None)
+    unknown = delta_scope(_FakeGitHub({"files": []}), EVENT)
+    for scope in (cut, absent, unknown):
+        result = followed_to_head(_kept(10), scope)
+        assert result.unanchored == _kept(10).unanchored
+        assert "could not be followed" in result.notes[0]
+
+
+def test_a_file_the_range_left_alone_keeps_its_numbers_without_a_note():
+    scope = _push(BEFORE, ["x", *BEFORE], filename="other.py")
+    assert followed_to_head(_kept(10), scope) == _kept(10)
+
+
+def test_a_finding_follows_a_renamed_file():
+    renamed = {
+        "filename": "sums.py",
+        "previous_filename": "calc.py",
+        "status": "renamed",
+    }
+    edited = followed_to_head(_kept(10), _push(BEFORE, ["x", *BEFORE], **renamed))
+    assert str(edited.unanchored[0][1].location) == "sums.py:11"
+    pure = _push(BEFORE, BEFORE, **renamed, patch=None, changes=0)
+    result = followed_to_head(_kept(10), pure)
+    assert str(result.unanchored[0][1].location) == "sums.py:10"
+    copied = _push(BEFORE, ["x", *BEFORE], **{**renamed, "status": "copied"})
+    assert copied.moves == {}
+
+
+# ------------------------------------------ findings about the description (#1426)
+
+
+def _described(quote: str) -> tuple[str, Finding]:
+    return "P1", Finding(PullBody(), Severity.MAJOR, Valence.DEFECT, Route.ENG,
+                         Attribution.INTRODUCED, "says CI is green", "", quote)  # fmt: skip
+
+
+def test_the_descriptions_location_parses_to_the_description():
+    found = parse_prior_line(_line("P1", "major", '"pull_request.body"', "is stale"))
+    assert found is not None and found[1].location == PullBody()
+
+
+@pytest.mark.parametrize(
+    ("quote", "description", "gate", "why"),
+    [
+        ("All tests pass", "Intro\nCI is red, see #12\n", "", ""),
+        ("All tests pass", "Intro\nAll tests pass\n", "", "are still in"),
+        # A reflow, emphasis, another case or a hidden character is no fix.
+        ("All tests pass", "Intro. all **tests**\r\n  pass.", "", "are still in"),
+        ("All tests pass", "All te\u200bsts pass", "", "are still in"),
+        ("One\nTwo", "One\n\nTwo", "", "are still in"),
+        ("**", "nothing like it", "", "are still in"),
+        ("", "Intro\n", "", "holds no quote"),
+        ("All tests pass", " \n", "", "was not available"),
+        ("All tests pass", "Intro\n", "the range is unknown", "range is unknown"),
+    ],
+)
+def test_a_description_finding_is_fixed_only_when_its_words_are_gone(
+    quote, description, gate, why
+):
+    """Issue #1426: the description is in no diff, so the proof of a fix is
+    that the words the earlier review verified are no longer in it."""
+    prior = [_described(quote)]
+    result = apply_carry(
+        prior,
+        [],
+        [],
+        [("P1", "the description was corrected", "All tests pass")],
+        frozenset(),
+        {},
+        gate,
+        description=description,
+    )
+    if why:
+        assert result.resolved == () and result.unanchored == tuple(prior)
+        assert why in result.notes[0]
+    else:
+        assert result.resolved == (
+            ("P1", "the description was corrected", prior[0][1]),
+        )
+        assert result.notes == ()
+
+
+def test_the_carry_turn_fences_the_description_after_the_rest():
+    block = UntrustedBlock("pull-request-description", RepoText("All tests pass"))
+    prior = UntrustedBlock("prior-findings", RepoText("P1"))
+    turn = carry_turn(EVENT, prior, None, NONCE, block)
+    assert turn.endswith(carry_turn(EVENT, block, None, NONCE).split("\n\n", 1)[1])
+    assert "pull-request-description" not in carry_turn(EVENT, prior, None, NONCE)
+
+
+def test_a_restatement_is_checked_at_the_runs_own_limits_and_description():
+    """Issue #1426: both reach the re-assessment judge. A finding on a file
+    the range left alone is read from the head tree, under the operator's
+    limits; one about the description is read against it."""
+    head = source_tarball({"calc.py": b"def total(xs):\n    return sum(xs)\n"})
+    prior = [("P1", _finding("rounds early")), _described("")]
+    prior[1] = ("P2", prior[1][1])
+    reply = parse_carry_reply(
+        _carry(
+            [
+                _restated(evidence="return sum(xs)"),
+                _restated(
+                    location="pull_request.body",
+                    evidence="All tests pass",
+                    revises="P2",
+                ),
+            ]
+        )
+    )
+    empty = SourceText({})
+
+    def verified(**kw: object) -> list[bool]:
+        checked, _revises = judged_carry(reply, prior, empty, head, 3, **kw)
+        return [c.verified for c in checked]
+
+    assert verified(pr_body="Intro\nAll tests pass\n") == [True, True]
+    assert verified() == [True, False]
+    assert verified(unpack=UnpackLimits(max_archive_bytes=1)) == [False, False]

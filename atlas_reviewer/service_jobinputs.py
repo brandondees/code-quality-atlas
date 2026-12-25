@@ -78,6 +78,9 @@ class JobInputs:
     # environment, and a worker holds no model key of its own. Empty on
     # a tenant run and on a funded run (the choice carries its key).
     operator_key: str = field(default="", repr=False)
+    # True when `token` was minted for this very answer. A renewal mid-run
+    # (issue #1391) must not take the submit-time token for a new one.
+    token_is_new: bool = False
 
 
 def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
@@ -115,6 +118,7 @@ def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
             "mode_cap": limits.mode_cap,
         },
         "operator_key": inputs.operator_key,
+        "token_is_new": inputs.token_is_new,
     }
 
 
@@ -142,7 +146,9 @@ def inputs_from_json(raw: object) -> JobInputs:
         raise JobInputsError(
             "the coordinator sent malformed run inputs (a number)"
         ) from None
-    return JobInputs(token, tenant, funding, installation, operator_key)
+    # Absent from a coordinator older than the field: not known to be new.
+    is_new = raw.get("token_is_new") is True
+    return JobInputs(token, tenant, funding, installation, operator_key, is_new)
 
 
 def _text(raw: dict[str, Any], name: str) -> str:
@@ -352,7 +358,7 @@ class JobRegistry:
             except Exception:  # noqa: BLE001 - the submit-time token stands
                 fresh = ""
             if fresh:
-                inputs = dataclasses.replace(inputs, token=fresh)
+                inputs = dataclasses.replace(inputs, token=fresh, token_is_new=True)
         return inputs
 
 

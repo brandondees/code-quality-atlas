@@ -431,12 +431,18 @@ def _run_tools_shape(call: Call) -> Call:
 
 
 def _value(arg: _Arg, args: Mapping[str, Any], revs: frozenset[Rev]) -> Any:
+    """The argument's checked value, or its default. A null for an optional
+    argument is a model's way to leave it out, so it reads as absent (issue
+    #1370); a required one stays refused by its own check."""
     if arg.name not in args and arg.default is _REQUIRED:
         raise RejectedError("missing-argument", arg.name)
-    if arg.name not in args and arg.default is None:
+    value = args.get(arg.name)
+    if value is None and arg.default is None:
         return None
+    if value is None and arg.default is not _REQUIRED:
+        value = arg.default
     try:
-        return arg.check(args.get(arg.name, arg.default), revs)
+        return arg.check(value, revs)
     except RejectedError as exc:
         raise RejectedError(exc.code, f"{arg.name} {exc.detail}") from None
 

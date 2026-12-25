@@ -58,8 +58,9 @@ reply is clean only when every changed file's diff was read in full: a
 the shared-prefix path, the prefix itself, which carried the whole diff
 from turn 1 (D65). A changed
 file left unread makes the attempt partial (`FILES_UNREAD`), and that
-cause is not retried (an `UNPARSED` reply is still retried; D58 narrows
-D42). Before a final reply is accepted with files unread, the loop sends
+cause is not retried (an `UNPARSED` reply is still retried, and so is a
+turn that spent its whole output cap, since the cap is why the files went
+unread; D58 narrows D42, D1585 adds the length stop). Before a final reply is accepted with files unread, the loop sends
 the unread list back once, fenced (D58). A final reply from an attempt
 that has placed no tool call at all does not stand on its first delivery
 either: one turn asks the lens to trace with a tool or say why none
@@ -201,6 +202,7 @@ from atlas_reviewer.grounding import (
     grounding_evidence,
     merge_grounding_results,
     scoped_results,
+    skip_own_environment,
     skip_slow,
     workflows_touched_in_diff,
 )
@@ -1143,14 +1145,14 @@ _DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
         "diff_stat": "files the pull request changes, with line counts",
         "diff_file": "one changed file's diff, a page at a time",
         "list_files": "files at a revision under a prefix",
-        "read_file": "lines of a file at a revision, at most 400 a call",
+        "read_file": "lines of a file at a revision, at most 400 a call; the result says which lines it holds when that is not the whole file, and the next start",
         "grep": "search a revision for a pattern",
         "run_tests": "run the head tree's pytest suite, or the named test selector, on a disposable copy; the result is evidence at the head SHA",
         "mutate": "apply one mutant (an operator at one line of one file) to a disposable copy of the head tree and report whether the selected tests still pass after it: survived means the guard the mutant stands for is unpinned",
         "run_probe": "write one throwaway test file into a disposable copy of the head tree and run it under the same sandbox as run_tests; the copy is thrown away, so nothing you write survives or reaches the repository",
-        "git_log": "the pull request's commit range as git log --oneline: every commit the pull request adds over its base",
+        "git_log": "the pull request's commit range as git log --oneline: every commit the pull request adds over its base, with the full id git_show takes",
         "git_show": "one commit's patch from the pull request's range or base's history (optionally one path's patch within it), read-only",
-        "git_blame": "who last touched each line of a path's cited span, as of the pull request's head: read-only pre-existing/introduced context",
+        "git_blame": "who last touched each line of a path's cited span, as of the pull request's head, with the full commit id git_show takes: read-only pre-existing/introduced context",
         "bash": "run one shell command of your own in the disposable copy -- a ruff check, a mypy run, a git log over the staged history -- under the same sandbox as run_tests; the copy is thrown away, so nothing you write survives",
     }
 )
@@ -1509,10 +1511,16 @@ def lens_system(
 
 def _retry_preamble(retry_of: AttemptOutcome) -> str:
     reasons = "; ".join(retry_reasons(retry_of))
-    return (
+    text = (
         "A previous attempt of this lens was not accepted "
         f"({reasons}). Apply the lens body below again, whole."
     )
+    if retry_of.length_stopped:
+        text += (
+            " Your reasoning counts against that allowance: keep your reasoning"
+            " short, read the files with the tools, and reply."
+        )
+    return text
 
 
 def lens_skill(lens: str, body: str, retry_of: AttemptOutcome | None = None) -> str:
@@ -1729,7 +1737,12 @@ def retry_reasons(outcome: AttemptOutcome) -> tuple[str, ...]:
         Attestation.UNACKNOWLEDGED,
     )
     head = (outcome.attestation.value,) if stated else ()
-    tail = sorted(c.value for c in outcome.causes)
+    tail = sorted(
+        "a turn used its whole output allowance"
+        if c is Cause.OUTPUT_CAP and outcome.length_stopped
+        else c.value
+        for c in outcome.causes
+    )
     if Cause.UNPARSED in outcome.causes and outcome.detail:
         tail.append(outcome.detail)
     return (*head, *tail)
@@ -2188,6 +2201,9 @@ class LensJob:
     # (rendered and capped), one JSON line. None logs nothing --
     # the production reviews keep their telemetry only.
     tool_log: Callable[[str], None] | None = None
+    # The repo declares a setup (`SharedGrounding.repo_setup`), for a review
+    # of one lens, which has no shared memo.
+    repo_setup: bool = False
     # Where this lens's earlier entries stopped in each file's diff
     # (D1130): the path and the byte offset its next unread page starts
     # at. The attempt's chain for such a file starts there instead of at
@@ -3135,6 +3151,9 @@ class SharedGrounding:
     # rounds (D1244), `command_key` -> not-run note; every pass of the
     # review applies it, whichever runner runs the pass.
     slow: Mapping[str, str] = field(default_factory=dict)
+    # The repo declares a setup, which may prepare the environment a
+    # `uv run` command needs (`skip_own_environment`).
+    repo_setup: bool = False
     _background: bool = False
 
     def outcome(
@@ -3271,6 +3290,7 @@ def grounding_pass(
     budget_s: float | None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None,
     slow: Mapping[str, str] | None = None,
+    repo_setup: bool = False,
 ) -> GroundingOutcome:
     """The grounding pass itself, on `bridge`: the declared commands the
     head's CI runs did not back, run in the runner's disposable copies,
@@ -3311,6 +3331,9 @@ def grounding_pass(
         # rounds is named as skipped, not run again (D1244): it would
         # spend its whole bound and still show nothing.
         skipped, remaining = skip_slow(remaining, slow or {})
+        own_environment, remaining = skip_own_environment(
+            remaining, repo_setup and not bridge.setup_failed
+        )
         executed = (
             scoped_results(
                 remaining,
@@ -3326,7 +3349,7 @@ def grounding_pass(
             else ()
         )
         results = merge_grounding_results(
-            plan.commands, {**backed, **skipped}, executed
+            plan.commands, {**backed, **skipped, **own_environment}, executed
         )
         if note is not None:
             if skipped:
@@ -3402,16 +3425,11 @@ def _grounding_evidence(
             shared.budget_s if shared is not None else None,
             ci_backing,
             shared.slow if shared is not None else None,
+            job.repo_setup if shared is None else shared.repo_setup,
         )
 
     outcome = run() if shared is None else shared.outcome(run, wait_s)
-    if (
-        not outcome.plan.configured
-        and not outcome.plan.unparseable
-        and not outcome.plan.dropped
-        and not outcome.plan.unreproducible
-        and not outcome.failure
-    ):
+    if outcome.plan.silent and not outcome.failure:
         return ""
     # A review whose selection the shared memo does not carry -- a
     # single-lens review (`review_lens` passes no shared memo) -- has one

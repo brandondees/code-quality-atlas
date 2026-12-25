@@ -198,7 +198,13 @@ worker reads the run's random submit token from its claim, asks
 `http://atlas-reviewer-service.internal:8081`) once, and runs the child
 on the answer. The listener answers a token only while its run is
 claimed under a live lease and not cancelled, and mints the read token
-again at that moment, so its hour starts with the child. The submit
+again at that moment, so its hour starts with the child. Both a local
+run and a worker's give a long review a new read token 45 minutes in: the
+child's parent mints one, or asks the coordinator for one, and writes it to
+a private file in the run directory that the child's GitHub reads look at
+(`service_run._renewed_token`). A renewal that fails is logged and tried
+again; until one works, reads after the hour are refused, and the merge
+verdict they feed is `needs_review`. The submit
 token sits in the run's row, so read access to `atlas_runs` is part of
 the credential boundary. A worker without `ATLAS_COORDINATOR_URL` does not start,
 and a run whose inputs cannot be had is a failed review. Any other value
@@ -455,7 +461,9 @@ the `review_severity_floor:` key and the level that took effect.
 The manifest's `tier: floor` split carries over unchanged (D81 Q3): the
 five floor-tier lenses' findings post at any severity under any floor —
 the same protection the merge-base lens preference's exclude cannot
-cross. The team-preferences overlay's `acknowledge` rule carries over
+cross. That holds for a finding several lenses reported when one of them is
+floor-tier; when none is, a merged finding, and one a follow-up review
+carries, is held like any other (#1412). The team-preferences overlay's `acknowledge` rule carries over
 with it: the service reads no overlay today, so the floor is the only
 suppression this post path applies, and it applies only to
 preference-tier findings.
@@ -651,9 +659,14 @@ earlier review's verdict covered the whole changeset, and so does this
 one's — but the payload carries only the **incremental diff**: the
 range `delta_from..head`'s own per-file patches, the new material since
 the earlier review. Context the earlier review already established is
-not re-sent, which keeps D68's cost goals. A merge-only push yields an
-empty delta, and the review then exists to carry the earlier findings
-forward.
+not re-sent, which keeps D68's cost goals. A push that merged the base
+branch has the merged files in that range too. They are not the pull
+request's work, so the payload leaves them out and says how many
+(`DeltaScope.base_diffs`). To tell them apart, the review reads GitHub's
+comparison of the base branch with each of the two heads. When those two
+do not prove which files are the pull request's own, nothing is left out.
+A merge-only push therefore yields an empty delta, and the review then
+exists to carry the earlier findings forward.
 
 The coordinator judges **each planned lens** before any of them runs
 (D83): one bounded, tool-less call — over the incremental diff, the
@@ -689,11 +702,14 @@ after the carry-forward composes, the same `_reassess_call` the
 ledger-reuse path runs, recorded on the decision.
 When the delta could not be established there is no
 incremental diff to judge from, so no lens is reused and no decision
-call is made; an empty established delta (a merge-only push, or an
-established comparison whose files carry no readable patch) reuses
-every eligible lens without a call — the patchless case's touched paths
-still gate coverage, so a file they name that no ran lens read holds
-the review at COMMENT. A failed or refused decision call
+call is made; an empty established delta (a push that changed no file of
+the pull request, such as a merge of the base) reuses every eligible
+lens without a call. When the push did change a file of the pull
+request, at least one lens has to run, because a file no lens read this
+round holds the review at COMMENT. So when GitHub shows no patch for any
+of those files, every eligible lens re-runs, and when the judgment
+reuses every lens, the controller re-runs the first one and says so. A
+changed file with no patch is also named to the judgment. A failed or refused decision call
 falls back to re-running every lens, the safe direction — a reuse is
 never silently invented, and never silently kept on a broken reply.
 
@@ -721,7 +737,8 @@ for, empty whenever the delta could not actually be established — an
 unfetchable range, a diverged history after a rebase or force-push (the
 comparison's file list is then measured from the wrong base), or a file
 list that is malformed, holds unreadable entries, or is cut at GitHub's
-comparison cap. With the gate empty, no resolution is accepted however
+comparison cap (unless the same two comparisons prove that it still names
+every file of the pull request that the push changed). With the gate empty, no resolution is accepted however
 the assessor proposes it, and every prior finding is carried.
 
 After the delta's lenses settle, one bounded, tool-less **carry-forward
@@ -741,9 +758,18 @@ call** judges the earlier review's findings — the round log's records at
   quoted line must sit within the finding's cited span widened by the
   quote tolerance, so any removed line in the file does not clear the
   gate (round-2 a2) — alongside the file being one the established delta
-  touched. A withdrawal without that evidence is recorded as the proposal
+  touched. A line copied with the diff's own `-` marker counts as the
+  line without it (#1476). A withdrawal without that evidence is recorded as the proposal
   it is and the finding stands carried — a withdrawal never removes a
   finding on the model's say-so alone, the D73 path's rule;
+- a finding about the pull request's own description
+  (`pull_request.body`) is in no patch (#1426). The turn shows the
+  description as it reads now, and a restatement's quote is checked
+  against it. The round record keeps the quote the finding was verified
+  with, and a proposed resolution is accepted only when those words are
+  gone from the description. With no stored quote (an older record), no
+  description, or a range that could not be established, the finding
+  stands;
 - the carry turn shows the range's own patches, so the assessor quotes
   what the commits between the heads actually changed; a comparison with
   no readable merge base is untrusted like every other malformed shape
@@ -751,7 +777,11 @@ call** judges the earlier review's findings — the round log's records at
   truncation marker (round-2 a4);
 - everything else is carried as the record stored it, in the draft's
   `Carried, not re-verified` section and back into the round record, so
-  the next review re-offers it — including a line that does not parse,
+  the next review re-offers it. Only its place is brought up to date: the
+  range's hunks move the line numbers, and a rename the path, to this
+  head, which the next follow-up's removed lines are measured from. Lines
+  that cannot be followed keep the old numbers, and the note says so
+  (#1476). That covers everything not re-anchored — including a line that does not parse,
   which travels as the record's raw text verbatim (round-1 review of
   #748, M3), and a record whose finding lines did not fit the record
   cap, whose `findings_omitted` count the draft states rather than
@@ -765,8 +795,10 @@ call** judges the earlier review's findings — the round log's records at
   nothing was recorded (round-1 m1).
 
 A finding identical to a carried one (same re-anchored location and
-text) is posted once, as the carried copy; two records at the same
-`delta_from` carrying the same finding are carried once too. The carry
+text) is posted once, as the carried copy. A commit reviewed twice has
+two records at `delta_from`: a finding both hold, with the same location,
+severity and text, is one prior under one label, and a finding either
+holds alone is carried (#1425). The carry
 assessor adds no findings: the instructions ask for dispositions only,
 and an entry with no `revises` label is dropped and named (round-1 m5).
 The delta review's post cites the review it builds on — the post says
@@ -1379,7 +1411,8 @@ not fit), overridable with `ATLAS_TEST_TIMEOUT_S` (30 to 600).
 ## The read-only history tools (D80's git-history update)
 
 The lenses can read the pull request's own history now: `git_log` (the
-commit range as `git log --oneline`), `git_show` (one commit's patch, or
+commit range as `git log --oneline`, with full commit ids), `git_show`
+(one commit's patch, by a full id as the other two print it, or
 one path's patch within it), and `git_blame` (who last touched each line
 of a cited span, as of the pull request's head — the pre-existing/
 introduced context a finding's attribution needs). The history reaches
@@ -1436,7 +1469,17 @@ workflows** (Brandon's Nov 26 decision): the merge-base tree's
 line and classified into the lint, type and test families by the tool
 each line names (ruff/eslint/shellcheck-style linters, mypy/pyright/tsc
 type checkers, pytest/jest-style runners, and a package manager's or
-`make` target's own `lint`/`type`/`test` entry point). Lines that
+`make` target's own `lint`/`type`/`test` entry point). A check behind an
+assignment (`PYTHONPATH=. pytest`), `coverage run`, or a tool that
+prepares its own environment (`uv run`, `poetry run`, `pipenv run`,
+`hatch run`, `bundle exec`) is found too. The last kind needs a network
+the sandbox does not have: its CI result counts, and without one it is
+named as not run, unless the repo declares `review_setup_commands:`. Then it
+runs, and a red exit is marked as one that may come from the environment and
+not from the check. A line
+that names a known tool in any other form is reported as not recognised,
+not as nothing configured, unless it only looks for the tool or handles
+its files (`command -v shellcheck`, `mkdir -p reports/pytest`). Lines that
 install, fetch or change state are never classified: the pass reproduces
 what CI checks, not what it provisions, and nothing is installed that
 the repo has not adopted. A line carrying a GitHub Actions expression
@@ -2941,7 +2984,8 @@ paths too, and the note records which were auto-included. A repo
 preference's `exclude` still drops one the way it drops the
 controller-added process-hygiene lens, and triage is never widened. The
 detection is heuristic (the decisions log by its
-known path, decision-record directory names and ADR/RFC basenames, the
+known path, documentation in decision-record directories or with an
+ADR/RFC file name -- never source code such as `rfc3339.go` -- the
 diff's `rename from`/`rename to` records, an existing record read off the
 diff's context and removed lines); a rename a diff serves as
 delete-plus-add is not detected, and no shape is stated for it.
@@ -3417,6 +3461,11 @@ a `Bridge` to the caller.
   `list_files` read git's NUL-separated output, so a newline in a file
   name cannot move a match to another file, and every name `list_files`
   shows plainly reads back through `read_file` (the rest are marked).
+  A symlink is listed as `link -> target` and reads as its target path,
+  never followed. A `read_file` result that is not the whole file says
+  which lines it holds, of how many, and the next start; a `start` past
+  the end says so. Only a newline ends a line, in all three tools. A null
+  for an optional argument reads as if it were left out (#1370).
   `diff_file` shows a renamed file as a rename from either path.
 - **Execution (D80, corrected 2026-11-18 rounds 1-2; amended for the
   between-call daemon; the regex `grep` mode kept runner-side in round
@@ -3872,7 +3921,8 @@ D41 records the 2026-11-12 probe that did.
 - **Ledger and retries** (`attestation.py`). Each attempt is fsynced to an
   append-only ledger when it starts and again when it ends, keyed by
   repository, PR, head SHA, lens and body digest. A failed attestation, an
-  unparsed reply, a failed quote or an abandoned attempt is retried once
+  unparsed reply, a failed quote, an abandoned attempt or a turn that spent its
+  whole output cap (`finish_reason=length`, D1585) is retried once
   with the body injected again; a second one escalates. A settled lens
   keeps what the earlier attempts verified (#691): the last attempt's
   outcome stands -- its attestation and causes, so a retry that still
@@ -4147,8 +4197,8 @@ D41 records the 2026-11-12 probe that did.
 | `agentic_config.py` | the one reader for those limits: a flag, else `ATLAS_*`, else the default | no |
 | `limit_stop.py` | the text and ledger fields for a limit that stopped a lens | no |
 | `coordinator.py` | one lens under the ledger in one runner session (`review_lens`), minted IDs, ranking, the mechanical verdict, the status line and draft; holds the Sprite for the lens (`keepalive.lens_hold`) | via ports, the ledger |
-| `dedupe.py` | the synthesis's controller-side dedupe (issue #822): findings from different lenses naming the same defect — the same target (path and overlapping or nearby span) and the same claim (statement, valence and attribution) — collapse into one representative that carries every lens attribution; a verified finding and an unverified one never merge | no |
-| `findings.py` | `MintedFinding`, the synthesis's finding record: the minted id, the lens it stands under, and the cross-lens attribution list a dedupe cluster's representative carries | no |
+| `dedupe.py` | the synthesis's controller-side dedupe (issue #822): findings naming the same defect — the same target (path and overlapping or nearby span) and the same claim (statement, valence and attribution) — collapse into one representative that carries every lens attribution, and every citation its own location does not cover (D1210's rule, #1424); a verified finding and an unverified one never merge | no |
+| `findings.py` | `MintedFinding`, the synthesis's finding record: the minted id, the lens it stands under, and the cross-lens attributions and kept citations a cluster's representative carries | no |
 | `rounds.py` | the prior-round log (`RoundLog`): append-only JSONL, mode 0600, one record per finished review, fenced back as untrusted data. The `agentic-review` command builds the path at `<state dir>/rounds.jsonl` unless `--round-log` names another one (D67, D74) | writes the log file |
 | `tool_model.py` | the live tool-calling adapter (`OpenRouterLensModel`): one pinned Chat Completions request per `LensModel` turn, `reasoning` only when the selected endpoints list it, `cache_control` on every Anthropic-family route plus the explicit part-level breakpoint on a shared prefix's fenced diff, strict tool-call arguments, cost from `_actual_cost` (BYOK upstream included; endpoint rates when the cost is missing but the token counts are usable, with cache read and write counts at the endpoints' cache rates when the response reports them, and the output count priced as one token, one rate -- the reported reasoning count split out of the completion count, the whole completion count at the higher rate when the count is missing, so it settles rather than keeping the reservation -- D82), and per-session prompt-cache accounting fed to `cache_stats.CacheLedger` (#695). Not on the CLI. Tested with recorded HTTP only | via the OpenRouter client |
 | `cache_stats.py` | per-session prompt-cache accounting from a model's reported usage (#695): sessions bounded by the system prompt, the miss rule (cached tokens below the previous turn's prompt, or unreported), each session's opening-turn cache read — the shared diff prefix's read (D65) — and the run summary's session and total lines. Pure; no I/O | no |
@@ -4427,7 +4477,7 @@ untrusted: each of its five findings was checked against the code at
 | --- | --- | --- | --- |
 | The assignment redactor misses prefixed env-var names | Real | `\b(password\|...)` needs a word boundary, and `_` is a word character, so `OPENAI_API_KEY=`, `DB_PASSWORD=`, `client_secret:`, plural `tokens:` and JSON `"api_key":` all passed through | The keyword may carry up to six `_`/`.`/`-` separated name parts on either side, after a non-alphanumeric lookbehind; bounded repeats keep matching linear |
 | Failed archive reads escape the decompression budget | Real | `budget.left -= len(data)` ran only after a successful read, so an entry failing its CRC check after decompressing up to 5 MiB was never charged. The cost is CPU time, not memory: each read stays capped | The declared size is charged before the read, so a failing entry spends the total budget like a good one |
-| Transport deadlines are not cumulative before body reads | Partial | In the streaming exec path, connect, send and each header line got a fresh socket timeout, so a server trickling headers was unbounded until the first body read. The non-streaming `UrllibTransport` never claimed a cumulative deadline and is unchanged | A cutoff timer shuts the socket down at the first-byte deadline; see "One exec shape" |
+| Transport deadlines are not cumulative before body reads | Partial | In the streaming exec path, connect, send and each header line got a fresh socket timeout, so a server trickling headers was unbounded until the first body read. The non-streaming `UrllibTransport` never claimed a cumulative deadline. Since issue #1396 model calls have one, because the lens and review limits count on it: `UrllibTransport(wall_clock=True)` and the tenant endpoint's transport end the whole exchange at the call's timeout. Other requests, such as GitHub downloads, keep the per-read timeout | A cutoff timer shuts the socket down at the first-byte deadline; see "One exec shape" |
 | A failed diff fetch still triggers an empty-diff model call | Real | `selection.parts or (DiffPart(()),)` made one call with an empty diff when the fetch had failed | A failed fetch makes no call; its omission row, a NOT REVIEWED coverage note and a no-narrative sentence say why. A fetched but empty diff still gets its call |
 | Risk ranking under-prioritizes CI and dependency files; PR paths reach the controller notes raw | Real | CI and build config ranked below all source, `conftest.py` ranked as a test, and part notes and the diff-fetch error interpolated PR-controlled text verbatim into the authoritative notes (a newline could forge a heading) | A supply-chain tier second only to security, matched before any directory; every untrusted value in the notes goes through `quote_untrusted` and is labelled as quoted data |
 

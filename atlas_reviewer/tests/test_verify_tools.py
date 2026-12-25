@@ -6,6 +6,8 @@ from __future__ import annotations
 import io
 import tarfile
 
+import pytest
+
 from atlas_reviewer import verify_tools as vt
 from atlas_reviewer.lens_loop import ToolRequest
 
@@ -86,7 +88,50 @@ def test_grep_caps_its_matches_and_its_pattern():
 
 def test_list_files_lists_under_a_prefix():
     assert run(tree(), "list_files", prefix="src") == "src/a.py\nsrc/b.py"
-    assert "no files under" in run(tree(), "list_files", prefix="zzz")
+    missing = "no file or directory 'zzz' at the head"
+    assert run(tree(), "list_files", prefix="zzz") == missing
+
+
+@pytest.mark.parametrize("root", [None, "", ".", "./", "/", "//"])
+def test_the_root_has_more_than_one_spelling(root):
+    """Issue #1536: `.` matched no path, and the answer read as a search of
+    the whole tree that found nothing."""
+    where = {} if root is None else {"prefix": root}
+    assert run(tree(), "grep", pattern="def f", **where) == "src/a.py:1: def f(x):"
+    assert run(tree(), "list_files", **where).startswith("README.md\nblob.bin\n")
+
+
+@pytest.mark.parametrize("path", ["src", "./src", "/src", "src/", "/src//", "./src/."])
+def test_a_directory_has_more_than_one_spelling(path):
+    assert run(tree(), "grep", pattern="def f", prefix=path).startswith("src/a.py:1:")
+    assert run(tree(), "list_files", prefix=path) == "src/a.py\nsrc/b.py"
+    assert "lines 1-1 of 4" in run(
+        tree(), "read_file", path=f"{path}/a.py", start=1, end=1
+    )
+
+
+def test_an_absent_place_is_not_an_absent_match():
+    # The directory is there and the text is not: a real "no match".
+    assert run(tree(), "grep", pattern="guard", prefix="src") == "no match for 'guard'"
+    # A mistyped directory was never searched. `sr` is not `src`.
+    for wrong in ("sr", "source", "src/a.py/x"):
+        answer = run(tree(), "grep", pattern="def f", prefix=wrong)
+        assert answer == f"no file or directory '{wrong}' at the head"
+    for tool, args in (
+        ("grep", {"pattern": "def f", "prefix": "src/../src"}),
+        ("list_files", {"prefix": ".."}),
+        ("read_file", {"path": "../src/a.py"}),
+    ):
+        assert "has a '..' segment" in run(tree(), tool, **args)
+    # A file left out for its size exists, and the note says it was not read.
+    big = vt.HeadTree(tarball({"d/huge": b"x" * (vt.MAX_FILE_BYTES + 1), "ok": b"y"}))
+    answer = run(big, "grep", pattern="x", prefix="d")
+    assert answer.startswith("no match for 'x'\n[note: 1 file(s) too large to read")
+
+
+def test_a_backwards_range_is_named():
+    answer = run(tree(), "read_file", path="src/a.py", start=2, end=1)
+    assert answer == "the range is empty: end 1 is before start 2"
 
 
 def test_links_and_oversized_files_are_not_read_and_the_gap_is_named():

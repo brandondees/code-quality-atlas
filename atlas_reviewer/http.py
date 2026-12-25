@@ -44,9 +44,11 @@ class HttpResponse:
 
 
 class Transport(Protocol):
-    """`request`'s `timeout_s` bounds each socket operation, not the
-    exchange: a server that keeps sending a few bytes at a time can hold a
-    request open past it. Only `StreamingTransport.stream` has a
+    """`request`'s `timeout_s` bounds each socket operation. It bounds the
+    whole exchange only on the transports model calls use
+    (`UrllibTransport(wall_clock=True)` and `TenantEndpointTransport`): on
+    any other, a server that keeps sending a few bytes at a time can hold a
+    request open past it. `StreamingTransport.stream` always has a
     wall-clock deadline."""
 
     def request(
@@ -73,14 +75,24 @@ def safe_url(url: str) -> str:
 
 
 class UrllibTransport:
+    """`wall_clock` makes `timeout_s` the limit of the whole exchange, not
+    only of each socket operation. Model calls need it: a provider may send
+    keep-alive bytes while the answer is made, and the lens and review
+    limits assume that one request ends within its timeout (issue #1396)."""
+
     def __init__(
         self,
         max_bytes: int = DEFAULT_MAX_BYTES,
         allowed_schemes: frozenset[str] = frozenset({"https"}),
+        *,
+        wall_clock: bool = False,
     ) -> None:
         self._max_bytes = max_bytes
         self._schemes = allowed_schemes
-        self._opener = urllib.request.build_opener(_NoRedirect)
+        self._wall_clock = wall_clock
+        self._opener = urllib.request.build_opener(
+            _NoRedirect, *((_ClockedHTTP, _ClockedHTTPS) if wall_clock else ())
+        )
 
     def request(
         self,
@@ -93,16 +105,28 @@ class UrllibTransport:
     ) -> HttpResponse:
         if urlsplit(url).scheme not in self._schemes:
             raise BoundaryError(f"refusing non-allowed URL scheme: {safe_url(url)}")
-        req = urllib.request.Request(
-            url, data=body, method=method, headers=dict(headers)
-        )
+        clock = WallClock(timeout_s if self._wall_clock else None)
+        req = _ClockedRequest(url, data=body, method=method, headers=dict(headers))
+        req.clock = clock
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)
+        with clock:
+            return self._exchange(method, url, req, timeout_s, cap, clock)
+
+    def _exchange(
+        self,
+        method: str,
+        url: str,
+        req: _ClockedRequest,
+        timeout_s: float,
+        cap: int,
+        clock: WallClock,
+    ) -> HttpResponse:
         try:
             try:
                 with self._opener.open(req, timeout=timeout_s) as resp:
-                    return HttpResponse(
-                        resp.status, dict(resp.headers), read_body(resp, cap, url)
-                    )
+                    data = read_body(resp, cap, url)
+                    clock.check()
+                    return HttpResponse(resp.status, dict(resp.headers), data)
             except urllib.error.HTTPError as exc:
                 # A 4xx, 5xx or (never followed) 3xx answer: the error is
                 # the readable response. A stall or a cut in its body is
@@ -111,19 +135,19 @@ class UrllibTransport:
                 headers_in = dict(exc.headers or {})
                 with exc:
                     try:
-                        return HttpResponse(
-                            exc.code, headers_in, read_body(exc, cap, url)
-                        )
+                        data = read_body(exc, cap, url)
+                        clock.check()
+                        return HttpResponse(exc.code, headers_in, data)
                     except (OSError, http.client.HTTPException) as cut:
-                        error = _transport_error(method, url, cut)
+                        error = transport_error(method, url, clock.cause(cut))
                         error.cut_answer = HttpResponse(exc.code, headers_in, b"")
                         error.http_status = exc.code
                         raise error from cut
         except (OSError, http.client.HTTPException) as exc:
-            raise _transport_error(method, url, exc) from exc
+            raise transport_error(method, url, clock.cause(exc)) from exc
 
 
-def _transport_error(method: str, url: str, exc: Exception) -> BoundaryError:
+def transport_error(method: str, url: str, exc: Exception) -> BoundaryError:
     """The request's failure as a boundary error, a `TransportTimeoutError`
     when the underlying error is a timeout. A `URLError` carries the socket
     error as its `reason`; a timeout during the body read arrives here as
@@ -233,6 +257,10 @@ class UrllibStreamingTransport(UrllibTransport):
             with cutoff:
                 conn.connect()
                 sock = conn.sock
+                if cutoff.fired.is_set():
+                    # The time went to the name lookup or the connect, when
+                    # there was no socket to shut down.
+                    raise stream.stalled(b"")
                 conn.request(method, _target(parts), body=body, headers=dict(headers))
                 resp = conn.getresponse()
             if cutoff.fired.is_set():
@@ -294,6 +322,77 @@ class _Cutoff:
         if sock is not None:
             with contextlib.suppress(OSError):  # already closed by the caller
                 sock.shutdown(socket.SHUT_RDWR)
+
+
+class WallClock(_Cutoff):
+    """One deadline for a whole exchange, `after_s` from when it is entered;
+    None sets none. `watch` ties it to the connection before that connects:
+    there is no socket to shut down during the name lookup and the connect,
+    so a deadline that passes then ends the exchange right after them, with
+    nothing sent."""
+
+    def __init__(self, after_s: float | None) -> None:
+        self._conn: http.client.HTTPConnection | None = None
+        self._sock: socket.socket | None = None
+        self._after_s = after_s
+        super().__init__(self._current, after_s or 0.0)
+
+    def __enter__(self) -> Self:
+        return self if self._after_s is None else super().__enter__()
+
+    def _current(self) -> socket.socket | None:
+        # `getresponse()` drops `conn.sock` when the response will close the
+        # connection, so the socket is kept from when it connected.
+        return self._sock or (None if self._conn is None else self._conn.sock)
+
+    def watch(self, conn: http.client.HTTPConnection) -> None:
+        connect = conn.connect
+
+        def clocked() -> None:
+            connect()
+            self._sock = conn.sock
+            self.check()
+
+        self._conn = conn
+        conn.connect = clocked  # type: ignore[method-assign]
+
+    def check(self) -> None:
+        """Raise when the deadline has passed. A body without a declared
+        length reads as whole when the socket is shut down under it."""
+        if self.fired.is_set():
+            raise self._timeout()
+
+    def cause(self, exc: Exception) -> Exception:
+        """What ended the exchange: the timeout, when `exc` is only what the
+        shut-down socket raised."""
+        return self._timeout() if self.fired.is_set() else exc
+
+    def _timeout(self) -> TimeoutError:
+        return TimeoutError(f"no whole answer within {self._after_s:g}s")
+
+
+class _ClockedRequest(urllib.request.Request):
+    clock: WallClock
+
+
+class _Clocked(urllib.request.AbstractHTTPHandler):
+    """Ties the request's deadline to the connection urllib makes for it."""
+
+    def do_open(self, http_class, req, **http_conn_args):
+        def connection(*args, **kwargs):
+            conn = http_class(*args, **kwargs)
+            req.clock.watch(conn)
+            return conn
+
+        return super().do_open(connection, req, **http_conn_args)
+
+
+class _ClockedHTTP(_Clocked, urllib.request.HTTPHandler):
+    pass
+
+
+class _ClockedHTTPS(_Clocked, urllib.request.HTTPSHandler):
+    pass
 
 
 def _connection(parts: SplitResult, timeout_s: float) -> http.client.HTTPConnection:

@@ -242,6 +242,11 @@ class GroundingCommand:
     # a different tree than the reviewed head. The command is never
     # CI-backed and reruns in the runner.
     checkout_unproven: bool = False
+    # The check runs through a tool that first builds an environment of its
+    # own (`uv run`, `poetry run`), which the sandbox, with no network,
+    # cannot (issue #1533). Its CI result counts like any other; without one
+    # the command runs only when the repo declares a setup.
+    own_environment: bool = False
 
 
 @dataclass(frozen=True)
@@ -250,17 +255,31 @@ class GroundingPlan:
     files that did not parse (named, never silently skipped), the distinct
     commands past the command cap (named the same way, in workflow order),
     the checks a provisioning chain would have run but the sandbox cannot
-    reproduce (named, never run as a failure they are not), and whether
-    the repo's workflows carried any lint/type/test step at all."""
+    reproduce (named, never run as a failure they are not), the
+    `(family, tool)` of each run line that names a check tool in a form the
+    parse does not know, so a gap is not read as nothing configured, and
+    whether the repo's workflows carried any lint/type/test step at all."""
 
     commands: tuple[GroundingCommand, ...]
     unparseable: tuple[str, ...] = ()
     dropped: tuple[GroundingCommand, ...] = ()
     unreproducible: tuple[GroundingCommand, ...] = ()
+    unrecognised: tuple[tuple[str, str], ...] = ()
 
     @property
     def configured(self) -> bool:
         return bool(self.commands)
+
+    @property
+    def silent(self) -> bool:
+        """The workflows were read whole and name no check at all."""
+        return not (
+            self.commands
+            or self.unparseable
+            or self.dropped
+            or self.unreproducible
+            or self.unrecognised
+        )
 
 
 @dataclass(frozen=True)
@@ -472,6 +491,26 @@ def skip_slow(
     return skipped, tuple(command for command in remaining if command not in skipped)
 
 
+OWN_ENVIRONMENT_NOTE = "needs its own environment, not reproducible here"
+
+
+def skip_own_environment(
+    remaining: Sequence[GroundingCommand], repo_setup: bool
+) -> tuple[dict[GroundingCommand, GroundingResult], tuple[GroundingCommand, ...]]:
+    """The commands left to run split into the ones that would first build an
+    environment the sandbox has no network for, each a named not-run result,
+    and the rest. Run, they would fail for a reason that has nothing to do
+    with the change. A repo with a declared setup has had its chance to
+    prepare one, so all of its commands run, and a red exit says that it may
+    still be the environment (`_environment_doubt`)."""
+    named = {
+        command: GroundingResult(command, note=OWN_ENVIRONMENT_NOTE)
+        for command in remaining
+        if command.own_environment and not repo_setup
+    }
+    return named, tuple(command for command in remaining if command not in named)
+
+
 def merge_grounding_results(
     commands: Sequence[GroundingCommand],
     backed: Mapping[GroundingCommand, GroundingResult],
@@ -489,14 +528,117 @@ def merge_grounding_results(
     )
 
 
+@dataclass(frozen=True)
+class _Runner:
+    """A command prefix that runs the command after it: the flags of its own
+    it takes, alone and with a value, and whether it prepares an environment
+    first."""
+
+    flags: frozenset[str] = frozenset()
+    valued: frozenset[str] = frozenset()
+    own_environment: bool = True
+
+
+# The prefixes a check is commonly run through, by their first two words. A
+# flag that is not listed leaves the command unrecognised: the word after it
+# could be the flag's value as well as the check.
+_RUNNERS: Mapping[str, _Runner] = {
+    "uv run": _Runner(
+        frozenset(
+            {
+                "--frozen", "--locked", "--no-sync", "--isolated", "--active",
+                "--exact", "--offline", "--no-project", "--dev", "--no-dev",
+                "--only-dev", "--all-extras", "--all-groups", "-q", "--quiet",
+                "-v", "--verbose",
+            }
+        ),
+        frozenset(
+            {
+                "--with", "--with-editable", "--with-requirements", "--extra",
+                "--group", "--only-group", "--no-group", "-p", "--python",
+                "--package", "--project", "--directory", "--env-file",
+            }
+        ),
+    ),
+    "poetry run": _Runner(),
+    "pipenv run": _Runner(),
+    "hatch run": _Runner(),
+    "bundle exec": _Runner(),
+    "coverage run": _Runner(
+        frozenset(
+            {
+                "--branch", "-a", "--append", "-p", "--parallel-mode",
+                "-L", "--pylib", "--timid",
+            }
+        ),
+        frozenset(
+            {
+                "--source", "--source-pkgs", "--include", "--omit", "--rcfile",
+                "--data-file", "--context", "--concurrency",
+            }
+        ),
+        own_environment=False,
+    ),
+}  # fmt: skip
+_ASSIGNMENTS = re.compile(
+    r"""(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)+"""
+)
+_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+
+
+def _unwrapped(segment: str) -> tuple[list[str], bool, int]:
+    """The segment's words from the command itself on, past any leading
+    `NAME=value` words and runner prefixes (`_RUNNERS`), whether one of
+    those prefixes prepares its own environment, and where in the segment the
+    command starts. No words when a prefix carries a flag this table does not
+    know."""
+    assigned = _ASSIGNMENTS.match(segment, len(segment) - len(segment.lstrip()))
+    words = list(re.finditer(r"\S+", segment))
+    if assigned:
+        words = [word for word in words if word.start() >= assigned.end()]
+    tokens = [word.group() for word in words]
+    start = words[0].start() if words else 0
+    own = False
+    while (runner := _RUNNERS.get(" ".join(tokens[:2]))) is not None:
+        hatch = tokens[0] == "hatch"
+        own = own or runner.own_environment
+        tokens = tokens[2:]
+        module = False
+        while tokens and tokens[0].startswith("-"):
+            flag, has_value, _value = tokens[0].partition("=")
+            if flag == "--":
+                tokens = tokens[1:]
+                break
+            if flag in ("-m", "--module") and not has_value:
+                tokens = tokens[1:]
+                module = True
+                break
+            if flag in runner.valued:
+                tokens = tokens[1 if has_value else 2 :]
+            elif flag in runner.flags and not has_value:
+                tokens = tokens[1:]
+            else:
+                return [], own, start
+        start = words[-len(tokens)].start() if tokens else len(segment)
+        if module:
+            return ["python", "-m", *tokens], own, start
+        if hatch and tokens:
+            # `hatch run test:pytest` names the environment first.
+            env, colon, tool = tokens[0].rpartition(":")
+            tokens = [tool, *tokens[1:]]
+            start += len(env + colon)
+    return tokens, own, start
+
+
 def _classify(line: str) -> tuple[str, str] | None:
     """The `(family, tool)` the command segment's first check tool names,
     or None when it names none the pass runs. An installing, fetching or
     state-changing segment is never classified; a package manager's
     `test`/`run <script>` classifies by the script's name; a `make`
     target classifies by its target's name; a `cargo test` or `go test`
-    subcommand is the check its workflow runs."""
-    tokens = line.split()
+    subcommand is the check its workflow runs. A runner prefix or an
+    assignment before the command is looked past (`_unwrapped`)."""
+    tokens, _own, _start = _unwrapped(line)
     if not tokens:
         return None
     head = tokens[0]
@@ -512,7 +654,7 @@ def _classify(line: str) -> tuple[str, str] | None:
             if _name_declares(target, family):
                 return family, "make"
         return None
-    if head in ("python", "python3"):
+    if _PYTHON.fullmatch(head):
         module = tokens[2] if len(tokens) >= 3 and tokens[1] == "-m" else ""
         matched = _FAMILY_OF.get(module) if module else None
         return (matched, module) if matched is not None else None
@@ -527,14 +669,14 @@ def _script_family(tokens: list[str]) -> tuple[str, str] | None:
     or tool's name classifies, since the documented entry point is what a
     human would run and the pass runs it under the repo's own config. The
     script name matches through `_name_declares`'s delimited stem, so
-    `npm run attest` and `make latest` name no check the pass runs."""
+    `npm run attest` and `make latest` name no check the pass runs. An
+    `npx` package is the tool itself, or its command-line package
+    (`markdownlint-cli2`): `typedoc` is not `ty`."""
     if len(tokens) < 2:
         return None
     if tokens[0] == "npx":
-        family = next(
-            (f for tool, f in _FAMILY_OF.items() if tokens[1].startswith(tool)),
-            None,
-        )
+        package = tokens[1][:1] + tokens[1][1:].partition("@")[0]
+        family = _FAMILY_OF.get(re.sub(r"-cli2?$", "", package))
         return (family, tokens[1]) if family else None
     script = tokens[1] if tokens[1] != "run" else (tokens[2] if len(tokens) > 2 else "")
     for family in FAMILIES:
@@ -558,6 +700,37 @@ def _name_declares(name: str, family: str) -> bool:
     return parts[0][len(family) :] in ("", "s", "ing", "check", "checker", "er")
 
 
+# Heads whose words name a tool without running it: they print, fetch, look
+# for it or handle its files.
+_ONLY_NAMES = frozenset(
+    {
+        "pip", "pip3", "apt", "apt-get", "brew", "curl", "wget", "git",
+        "cd", "echo", "printf", "export", "sleep",
+        "which", "type", "test", "[", "[[",
+        "mkdir", "rm", "cp", "mv", "ln", "touch", "chmod", "cat", "ls", "grep",
+    }
+)  # fmt: skip
+
+
+def _named_unrecognised(segment: str) -> tuple[str, str] | None:
+    """The `(family, tool)` an unclassified segment names as a word of its
+    own, unless it only prints, looks for, fetches or installs it."""
+    words = [word.strip("\"'`()").rpartition("/")[2] for word in segment.split()]
+    while words and words[0] in (*_CONTROL_PREFIXES, *_CONTROL_OPENERS, "elif"):
+        words = words[1:]
+    if (
+        not words
+        or words[0] in _ONLY_NAMES
+        or words[:2] in (["command", "-v"], ["command", "-V"])
+        or not {"install", "add"}.isdisjoint(words)
+        or _provisions(segment)
+    ):
+        return None
+    return next(
+        ((_FAMILY_OF[word], word) for word in words if word in _FAMILY_OF), None
+    )
+
+
 def grounding_plan(contents: Mapping[str, bytes]) -> GroundingPlan:
     """The repo's declared lint/type/test commands, parsed from its CI
     workflows over the tree the caller holds (the review's merge-base
@@ -576,13 +749,16 @@ def grounding_plan(contents: Mapping[str, bytes]) -> GroundingPlan:
     unreproducible: list[GroundingCommand] = []
     seen: set[str] = set()
     unparseable: list[str] = []
+    unrecognised: dict[tuple[str, str], None] = {}
     workflows = sorted(
         path
         for path in contents
         if path.startswith(_WORKFLOW_DIR) and path.endswith(_WORKFLOW_SUFFIXES)
     )
     for path in workflows:
-        for command in _workflow_commands(contents[path], path, unparseable):
+        for command in _workflow_commands(
+            contents[path], path, unparseable, unrecognised
+        ):
             if command.command in seen:
                 continue
             seen.add(command.command)
@@ -594,12 +770,19 @@ def grounding_plan(contents: Mapping[str, bytes]) -> GroundingPlan:
                 continue
             commands.append(command)
     return GroundingPlan(
-        tuple(commands), tuple(unparseable), tuple(dropped), tuple(unreproducible)
+        tuple(commands),
+        tuple(unparseable),
+        tuple(dropped),
+        tuple(unreproducible),
+        tuple(unrecognised),
     )
 
 
 def _workflow_commands(
-    data: bytes, path: str, unparseable: list[str]
+    data: bytes,
+    path: str,
+    unparseable: list[str],
+    unrecognised: dict[tuple[str, str], None],
 ) -> list[GroundingCommand]:
     """One workflow file's declared checks, in file order: each `run:`
     step's shell lines, joined across continuations, classified by
@@ -613,7 +796,8 @@ def _workflow_commands(
     trailing `|| true` or `|| :`, an explicit `set +e` -- carries
     `failure_swallowed`: the job can end green over this command's red
     exit, so the job's conclusion is no evidence for it and the command
-    reruns in the runner."""
+    reruns in the runner. A line with no check the parse knows, that still
+    names a check tool, adds it to `unrecognised`."""
     try:
         parsed = yaml.safe_load(data.decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError):
@@ -726,6 +910,9 @@ def _workflow_commands(
                     None,
                 )
                 if classified is None:
+                    for segment in segments:
+                        if (named := _named_unrecognised(segment)) is not None:
+                            unrecognised.setdefault(named)
                     continue
                 classified_index, (family, tool) = classified
                 provisions = any(
@@ -785,6 +972,9 @@ def _workflow_commands(
                         failure_swallowed=failure_swallowed,
                         step_skipped=step_skipped or shell_marked,
                         checkout_unproven=checkout_unproven,
+                        own_environment=any(
+                            _unwrapped(segment)[1] for segment in segments
+                        ),
                     )
                 )
     return commands
@@ -983,13 +1173,14 @@ _GIT_FETCH_VERBS = frozenset(
 
 def _provisions(segment: str) -> bool:
     """Whether one shell segment of a chain installs or fetches: its head
+    -- behind any assignment or runner prefix (`_unwrapped`) --
     names a provisioning tool, the segment itself classifies as no
     check, and the verb is one that reaches the network or the system --
     a package manager's install-like subcommand, a bare installer, or a
     `python -m pip`. A check-shaped segment (`python3 -m pytest`, `npm
     test`, `npm run typecheck`) is never provisioning, whatever its
     head."""
-    tokens = segment.split()
+    tokens, _own, _start = _unwrapped(segment)
     if not tokens or _classify(segment) is not None:
         return False
     head = tokens[0]
@@ -1001,8 +1192,8 @@ def _provisions(segment: str) -> bool:
         # A bare `yarn` IS the install (the no-argument default), and so
         # is `yarn install`.
         return len(tokens) == 1 or tokens[1] in _INSTALL_SUBCOMMANDS | {"install"}
-    if head in ("python", "python3"):
-        return len(tokens) >= 3 and tokens[1:3] == ["-m", "pip"]
+    if _PYTHON.fullmatch(head):
+        return tokens[1:3] == ["-m", "pip"]
     if head == "git":
         return len(tokens) > 1 and tokens[1] in _GIT_FETCH_VERBS
     if head == "go":
@@ -1146,7 +1337,7 @@ def _scoped(
     found = _scoping_segment(parts)
     if found is None:
         return ScopedCommand(command, Scope.TREE)
-    index, tool, cwd = found
+    index, start, tool, cwd = found
     files = sorted(
         path[len(cwd) :]
         for path in changed
@@ -1159,7 +1350,8 @@ def _scoped(
         return ScopedCommand(command, None, note=f"no changed {types} file to check")
     if len(shlex.join(files)) > SCOPED_LIST_BOUND_CHARS:
         return ScopedCommand(command, Scope.TREE, note=_LIST_BOUND_NOTE)
-    tokens = _tokens(parts[index])
+    segment = parts[index]
+    tokens = _tokens(segment[start:])
     assert tokens is not None
     # A workflow that already writes the end-of-options separator keeps one:
     # the separator is stripped from the pre-file tokens and re-placed once,
@@ -1171,21 +1363,22 @@ def _scoped(
         rewritten.append("--force-exclude")
     rewritten.append("--")
     rewritten.extend(files)
-    segment = parts[index]
-    lead = segment[: len(segment) - len(segment.lstrip())]
     trail = segment[len(segment.rstrip()) :]
-    parts[index] = f"{lead}{shlex.join(rewritten)}{trail}"
+    parts[index] = f"{segment[:start]}{shlex.join(rewritten)}{trail}"
     return ScopedCommand(
         replace(command, command="".join(parts), scope=Scope.CHANGED),
         Scope.CHANGED,
     )
 
 
-def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
+def _scoping_segment(parts: list[str]) -> tuple[int, int, str, str] | None:
     """The segment of a captured segment split whose tokens are a tabled
-    tool's whole-tree form, with the tool and the repo-relative directory
-    prefix the segment runs under -- its own `cd` segments', the step's
-    `working-directory` among them -- or None when no segment is one. The
+    tool's whole-tree form, with where the tool's own command starts in it
+    (behind an assignment or a runner prefix, which a rewrite keeps as it is),
+    the tool and the repo-relative directory prefix the segment runs under --
+    its own `cd` segments', the step's `working-directory` among them -- or
+    None when no segment is one. A prefix that changes the directory itself
+    (`uv run --directory`) leaves the segment as written. The
     tool is the segment's own, not the command's classified token: a chain
     can carry a scoping segment the command's first check tool does not
     name."""
@@ -1200,9 +1393,10 @@ def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
                 return None
             cwd = joined
             continue
-        tool = _scoped_form(tokens)
-        if tool is not None:
-            return index, tool, cwd
+        _words, _own, start = _unwrapped(parts[index])
+        tool = _scoped_form(_tokens(parts[index][start:]) or [])
+        if tool is not None and "--directory" not in parts[index][:start]:
+            return index, start, tool, cwd
     return None
 
 
@@ -1285,7 +1479,7 @@ def _scoped_form(tokens: list[str]) -> str | None:
     None. Any other shape (`ruff check . --fix`, a scope the workflow
     named itself) is the scope the repo chose and runs as written."""
     offset = 0
-    if len(tokens) >= 3 and tokens[0] in ("python", "python3") and tokens[1] == "-m":
+    if len(tokens) >= 3 and _PYTHON.fullmatch(tokens[0]) and tokens[1] == "-m":
         offset = 2
     head = tokens[offset] if offset < len(tokens) else ""
     forms = _SCOPING_FORMS.get(head)
@@ -1451,12 +1645,7 @@ def grounding_evidence(
         lines.append("")
     if outcome.failure:
         lines.append(f"The pass itself failed: {outcome.failure}")
-    if (
-        not outcome.failure
-        and not outcome.plan.configured
-        and not outcome.plan.unparseable
-        and not outcome.plan.unreproducible
-    ):
+    if not outcome.failure and outcome.plan.silent:
         lines.append(
             "The repo's workflows declare no lint, type or test command; "
             "the pass had nothing to run."
@@ -1485,24 +1674,36 @@ def grounding_evidence(
             "run over the tree instead: "
             + "; ".join(result.command.command for result in fallback)
         )
-    if outcome.plan.dropped:
-        lines.append(
-            f"Commands past the pass's {GROUNDING_MAX_COMMANDS}-command cap, "
-            "not run: " + "; ".join(command.command for command in outcome.plan.dropped)
-        )
-    if outcome.plan.unreproducible:
-        lines.append(
-            "Checks the sandbox cannot reproduce (their chain provisions or "
-            "fetches first, under deny-all egress), not run: "
-            + "; ".join(command.command for command in outcome.plan.unreproducible)
-        )
-    if outcome.plan.unparseable:
-        shown = ", ".join(outcome.plan.unparseable)
-        lines.append(f"Workflow files that did not parse, so not read: {shown}")
+    lines.extend(_plan_gaps(outcome.plan))
     text = "\n".join(lines)
     if len(text) > GROUNDING_EVIDENCE_CHARS:
         text = _under_cap(lines, gap_start)
     return "\n\n" + fence(UntrustedBlock("tool-evidence", RepoText(text)), nonce)
+
+
+def _plan_gaps(plan: GroundingPlan) -> list[str]:
+    """The evidence block's lines for what the plan holds but never ran."""
+    lines: list[str] = []
+    if plan.dropped:
+        lines.append(
+            f"Commands past the pass's {GROUNDING_MAX_COMMANDS}-command cap, "
+            "not run: " + "; ".join(command.command for command in plan.dropped)
+        )
+    if plan.unreproducible:
+        lines.append(
+            "Checks the sandbox cannot reproduce (their chain provisions or "
+            "fetches first, under deny-all egress), not run: "
+            + "; ".join(command.command for command in plan.unreproducible)
+        )
+    if plan.unrecognised:
+        lines.append(
+            "Tools a workflow line names in a form the pass does not know, "
+            "not run: " + ", ".join(tool for _family, tool in plan.unrecognised)
+        )
+    if plan.unparseable:
+        shown = ", ".join(plan.unparseable)
+        lines.append(f"Workflow files that did not parse, so not read: {shown}")
+    return lines
 
 
 def _under_cap(lines: list[str], gap_start: int) -> str:
@@ -1658,6 +1859,19 @@ def _orphan_assignments(
     return assignments
 
 
+def _environment_doubt(result: GroundingResult) -> str:
+    """What a red exit says of a command that builds its own environment: a
+    declared setup need not have prepared that one, and with no network the
+    build fails with an exit like the check's own. The exit and the output
+    stay in the evidence, because a real failure looks the same."""
+    if not result.command.own_environment or not result.exit:
+        return ""
+    return (
+        "; the failure may be the environment this command builds first, "
+        "with no network here, and not the check"
+    )
+
+
 def _exit_line(result: GroundingResult) -> str:
     """The command, its exit and its scope, no output tail: the family's
     hits go to the lenses that own it (skill step 3), and what another
@@ -1673,7 +1887,7 @@ def _exit_line(result: GroundingResult) -> str:
         )
     return (
         f"- {result.command.command} -- exit {result.exit} "
-        f"({state}{result.command.scope.value})"
+        f"({state}{result.command.scope.value}{_environment_doubt(result)})"
     )
 
 
@@ -1714,7 +1928,8 @@ def grounding_coverage_lines(
                 f"the CI job passed ({result.command.scope.value}"
                 f"; in CI: {quote(result.via)})"
                 if result.via
-                else f"exit {result.exit} ({result.command.scope.value})"
+                else f"exit {result.exit} ({result.command.scope.value}"
+                f"{_environment_doubt(result)})"
             )
             for result in ran
         )
@@ -1771,6 +1986,10 @@ def grounding_coverage_lines(
             parts.append(f"{family} (not run: the pass failed)")
         elif family in configured_families:
             parts.append(f"{family} (configured, none ran)")
+        elif named := [t for f, t in outcome.plan.unrecognised if f == family]:
+            parts.append(
+                f"{family} (a line that names {', '.join(named)} was not recognised)"
+            )
         else:
             parts.append(f"{family} (no configured command)")
     if outcome.plan.unparseable:
@@ -1824,7 +2043,7 @@ def _uncovered_types(
     tools = {
         command.tool
         for command in (*outcome.plan.commands, *outcome.plan.unreproducible)
-    }
+    } | {tool for _family, tool in outcome.plan.unrecognised}
     covered: set[str] = set()
     for tool in tools:
         covered |= _TOOL_TYPES.get(tool, frozenset())

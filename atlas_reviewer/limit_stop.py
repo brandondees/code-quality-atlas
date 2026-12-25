@@ -12,6 +12,11 @@ from dataclasses import dataclass
 
 from atlas_reviewer.ports import BoundaryError
 
+# The observed value of a served turn that ended at the output cap. The
+# model adapters raise it and `AttemptOutcome.length_stopped` reads it, so a
+# reworded stop cannot silently turn the retry off.
+LENGTH_STOP = "finish_reason=length"
+
 # Where an operator changes each limit. The catalog fields are not a
 # setting; the text says so.
 SETTINGS: dict[str, str] = {

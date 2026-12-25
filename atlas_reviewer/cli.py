@@ -439,6 +439,7 @@ ENV_INSTALLATION_ID = "ATLAS_GITHUB_INSTALLATION_ID"
 # A read-only installation token minted by the webhook parent. When it is
 # set, the review does not read the App private key.
 ENV_INSTALLATION_TOKEN = "ATLAS_GITHUB_INSTALLATION_TOKEN"
+ENV_INSTALLATION_TOKEN_FILE = "ATLAS_GITHUB_INSTALLATION_TOKEN_FILE"
 ENV_SPRITES_TOKEN = "ATLAS_SPRITES_TOKEN"
 ENV_SPRITES2_TOKEN = "ATLAS_SPRITES2_TOKEN"
 ENV_SPRITES_BACKEND = "ATLAS_SPRITES_BACKEND"
@@ -634,7 +635,9 @@ def _select_provider(
 
 
 def _live_openrouter(key: str, limits: CallLimits) -> OpenRouterProvider:
-    return OpenRouterProvider(UrllibTransport(), key, limits=limits, sleep=time.sleep)
+    return OpenRouterProvider(
+        UrllibTransport(wall_clock=True), key, limits=limits, sleep=time.sleep
+    )
 
 
 def _live_tenant(
@@ -898,17 +901,24 @@ class _FixedToken:
 
     GitHub installation tokens last one hour. The parent mints this one
     as the child starts (a postgres-dispatched run's coordinator mints it
-    again when the worker asks for the run's inputs, D1232), so a child
-    whose wall stays inside that hour never needs another; one whose
-    wall runs past it is not refreshed, and its late reads are refused.
-    If that second mint fails, the worker gets the token minted at
+    again when the worker asks for the run's inputs, D1232). Before the
+    hour ends it writes a new one to ``renewed``, which every read looks at
+    first (issue #1391). When a renewal fails, the token in hand stays, and
+    the reads after its hour are refused.
+    If the worker's first mint fails, it gets the token minted at
     submit, whose hour has already lost the run's wait for a worker (at
     most ten minutes): a shorter token rather than no review."""
 
-    def __init__(self, token: str) -> None:
+    def __init__(self, token: str, renewed: Path | None = None) -> None:
         self._token = token
+        self._renewed = renewed
 
     def token(self) -> str:
+        if self._renewed is not None:
+            try:
+                self._token = self._renewed.read_text("utf-8").strip() or self._token
+            except (OSError, UnicodeError):
+                pass  # Not renewed yet, or not readable: the one in hand stands.
         return self._token
 
     def secrets(self) -> tuple[str, ...]:
@@ -950,7 +960,8 @@ def _review_tokens(
     recorded gap, never an up-front refusal here."""
     fixed = env.get(ENV_INSTALLATION_TOKEN, "")
     if fixed:
-        return _FixedToken(fixed)
+        renewed = env.get(ENV_INSTALLATION_TOKEN_FILE, "")
+        return _FixedToken(fixed, Path(renewed) if renewed else None)
     return _app_tokens(env, event, include_issues, transport)
 
 
@@ -1844,7 +1855,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 # full review builds none.
                 highlight, delta_omissions = (
                     delta_block(delta, None if fit is None else
-                                fit - conversation_bytes - ci_bytes, redactor)
+                                fit - conversation_bytes - ci_bytes)
                     if delta is not None
                     else (None, ())
                 )  # fmt: skip
@@ -2148,7 +2159,8 @@ def _delta_input(
     delta_from = event.delta_from
     if delta_from == event.head_sha:
         raise UsageError("the event's delta_from equals its head_sha")
-    scope = delta_scope(github, event) if delta_from else None
+    pull_paths = {path for paths in diff_file_paths(diff) for path in paths}
+    scope = delta_scope(github, event, base_ref, pull_paths) if delta_from else None
     if scope is not None and not scope.note:
         return diff, scope
     # D1327: a head with no established delta (a full review, or a queued
@@ -3674,7 +3686,7 @@ _self_test_clock = time.monotonic
 
 def _self_test_openrouter(key: str, limits: CallLimits) -> OpenRouterProvider:
     return OpenRouterProvider(
-        UrllibTransport(),
+        UrllibTransport(wall_clock=True),
         key,
         limits=limits,
         sleep=time.sleep,
@@ -5401,7 +5413,10 @@ def _bench_provider(
         provider.configure(route)
     else:
         provider = OpenRouterProvider(
-            UrllibTransport(), key, limits=CallLimits(), model_id=model_id
+            UrllibTransport(wall_clock=True),
+            key,
+            limits=CallLimits(),
+            model_id=model_id,
         )
     provider.key_ceiling = _key_ceiling(args, run.env)
     provider.attribution = Attribution.from_env(run.env, getattr(args, "command", ""))

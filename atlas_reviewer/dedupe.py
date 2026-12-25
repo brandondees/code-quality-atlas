@@ -6,7 +6,7 @@ the same defect routinely reaches the synthesis several times, once per
 lens that saw it. `mint` numbers every lens's findings independently, so
 before the mechanical rank the controller clusters the minted findings
 that describe one defect and keeps a single representative, carrying
-every lens attribution on it (D31's synthesis, as
+every lens attribution and every citation on it (D31's synthesis, as
 `synthesizing-review-findings` dedupes on location plus root cause).
 
 A cluster is findings that name the same target and the same claim:
@@ -36,18 +36,22 @@ The representative is the cluster's strongest finding -- a
 verdict-setting one over one that is not, then the more severe, ties
 keeping the first minted -- and every lens in the cluster stays
 attributed on it, so a defect two lenses reported is still reported by
-two lenses. The representative's own id is unchanged, so the round
-record's per-line attribution and the delta citation rules keep
-resolving exactly as they did.
+two lenses. A member whose citation the representative's location does
+not carry stays on it as a `CoCitation`, whichever lens reported it, and
+so do the citations a member already held: the merge call's rule for its
+own clusters (D1210), through the same helpers (issue #1424). The
+representative's own id is unchanged, so the round record's per-line
+attribution and the delta citation rules keep resolving exactly as they
+did.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
-from atlas_reviewer.findings import MintedFinding
+from atlas_reviewer.findings import CoCitation, MintedFinding
 from atlas_reviewer.lens_contract import Finding, LineRange, Location, WholeFile
 
 SPAN_PROXIMITY_LINES = 10
@@ -114,16 +118,25 @@ def _claim(finding: Finding) -> tuple[str, str, str]:
 
 
 def dedupe(findings: Sequence[MintedFinding]) -> tuple[MintedFinding, ...]:
-    """The findings with cross-lens duplicates collapsed into their
-    clusters' representatives, in mint order.
+    """The findings with duplicates collapsed into their clusters'
+    representatives, in mint order (`dedupe_with_folds`)."""
+    return dedupe_with_folds(findings)[0]
 
-    A finding joins the first earlier finding it names the same defect
-    as; clusters never chain through a member, only through their
-    representative, so A matching B and B matching C does not merge A
-    into C unless A also matches C's representative. The representative
-    is the cluster's strongest finding, and its `lenses` list carries
-    every distinct lens attribution in the cluster, first seen first."""
-    representatives: list[MintedFinding] = []
+
+def dedupe_with_folds(
+    findings: Sequence[MintedFinding],
+) -> tuple[tuple[MintedFinding, ...], Mapping[str, str]]:
+    """The deduped findings, and the id each merged-away finding now
+    stands under, so a note kept by id can follow it.
+
+    A finding joins the first cluster whose first member it names the
+    same defect as; clusters never chain through a later member, so A
+    matching B and B matching C does not merge C into A's cluster unless
+    C also matches A. The representative is the cluster's strongest
+    finding, which need not be that first member. Its `lenses` list
+    carries every distinct lens attribution in the cluster, first seen
+    first, and its `also_cited` every citation its location does not
+    carry."""
     clusters: list[list[MintedFinding]] = []
     for finding in findings:
         for cluster in clusters:
@@ -132,20 +145,83 @@ def dedupe(findings: Sequence[MintedFinding]) -> tuple[MintedFinding, ...]:
                 break
         else:
             clusters.append([finding])
-            representatives.append(finding)
-    return tuple(
-        _representative(cluster, index) for index, cluster in enumerate(clusters)
-    )
+    kept = tuple(_representative(cluster) for cluster in clusters)
+    return kept, {
+        member.id: representative.id
+        for representative, cluster in zip(kept, clusters, strict=True)
+        for member in cluster
+        if member.id != representative.id
+    }
 
 
-def _representative(cluster: list[MintedFinding], _index: int) -> MintedFinding:
+def _representative(cluster: Sequence[MintedFinding]) -> MintedFinding:
     kept = cluster[0]
     for candidate in cluster[1:]:
         kept = stronger(kept, candidate)
-    lenses = tuple(dict.fromkeys(item.lens for item in cluster))
-    if len(lenses) > 1:
-        kept = _with_lenses(kept, lenses)
-    return kept
+    if len(cluster) == 1:
+        return kept
+    lenses = tuple(dict.fromkeys(n for m in cluster for n in m.lenses or (m.lens,)))
+    return replace(
+        kept,
+        lenses=lenses if len(lenses) > 1 else kept.lenses,
+        also_cited=co_citations(
+            kept,
+            cluster,
+            [
+                m
+                for m in cluster
+                if not carries(kept.finding.location, m.finding.location)
+            ],
+        ),
+    )
+
+
+def carries(representative: Location, member: Location) -> bool:
+    """Whether the representative's citation still carries a merged-away
+    member's own: the same path contained in it, a whole file over
+    anything in that file, or the identical location for the kinds that
+    cite no span. A member it does not carry is kept beside it as a
+    `CoCitation` when it cites the same file (D1210); this is
+    containment, not `_overlap`'s proximity question."""
+    if representative == member:
+        return True
+    if isinstance(representative, WholeFile):
+        return isinstance(member, LineRange | WholeFile) and (
+            representative.path == member.path
+        )
+    if isinstance(representative, LineRange) and isinstance(member, LineRange):
+        return (
+            representative.path == member.path
+            and representative.start <= member.start
+            and member.end <= representative.end
+        )
+    return False
+
+
+def co_citations(
+    representative: MintedFinding,
+    members: Sequence[MintedFinding],
+    shown: Sequence[MintedFinding],
+) -> tuple[CoCitation, ...]:
+    """The merged finding's kept citations (D1210): the representative's
+    own, then every member's in order -- the citations an earlier cluster
+    folded under a member travel with it -- and each member in `shown`,
+    with its own statement: the ones the representative's location does
+    not carry and, for the merge call, a same-line member whose statement
+    says something new (D1293). One entry per id."""
+    kept: dict[str, CoCitation] = {c.id: c for c in representative.also_cited}
+    away = {member.id for member in shown}
+    for member in members:
+        if member.id == representative.id:
+            continue
+        for citation in member.also_cited:
+            kept.setdefault(citation.id, citation)
+        if member.id in away:
+            kept.setdefault(
+                member.id,
+                CoCitation(member.id, member.finding.location, member.finding.finding),
+            )
+    return tuple(kept.values())
 
 
 def stronger(kept: MintedFinding, candidate: MintedFinding) -> MintedFinding:
@@ -159,7 +235,3 @@ def stronger(kept: MintedFinding, candidate: MintedFinding) -> MintedFinding:
     if candidate.finding.severity.rank < kept.finding.severity.rank:
         return candidate
     return kept
-
-
-def _with_lenses(finding: MintedFinding, lenses: tuple[str, ...]) -> MintedFinding:
-    return replace(finding, lenses=lenses)
