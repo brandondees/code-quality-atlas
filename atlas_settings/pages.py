@@ -19,8 +19,10 @@ from atlas_settings.phrases import (
     CONSENT_PROMPT,
     CONSENT_STATEMENT,
     DELETE_CONFIRM_PROMPT,
+    DELETE_STATEMENT,
     LIMITS_STATEMENT,
     MODE_CAP_STATEMENT,
+    REVOKE_STATEMENT,
     TIER_FLOOR_STATEMENT,
     TIER_FLOOR_UNSERVED,
 )
@@ -344,29 +346,27 @@ model call is made.</p>
 def _danger_section(csrf: str, has_credentials: bool) -> str:
     # Revocation is deliberately one click, with no confirm step: it is
     # the leaked-key path, where every extra interaction is time the
-    # attacker keeps the key. Deletion, which removes the cap and the
-    # consent too, is the one behind the typed confirmation.
+    # attacker keeps the key. Deletion, which removes every setting and
+    # the consent too, is the one behind the typed confirmation.
     revoke = (
-        f"""<form method="post" action="/settings/revoke">
+        f"""<p>{esc(REVOKE_STATEMENT)}</p>
+<form method="post" action="/settings/revoke">
 <input type="hidden" name="csrf" value="{esc_attr(csrf)}">
 <button type="submit" class="danger">Revoke the key</button>
-</form>
-<p>Revoking removes the key; the cap and the consent acknowledgement
-stay.</p>"""
+</form>"""
         if has_credentials
         else ""
     )
     return f"""<section id="danger">
 <h2>Revoke and delete</h2>
 {revoke}
+<p>{esc(DELETE_STATEMENT)}</p>
 <form method="post" action="/settings/delete">
 <input type="hidden" name="csrf" value="{esc_attr(csrf)}">
 <label>{esc(DELETE_CONFIRM_PROMPT)}
 <input type="text" name="confirm" autocomplete="off"></label>
 <button type="submit" class="danger">Delete everything</button>
 </form>
-<p>Deleting removes the credentials, the cap and the consent
-acknowledgement together.</p>
 </section>"""
 
 

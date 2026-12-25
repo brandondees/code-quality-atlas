@@ -16,6 +16,7 @@ from atlas_reviewer.installation_store import (
     CHANGE_NOT_CONFIRMED,
     CONSENT_MISSING_AT_COMMIT,
     CONSENT_REQUIRED,
+    SETTING_LABELS,
     STORE_BROKEN,
 )
 
@@ -79,8 +80,25 @@ KEY_REFUSED = (
 DELETE_CONFIRM_WORD = "DELETE"
 
 DELETE_CONFIRM_PROMPT = (
-    f"type {DELETE_CONFIRM_WORD} to delete this installation's "
-    "credentials, cap and consent"
+    f"type {DELETE_CONFIRM_WORD} to delete everything stored for this installation"
+)
+
+# What each removal takes and what it does not do (issue #1404): with no
+# stored credentials a review does not stop, it runs on the operator's key
+# (D89), so an admin who revokes to keep diffs at home has to know it.
+_REVIEWS_GO_ON = (
+    " Reviews of repositories on the operator's list then run on the "
+    "operator's own key and model provider. To stop reviews, remove the App "
+    "from the repository."
+)
+REVOKE_STATEMENT = (
+    "This removes the key, the endpoint and the model. The other settings "
+    "and the consent stay." + _REVIEWS_GO_ON
+)
+_LABELS = tuple(SETTING_LABELS.values())
+DELETE_STATEMENT = (
+    f"This removes the {', the '.join(_LABELS[:-1])} and the {_LABELS[-1]}."
+    + _REVIEWS_GO_ON
 )
 
 DELETE_MISMATCH = "the confirmation word did not match; nothing was deleted"
@@ -176,6 +194,8 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     LOGIN_FAILED,
     GITHUB_CHECK_FAILED,
     DELETE_CONFIRM_PROMPT,
+    DELETE_STATEMENT,
+    REVOKE_STATEMENT,
     DELETE_MISMATCH,
     CAP_STATEMENT,
     CAP_REFUSED,

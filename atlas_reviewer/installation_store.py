@@ -90,6 +90,20 @@ _OPTIONAL_PAYLOAD_FIELDS = (
     "model_tier_floor",
     "review_mode_cap",
 )
+# What each of those fields is called to an admin, in the order the settings
+# page names them. All of it goes with a delete, so a new field needs its line
+# here; `updated_at` is the store's own stamp.
+SETTING_LABELS = {
+    "base_url": "endpoint",
+    "key": "key",
+    "model": "model",
+    "daily_cap_usd": "daily cap",
+    "review_ceiling_usd": "review ceiling",
+    "review_wall_s": "review time limit",
+    "model_tier_floor": "model tier floor",
+    "review_mode_cap": "review mode cap",
+    "consent_acknowledged_at": "consent",
+}
 # The longest review wall an installation may store, in seconds: the six
 # digits a repo's own `review_wall_seconds:` line takes.
 MAX_REVIEW_WALL_S = 999_999

@@ -1046,8 +1046,8 @@ failure named plainly in fixed phrases — never a clean-looking
 
 **Retention.** The uninstall webhook (`X-GitHub-Event: installation`
 with `"action": "deleted"`) deletes the installation's stored state —
-credentials, cap and consent — and any temp file a crashed write of it
-left behind. No other `installation` action deletes anything. A delivery
+credentials, cap, review limits, tier floor, mode cap and consent — and
+any temp file a crashed write of it left behind. No other `installation` action deletes anything. A delivery
 the service cannot honor right now (a store it cannot read) is a 500,
 with the gap named on the telemetry. GitHub does not send it again by
 itself: with the intake inbox on (the default), the intake thread retries
@@ -1789,9 +1789,11 @@ call**, which would spend the installation's money. A key with a space,
 a line break or a non-ASCII character inside is refused, since no request
 could carry it; white space around a paste is dropped. Rotation is the
 same form again, opened with the stored endpoint and model, so only the
-key is typed; revocation removes the key (the cap and the consent
-survive); deleting everything removes credentials, cap, and consent
-together behind a typed confirmation.
+key is typed. Revocation removes the key, the endpoint and the model;
+the other settings and the consent survive. Deleting everything removes
+all of them together behind a typed confirmation. Either way, reviews of
+the repositories on the operator's list then run on the operator's own
+key (D89), and the page says so beside both buttons.
 
 **Consent before use.** The settings page shows the plan §7 decision 3
 statement — "The PR diff is sent to the installation's own endpoint." —

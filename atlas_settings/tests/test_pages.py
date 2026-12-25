@@ -3,8 +3,14 @@
 every section's both states, the escaping, and the write-only key — the
 settings render never carries a key, whatever the inputs."""
 
+import re
 from datetime import UTC, datetime, timedelta, timezone
 
+from atlas_reviewer.installation_store import (
+    _OPTIONAL_PAYLOAD_FIELDS,
+    _PAYLOAD_FIELDS,
+    SETTING_LABELS,
+)
 from atlas_settings.pages import (
     StoredCredentials,
     error_page,
@@ -331,6 +337,27 @@ def test_the_credentials_form_refills_the_non_secret_fields() -> None:
         'name="model" autocomplete="off" '
         'value="&lt;script&gt;&quot;&#x27;&amp;"' in hostile_flat
     )
+
+
+def test_the_delete_and_revoke_texts_name_all_they_remove_and_what_follows() -> None:
+    """Issue #1404: every stored field but the store's own stamp has a
+    label, and the delete text names it."""
+    page = _render(
+        has_credentials=True,
+        credentials_saved_at=NOW,
+        base_url="https://api.example.com/v1",
+        model="vendor/good-model",
+        consent_acknowledged_at=NOW,
+    )
+    paragraphs = re.findall(r"<p>(This removes .*?)</p>", page, re.DOTALL)
+    assert len(paragraphs) == 2
+    revoke, delete = paragraphs
+    fields = {*_PAYLOAD_FIELDS, *_OPTIONAL_PAYLOAD_FIELDS} - {"updated_at"}
+    assert SETTING_LABELS.keys() == fields
+    for label in SETTING_LABELS.values():
+        assert f"the {label}" in delete, label
+    for text in (revoke, delete):
+        assert "run on the operator's own key and model provider" in text
 
 
 def test_the_destructive_buttons_carry_the_danger_class_and_the_safe_ones_do_not() -> (
