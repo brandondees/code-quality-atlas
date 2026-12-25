@@ -113,8 +113,10 @@ REQUEST_ID_MAX_CHARS = 128
 
 
 # The most pages of the Sprites list one read follows, so a server that
-# repeats a page cannot hold a sweep open.
+# repeats a page cannot hold a sweep open, and the most names the API gives
+# in one page (its default is 50).
 LIST_MAX_PAGES = 100
+LIST_PAGE_NAMES = 500
 
 
 @dataclass(frozen=True)
@@ -550,15 +552,19 @@ class SpritesClient:
         `name`; `has_more` says whether another page follows, and
         `next_continuation_token` names it. An answer in any other shape
         raises, as does a list that does not end: a page read as the whole
-        list would report a Sprite that is still running as absent."""
+        list would report a Sprite that is still running as absent. The
+        server filters by `prefix` too, so the list stays short; the filter
+        here is the check on it."""
         found: list[str] = []
-        path = "/v1/sprites"
+        query = {"prefix": prefix, "max_results": str(LIST_PAGE_NAMES)}
         for _ in range(LIST_MAX_PAGES):
-            listed, following = _names_page(self._call("GET", path))
+            listed, following = _names_page(
+                self._call("GET", f"/v1/sprites?{urlencode(query)}")
+            )
             found += (name for name in listed if name.startswith(prefix))
             if following is None:
                 return tuple(dict.fromkeys(found))
-            path = f"/v1/sprites?{urlencode({'continuation_token': following})}"
+            query["continuation_token"] = following
         raise BoundaryError(
             f"the Sprites list did not end within {LIST_MAX_PAGES} pages"
         )

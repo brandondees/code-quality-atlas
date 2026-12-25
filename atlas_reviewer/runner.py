@@ -1333,6 +1333,25 @@ def _delete_settle_rechecks(api: SpritesApi) -> int:
     return min(value, DELETE_SETTLE_RECHECK_CAP)
 
 
+def runners_named(api: SpritesApi, prefix: str) -> tuple[str, ...]:
+    """Every Sprite of the organization whose name starts with `prefix`. Like
+    a cleanup's calls, a 429 or a lost answer is retried on
+    `VERDICT_BACKOFF`, within `CLEANUP_BUDGET_S`."""
+    clock = SystemClock()
+    until = clock.monotonic() + CLEANUP_BUDGET_S
+
+    def pause(delay: float) -> bool:
+        if clock.monotonic() + delay >= until:
+            return False
+        _sleep(delay)
+        return True
+
+    return _retrying(
+        _quiet(), VERDICT_BACKOFF, lambda: api.names(prefix), stage="sweep",
+        purpose="Sprites list", lost=_is_verdict_loss, pause=pause,
+    )  # fmt: skip
+
+
 def destroy_runner(
     api: SpritesApi,
     ledger: RunnerLedger,

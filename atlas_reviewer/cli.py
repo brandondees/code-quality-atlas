@@ -365,6 +365,7 @@ from atlas_reviewer.runner import (
     run_disposable,
     run_session,
     runner_name,
+    runners_named,
     sweep,
 )
 from atlas_reviewer.snapshot import (
@@ -3049,7 +3050,7 @@ def _event_runners(api: SpritesApi, event: PrEvent) -> list[str]:
     another pull request's or commit's Sprites out."""
     base = event_runner_name(event)
     try:
-        listed = api.names(base)
+        listed = runners_named(api, base)
     except BoundaryError as exc:
         raise BoundaryError(
             f"cannot list the organization's Sprites ({exc}), so this sweep "

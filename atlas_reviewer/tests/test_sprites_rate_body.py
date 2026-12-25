@@ -179,6 +179,9 @@ def _page(*names, following=None):
 
 
 def test_the_names_read_follows_the_list_to_its_end():
+    """The server is asked for the names that start this way, in its largest
+    pages, and what it answers is still filtered here."""
+    listed = "https://api.sprites.dev/v1/sprites"
     transport = Recorder(
         _page("cqa-rev-a-1", "someone-elses", following="t/2"),
         _page("cqa-rev-b-1", "cqa-rev-a-2"),
@@ -188,8 +191,11 @@ def test_the_names_read_follows_the_list_to_its_end():
         "cqa-rev-a-2",
     )
     assert [(sent[0], sent[1]) for sent in transport.requests] == [
-        ("GET", "https://api.sprites.dev/v1/sprites"),
-        ("GET", "https://api.sprites.dev/v1/sprites?continuation_token=t%2F2"),
+        ("GET", f"{listed}?prefix=cqa-rev-a&max_results=500"),
+        (
+            "GET",
+            f"{listed}?prefix=cqa-rev-a&max_results=500&continuation_token=t%2F2",
+        ),
     ]
 
 

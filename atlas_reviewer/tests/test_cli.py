@@ -31,6 +31,7 @@ from atlas_reviewer.ports import (
     BoundaryError,
     KeyRefusedError,
     NotFoundError,
+    RateLimitedError,
     RefusedError,
     StreamTimeoutError,
 )
@@ -2109,6 +2110,31 @@ def test_sweep_by_event_says_when_the_organization_has_no_runner_of_it(tmp_path)
     assert code == cli.EXIT_OK
     assert f"{EVENT_RUNNER}: 0 Sprite(s) of this event in the organization" in out
     assert "verified absent" not in out
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [RateLimitedError("Sprites HTTP 429"), BoundaryError("Sprites HTTP 503")],
+    ids=["429", "503"],
+)
+def test_sweep_by_event_reads_the_list_again_after_a_brief_refusal(tmp_path, failure):
+    class Busy(FakeSprites):
+        refusals = 2
+
+        def names(self, prefix):
+            listed = super().names(prefix)
+            if self.refusals:
+                self.refusals -= 1
+                raise failure
+            return listed
+
+    api = Busy()
+    api.create(f"{EVENT_RUNNER}-0123456789")
+    code, out, _ = _sweep_event(tmp_path, api)
+    assert code == cli.EXIT_OK
+    assert f"{EVENT_RUNNER}: 1 Sprite(s) of this event in the organization" in out
+    assert [call[0] for call in api.calls].count("names") == 3
+    assert api.live_names() == ()
 
 
 def test_sweep_by_event_that_cannot_read_the_list_never_reports_absence(tmp_path):
