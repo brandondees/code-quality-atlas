@@ -256,7 +256,10 @@ LOCAL_TOOLS = frozenset({"read_file", "grep", "list_files"})
 # and on the finding gate, whose quotes verify against controller-held
 # head content a forged diff cannot mint.
 
-PYTEST_FLAGS = ("-q", "--color=no", "-p", "no:cacheprovider")
+# A fixed verbosity and not `-q`, which adds to a `-q` in the repo's own
+# `addopts`: pytest prints no summary line below -1, and a run without one
+# proves nothing (issue #1465).
+PYTEST_FLAGS = ("--verbosity=-1", "--color=no", "-p", "no:cacheprovider")
 
 _DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames")
 
@@ -2132,18 +2135,24 @@ def mutation_refusal(payload: bytes, apply_exit: int) -> str | None:
         return "the mutation step refused without a reason"
 
 
-def _baseline_refusal(baseline: _RunBlock) -> str:
-    """Why a baseline run cannot stand behind a verdict, from its exit
-    alone; empty when it ran to a pass or a failure (a failing baseline
-    is read by its failure count, D1315)."""
-    if baseline.code in (_TIMED_OUT, _KILLED):
+def _baseline_gap(baseline: RunRecord) -> str:
+    """Why no verdict can stand on this baseline run; empty when one can: a
+    run that passed, or one that failed with a readable failure count
+    (D1315), and in which a test ran."""
+    if baseline.exit in (_TIMED_OUT, _KILLED):
         return "the baseline run hit its wall clock"
-    if baseline.code == 5:
+    if baseline.exit == 5:
         return "no test was collected for the baseline run (exit 5)"
-    if baseline.code == 4:
+    if baseline.exit == 4:
         return "the test run stopped before collecting (exit 4)"
-    if baseline.code not in (0, 1):
-        return f"the baseline run already fails (exit {baseline.code})"
+    if baseline.exit not in (0, 1):
+        return f"the baseline run already fails (exit {baseline.exit})"
+    if baseline.summary is None:
+        return "the baseline run's output carries no summary"
+    if baseline.exit == 1 and not baseline.summary.failures:
+        return "the baseline run already fails (exit 1) and its failure count is unreadable"
+    if not baseline.summary.ran_any:
+        return "no test ran in the baseline run"
     return ""
 
 
@@ -2166,6 +2175,58 @@ def _against_failing_baseline(
     )
 
 
+def run_verdict(
+    baseline: RunRecord, mutated: RunRecord | None
+) -> tuple[MutantOutcome, str]:
+    """The verdict on one applied mutant from its two runs, and its
+    controller-written reason: the one rule a `mutate` call and the
+    controller's sweep both read (issue #1465). Only a mutant whose
+    baseline run passed -- and whose summary shows at least one test run
+    -- and whose mutated run also passed with a summary that shows one is
+    `survived`. A baseline that already fails is read by its failure
+    count (D1315): the mutant lives when its run fails no more tests, and
+    is killed by a failure the baseline did not have; a count that cannot
+    be read stays inconclusive. An empty or all-skipping baseline, a
+    baseline that ended in another exit, a timed-out run, a run whose
+    output carries no summary line (F7: the exit alone never proves a
+    test ran), a mutated run where no test ran, and a mutated run that is
+    not a test result are all inconclusive. The summary is the
+    controller's own parse of the captured output; what PR code can shape
+    -- its exits and what it prints -- is D80's owned in-band caveat."""
+    gap = _baseline_gap(baseline)
+    if gap:
+        return MutantOutcome.INCONCLUSIVE, gap
+    if mutated is None:
+        return MutantOutcome.INCONCLUSIVE, "the mutated run did not run"
+    if mutated.exit in (_TIMED_OUT, _KILLED):
+        return MutantOutcome.INCONCLUSIVE, "the mutated run hit its wall clock"
+    if mutated.exit == 5:
+        return (
+            MutantOutcome.INCONCLUSIVE,
+            "no test was collected for the mutated run (exit 5)",
+        )
+    if mutated.exit not in (0, 1, 2):
+        return (
+            MutantOutcome.INCONCLUSIVE,
+            f"the mutated run ended at exit {mutated.exit}, not a test result",
+        )
+    if mutated.summary is None:
+        return MutantOutcome.INCONCLUSIVE, "the mutated run's output carries no summary"
+    if not mutated.summary.ran_any:
+        return MutantOutcome.INCONCLUSIVE, "no test ran in the mutated run"
+    if mutated.exit == 0:
+        return (
+            MutantOutcome.SURVIVED,
+            "the mutated run passed where the baseline run failed"
+            if baseline.exit
+            else "the baseline run passed and the mutated run passed too",
+        )
+    if baseline.exit == 1 and mutated.exit == 1:
+        assert baseline.summary is not None  # a baseline without one is a gap
+        return _against_failing_baseline(mutated.summary, baseline.summary.failures)
+    return MutantOutcome.KILLED, f"the mutated run failed (exit {mutated.exit})"
+
+
 def mutant_outcome(
     applied: bool,
     apply_reason: str,
@@ -2174,59 +2235,13 @@ def mutant_outcome(
     summary_baseline: TestSummary | None,
     summary_mutated: TestSummary | None,
 ) -> tuple[MutantOutcome, str]:
-    """The verdict on one mutant (D80), and its controller-written reason.
-    Only a mutant whose baseline run passed -- and whose summary shows at
-    least one test run -- and whose mutated run also passed with a
-    summary that shows one is `survived`. A baseline that already fails
-    is read by its failure count (D1315): the mutant lives when its run
-    fails no more tests, and is killed by a failure the baseline did not
-    have; a count that cannot be read stays inconclusive. An empty or
-    all-skipping baseline, a baseline that ended in another exit, a timed-out run, a run whose output carries no
-    summary line (F7: the exit alone never proves a test ran), a mutated
-    run where no test ran, and a mutated run that is not a test result
-    are all inconclusive. The summary is the controller's own parse of
-    the captured output; what PR code can shape -- its exits and what it
-    prints -- is D80's owned in-band caveat."""
+    """The verdict on one `mutate` call's mutant (D80): inconclusive when
+    the mutation did not apply, else `run_verdict` on its two runs."""
     if not applied:
         return MutantOutcome.INCONCLUSIVE, f"the mutation did not apply: {apply_reason}"
-    refusal = _baseline_refusal(baseline)
-    if refusal:
-        return MutantOutcome.INCONCLUSIVE, refusal
-    if summary_baseline is None:
-        return (
-            MutantOutcome.INCONCLUSIVE,
-            "the baseline run's output carries no summary",
-        )
-    baseline_failed = summary_baseline.failures
-    if baseline.code == 1 and not baseline_failed:
-        return (
-            MutantOutcome.INCONCLUSIVE,
-            "the baseline run already fails (exit 1) and its failure count is unreadable",
-        )
-    if not summary_baseline.ran_any:
-        return MutantOutcome.INCONCLUSIVE, "no test ran in the baseline run"
-    if mutated is None:
-        return MutantOutcome.INCONCLUSIVE, "the mutated run did not run"
-    if mutated.code in (_TIMED_OUT, _KILLED):
-        return MutantOutcome.INCONCLUSIVE, "the mutated run hit its wall clock"
-    if summary_mutated is None:
-        return MutantOutcome.INCONCLUSIVE, "the mutated run's output carries no summary"
-    if not summary_mutated.ran_any:
-        return MutantOutcome.INCONCLUSIVE, "no test ran in the mutated run"
-    if mutated.code == 0:
-        return (
-            MutantOutcome.SURVIVED,
-            "the mutated run passed where the baseline run failed"
-            if baseline.code
-            else "the baseline run passed and the mutated run passed too",
-        )
-    if baseline.code == 1 and mutated.code == 1:
-        return _against_failing_baseline(summary_mutated, baseline_failed)
-    if mutated.code in (1, 2):
-        return MutantOutcome.KILLED, f"the mutated run failed (exit {mutated.code})"
-    return (
-        MutantOutcome.INCONCLUSIVE,
-        f"the mutated run ended at exit {mutated.code}, not a test result",
+    return run_verdict(
+        RunRecord(baseline.code, summary_baseline),
+        None if mutated is None else RunRecord(mutated.code, summary_mutated),
     )
 
 
@@ -2638,13 +2653,6 @@ class Bridge:
     _sweep_cache: dict[tuple[SweepSpec, ...], tuple[SweepVerdict, ...]] = field(
         default_factory=dict, repr=False
     )
-    # Failed-test count of each group's baseline run, by module, when the
-    # baseline itself failed (exit 1) and its summary line named a count:
-    # a mutant is then read against that count, not against a green run,
-    # so a repository whose own suite already has failures still yields
-    # verdicts. Fail closed: a baseline with no readable count is
-    # inconclusive, as before.
-    _sweep_baseline_failed: dict[str, int] = field(default_factory=dict, repr=False)
     # Numbers every sweep chunk exec this bridge launches (issue #1001):
     # each exec's scratch root, index and capture files are suffixed
     # with its number, so no two of this bridge's sweep execs share
@@ -2867,20 +2875,24 @@ class Bridge:
                     for spec in group.specs
                 )
                 continue
-            if baseline == 1 and group.module in self._sweep_baseline_failed:
-                pass  # failing baseline with a readable count: read against it
-            elif baseline not in (0, 5):
+            gap = _baseline_gap(baseline.record)
+            if gap:
+                # No verdict can stand on this baseline, so no mutant runs.
+                code = baseline.record.exit
+                if code:
+                    gap = f"the baseline run did not pass (exit {code}): {gap}"
                 out.extend(
                     SweepVerdict(
-                        spec,
-                        "inconclusive",
-                        exit=baseline,
-                        note=f"the baseline run did not pass (exit {baseline})",
+                        spec, "inconclusive", exit=code, note=baseline.note(gap)
                     )
                     for spec in group.specs
                 )
                 continue
-            out.extend(self._sweep_group(group, limits, budget_s, started, clock))
+            out.extend(
+                self._sweep_group(
+                    group, baseline.record, limits, budget_s, started, clock
+                )
+            )
         verdicts = tuple(
             _with_cut_note(verdict, groups_by_spec[verdict.spec])
             if verdict.spec in groups_by_spec
@@ -2893,6 +2905,7 @@ class Bridge:
     def _sweep_group(
         self,
         group: SweepGroup,
+        baseline: RunRecord,
         limits: ToolLimits,
         budget_s: float,
         started: float,
@@ -2919,7 +2932,9 @@ class Bridge:
                         "fit this mutant's run"
                     ),
                 )
-            return self._sweep_spec(group, spec, limits, budget_s, started, clock)
+            return self._sweep_spec(
+                group, spec, baseline, limits, budget_s, started, clock
+            )
 
         if SWEEP_PARALLEL <= 1 or len(group.specs) <= 1:
             return [one(spec) for spec in group.specs]
@@ -2948,11 +2963,11 @@ class Bridge:
         budget_s: float,
         started: float,
         clock: Clock,
-    ) -> tuple[int | None, str]:
+    ) -> tuple[_SweepRun | None, str]:
         """The group's baseline chunk: one exec, retried once when it
         fails -- a lost connection or a spent chunk budget is one short
         retry (the #958 stall's loss shape, bounded to the chunk), never
-        a lost group. The second element names the failure when the exit
+        a lost group. The second element names the failure when the run
         could not be read: an exec that raised twice carries the last
         error (the convention the grounding pass's own failure note
         uses), a reply that named no tag says so, and a retry the wall
@@ -2998,13 +3013,6 @@ class Bridge:
                 continue
             baseline = parse_sweep_baseline(text, group)
             if baseline is not None:
-                failed = parse_sweep_baseline_failed(text, group)
-                # Set or cleared on every baseline run, so a count from an
-                # earlier run never outlives the run it described.
-                if baseline == 1 and failed is not None:
-                    self._sweep_baseline_failed[group.module] = failed
-                else:
-                    self._sweep_baseline_failed.pop(group.module, None)
                 return baseline, ""
             # The exec answered and named no tag: not a failure to retry
             # on blindly -- but the retry is cheap and the answer may have
@@ -3026,6 +3034,7 @@ class Bridge:
         self,
         group: SweepGroup,
         spec: SweepSpec,
+        baseline: RunRecord,
         limits: ToolLimits,
         budget_s: float,
         started: float,
@@ -3083,9 +3092,7 @@ class Bridge:
                 self._suspect = True
                 failures.append(str(exc))
                 continue
-            verdict = parse_sweep_spec(
-                text, spec, self._sweep_baseline_failed.get(group.module)
-            )
+            verdict = parse_sweep_spec(text, spec, baseline)
             if verdict is not None:
                 return verdict
             # The exec answered and named no tag: the retry is cheap and
@@ -5076,63 +5083,53 @@ def sweep_spec_script(
     )
 
 
-def parse_sweep_baseline(text: str, group: SweepGroup) -> int | None:
-    """The baseline chunk's exit for its module, from its
-    `atlas-baseline` tag line; None when the exec's answer named no
-    verdict -- the caller retries the chunk, and a second silence leaves
-    the group inconclusive, named, never a mutant read against an
-    unknown baseline."""
+@dataclass(frozen=True)
+class _SweepRun:
+    """One sweep run as its tag line reports it: the exit and the summary
+    parsed from the end of the run's output, and that output's last line,
+    cut to 80 characters, for a note on a run with no summary (D1307)."""
+
+    record: RunRecord
+    last_line: str
+
+    def note(self, reason: str) -> str:
+        if self.record.summary is not None or not self.last_line:
+            return reason
+        return f"{reason} (last line: {self.last_line!r})"
+
+
+def _sweep_run(exit: str, tail_b64: str) -> _SweepRun:
+    try:
+        tail = base64.b64decode(tail_b64).decode("utf-8", errors="replace")
+    except ValueError:
+        tail = ""
+    lines = [line.strip() for line in tail.splitlines() if line.strip()]
+    return _SweepRun(
+        RunRecord(int(exit), parse_summary(tail)), lines[-1][:80] if lines else ""
+    )
+
+
+def parse_sweep_baseline(text: str, group: SweepGroup) -> _SweepRun | None:
+    """The baseline chunk's run for its module, from its `atlas-baseline`
+    tag line; None when the exec's answer named no verdict -- the caller
+    retries the chunk, and a second silence leaves the group
+    inconclusive, named, never a mutant read against an unknown
+    baseline."""
     baseline_re = re.compile(
         re.escape(_BASELINE_TAG) + r":([^:]*):(\d+):([A-Za-z0-9+/=]*)$", re.MULTILINE
     )
     baselines = {
-        name.replace("%", "/"): int(exit)
-        for name, exit, _tail in baseline_re.findall(text)
+        name.replace("%", "/"): _sweep_run(exit, tail)
+        for name, exit, tail in baseline_re.findall(text)
     }
     return baselines.get(group.module)
 
 
-def _last_line(tail_b64: str) -> str:
-    """The last non-empty line of a sweep run's captured tail, cut to 80
-    characters, for a verdict note that says what the count was read from."""
-    try:
-        tail = base64.b64decode(tail_b64).decode("utf-8", errors="replace")
-    except ValueError:
-        return ""
-    lines = [line for line in tail.splitlines() if line.strip()]
-    return lines[-1].strip()[:80] if lines else ""
-
-
-def _failed_count(tail_b64: str) -> int | None:
-    """The failures named by a pytest summary tail (the base64 of the
-    run's last bytes), read by the same parser a `mutate` run's output is,
-    or None when the tail names none."""
-    try:
-        tail = base64.b64decode(tail_b64).decode("utf-8", errors="replace")
-    except ValueError:
-        return None
-    summary = parse_summary(tail)
-    return (summary.failures or None) if summary is not None else None
-
-
-def parse_sweep_baseline_failed(text: str, group: SweepGroup) -> int | None:
-    """How many tests the group's failing baseline run reported as
-    failed or errored, from its tag line's tail; None when unreadable."""
-    baseline_re = re.compile(
-        re.escape(_BASELINE_TAG) + r":([^:]*):(\d+):([A-Za-z0-9+/=]*)$", re.MULTILINE
-    )
-    for name, _exit, tail in baseline_re.findall(text):
-        if name.replace("%", "/") == group.module:
-            return _failed_count(tail)
-    return None
-
-
 def parse_sweep_spec(
-    text: str, spec: SweepSpec, baseline_failed: int | None = None
+    text: str, spec: SweepSpec, baseline: RunRecord
 ) -> SweepVerdict | None:
-    """One mutant chunk's reply as its verdict: the mutated run's exit
-    maps to survived (0), inconclusive (the wall clock, or no test
-    collected), killed (any other exit), or the edit's own refusal. None
+    """One mutant chunk's reply as its verdict: `run_verdict` on the
+    group's baseline and the mutated run, or the edit's own refusal. None
     when the exec's answer named no verdict -- the caller retries the
     chunk, and a second silence is the named inconclusive."""
     # The run tag carries the exit (the verdict maps from it, against the
@@ -5169,43 +5166,12 @@ def parse_sweep_spec(
         except ValueError:
             pass
         return SweepVerdict(spec, "refused", note=reason)
-    exit_value = int(exit)
-    if exit_value in (_TIMED_OUT, _KILLED):
-        return SweepVerdict(
-            spec,
-            "inconclusive",
-            exit=exit_value,
-            note="the scoped run hit its wall clock",
-        )
-    if exit_value == 5:
-        return SweepVerdict(
-            spec,
-            "inconclusive",
-            exit=exit_value,
-            note="no test was collected (exit 5)",
-        )
-    if exit_value == 0:
-        return SweepVerdict(spec, "survived", exit=exit_value)
-    if exit_value == 1 and baseline_failed is not None:
-        # The baseline already failed this many tests: the mutant lives
-        # when its run fails no more than that, and is killed only by a
-        # failure the baseline did not have.
-        failed = _failed_count(tail)
-        if failed is None:
-            return SweepVerdict(
-                spec,
-                "inconclusive",
-                exit=exit_value,
-                note=(
-                    "the run's failure count was unreadable against a failing "
-                    f"baseline (last line: {_last_line(tail)!r})"
-                ),
-            )
-        if failed <= baseline_failed:
-            return SweepVerdict(
-                spec,
-                "survived",
-                exit=exit_value,
-                note=f"no failure beyond the baseline's {baseline_failed}",
-            )
-    return SweepVerdict(spec, "killed", exit=exit_value)
+    run = _sweep_run(exit, tail)
+    outcome, reason = run_verdict(baseline, run.record)
+    if outcome is MutantOutcome.INCONCLUSIVE:
+        note = run.note(reason)
+    else:
+        # A plain pass or kill needs no note; one read against a failing
+        # baseline says so.
+        note = reason if baseline.exit else ""
+    return SweepVerdict(spec, outcome.value, exit=run.record.exit, note=note)

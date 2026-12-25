@@ -710,7 +710,7 @@ def test_the_built_in_script_still_names_the_pytest_argv(tmp_path):
     call = validate("run_tests", {}, frozenset())
     staged = _fake_staged(tmp_path, pytest=TrustedPython("/usr/bin/python3", "3.12.3"))
     script = run_test_script(staged, call, ToolLimits(16 * 1024, 60))
-    assert "-m pytest -q --color=no -p no:cacheprovider" in script
+    assert "-m pytest --verbosity=-1 --color=no -p no:cacheprovider" in script
 
 
 # ------------------------------------------------- the lens loop's ledger

@@ -3522,7 +3522,7 @@ a `Bridge` to the caller.
   quotes verify against controller-held head content, so a forged diff
   cannot mint a verified finding. The argv is built by the bridge and
   never by the model: `<trusted
-  interpreter> -I -B -m pytest -q --color=no -p no:cacheprovider
+  interpreter> -I -B -m pytest --verbosity=-1 --color=no -p no:cacheprovider
   <selector>` -- isolated (`-I`: no `PYTHON*` variables, no user site,
   cwd off `sys.path`, so a PR `pytest.py` cannot shadow the runner
   machinery; `-B` because isolated mode ignores
