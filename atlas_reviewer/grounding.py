@@ -585,38 +585,48 @@ _ASSIGNMENTS = re.compile(
 _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 
 
-def _unwrapped(segment: str) -> tuple[list[str], bool]:
+def _unwrapped(segment: str) -> tuple[list[str], bool, int]:
     """The segment's words from the command itself on, past any leading
-    `NAME=value` words and runner prefixes (`_RUNNERS`), and whether one of
-    those prefixes prepares its own environment. Empty when a prefix carries
-    a flag this table does not know."""
-    segment = segment.strip()
-    if assigned := _ASSIGNMENTS.match(segment):
-        segment = segment[assigned.end() :]
-    tokens = segment.split()
+    `NAME=value` words and runner prefixes (`_RUNNERS`), whether one of
+    those prefixes prepares its own environment, and where in the segment the
+    command starts. No words when a prefix carries a flag this table does not
+    know."""
+    assigned = _ASSIGNMENTS.match(segment, len(segment) - len(segment.lstrip()))
+    words = list(re.finditer(r"\S+", segment))
+    if assigned:
+        words = [word for word in words if word.start() >= assigned.end()]
+    tokens = [word.group() for word in words]
+    start = words[0].start() if words else 0
     own = False
     while (runner := _RUNNERS.get(" ".join(tokens[:2]))) is not None:
         hatch = tokens[0] == "hatch"
         own = own or runner.own_environment
         tokens = tokens[2:]
+        module = False
         while tokens and tokens[0].startswith("-"):
             flag, has_value, _value = tokens[0].partition("=")
             if flag == "--":
                 tokens = tokens[1:]
                 break
             if flag in ("-m", "--module") and not has_value:
-                tokens = ["python", "-m", *tokens[1:]]
+                tokens = tokens[1:]
+                module = True
                 break
             if flag in runner.valued:
                 tokens = tokens[1 if has_value else 2 :]
             elif flag in runner.flags and not has_value:
                 tokens = tokens[1:]
             else:
-                return [], own
+                return [], own, start
+        start = words[-len(tokens)].start() if tokens else len(segment)
+        if module:
+            return ["python", "-m", *tokens], own, start
         if hatch and tokens:
             # `hatch run test:pytest` names the environment first.
-            tokens = [tokens[0].rpartition(":")[2], *tokens[1:]]
-    return tokens, own
+            env, colon, tool = tokens[0].rpartition(":")
+            tokens = [tool, *tokens[1:]]
+            start += len(env + colon)
+    return tokens, own, start
 
 
 def _classify(line: str) -> tuple[str, str] | None:
@@ -627,7 +637,7 @@ def _classify(line: str) -> tuple[str, str] | None:
     target classifies by its target's name; a `cargo test` or `go test`
     subcommand is the check its workflow runs. A runner prefix or an
     assignment before the command is looked past (`_unwrapped`)."""
-    tokens, _own = _unwrapped(line)
+    tokens, _own, _start = _unwrapped(line)
     if not tokens:
         return None
     head = tokens[0]
@@ -689,22 +699,28 @@ def _name_declares(name: str, family: str) -> bool:
     return parts[0][len(family) :] in ("", "s", "ing", "check", "checker", "er")
 
 
-# Heads whose words name a tool without running it.
+# Heads whose words name a tool without running it: they print, fetch, look
+# for it or handle its files.
 _ONLY_NAMES = frozenset(
     {
         "pip", "pip3", "apt", "apt-get", "brew", "curl", "wget", "git",
         "cd", "echo", "printf", "export", "sleep",
+        "which", "type", "test", "[", "[[",
+        "mkdir", "rm", "cp", "mv", "ln", "touch", "chmod", "cat", "ls", "grep",
     }
 )  # fmt: skip
 
 
 def _named_unrecognised(segment: str) -> tuple[str, str] | None:
     """The `(family, tool)` an unclassified segment names as a word of its
-    own, unless it only prints, fetches or installs it."""
+    own, unless it only prints, looks for, fetches or installs it."""
     words = [word.strip("\"'`()").rpartition("/")[2] for word in segment.split()]
+    while words and words[0] in (*_CONTROL_PREFIXES, *_CONTROL_OPENERS, "elif"):
+        words = words[1:]
     if (
         not words
         or words[0] in _ONLY_NAMES
+        or words[:2] in (["command", "-v"], ["command", "-V"])
         or not {"install", "add"}.isdisjoint(words)
         or _provisions(segment)
     ):
@@ -1163,7 +1179,7 @@ def _provisions(segment: str) -> bool:
     `python -m pip`. A check-shaped segment (`python3 -m pytest`, `npm
     test`, `npm run typecheck`) is never provisioning, whatever its
     head."""
-    tokens, _own = _unwrapped(segment)
+    tokens, _own, _start = _unwrapped(segment)
     if not tokens or _classify(segment) is not None:
         return False
     head = tokens[0]
@@ -1320,7 +1336,7 @@ def _scoped(
     found = _scoping_segment(parts)
     if found is None:
         return ScopedCommand(command, Scope.TREE)
-    index, tool, cwd = found
+    index, start, tool, cwd = found
     files = sorted(
         path[len(cwd) :]
         for path in changed
@@ -1333,7 +1349,8 @@ def _scoped(
         return ScopedCommand(command, None, note=f"no changed {types} file to check")
     if len(shlex.join(files)) > SCOPED_LIST_BOUND_CHARS:
         return ScopedCommand(command, Scope.TREE, note=_LIST_BOUND_NOTE)
-    tokens = _tokens(parts[index])
+    segment = parts[index]
+    tokens = _tokens(segment[start:])
     assert tokens is not None
     # A workflow that already writes the end-of-options separator keeps one:
     # the separator is stripped from the pre-file tokens and re-placed once,
@@ -1345,21 +1362,22 @@ def _scoped(
         rewritten.append("--force-exclude")
     rewritten.append("--")
     rewritten.extend(files)
-    segment = parts[index]
-    lead = segment[: len(segment) - len(segment.lstrip())]
     trail = segment[len(segment.rstrip()) :]
-    parts[index] = f"{lead}{shlex.join(rewritten)}{trail}"
+    parts[index] = f"{segment[:start]}{shlex.join(rewritten)}{trail}"
     return ScopedCommand(
         replace(command, command="".join(parts), scope=Scope.CHANGED),
         Scope.CHANGED,
     )
 
 
-def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
+def _scoping_segment(parts: list[str]) -> tuple[int, int, str, str] | None:
     """The segment of a captured segment split whose tokens are a tabled
-    tool's whole-tree form, with the tool and the repo-relative directory
-    prefix the segment runs under -- its own `cd` segments', the step's
-    `working-directory` among them -- or None when no segment is one. The
+    tool's whole-tree form, with where the tool's own command starts in it
+    (behind an assignment or a runner prefix, which a rewrite keeps as it is),
+    the tool and the repo-relative directory prefix the segment runs under --
+    its own `cd` segments', the step's `working-directory` among them -- or
+    None when no segment is one. A prefix that changes the directory itself
+    (`uv run --directory`) leaves the segment as written. The
     tool is the segment's own, not the command's classified token: a chain
     can carry a scoping segment the command's first check tool does not
     name."""
@@ -1374,9 +1392,10 @@ def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
                 return None
             cwd = joined
             continue
-        tool = _scoped_form(tokens)
-        if tool is not None:
-            return index, tool, cwd
+        _words, _own, start = _unwrapped(parts[index])
+        tool = _scoped_form(_tokens(parts[index][start:]) or [])
+        if tool is not None and "--directory" not in parts[index][:start]:
+            return index, start, tool, cwd
     return None
 
 
@@ -1459,7 +1478,7 @@ def _scoped_form(tokens: list[str]) -> str | None:
     None. Any other shape (`ruff check . --fix`, a scope the workflow
     named itself) is the scope the repo chose and runs as written."""
     offset = 0
-    if len(tokens) >= 3 and tokens[0] in ("python", "python3") and tokens[1] == "-m":
+    if len(tokens) >= 3 and _PYTHON.fullmatch(tokens[0]) and tokens[1] == "-m":
         offset = 2
     head = tokens[offset] if offset < len(tokens) else ""
     forms = _SCOPING_FORMS.get(head)

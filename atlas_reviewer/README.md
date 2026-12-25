@@ -1476,7 +1476,8 @@ prepares its own environment (`uv run`, `poetry run`, `pipenv run`,
 the sandbox does not have: its CI result counts, and without one it is
 named as not run, unless the repo declares `review_setup_commands:`. A line
 that names a known tool in any other form is reported as not recognised,
-not as nothing configured. Lines that
+not as nothing configured, unless it only looks for the tool or handles
+its files (`command -v shellcheck`, `mkdir -p reports/pytest`). Lines that
 install, fetch or change state are never classified: the pass reproduces
 what CI checks, not what it provisions, and nothing is installed that
 the repo has not adopted. A line carrying a GitHub Actions expression

@@ -270,6 +270,51 @@ def test_an_install_behind_a_prefix_still_makes_the_chain_unreproducible(install
     assert [command.tool for command in plan.unreproducible] == ["pytest"]
 
 
+def test_a_line_that_only_looks_for_a_tool_names_no_check():
+    """A probe or a path runs nothing: the types stay named as uncovered."""
+    plan = _plan_of(
+        "command -v shellcheck",
+        "if ! command -v eslint; then echo none; fi",
+        "test -x tools/mypy || exit 1",
+        "[ -f node_modules/.bin/jest ]",
+        "mkdir -p reports/pytest",
+        "rm -rf build/ruff",
+        "which black",
+    )
+    assert plan.commands == () and plan.unrecognised == ()
+    lines = " ".join(grounding_coverage_lines(GroundingOutcome(plan), {"a.sh", "b.py"}))
+    assert "not recognised" not in lines
+    assert "types with no configured tool: .py, .sh" in lines
+    # `command` without a query flag runs the tool.
+    assert _plan_of("command shellcheck a.sh").unrecognised == (("lint", "shellcheck"),)
+
+
+@pytest.mark.parametrize(
+    ("line", "scoped_line"),
+    [
+        ("uv run ruff check .", "uv run ruff check --force-exclude -- a.py"),
+        ("uv run -- ruff check .", "uv run -- ruff check --force-exclude -- a.py"),
+        ("uv run -m ruff check .", "uv run -m ruff check --force-exclude -- a.py"),
+        ("hatch run lint:ruff check .", "hatch run lint:ruff check --force-exclude -- a.py"),
+        ("poetry run ruff format --check .", "poetry run ruff format --check --force-exclude -- a.py"),
+        ('X="$HOME/a b" ruff check .', 'X="$HOME/a b" ruff check --force-exclude -- a.py'),
+        ("python3.12 -m ruff check .", "python3.12 -m ruff check --force-exclude -- a.py"),
+        ("cd pkg && uv run ruff check .", "cd pkg && uv run ruff check --force-exclude -- b.py"),
+        # The tool runs in another directory than the changed paths are named from.
+        ("uv run --directory pkg ruff check .", None),
+        ("uv run --unknown ruff check . && mypy", None),
+    ],
+)  # fmt: skip
+def test_a_check_behind_a_prefix_is_scoped_to_the_changed_files(line, scoped_line):
+    [scoped] = scope_commands(_plan_of(line).commands, {"a.py", "pkg/b.py"})
+    if scoped_line is None:
+        assert (scoped.scope, scoped.command.command) == (Scope.TREE, line)
+        return
+    assert scoped.scope is Scope.CHANGED
+    expected = scoped_line.replace("-- a.py", "-- a.py pkg/b.py")
+    assert scoped.command.command == expected
+
+
 def test_a_command_with_its_own_environment_counts_only_through_ci():
     """`uv run` would build an environment in a sandbox with no network, and
     fail for a reason that has nothing to do with the change."""
