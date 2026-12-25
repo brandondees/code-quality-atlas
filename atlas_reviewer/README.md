@@ -1592,7 +1592,15 @@ Nov 25 analysis found missing.
 `--lenses picker` (the default) selects as a production review does;
 `--lenses owners` runs exactly the parity key's owner lenses for the
 fixture's pull request, no picker call; a comma-separated list fixes the
-set by name. `--run-file PATH` writes the eval-parity run file from the
+set by name.
+
+Every run starts from nothing but the fixture. Its round log and its
+attestation ledger are its own, in `<state dir>/eval-runs/run-*/`, so a
+second repetition, or a run with another `--model`, calls the model for
+every lens again, also in the same state directory. Nothing removes those
+directories: delete them when you no longer need a run's records.
+
+`--run-file PATH` writes the eval-parity run file from the
 completed review — the loader's own schema, with this run's own settled
 usage recorded: the cost the review committed and the wall the command
 took, the lens plan's size (`lenses_planned`) and the planned lenses at

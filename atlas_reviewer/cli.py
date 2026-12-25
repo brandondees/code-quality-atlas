@@ -894,10 +894,14 @@ def _attestation_ledger_path(
     so re-running or editing a scenario replays from scratch instead of
     reusing an attempt settled for the same head and lens body. A live
     review's ledger persists in the state directory, so a settled attempt
-    survives a crash and a retry resumes its count."""
-    if scratch is None:
-        return _state_dir(args, env) / "attestation.ledger"
-    return Path(scratch) / "attestation.ledger"
+    survives a crash and a retry resumes its count. A live `eval-run`
+    keeps its own in the run's directory (issue #1438): each repetition is
+    a sample of its own, and the ledger's key names neither the repetition
+    nor the model."""
+    if scratch is not None:
+        return Path(scratch) / "attestation.ledger"
+    own = getattr(args, "eval_run_dir", None)
+    return (_state_dir(args, env) if own is None else own) / "attestation.ledger"
 
 
 class _FixedToken:
@@ -6606,7 +6610,8 @@ def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
     # initialized here, from the snapshot when the fixture carries one and
     # empty when it does not, so a repeated eval run starts from the
     # fixture and never from the previous run's records; the run appends
-    # its own record to this file, and the fixture stays byte-identical.
+    # its own record to this file, and the fixture stays byte-identical. A live
+    # run's attestation ledger lives beside it, for the same reason.
     if args.round_log:
         raise UsageError(
             "--round-log is not an eval-run option: the run's round log "
@@ -6615,9 +6620,8 @@ def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
         )
     eval_state = _state_dir(args, run.env) / "eval-runs"
     eval_state.mkdir(parents=True, exist_ok=True)
-    state_rounds = (
-        Path(tempfile.mkdtemp(dir=eval_state, prefix="run-")) / "rounds.jsonl"
-    )
+    args.eval_run_dir = Path(tempfile.mkdtemp(dir=eval_state, prefix="run-"))
+    state_rounds = args.eval_run_dir / "rounds.jsonl"
     rounds = fixture / "rounds.jsonl"
     if rounds.is_file():
         shutil.copyfile(rounds, state_rounds)

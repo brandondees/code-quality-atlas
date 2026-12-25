@@ -5439,6 +5439,85 @@ def test_eval_run_live_fills_the_run_files_cache_fields(tmp_path, monkeypatch):
     assert record.cost_usd == 0.02
 
 
+def _live_twice(tmp_path, monkeypatch, *command):
+    """The lens turns each of two live runs of `command` makes in one
+    state directory, over the sample fixture. Everything is a fake: the
+    lens model is scripted and the Sprites are local."""
+    from atlas_reviewer.lens_script import LensScriptModel, load_lens_script
+    from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import OpenRouterFake
+
+    script = load_lens_script(FIXTURE / "scenarios" / "blocker.json")
+    turns = []
+
+    class Counting(LensScriptModel):
+        def turn(self, request):
+            turns.append(request)
+            return super().turn(request)
+
+        def cache_sessions(self):
+            return ()
+
+    monkeypatch.setattr(cli, "_live_lens_model", lambda _p, _l: Counting(script))
+    monkeypatch.setattr(
+        cli, "AppInstallationTokens",
+        lambda transport, clock, **kw: type("T", (), {"secrets": lambda self: ()})(),
+    )  # fmt: skip
+    monkeypatch.setattr(cli, "GitHubClient", lambda _t, _s: FixtureGitHub(FIXTURE))
+    monkeypatch.setattr(cli, "BRIDGE_ROOT", str(tmp_path / "bridge"))
+    state = tmp_path / "state"
+    state.mkdir()
+    counts = []
+    with LocalTasks(state / "tasks.sock") as tasks:
+        monkeypatch.setattr(cli, "SOCKET_PATH", str(tasks.path))
+        for number in (1, 2):
+            turns.clear()
+            err = io.StringIO()
+            code = cli.main(
+                ["--state-dir", str(state), *command,
+                 "--provider", "openrouter", "--allow-live-inference",
+                 "--model", f"vendor/model-{number}",
+                 "--depth", "triage", "--pool-size", "1",
+                 "--out", str(tmp_path / f"draft-{number}.md")],
+                env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+                out=io.StringIO(),
+                err=err,
+                sprites_factory=lambda _env: LocalSprites(),
+                openrouter_factory=lambda key, limits: OpenRouterProvider(
+                    OpenRouterFake(), key, limits=limits
+                ),
+            )  # fmt: skip
+            assert code == cli.EXIT_CHANGES_REQUESTED, err.getvalue()
+            counts.append(len(turns))
+    return state, counts
+
+
+def test_a_repeated_live_eval_run_starts_from_nothing(tmp_path, monkeypatch):
+    """Issue #1438: the live eval shared the state directory's attempt
+    ledger, so a second repetition, even with another --model, found every
+    lens settled and scored the first run's findings again. Mutant: the
+    run's own ledger path dropped, which leaves the second run without its
+    lens turns."""
+    state, (first, second) = _live_twice(
+        tmp_path, monkeypatch, "eval-run", "--fixture", str(FIXTURE),
+        "--lenses", "tracing-correctness-and-invariants",
+    )  # fmt: skip
+    assert first == second
+    assert not (state / "attestation.ledger").exists()
+
+
+def test_a_repeated_live_agentic_review_still_reuses_its_ledger(tmp_path, monkeypatch):
+    """The other side of #1438: a review retried after a crash resumes
+    from `<state dir>/attestation.ledger`, so its lenses don't run again."""
+    state, (first, second) = _live_twice(
+        tmp_path, monkeypatch, "agentic-review", "--event", EVENT
+    )
+    assert second < first
+    assert (state / "attestation.ledger").is_file()
+
+
 def test_the_run_files_clean_count_is_per_lens_not_per_entry():
     """D76's rule in the run file's `lenses_clean`: a planned lens counts
     once when any of its entries ran clean. A lens retried after a NOT
