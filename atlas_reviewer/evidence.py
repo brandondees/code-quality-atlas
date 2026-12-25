@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -243,7 +243,8 @@ def _prose(body: str) -> str:
     # The fence a code block is in, and the column its list item starts at.
     fence, fence_column = "", 0
     in_comment = False
-    column = 0
+    # The columns of the open list items' text, the innermost last.
+    columns: list[int] = []
 
     def end_block() -> None:
         shown.append(_shown("\n".join(block)))
@@ -266,9 +267,11 @@ def _prose(body: str) -> str:
             inside, fence = _in_fence(line, fence, fence_column)
             if inside:
                 continue
-        # The column of the block this line would start, and whether the line
-        # is too far in to start any but indented code.
-        base = column if indent >= column else 0
+        # The items this line is far enough in to belong to, the column of the
+        # block it would start, and whether it is too far in to start any but
+        # indented code.
+        depth = bisect_right(columns, indent)
+        base = columns[depth - 1] if depth else 0
         deep = indent >= base + 4
         item = _LIST_ITEM.match(line) if block or not deep else None
         starts = not deep and (_FENCE.match(text) or text.startswith("<!--"))
@@ -280,15 +283,15 @@ def _prose(body: str) -> str:
         if not text:
             continue
         if item:
-            column = item.end()
-            line = " " * column + line[column:]
+            columns[depth:] = [item.end()]
+            line = " " * item.end() + line[item.end() :]
             text = line.lstrip()
         elif not block:
-            column = base
+            del columns[depth:]
             if deep:
                 continue
         if not block and (opened := _FENCE.match(text)):
-            fence, fence_column = opened["fence"], column
+            fence, fence_column = opened["fence"], columns[-1] if columns else 0
             continue
         if not block and text.startswith("<!--"):
             in_comment = after_comment(text)

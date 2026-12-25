@@ -248,6 +248,12 @@ def test_pull_parsing_keeps_only_a_usable_changed_file_count(value, parsed):
         ("Closes\n\n    example\n\n#99", ()),
         ("Closes\n\n#99", ()),
         ("Closes\n#1", (1,)),
+        # A paragraph after a nested list goes back to the item it lines up with.
+        ("1. foo\n   - bar\n\n    Closes #1", (1,)),
+        ("- a\n  - b\n    - c\n\n     Closes #1\n\n   Closes #2", (1, 2)),
+        ("- a\n  - b\n\n  ```\n  Closes #99\n  ```\n  Closes #1", (1,)),
+        ("- a\n  - b\n\nText:\n\n    Closes #99", ()),
+        ("1. foo\n   - bar\n\n       Closes #1\n\n           Closes #99", (1,)),
         # A fence left of a list item's text ends the list.
         ("- item\n```\nCloses #99\n```\nCloses #1", (1,)),
     ],
@@ -267,6 +273,7 @@ def test_closing_references_are_read_as_github_reads_them(body, refs):
         "a <!-- -->",
         "<!--\n- ",
         "`a\n",
+        "".join(" " * n + "- a\n" for n in range(0, 300, 2)) + "\n" * 9_000,
         " ".join("`" * n for n in range(1, 362)),
     ],
     ids=[
@@ -276,6 +283,7 @@ def test_closing_references_are_read_as_github_reads_them(body, refs):
         "comments-in-text",
         "comment-lines",
         "code-spans",
+        "nested-lists",
         "unlike-backticks",
     ],
 )
