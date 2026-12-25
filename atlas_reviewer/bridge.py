@@ -2686,7 +2686,10 @@ class Bridge:
     # real ones.
     history_bundle: bytes | None = field(default=None, repr=False)
     history_base: str = ""
-    _history_lost: bool = field(default=False, repr=False)
+    # Why the re-staged repository is without the bundle's history: the
+    # last re-fetch's own failure, or None while the history is there
+    # (issue #1463). A later re-fetch that succeeds clears it.
+    _history_lost: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self.commits:
@@ -2751,7 +2754,8 @@ class Bridge:
         never the group's other mutants and never the rest of the plan
         (the #958 stall cost a whole group and the whole plan). Every
         exec runs PR code, so the bridge stays suspect between chunks and
-        the next read re-stages."""
+        the next read re-stages. A re-stage that fails before a group
+        costs that group alone (issue #1463)."""
         key = tuple(specs)
         cached = self._sweep_cache.get(key)
         if cached is not None:
@@ -2808,7 +2812,23 @@ class Bridge:
                 )
                 continue
             if self._suspect:
-                self._restage()
+                try:
+                    self._restage()
+                except BoundaryError as exc:
+                    # The bridge stays suspect, so the next group tries
+                    # again (issue #1463).
+                    out.extend(
+                        SweepVerdict(
+                            spec,
+                            "inconclusive",
+                            note=(
+                                "the runner could not be re-staged for this "
+                                f"group's runs: {exc}"
+                            ),
+                        )
+                        for spec in group.specs
+                    )
+                    continue
             # PR code runs during every chunk's exec, whatever its
             # outcome: the bridge is suspect from the moment the first
             # exec starts, so an exec that raises -- a lost connection, a
@@ -3204,14 +3224,14 @@ class Bridge:
         is the named not-run `timed out` result, never a tool result: the
         tail it printed before the kill may be the truncation of a run a
         wider bound passes, so it is shown to no lens."""
-        if self._suspect:
-            self._restage()
-        # The command's own exec runs PR code, whatever its outcome: the
-        # bridge is suspect from the moment the exec starts.
-        self._suspect = True
         call = Call("bash", (("command", command.command),))
         assert self.staged.shim_python is not None
         try:
+            if self._suspect:
+                self._restage()
+            # The command's own exec runs PR code, whatever its outcome:
+            # the bridge is suspect from the moment the exec starts.
+            self._suspect = True
             code, text = self.session.exec(
                 "grounding",
                 bash_script(
@@ -3228,9 +3248,9 @@ class Bridge:
                 raise BoundaryError(
                     f"no run reply (exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
                 )
+            stage, run = _single_run(blocks)
         except (StreamTimeoutError, BoundaryError) as exc:
             return GroundingResult(command, note=f"the exec failed: {exc}")
-        stage, run = _single_run(blocks)
         if stage.code != 0:
             return GroundingResult(
                 command, note=_stage_failure_note(self.staged, stage.code)
@@ -3398,7 +3418,7 @@ class Bridge:
                 return refused
             return self._exec_bash(call, limits, started)
         if call.tool in HISTORY_TOOLS:
-            if not self.staged.history_head or self._history_lost:
+            if not self.staged.history_head:
                 return self._history_gap(call, started)
             return self._run_history(call, limits, started)
         if call.tool in LOCAL_TOOLS and not (call.tool == "grep" and call.get("regex")):
@@ -3711,10 +3731,7 @@ class Bridge:
             # -- the history tools then report the named gap -- rather
             # than failing the caller's read, which has nothing to do
             # with the bundle.
-            try:
-                self._refetch_history(self.history_bundle)
-            except BoundaryError:
-                self._history_lost = True
+            self._restore_history(self.history_bundle)
         if self._mutation is not None:
             blocks = parse_run_blocks(text)
             applied = next((b for b in blocks or () if isinstance(b, _MutBlock)), None)
@@ -3729,6 +3746,16 @@ class Bridge:
                     f"(exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
                 )
         self._suspect = False
+
+    def _restore_history(self, bundle: bytes) -> None:
+        """Re-fetches the history, and records whether it is there now:
+        a failure is kept as the gap's cause, never raised."""
+        try:
+            self._refetch_history(bundle)
+        except BoundaryError as exc:
+            self._history_lost = str(exc)
+        else:
+            self._history_lost = None
 
     def _refetch_history(self, bundle: bytes) -> None:
         """Fetches the history bundle's ref into the rebuilt repository,
@@ -3948,16 +3975,17 @@ class Bridge:
         whose history is gone, where the range's log would be silently
         empty or the rev guard would reject reads the caller named
         correctly."""
-        why = (
-            self.staged.history_note
-            or "no repository history was staged for this runner; "
-            "the history tools read the bundle the run's staging "
-            "carries, and this run staged none"
-        )
-        if self._history_lost:
+        if self._history_lost is not None:
             why = (
                 "the re-staged repository lost the history bundle's "
-                "fetch and the re-fetch failed: " + why
+                "fetch and the re-fetch failed: " + self._history_lost
+            )
+        else:
+            why = (
+                self.staged.history_note
+                or "no repository history was staged for this runner; "
+                "the history tools read the bundle the run's staging "
+                "carries, and this run staged none"
             )
         return self._failed(call, Status.UNAVAILABLE, why, started)
 
@@ -4016,13 +4044,13 @@ class Bridge:
             for block in blocks:
                 if isinstance(block, _RunBlock) and (problem := block.problem()):
                     raise _LostOutputError(problem)
+            stage, run = _single_run(blocks)
         except StreamTimeoutError as exc:
             return self._failed(call, Status.TIMED_OUT, str(exc), started)
         except _LostOutputError as exc:
             return self._failed(call, Status.FAILED, str(exc), started)
         except BoundaryError as exc:
             return self._failed(call, Status.UNAVAILABLE, str(exc), started)
-        stage, run = _single_run(blocks)
         if stage.code != 0:
             return self._failed(
                 call,
@@ -4053,12 +4081,16 @@ class Bridge:
         everywhere, because executed PR code may have rewritten the
         repository the history lives in -- and a re-stage whose re-fetch
         failed ends the call at the named gap, before the exec could read
-        a repository without the history."""
-        if self._suspect:
-            self._restage()
-        if self._history_lost:
-            return self._history_gap(call, started)
+        a repository without the history. A history an earlier re-stage
+        lost gets one more try here (issue #1463), so one failed fetch
+        does not cost the rest of the session."""
         try:
+            if self._suspect:
+                self._restage()
+            elif self._history_lost is not None and self.history_bundle is not None:
+                self._restore_history(self.history_bundle)
+            if self._history_lost is not None:
+                return self._history_gap(call, started)
             code, text = self.session.exec(
                 f"bridge {call.tool}",
                 history_script(self.staged, call, limits),

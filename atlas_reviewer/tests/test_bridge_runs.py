@@ -69,7 +69,7 @@ from atlas_reviewer.bridge import (
     sweep_spec_script,
     sweep_specs,
 )
-from atlas_reviewer.bridge_args import MAX_BASH_CHARS, Rev, validate
+from atlas_reviewer.bridge_args import MAX_BASH_CHARS, TOOLS, Rev, validate
 from atlas_reviewer.bridge_staging import (
     COLLECTION_BOUND_S,
     DROP_SHIM,
@@ -4530,6 +4530,11 @@ def test_the_sweep_without_a_staged_pytest_is_inconclusive_by_name(tmp_path):
     assert run_tests.status is Status.UNAVAILABLE
 
 
+def _tagged(tag, summary="1 passed in 0.01s"):
+    """A sweep chunk's tag line, carrying the end of its run's output."""
+    return f"{tag}:{base64.b64encode(summary.encode()).decode()}\n"
+
+
 def _sweep_sprites(
     baseline_answer, spec_answer=None, spec_rule=None, baseline_rule=None
 ):
@@ -5963,8 +5968,138 @@ def test_a_refetch_that_fails_after_a_restage_names_the_gap(tmp_path):
     assert log.status is Status.UNAVAILABLE
     assert "re-fetch failed" in log.error.text
     assert "the history bundle" in log.error.text
+    # The gap names its cause (issue #1463).
+    assert "could not be fetched into the staged repository" in log.error.text
     assert read.status is Status.OK
-    assert len(calls) == 2
+    # The staging's own fetch, the re-stage before `run_tests`, and the one
+    # more try a history call makes on a lost history (issue #1463).
+    assert len(calls) == 3
+
+
+HISTORY_SOURCE_FILES = {
+    "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+    "test_calc.py": (
+        b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("between", ["run_tests", "grep"])
+def test_a_refetch_that_fails_once_does_not_cost_the_session_its_history(
+    tmp_path, monkeypatch, between
+):
+    """Issue #1463: one failed re-fetch marked the history lost for good,
+    though every later re-stage fetched the bundle again. The next history
+    call tries once more, whether the runner is suspect (`run_tests` ran
+    code after the loss) or the re-stage that lost it was the last thing
+    to touch the repository (`grep`)."""
+    import atlas_reviewer.bridge as bridge_module
+
+    _repo, base, head, bundle = _seed_history(tmp_path)
+    tarball = source_tarball(HISTORY_SOURCE_FILES)
+    refetch = bridge_module.Bridge._refetch_history
+    attempts = []
+
+    def flaky(self, held):
+        attempts.append(held)
+        if len(attempts) == 1:
+            raise BoundaryError("the connection dropped mid-fetch")
+        refetch(self, held)
+
+    monkeypatch.setattr(bridge_module.Bridge, "_refetch_history", flaky)
+    results = []
+
+    def body(bridge):
+        bridge._suspect = True
+        args = {} if between == "run_tests" else {"pattern": "total", "regex": True}
+        results.append(bridge.call(between, args))
+        assert len(attempts) == 1, results[0].error
+        results.append(bridge.call("git_log", {}))
+        return "done"
+
+    report, *_ = bridge_run(
+        tmp_path,
+        body,
+        source=SourceTrees(tarball, tarball, base, head),
+        history_bundle=bundle,
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    first, log = results
+    assert first.status is Status.OK
+    assert log.status is Status.OK, log.error
+    assert "the change under review" in log.content.text
+    assert len(attempts) == 2
+
+
+EVERY_TOOL = {
+    "bash": {"command": "echo hi"},
+    "diff_file": {"path": "calc.py"},
+    "diff_stat": {},
+    "git_blame": {"path": "calc.py", "line": 2},
+    "git_log": {},
+    "git_show": {"rev": "c" * 40},
+    "grep": {"pattern": "total", "regex": True},
+    "list_files": {},
+    "mutate": {"path": "calc.py", "line": 2, "operator": "remove-guard"},
+    "read_file": {"path": "calc.py"},
+    "run_probe": {"content": "def test_p():\n    assert 1\n"},
+    "run_tests": {},
+}
+
+
+@pytest.mark.parametrize("error", [BoundaryError, StreamTimeoutError])
+def test_a_failed_restage_ends_a_call_and_never_the_lens(tmp_path, monkeypatch, error):
+    """Issue #1463: whichever tool is next after code ran in the runner
+    re-stages first, and a connection lost there is that call's result.
+    From the history tools it left `Bridge.call` and ended the lens."""
+    import atlas_reviewer.bridge as bridge_module
+
+    assert set(EVERY_TOOL) == set(TOOLS)
+    local = {"read_file", "list_files"}  # answered from the controller's copy
+    base, head = "b" * 40, "c" * 40
+    results = {}
+
+    def failing(self):
+        text = "the re-stage's connection dropped"
+        if error is StreamTimeoutError:
+            raise error(text, received=b"", first_byte=False)
+        raise error(text)
+
+    def body(bridge):
+        monkeypatch.setattr(bridge_module.Bridge, "_restage", failing)
+        for tool, args in EVERY_TOOL.items():
+            bridge._suspect = True
+            results[tool] = bridge.call(tool, args)
+        return "done"
+
+    sprites = _sweep_sprites("", "")
+    sprites.rules = (
+        ReplyRule("refs/atlas-history/head", lambda _script: "atlas-history:ok"),
+        *sprites.rules,
+    )
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        SourceTrees(source_tarball(SUITE), source_tarball(SUITE), base, head),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-restage-fails",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+        history_bundle=b"fake bundle bytes",
+        history_base="a" * 40,
+    )
+    assert set(results) == set(TOOLS)
+    for tool, result in results.items():
+        if tool in local:
+            assert result.status is Status.OK, tool
+            continue
+        assert result.status in (Status.UNAVAILABLE, Status.TIMED_OUT), tool
+        assert "the re-stage's connection dropped" in result.error.text, tool
 
 
 class _UploadCounter(LocalSprites):
@@ -6851,6 +6986,150 @@ def test_the_sweep_spends_its_wall_on_the_best_ranked_groups_first(tmp_path):
     assert top.outcome == "survived", (
         f"the top-ranked spec's group was starved: {top.note}"
     )
+
+
+def test_a_failed_restage_between_groups_costs_the_sweep_one_group(
+    tmp_path, monkeypatch
+):
+    """Issue #1463: the sweep re-stages between groups, and a connection
+    lost there raised out of it, so the finished groups' verdicts went
+    too. It costs the group that needed it, by name, and the next group
+    tries again."""
+    import atlas_reviewer.bridge as bridge_module
+
+    files = {
+        name: source
+        for module in ("one", "two", "three")
+        for name, source in (
+            (f"{module}.py", SWEEP_MODULE),
+            (f"test_{module}.py", SWEEP_TEST.replace(b"clamp", module.encode(), 1)),
+        )
+    }
+    diff = "".join(
+        SWEEP_DIFF.replace("clamp.py", f"{module}.py")
+        for module in ("one", "two", "three")
+    )
+    restage = bridge_module.Bridge._restage
+    restages = []
+
+    def flaky(self):
+        restages.append(self)
+        if len(restages) == 2:
+            raise BoundaryError("the re-stage's connection dropped")
+        restage(self)
+
+    def baseline(script):
+        module = next(m for m in ("one", "two", "three") if f"test_{m}.py" in script)
+        return _tagged(f"atlas-baseline:{module}.py:0")
+
+    sprites = _sweep_sprites(
+        "",
+        _tagged("atlas-sweep:0:0"),
+        baseline_rule=ReplyRule("atlas-baseline", baseline),
+    )
+    results = []
+
+    def body(bridge):
+        monkeypatch.setattr(bridge_module.Bridge, "_restage", flaky)
+        bridge._suspect = True
+        results.append(bridge.sweep(bridge.sweep_plan(diff), clock=FakeClock()))
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        SourceTrees(source_tarball(files), source_tarball(files), OLD, HEAD),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-restage",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    (verdicts,) = results
+    assert len(restages) == 3
+    by_module = {}
+    for verdict in verdicts:
+        by_module.setdefault(verdict.spec.path, set()).add(verdict.outcome)
+    assert sorted(map(sorted, by_module.values())) == [
+        ["inconclusive"],
+        ["survived"],
+        ["survived"],
+    ]
+    lost = [v for v in verdicts if v.outcome == "inconclusive"]
+    assert all("the re-stage's connection dropped" in v.note for v in lost)
+
+
+@pytest.mark.parametrize("fault", ["restage", "reply"])
+def test_a_failed_grounding_command_keeps_the_other_commands_results(
+    tmp_path, monkeypatch, fault
+):
+    """Issue #1463: a re-stage that failed before the second command, or a
+    reply of the wrong shape to it, raised out of the pass and took the
+    first command's result along."""
+    import atlas_reviewer.bridge as bridge_module
+    from atlas_reviewer.grounding import GroundingCommand
+
+    restage = bridge_module.Bridge._restage
+    restages = []
+
+    def flaky(self):
+        restages.append(self)
+        if fault == "restage" and len(restages) == 2:
+            raise BoundaryError("the re-stage's connection dropped")
+        restage(self)
+
+    def answer(script):
+        if fault == "reply" and "second" in script:
+            return staged() + staged()
+        return staged() + framed(0, b"fine\n")
+
+    sprites = _sweep_sprites("", "")
+    sprites.rules = (*sprites.rules, ReplyRule("__ATLAS_RUN__", answer))
+    results = []
+
+    def body(bridge):
+        monkeypatch.setattr(bridge_module.Bridge, "_restage", flaky)
+        bridge._suspect = True
+        commands = [
+            GroundingCommand("lint", f"ruff check {name}.py", "ruff", "ci.yml")
+            for name in ("first", "second", "third")
+        ]
+        results.append(bridge.grounding(commands, clock=FakeClock()))
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees(SUITE),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-grounding-restage",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    ((first, second, third),) = results
+    assert first.ran and first.exit == 0
+    assert not second.ran
+    assert (
+        "connection dropped" if fault == "restage" else "not a staging step"
+    ) in second.note
+    assert third.ran and third.exit == 0
+
+
+def test_a_bash_reply_of_the_wrong_shape_is_unavailable(tmp_path):
+    (result,), _ = fake_bridge(
+        tmp_path,
+        lambda _script: staged() + staged(),
+        (("bash", {"command": "echo hi"}),),
+    )
+    assert result.status is Status.UNAVAILABLE
+    assert "not a staging step" in result.error.text
 
 
 def test_the_changed_spans_rank_only_the_innermost_changed_def():
