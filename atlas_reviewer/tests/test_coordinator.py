@@ -1846,6 +1846,24 @@ def test_the_merge_call_sees_the_newest_rounds_whole(tmp_path):
     assert text.startswith("(3 older rounds left out of this block for room)\n")
 
 
+def test_two_rounds_that_fit_with_the_shorter_note_are_both_kept(tmp_path):
+    """The room for the note was taken for all the rounds ("3 older rounds"),
+    one character more than the note that was written ("1 older round")."""
+    from atlas_reviewer.synthesis import MERGE_PRIORS_CHARS
+
+    note = "(1 older round left out of this block for room)\n"
+    head = "round at 000000000000: COMMENT\n  "
+    fits = MERGE_PRIORS_CHARS - len(note) - 1 - 4_000
+
+    def lines(size):
+        return ("x" * (size - len(head)),)
+
+    text = _merge_priors(tmp_path, lines(100), lines(fits), lines(4_000))
+    assert len(text) == MERGE_PRIORS_CHARS
+    assert text.startswith(note + "round at 111111111111")
+    assert "\nround at 222222222222" in text
+
+
 def test_a_newest_round_over_the_merge_budget_is_cut_not_lost(tmp_path):
     from atlas_reviewer.redact import TRUNCATION_MARKER
     from atlas_reviewer.synthesis import MERGE_PRIORS_CHARS

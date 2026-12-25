@@ -411,29 +411,6 @@ def fit_record(record: RoundRecord) -> RoundRecord:
     )
 
 
-def pack_newest(
-    texts: Sequence[str],
-    budget: int,
-    gap: int,
-    skippable: Callable[[int], bool] = lambda _index: False,
-) -> list[int]:
-    """The indexes of the newest `texts` (oldest first, as the log holds
-    them) that fit `budget` characters whole, joined with `gap` characters
-    between them, in log order. A text that does not fit ends the walk,
-    unless `skippable` says an older one may still be tried."""
-    kept: list[int] = []
-    used = 0
-    for index in range(len(texts) - 1, -1, -1):
-        needed = len(texts[index]) + (gap if kept else 0)
-        if used + needed > budget:
-            if skippable(index):
-                continue
-            break
-        kept.append(index)
-        used += needed
-    return kept[::-1]
-
-
 def prior_blocks(
     records: Sequence[RoundRecord],
     current_head: str,
@@ -455,17 +432,18 @@ def prior_blocks(
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
         raise ValueError("prior-round budget must be a positive integer")
     rendered = [(record, _render(record, current_head, scrub)) for record in records]
-    # A superseded record that does not fit is skipped. Stopping there would
-    # hide an earlier current-head record that does.
-    kept = [
-        rendered[index]
-        for index in pack_newest(
-            [text for _record, text in rendered],
-            budget,
-            2,
-            lambda index: rendered[index][0].head_sha != current_head,
-        )
-    ]
+    kept: list[tuple[RoundRecord, str]] = []
+    used = 0
+    for record, text in reversed(rendered):
+        if used + len(text) + (2 if kept else 0) > budget:
+            # A superseded record that does not fit is skipped. Stopping
+            # here would hide an earlier current-head record that does.
+            if record.head_sha != current_head:
+                continue
+            break
+        kept.append((record, text))
+        used += len(text) + (2 if len(kept) > 1 else 0)
+    kept.reverse()
     shown = {id(record) for record, _text in kept}
     skipped = [record for record, _text in rendered if id(record) not in shown]
     omissions: list[Omission] = []

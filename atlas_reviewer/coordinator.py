@@ -311,7 +311,6 @@ from atlas_reviewer.rounds import (
     RoundRecord,
     UnreadableLine,
     fit_record,
-    pack_newest,
     prior_blocks,
     records_for,
     slow_commands,
@@ -5661,11 +5660,15 @@ def _priors_block(round_log: RoundLog | None, event: PrEvent) -> UntrustedBlock 
     ]
     text = "\n".join(rounds)
     if len(text) > MERGE_PRIORS_CHARS:
-        room = MERGE_PRIORS_CHARS - len(_rounds_left_out(len(rounds)))
-        kept = pack_newest(rounds, room, 1)
-        shown = [rounds[index] for index in kept] or [capped(rounds[-1], room)]
-        left_out = len(rounds) - len(shown)
-        text = (_rounds_left_out(left_out) if left_out else "") + "\n".join(shown)
+        # As few rounds left out as fit beside the note that counts them. A
+        # newest round that does not fit alone is cut.
+        note = ""
+        for left_out in range(1, len(rounds)):
+            note = _rounds_left_out(left_out)
+            text = "\n".join(rounds[left_out:])
+            if len(note) + len(text) <= MERGE_PRIORS_CHARS:
+                break
+        text = note + capped(text, MERGE_PRIORS_CHARS - len(note))
     return UntrustedBlock("prior-rounds", RepoText(text))
 
 
