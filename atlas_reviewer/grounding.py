@@ -1156,13 +1156,14 @@ _GIT_FETCH_VERBS = frozenset(
 
 def _provisions(segment: str) -> bool:
     """Whether one shell segment of a chain installs or fetches: its head
+    -- behind any assignment or runner prefix (`_unwrapped`) --
     names a provisioning tool, the segment itself classifies as no
     check, and the verb is one that reaches the network or the system --
     a package manager's install-like subcommand, a bare installer, or a
     `python -m pip`. A check-shaped segment (`python3 -m pytest`, `npm
     test`, `npm run typecheck`) is never provisioning, whatever its
     head."""
-    tokens = segment.split()
+    tokens, _own = _unwrapped(segment)
     if not tokens or _classify(segment) is not None:
         return False
     head = tokens[0]
@@ -1174,8 +1175,8 @@ def _provisions(segment: str) -> bool:
         # A bare `yarn` IS the install (the no-argument default), and so
         # is `yarn install`.
         return len(tokens) == 1 or tokens[1] in _INSTALL_SUBCOMMANDS | {"install"}
-    if head in ("python", "python3"):
-        return len(tokens) >= 3 and tokens[1:3] == ["-m", "pip"]
+    if _PYTHON.fullmatch(head):
+        return tokens[1:3] == ["-m", "pip"]
     if head == "git":
         return len(tokens) > 1 and tokens[1] in _GIT_FETCH_VERBS
     if head == "go":

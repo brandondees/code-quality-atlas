@@ -253,6 +253,23 @@ def test_an_unrecognised_line_is_not_run_and_is_named_when_it_names_a_tool(line,
     )
 
 
+@pytest.mark.parametrize(
+    "install",
+    [
+        "PIP_NO_CACHE_DIR=1 pip install requests",
+        "A=1 npm ci",
+        "uv run pip install requests",
+        "python3.12 -m pip install requests",
+    ],
+)
+def test_an_install_behind_a_prefix_still_makes_the_chain_unreproducible(install):
+    """The check behind it is recognised past its own prefix, so the install
+    has to be too: run here, its failure would be the check's exit."""
+    plan = _plan_of(f"{install} && PYTHONPATH=. pytest")
+    assert plan.commands == ()
+    assert [command.tool for command in plan.unreproducible] == ["pytest"]
+
+
 def test_a_command_with_its_own_environment_counts_only_through_ci():
     """`uv run` would build an environment in a sandbox with no network, and
     fail for a reason that has nothing to do with the change."""
