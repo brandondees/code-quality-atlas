@@ -57,7 +57,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet, InvalidToken
 
 from atlas_reviewer.http import usable_key
-from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.ledger import make_private_dirs, sync_dir
 from atlas_reviewer.model_tier import TIERS
 from atlas_reviewer.review_mode import MODES
 
@@ -105,6 +105,17 @@ class ConsentNotAcknowledgedError(InstallationStoreError):
     acknowledged the data-policy consent (D81 §7 decision 3), so no
     tenant review may run: the PR diff would go to the installation's
     own endpoint."""
+
+
+CHANGE_NOT_CONFIRMED = (
+    "the change was applied, but the disk did not confirm it: a crash now "
+    "could still undo it"
+)
+
+
+class ChangeNotConfirmedError(InstallationStoreError):
+    """The record was replaced or deleted and only the directory's sync
+    failed, so a caller must not tell anyone that nothing changed."""
 
 
 CONSENT_REQUIRED = (
@@ -245,9 +256,8 @@ class InstallationRecord:
 class InstallationStore:
     """The per-installation encrypted records under one state root.
 
-    Constructed through `open`, which is `None`-equivalent only by
-    returning a store in the unconfigured mode: with no key set and no
-    records on disk, no installation has credentials, so `load` answers
+    Constructed through `open`. With no key set and no records on disk the
+    store is unconfigured: no installation has credentials, so `load` answers
     None and `installation_cap` answers None for every id. Any other
     broken condition -- key unset with records on disk, an invalid key,
     an unreadable or corrupt record -- makes every read raise
@@ -256,8 +266,18 @@ class InstallationStore:
 
     root: Path
     fernet: Fernet | None = None
-    broken_reason: str = ""
+    invalid_key: str = ""
     clock: Callable[[], datetime] = field(default_factory=lambda: _utc_now)
+
+    @property
+    def broken_reason(self) -> str:
+        """Why every read is refused, or empty. Without a key the directory
+        is looked at each time: the settings page can save the first record
+        while the service runs, and a review must not then go on on the
+        operator's key until the next restart."""
+        if self.invalid_key or self.fernet is not None:
+            return self.invalid_key
+        return _records_without_key(self.root)
 
     @contextmanager
     def _process_lock(self, ident: str) -> Iterator[None]:
@@ -320,22 +340,13 @@ class InstallationStore:
         root = store_root(state_dir)
         raw = env.get(ENV_STORE_KEY, "")
         if not raw:
-            if _has_records(root):
-                return cls(
-                    root,
-                    broken_reason=(
-                        f"{ENV_STORE_KEY} is not set, but the installation "
-                        "store on the state volume holds records; reviews "
-                        "fail closed until the key is restored"
-                    ),
-                )
             return cls(root)
         try:
             fernet = Fernet(raw.encode("ascii"))
         except (ValueError, InvalidToken, UnicodeEncodeError):
             return cls(
                 root,
-                broken_reason=(
+                invalid_key=(
                     f"{ENV_STORE_KEY} is set but is not a valid Fernet key; "
                     "reviews fail closed until it is corrected"
                 ),
@@ -345,7 +356,7 @@ class InstallationStore:
     @property
     def configured(self) -> bool:
         """True when the store can actually read and write records."""
-        return self.fernet is not None and not self.broken_reason
+        return self.fernet is not None
 
     def installation_cap(self) -> Callable[[str], Decimal | None]:
         """The cap provider `budget.DailySpend` takes (config slice S9/S10):
@@ -365,8 +376,8 @@ class InstallationStore:
         never falls back; the unconfigured store (no key, no records on
         disk) has no records to return, so it answers None whatever id
         it is asked for."""
-        if self.broken_reason:
-            raise InstallationStoreError(self.broken_reason)
+        if reason := self.broken_reason:
+            raise InstallationStoreError(reason)
         if self.fernet is None:
             return None
         ident = installation_id(installation)
@@ -580,8 +591,8 @@ class InstallationStore:
         with neither is already deleted; so is every installation of an
         unconfigured store, which by definition holds nothing."""
         ident = installation_id(installation)
-        if self.broken_reason:
-            raise InstallationStoreError(self.broken_reason)
+        if reason := self.broken_reason:
+            raise InstallationStoreError(reason)
         if self.fernet is None:
             return
         path = self._path(ident)
@@ -648,6 +659,10 @@ class InstallationStore:
             except InstallationStoreError:
                 skipped += 1
                 continue
+            if path.name != f"{ident}.json":
+                # An operator's `5.bak` is not installation 5's record.
+                skipped += 1
+                continue
             with self._process_lock(ident):
                 expired = self._expired(ident, horizon)
             if not expired or uninstalled(ident) is not True:
@@ -657,12 +672,12 @@ class InstallationStore:
                     continue
                 try:
                     path.unlink()
-                    _sync_dir(path.parent)
                 except OSError as exc:
                     raise InstallationStoreError(
                         f"the installation record could not be deleted "
                         f"during the retention sweep: {exc}"
                     ) from exc
+                _sync_dir(path.parent)
                 removed += 1
         return removed, skipped
 
@@ -701,7 +716,7 @@ class InstallationStore:
         assert self.fernet is not None
         path = self._path(ident)
         try:
-            raw = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -710,7 +725,7 @@ class InstallationStore:
             ) from exc
         try:
             envelope = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except _UNREADABLE as exc:
             raise _corrupt(ident) from exc
         if (
             not isinstance(envelope, dict)
@@ -726,7 +741,7 @@ class InstallationStore:
                 f"the installation record for {ident} did not decrypt under "
                 f"{ENV_STORE_KEY}: the key is wrong or the record is corrupt"
             ) from None
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except _UNREADABLE as exc:
             raise _corrupt(ident) from exc
         except OSError as exc:
             raise InstallationStoreError(
@@ -749,8 +764,8 @@ class InstallationStore:
         writer's record cannot be resurrected or lost by a pre-check
         outside it. A store that cannot encrypt -- unconfigured or
         broken -- refuses the write with the named reason."""
-        if self.broken_reason:
-            raise InstallationStoreError(self.broken_reason)
+        if reason := self.broken_reason:
+            raise InstallationStoreError(reason)
         if self.fernet is None:
             raise InstallationStoreError(STORE_BROKEN)
         with self._process_lock(ident):
@@ -759,7 +774,6 @@ class InstallationStore:
             if record is None:
                 return None
             path = self._path(ident)
-            make_private_dirs(path.parent)
             payload = {
                 "base_url": record.base_url,
                 "key": record.key,
@@ -788,6 +802,7 @@ class InstallationStore:
             )
             tmp = _temp_path(path)
             try:
+                make_private_dirs(path.parent)
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(envelope)
@@ -818,11 +833,27 @@ def _temp_path(path: Path) -> Path:
     return path.with_name(f"{path.name}.writing")
 
 
-def _has_records(root: Path) -> bool:
+# What decoding and parsing a damaged record can raise: the decode errors
+# are `ValueError`s, and nesting past the parser's limit is not.
+_UNREADABLE = (ValueError, RecursionError)
+
+
+def _records_without_key(root: Path) -> str:
+    """Why a store with no key is broken: it holds records, or cannot be
+    listed, which is no evidence that it holds none. Empty when it does
+    hold none."""
     try:
-        return any(path.is_file() for path in root.iterdir())
-    except OSError:
-        return False
+        if not any(path.is_file() for path in root.iterdir()):
+            return ""
+        found = "holds records"
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        found = f"could not be listed ({type(exc).__name__})"
+    return (
+        f"{ENV_STORE_KEY} is not set, but the installation store on the state "
+        f"volume {found}; reviews fail closed until the key is restored"
+    )
 
 
 def _check_base_url(raw: str) -> str:
@@ -835,7 +866,12 @@ def _check_base_url(raw: str) -> str:
             f"the installation's endpoint base URL must be 1 to "
             f"{_MAX_URL_CHARS} characters"
         )
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        raise InstallationStoreError(
+            "the installation's endpoint base URL is not a usable URL"
+        ) from None
     if parts.scheme != "https":
         raise InstallationStoreError(
             "the installation's endpoint base URL must be an https:// URL"
@@ -1004,10 +1040,9 @@ def _decode_time(raw: object, ident: str, what: str) -> datetime | None:
 
 
 def _sync_dir(path: Path) -> None:
-    """The rename's directory entry, synced so a crash cannot lose a
-    record the caller was told was stored."""
-    fd = os.open(path, os.O_RDONLY)
+    """The rename's or the unlink's directory entry, synced so a crash
+    cannot undo a change the caller was told was made."""
     try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        sync_dir(path)
+    except OSError as exc:
+        raise ChangeNotConfirmedError(CHANGE_NOT_CONFIRMED) from exc

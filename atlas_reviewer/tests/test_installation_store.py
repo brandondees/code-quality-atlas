@@ -29,6 +29,7 @@ from atlas_reviewer.installation_store import (
     DEFAULT_RETENTION_DAYS,
     ENV_RETENTION_DAYS,
     ENV_STORE_KEY,
+    ChangeNotConfirmedError,
     ConsentNotAcknowledgedError,
     InstallationRecord,
     InstallationStore,
@@ -1016,3 +1017,116 @@ def test_a_stored_key_is_kept_stripped_and_an_unusable_one_is_refused(tmp_path):
     assert store.store_credentials("12345", url, f"{TENANT_KEY}\n", model).key == (
         TENANT_KEY
     )
+
+
+def _damaged(tmp_path: Path, how: str) -> None:
+    """A record file whose damage is not a torn write (issue #1406)."""
+    raw = {
+        "not UTF-8": b"\xff\xfe{\x00damaged",
+        "a token that is not ASCII": '{"version": 1, "record": "\u00e9"}'.encode(),
+        "nested past any limit": b"[" * 200_000,
+        "an oversized number": b'{"version": ' + b"9" * 5000 + b"}",
+        "NUL": b"\x00" * 64,
+    }[how]
+    (store_root(tmp_path) / "5.json").write_bytes(raw)
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "not UTF-8",
+        "a token that is not ASCII",
+        "nested past any limit",
+        "an oversized number",
+        "NUL",
+    ],
+)
+def test_a_damaged_record_is_the_named_error_and_the_sweep_goes_on(tmp_path, how):
+    old = NOW - timedelta(days=DEFAULT_RETENTION_DAYS + 1)
+    store = _store(tmp_path, clock=lambda: old)
+    store.record_consent("5")
+    store.record_consent("7")
+    _damaged(tmp_path, how)
+    with pytest.raises(InstallationStoreError, match="record for 5 is corrupt"):
+        store.load("5")
+    assert store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=_gone) == (1, 0)
+    assert store.load("7") is None
+    assert (store_root(tmp_path) / "5.json").exists()
+
+
+def test_a_change_whose_directory_does_not_sync_says_it_was_applied(
+    tmp_path, monkeypatch
+):
+    store = _store(tmp_path)
+    store.record_consent("5")
+
+    def full(_fd):
+        raise OSError(5, "Input/output error")
+
+    real = os.fsync
+    monkeypatch.setattr(
+        "atlas_reviewer.installation_store.os.fsync",
+        lambda fd: full(fd) if stat.S_ISDIR(os.fstat(fd).st_mode) else real(fd),
+    )
+    with pytest.raises(ChangeNotConfirmedError, match="change was applied"):
+        store.set_cap("5", Decimal(9))
+    record = store.load("5")
+    assert record is not None and record.daily_cap_usd == Decimal(9)
+    with pytest.raises(ChangeNotConfirmedError, match="change was applied"):
+        store.delete("5")
+    assert store.load("5") is None
+
+
+def test_the_sweep_leaves_a_file_that_only_starts_with_an_id(tmp_path):
+    """The likeliest such file is an operator's backup."""
+    old = NOW - timedelta(days=DEFAULT_RETENTION_DAYS + 1)
+    store = _store(tmp_path, clock=lambda: old)
+    store.record_consent("5")
+    root = store_root(tmp_path)
+    for name in ("5.bak", "5.txt", "5"):
+        (root / name).write_text("mine", encoding="utf-8")
+    assert store.sweep(NOW, DEFAULT_RETENTION_DAYS, uninstalled=_gone) == (1, 3)
+    assert sorted(path.name for path in root.iterdir() if path.is_file()) == [
+        "5",
+        "5.bak",
+        "5.txt",
+    ]
+
+
+def test_a_keyless_store_that_cannot_be_listed_is_broken_not_empty(
+    tmp_path, monkeypatch
+):
+    def denied(_self):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    store = _store(tmp_path, key=None)
+    assert "could not be listed (PermissionError)" in store.broken_reason
+    with pytest.raises(InstallationStoreError, match=ENV_STORE_KEY):
+        store.load("5")
+
+
+def test_records_saved_after_a_keyless_start_break_the_store(tmp_path):
+    """The settings page saves the first record while the service runs
+    without the key: reviews must not go on on the operator's own."""
+    from atlas_reviewer.service import _tenant_credentials_source
+
+    keyless = _store(tmp_path, key=None)
+    assert keyless.load("5") is None
+    source = _tenant_credentials_source(keyless, {"ATLAS_GITHUB_INSTALLATION_ID": "5"})
+    assert source() is None
+    _credentials_record(_store(tmp_path), "5")
+    for read in (
+        lambda: keyless.load("5"),
+        lambda: keyless.delete("5"),
+        source,
+    ):
+        with pytest.raises(InstallationStoreError, match=ENV_STORE_KEY):
+            read()
+
+
+def test_a_base_url_that_does_not_parse_is_the_named_error(tmp_path):
+    store = _store(tmp_path)
+    store.record_consent("5")
+    with pytest.raises(InstallationStoreError, match="not a usable URL"):
+        store.store_credentials("5", "https://[bad", TENANT_KEY, "openai/gpt-4o")

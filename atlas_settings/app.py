@@ -23,6 +23,7 @@ from atlas_reviewer import egress
 from atlas_reviewer.http import usable_key
 from atlas_reviewer.installation_store import (
     STORE_BROKEN,
+    ChangeNotConfirmedError,
     InstallationRecord,
     InstallationStore,
     InstallationStoreError,
@@ -398,8 +399,8 @@ class SettingsApp:
             )
         except AuthorizationRefused as refused:
             if refused.response.status == 500:
-                # The audit gap — the one 500 `_write` raises: the store
-                # delete landed and only its record failed. The session
+                # The two 500s `_write` raises, the audit gap and the
+                # unconfirmed change: the delete landed either way. The session
                 # ends with the delete it caused — the row is destroyed
                 # and the cookie is cleared with it; an authenticated
                 # session must not outlive the record it deleted.
@@ -444,8 +445,12 @@ class SettingsApp:
                     prefill_model,
                 )
             )
+        unconfirmed = ""
         try:
             write()
+        except ChangeNotConfirmedError as exc:
+            # The store holds the change, so it is audited and told as made.
+            unconfirmed = str(exc)
         except InstallationStoreError as exc:
             raise AuthorizationRefused(
                 self._store_refused(
@@ -465,6 +470,10 @@ class SettingsApp:
                     ).encode("utf-8"),
                 )
             ) from exc
+        if unconfirmed:
+            raise AuthorizationRefused(
+                self._page(pages.error_page("Not confirmed", unconfirmed), 500)
+            )
 
     def _store_refused(
         self,

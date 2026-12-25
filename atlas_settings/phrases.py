@@ -13,6 +13,7 @@ from atlas_reviewer.budget import (
 )
 from atlas_reviewer.http import KEY_UNUSABLE
 from atlas_reviewer.installation_store import (
+    CHANGE_NOT_CONFIRMED,
     CONSENT_MISSING_AT_COMMIT,
     CONSENT_REQUIRED,
     STORE_BROKEN,
@@ -193,6 +194,7 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     KEY_UNUSABLE,
     CONSENT_REQUIRED,
     STORE_BROKEN,
+    CHANGE_NOT_CONFIRMED,
     CONSENT_MISSING_AT_COMMIT,
     BUDGET_REACHED,
     CAP_REACHED,
