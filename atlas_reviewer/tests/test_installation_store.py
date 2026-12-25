@@ -495,6 +495,11 @@ def test_a_stored_base_url_must_be_https_with_a_host(tmp_path):
         "ftp://models.example.invalid",
         "https://user:pass@models.example.invalid/api/v1",
         "https://models.example.invalid/api/v1?x=1",
+        "https://models.example.invalid/api/v1?",
+        "https://models.example.invalid/api/v1#",
+        "https://models.example.invalid/api v1",
+        "https://models.example.invalid/api/v1\n",
+        "https://models.example.invalid/api/v1\u00e9",
         "",
     ):
         with pytest.raises(InstallationStoreError):

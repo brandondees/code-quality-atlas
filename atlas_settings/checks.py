@@ -2,8 +2,8 @@
 """The intake validations the settings page runs before anything is
 stored (D90):
 
-- the endpoint base URL passes part A's URL-level check (`egress`)
-  **and** its host passes the egress guard's resolution check — HTTPS
+- the endpoint base URL passes part A's URL-level checks (`egress` and
+  the store's own) **and** its host passes the egress guard's resolution check — HTTPS
   only, no userinfo, and every address the host resolves to outside the
   blocked set. No test model call is made: the validation costs no
   tenant money, and the per-connection pinned connect is the review
@@ -38,7 +38,8 @@ from atlas_reviewer import egress
 from atlas_reviewer.http import UrllibTransport
 from atlas_reviewer.installation_store import (
     InstallationStoreError,
-    _check_model,
+    check_base_url,
+    check_model,
 )
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.tenant_provider import (
@@ -74,8 +75,13 @@ def validate_endpoint(
     """The endpoint's intake check: the URL-level guard, then the host's
     resolution against the blocked set. Raises `EgressRefused` — the
     guard's own refusal, the same words the review path refuses with —
-    when either half fails."""
+    when either half fails, and in the store's words for a URL the store
+    would not keep: that is the admin's mistake, not a store fault."""
     parts = egress.check_url(url)
+    try:
+        check_base_url(url)
+    except InstallationStoreError as exc:
+        raise egress.EgressRefused(str(exc)) from None
     resolver = resolve if resolve is not None else egress.resolve_and_check
     resolver(parts.hostname or "", parts.port if parts.port is not None else 443)
 
@@ -90,7 +96,7 @@ def validate_model(
     the model is priced, and nothing about the check makes a model
     call. The transport is a test seam; production uses the real one."""
     try:
-        _check_model(model)
+        check_model(model)
     except InstallationStoreError:
         raise PricingUnknownError(_MODEL_SHAPE_REFUSED) from None
     mover = transport if transport is not None else UrllibTransport()

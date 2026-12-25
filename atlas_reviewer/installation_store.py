@@ -399,9 +399,9 @@ class InstallationStore:
         so a concurrent `installation.deleted` delivery cannot land a
         credential record with no consent on it."""
         ident = installation_id(installation)
-        checked = _check_base_url(base_url)
+        checked = check_base_url(base_url)
         checked_key = _check_key(key)
-        checked_model = _check_model(model)
+        checked_model = check_model(model)
 
         def compose(current: InstallationRecord | None) -> InstallationRecord:
             if current is None or current.consent_acknowledged_at is None:
@@ -856,15 +856,21 @@ def _records_without_key(root: Path) -> str:
     )
 
 
-def _check_base_url(raw: str) -> str:
+def check_base_url(raw: str) -> str:
     """The tenant-supplied base URL as the store keeps it: HTTPS, a
-    hostname, no userinfo, query or fragment, and within the length
-    bound. The per-connection egress check (`egress.py`) is the other
-    half; this check keeps an unusable URL out of the store."""
+    hostname, no userinfo, query or fragment, no character a request line
+    cannot carry, and within the length bound. The per-connection egress
+    check (`egress.py`) is the other half; this check keeps an unusable URL
+    out of the store, and the settings page runs it at intake."""
     if not raw or len(raw) > _MAX_URL_CHARS:
         raise InstallationStoreError(
             f"the installation's endpoint base URL must be 1 to "
             f"{_MAX_URL_CHARS} characters"
+        )
+    if any(char.isspace() or not char.isprintable() for char in raw):
+        raise InstallationStoreError(
+            "the installation's endpoint base URL must not hold a space or a "
+            "control character"
         )
     try:
         parts = urlsplit(raw)
@@ -884,7 +890,11 @@ def _check_base_url(raw: str) -> str:
         raise InstallationStoreError(
             "the installation's endpoint base URL must not carry userinfo"
         )
-    if parts.query or parts.fragment:
+    if not parts.path.isascii():
+        raise InstallationStoreError(
+            "the installation's endpoint base URL must have an ASCII path"
+        )
+    if "?" in raw or "#" in raw:
         raise InstallationStoreError(
             "the installation's endpoint base URL must not carry a query or a fragment"
         )
@@ -898,7 +908,7 @@ def _check_key(raw: str) -> str:
         raise InstallationStoreError(f"the installation's API key: {exc}") from None
 
 
-def _check_model(raw: str) -> str:
+def check_model(raw: str) -> str:
     if (
         not raw
         or len(raw) > _MAX_MODEL_CHARS

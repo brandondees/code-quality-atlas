@@ -6,14 +6,15 @@ that all go through part A's store API.
 Only POST changes state, and every POST is a form post carrying the
 session's CSRF token; GET never writes. The request handler applies the
 decided security headers to every response, and any refusal is a fixed
-phrase — no submitted value is echoed back except the non-secret
-endpoint and model, escaped, on a refused credentials submit."""
+phrase — no submitted value is echoed back except, escaped and in the
+field it was typed in, the non-secret ones of a refused submit: the
+endpoint, the model, the cap and the two limits."""
 
 from __future__ import annotations
 
 import hmac
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -249,11 +250,10 @@ class SettingsApp:
         base_url = form.get("base_url", "").strip()
         key = form.get("key", "").strip()
         model = form.get("model", "").strip()
-        # The prefill shows the endpoint the admin typed, minus anything
-        # credential-bearing: userinfo in the URL is a credential, and a
-        # refusal page must not return one. The raw `base_url` stays
-        # what the egress check judges.
-        prefill_url = _prefill_endpoint(base_url)
+        # The form shows the endpoint the admin typed, minus anything
+        # credential-bearing. The raw `base_url` stays what the checks
+        # judge.
+        typed = {"base_url": _shown_endpoint(base_url), "model": model}
 
         def refused(text: str) -> Response:
             return self._settings_render(
@@ -261,8 +261,7 @@ class SettingsApp:
                 text,
                 400,
                 covered,
-                prefill_base_url=prefill_url,
-                prefill_model=model,
+                typed=typed,
             )
 
         if not base_url or not key or not model:
@@ -298,8 +297,7 @@ class SettingsApp:
                 self.config.installation_id, base_url, key, model
             ),
             covered,
-            prefill_base_url=prefill_url,
-            prefill_model=model,
+            typed=typed,
         )
         return self._redirect("/settings")
 
@@ -318,27 +316,31 @@ class SettingsApp:
     def _post_cap(
         self, session: Session, form: dict[str, str], covered: int
     ) -> Response:
+        typed = {"cap_usd": form.get("cap_usd", "")}
         try:
-            cap = parse_daily_cap(form.get("cap_usd", ""))
+            cap = parse_daily_cap(typed["cap_usd"])
         except CapRejectedError as exc:
-            return self._settings_render(session, str(exc), 400, covered)
+            return self._settings_render(session, str(exc), 400, covered, typed)
         self._write(
             session,
             "set-cap",
             lambda: self.store.set_cap(self.config.installation_id, cap),
             covered,
+            typed,
         )
         return self._redirect("/settings")
 
     def _post_limits(
         self, session: Session, form: dict[str, str], covered: int
     ) -> Response:
+        typed = {name: form.get(name, "") for name in ("ceiling_usd", "wall_s")}
         try:
-            ceiling, wall = parse_review_limits(
-                form.get("ceiling_usd", ""), form.get("wall_s", "")
-            )
+            ceiling, wall = parse_review_limits(typed["ceiling_usd"], typed["wall_s"])
         except LimitsRejectedError as exc:
-            return self._settings_render(session, str(exc), 400, covered)
+            # One submit writes both, so the field that was right comes back
+            # as typed too: with its stored value there, correcting the other
+            # one would quietly keep the old limit (issue #1400).
+            return self._settings_render(session, str(exc), 400, covered, typed)
         self._write(
             session,
             "set-review-limits",
@@ -346,6 +348,7 @@ class SettingsApp:
                 self.config.installation_id, ceiling, wall
             ),
             covered,
+            typed,
         )
         return self._redirect("/settings")
 
@@ -424,8 +427,7 @@ class SettingsApp:
         action: str,
         write: Callable[[], object],
         covered: int,
-        prefill_base_url: str = "",
-        prefill_model: str = "",
+        typed: Mapping[str, str] | None = None,
     ) -> None:
         """The store write first, then the audit line for it. An audit
         failure after a successful store write is answered with the
@@ -441,8 +443,7 @@ class SettingsApp:
                     session,
                     InstallationStoreError(STORE_BROKEN),
                     covered,
-                    prefill_base_url,
-                    prefill_model,
+                    typed,
                 )
             )
         unconfirmed = ""
@@ -453,9 +454,7 @@ class SettingsApp:
             unconfirmed = str(exc)
         except InstallationStoreError as exc:
             raise AuthorizationRefused(
-                self._store_refused(
-                    session, exc, covered, prefill_base_url, prefill_model
-                )
+                self._store_refused(session, exc, covered, typed)
             ) from exc
         try:
             self.audit.record(action, self.config.installation_id, session.user_id or 0)
@@ -480,22 +479,19 @@ class SettingsApp:
         session: Session,
         exc: InstallationStoreError,
         covered: int,
-        prefill_base_url: str = "",
-        prefill_model: str = "",
+        typed: Mapping[str, str] | None = None,
     ) -> Response:
         """The store's refusal, its reason carried as data: the store's
         messages are fixed text that never embed record contents. The
         render carries the coverage count `post` verified for this
-        request, like every other refusal render, and — for a refused
-        credentials save — the typed endpoint and model, so the admin
-        re-types only the key."""
+        request and what the admin typed, like every other refusal
+        render."""
         return self._settings_render(
             session,
             f"{STORE_REFUSED_PREFIX}{exc}",
             503,
             covered,
-            prefill_base_url=prefill_base_url,
-            prefill_model=prefill_model,
+            typed=typed,
         )
 
     # ---- authorization ----------------------------------------------
@@ -643,8 +639,7 @@ class SettingsApp:
         flash: str,
         status: int,
         covered: int,
-        prefill_base_url: str = "",
-        prefill_model: str = "",
+        typed: Mapping[str, str] | None = None,
     ) -> Response:
         """A refused write re-rendered as the settings page with the
         fixed phrase. The authorization checks already ran in `post`;
@@ -654,7 +649,9 @@ class SettingsApp:
         row renders with placeholder dashes — the refusal's own phrase
         is the message, and the render must not fail trying to name the
         account. `covered` is the allowlist count `post` verified for
-        this request, so the coverage row shows the verified fact."""
+        this request, so the coverage row shows the verified fact. `typed`
+        is what the refused form's fields show again, by field name; the
+        key is never in it."""
         try:
             account = self.github.installation_account()
         except GitHubRefused:
@@ -672,8 +669,7 @@ class SettingsApp:
             record,
             session.csrf,
             flash=flash,
-            prefill_base_url=prefill_base_url,
-            prefill_model=prefill_model,
+            typed=typed,
         )
         return self._page(body, status)
 
@@ -686,13 +682,11 @@ class SettingsApp:
         record: InstallationRecord | None,
         csrf: str,
         flash: str | None,
-        prefill_base_url: str = "",
-        prefill_model: str = "",
+        typed: Mapping[str, str] | None = None,
     ) -> str:
         """The settings page from the record: the stored-credentials fact
-        as the one value the page takes (or None), and — on a refused
-        credentials submit — the endpoint and model the admin typed,
-        refilled into the form."""
+        as the one value the page takes (or None), and what a refused
+        submit had typed, refilled into its form."""
         credentials = (
             pages.StoredCredentials(
                 saved_at=self._credentials_saved_at(record),
@@ -727,8 +721,7 @@ class SettingsApp:
             review_mode_cap=None if record is None else record.review_mode_cap,
             served_tiers=self.config.served_tiers,
             flash=flash,
-            prefill_base_url=prefill_base_url,
-            prefill_model=prefill_model,
+            typed=typed,
         )
 
     def _load_record(self) -> InstallationRecord | None:
@@ -786,24 +779,17 @@ def remote_address(client_address: tuple[str, int] | str) -> str:
     return client_address[0] if isinstance(client_address, tuple) else client_address
 
 
-def _prefill_endpoint(url: str) -> str:
-    """The endpoint as the refusal prefill may show it. Userinfo in the
-    URL — `user:password@host` — is a credential, and the page never
-    returns a credential: the host side of the authority is kept, the
-    userinfo is dropped. A URL the parser cannot read at all is not
-    echoed either; the refusal's phrase names the problem anyway."""
+def _shown_endpoint(url: str) -> str:
+    """The endpoint as a refused form may show it again. The page never
+    returns a credential, and `user:password@host` holds one, as a query or
+    a fragment may (`?api_key=…`): all three are dropped. A URL the parser
+    cannot read, or userinfo with no `https://` to read it by, is not
+    echoed at all; the refusal's phrase names the problem anyway."""
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
         return ""
-    if "@" not in parts.netloc:
-        return url
-    return urllib.parse.urlunsplit(
-        (
-            parts.scheme,
-            parts.netloc.rpartition("@")[2],
-            parts.path,
-            parts.query,
-            parts.fragment,
-        )
-    )
+    if not parts.netloc and "@" in url:
+        return ""
+    host = parts.netloc.rpartition("@")[2]
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))

@@ -1781,14 +1781,15 @@ no log.
 it was last saved (from the page's own audit log), the endpoint, and
 the chosen model — never the key, not even partly, after it is saved.
 Saving credentials validates the endpoint with part A's rules (HTTPS
-only, no userinfo, and the host must pass the egress guard's
-resolution check) and the model against the operator's price table
+only, no userinfo, query, fragment or space, and the host must pass the
+egress guard's resolution check) and the model against the operator's price table
 (the same public-catalog read part A's provider runs; no entry
 refuses, a zero-priced model is allowed) — and makes **no test model
 call**, which would spend the installation's money. A key with a space,
 a line break or a non-ASCII character inside is refused, since no request
 could carry it; white space around a paste is dropped. Rotation is the
-same form again; revocation removes the key (the cap and the consent
+same form again, opened with the stored endpoint and model, so only the
+key is typed; revocation removes the key (the cap and the consent
 survive); deleting everything removes credentials, cap, and consent
 together behind a typed confirmation.
 
@@ -1801,8 +1802,8 @@ why.
 **The daily cap.** The installation admin sets or clears it. The value
 is a positive dollar amount of at most two decimal places up to
 $10,000 (D90's sane upper bound); anything else is refused with one
-fixed phrase that never echoes the value. An unset cap means no
-installation cap applies, and the page says plainly that S9's
+fixed phrase, and the field shows the typed value again. An unset cap
+means no installation cap applies, and the page says plainly that S9's
 stricter-wins combination and the operator's max per review remain the
 outer bounds either way.
 
@@ -1810,9 +1811,9 @@ outer bounds either way.
 defaults for every repository the installation covers: a dollar ceiling
 per review, in the daily cap's grammar and bounds, and a time limit per
 review, a whole number of seconds from 1 to 999999. One submit writes
-both, the form is refilled with the stored values, and a refused value
-changes neither. Each default applies only where the reviewed repo's own
-`REVIEW.md` does not set that value. The store keeps what the admin
+both and the form is refilled with the stored values. A refused value
+changes neither, and the form then shows both as they were typed. Each
+default applies only where the reviewed repo's own `REVIEW.md` does not set that value. The store keeps what the admin
 typed; the review clamps it to the operator's bounds when it runs and
 names the clamp in the draft. The write is audited as
 `set-review-limits`.

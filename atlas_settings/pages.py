@@ -8,6 +8,7 @@ is escaped on its way into the markup."""
 from __future__ import annotations
 
 import html
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -96,12 +97,14 @@ def settings_page(
     review_mode_cap: str | None = None,
     served_tiers: frozenset[str] = frozenset(),
     flash: str | None = None,
-    prefill_base_url: str = "",
-    prefill_model: str = "",
+    typed: Mapping[str, str] | None = None,
 ) -> str:
     """The settings page itself. The key is never shown — not even
     partly — after it is saved; what is shown is that a key is set, when
-    it was saved, the endpoint, and the model."""
+    it was saved, the endpoint, and the model. `typed` is what a refused
+    submit entered, by field name: those fields show it again, and the
+    others show what is stored."""
+    typed = typed or {}
     sections: list[str] = [
         _installation_section(
             installation_id, account_login, account_type, allowlisted_repo_count
@@ -109,17 +112,16 @@ def settings_page(
     ]
     sections.append(_credentials_section(credentials))
     sections.append(_consent_section(consent_acknowledged_at, csrf))
-    sections.append(_cap_section(daily_cap_usd, csrf))
-    sections.append(_limits_section(review_ceiling_usd, review_wall_s, csrf))
+    sections.append(_cap_section(daily_cap_usd, csrf, typed))
+    sections.append(_limits_section(review_ceiling_usd, review_wall_s, csrf, typed))
     sections.append(_tier_floor_section(model_tier_floor, csrf, served_tiers))
     sections.append(_mode_cap_section(review_mode_cap, csrf))
     sections.append(
         _credentials_form_section(
             csrf,
-            credentials is not None,
+            credentials,
             consent_acknowledged_at,
-            prefill_base_url,
-            prefill_model,
+            typed,
         )
     )
     sections.append(_danger_section(csrf, credentials is not None))
@@ -170,7 +172,7 @@ def _consent_section(consent_acknowledged_at: datetime | None, csrf: str) -> str
     return f'<section id="consent"><h2>Data-policy consent</h2>{acknowledged}</section>'
 
 
-def _cap_section(daily_cap_usd: str | None, csrf: str) -> str:
+def _cap_section(daily_cap_usd: str | None, csrf: str, typed: Mapping[str, str]) -> str:
     current = (
         f"${esc(daily_cap_usd)} per UTC day"
         if daily_cap_usd is not None
@@ -184,17 +186,20 @@ def _cap_section(daily_cap_usd: str | None, csrf: str) -> str:
 <input type="hidden" name="csrf" value="{esc_attr(csrf)}">
 <label>Daily cap in USD — leave empty to clear the cap
 <input type="text" name="cap_usd" inputmode="decimal"
- placeholder="e.g. 5.00"></label>
+ value="{esc_attr(typed.get("cap_usd", ""))}" placeholder="e.g. 5.00"></label>
 <button type="submit">Set cap</button>
 </form>
 </section>"""
 
 
 def _limits_section(
-    review_ceiling_usd: str | None, review_wall_s: int | None, csrf: str
+    review_ceiling_usd: str | None,
+    review_wall_s: int | None,
+    csrf: str,
+    typed: Mapping[str, str],
 ) -> str:
-    """The review-limit defaults (D1169). Both fields are refilled with
-    the stored values, because one submit writes both: an admin changing
+    """The review-limit defaults (D1169). Both fields are refilled, with
+    the stored values or with what a refused submit typed, because one submit writes both: an admin changing
     one must not clear the other by leaving it empty."""
     ceiling = (
         f"${esc(review_ceiling_usd)} per review"
@@ -202,6 +207,10 @@ def _limits_section(
         else "none set"
     )
     wall = f"{review_wall_s} seconds" if review_wall_s is not None else "none set"
+    ceiling_field = typed.get("ceiling_usd", review_ceiling_usd or "")
+    wall_field = typed.get(
+        "wall_s", "" if review_wall_s is None else str(review_wall_s)
+    )
     return f"""<section id="limits">
 <h2>Review limits</h2>
 <p>Default ceiling: {ceiling}</p>
@@ -211,10 +220,10 @@ def _limits_section(
 <input type="hidden" name="csrf" value="{esc_attr(csrf)}">
 <label>Ceiling per review in USD
 <input type="text" name="ceiling_usd" inputmode="decimal"
- value="{esc_attr(review_ceiling_usd or "")}" placeholder="e.g. 15.00"></label>
+ value="{esc_attr(ceiling_field)}" placeholder="e.g. 15.00"></label>
 <label>Time limit per review in seconds
 <input type="text" name="wall_s" inputmode="numeric"
- value="{esc_attr("" if review_wall_s is None else str(review_wall_s))}"
+ value="{esc_attr(wall_field)}"
  placeholder="e.g. 5400"></label>
 <button type="submit">Set review limits</button>
 </form>
@@ -290,14 +299,15 @@ def _mode_cap_section(review_mode_cap: str | None, csrf: str) -> str:
 
 def _credentials_form_section(
     csrf: str,
-    has_credentials: bool,
+    credentials: StoredCredentials | None,
     consent_acknowledged_at: datetime | None,
-    prefill_base_url: str = "",
-    prefill_model: str = "",
+    typed: Mapping[str, str],
 ) -> str:
-    # The endpoint and model are non-secret and refill across a refused
-    # submit; the key is never prefilled — a refused save must never be
-    # the thing that keeps a pasted key sitting in a form.
+    # The endpoint and model are non-secret: they refill across a refused
+    # submit, and a rotation opens with the stored ones, so a leaked key is
+    # replaced by typing the key alone. The key is never prefilled — a
+    # refused save must never be the thing that keeps a pasted key sitting
+    # in a form.
     if consent_acknowledged_at is None:
         # The form stays hidden until the consent above is
         # acknowledged: a key pasted into a form whose submit the
@@ -307,7 +317,9 @@ def _credentials_form_section(
 <p>The credentials form appears once the data-policy consent above is
 acknowledged.</p>
 </section>"""
-    heading = "Rotate the key" if has_credentials else "Add credentials"
+    heading = "Rotate the key" if credentials is not None else "Add credentials"
+    base_url = typed.get("base_url", credentials.base_url if credentials else "")
+    model = typed.get("model", credentials.model if credentials else "")
     return f"""<section id="credentials-form">
 <h2>{heading}</h2>
 <p>The endpoint must be an <code>https://</code> URL whose host passes
@@ -318,12 +330,12 @@ model call is made.</p>
 <input type="hidden" name="csrf" value="{esc_attr(csrf)}">
 <label>Endpoint base URL
 <input type="url" name="base_url" autocomplete="off"
- value="{esc_attr(prefill_base_url)}"></label>
+ value="{esc_attr(base_url)}"></label>
 <label>API key
 <input type="password" name="key" autocomplete="new-password"></label>
 <label>Model
 <input type="text" name="model" autocomplete="off"
- value="{esc_attr(prefill_model)}"></label>
+ value="{esc_attr(model)}"></label>
 <button type="submit">Save credentials</button>
 </form>
 </section>"""

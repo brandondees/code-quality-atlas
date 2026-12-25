@@ -299,8 +299,10 @@ def test_the_credentials_form_refills_the_non_secret_fields() -> None:
     prefill input fails alone."""
     page = _render(
         consent_acknowledged_at=NOW,
-        prefill_base_url="https://api.example.com/v1",
-        prefill_model="vendor/good-model",
+        typed={
+            "base_url": "https://api.example.com/v1",
+            "model": "vendor/good-model",
+        },
     )
     flat = " ".join(page.split())
     assert (
@@ -313,10 +315,13 @@ def test_the_credentials_form_refills_the_non_secret_fields() -> None:
     # broken out of, per field.
     hostile = _render(
         consent_acknowledged_at=NOW,
-        prefill_base_url="<script>\"'&",
-        prefill_model="<script>\"'&",
+        typed=dict.fromkeys(
+            ("base_url", "model", "cap_usd", "ceiling_usd", "wall_s"),
+            "<script>\"'&",
+        ),
     )
     assert 'value="<script>' not in hostile
+    assert hostile.count('value="&lt;script&gt;&quot;&#x27;&amp;"') == 5
     hostile_flat = " ".join(hostile.split())
     assert (
         'name="base_url" autocomplete="off" '
