@@ -353,13 +353,23 @@ _SEVERITY_ABSENT = re.compile(
 _SENTENCE_END = re.compile(
     r"(?<!\be\.g)(?<!\bi\.e)[.!?][*_`\"')\]]{0,4}(?:\s+(?![a-z\s])|\s*$)|\n"
 )
+# What a severity's own section says when it is empty: "none", "no new
+# issues", "nothing to report", "zero". "Nothing validates it" is a finding.
+_EMPTY = (
+    r"(?:none\b(?! of\b)|n/a\b"
+    r"|(?:no|0|zero) (?:(?:new|other|further|such|real|open|blocking) )?"
+    r"(?:findings?|issues?|defects?|problems?|concerns?)\b"
+    r"|(?:nothing(?: (?:to (?:report|flag|add|note)|found|new|here|else))?|0|zero)"
+    r"[ \t*_`]*(?:[.,;!)]|$))"
+)
 # A severity that opens a line or a sentence, set off from what it reports:
 # "Major: retry loop", "- **Major** retry loop", "### Major" over a list.
-# "Blocker: none" reports nothing.
+# "Blocker: none" and "Major: \u2014" report nothing.
 _FINDING_OPENS = re.compile(
-    rf"(?:^|[.!?])[^a-z\n]{{0,12}}{_SEVERITY}(?:[ \t]*[\]):*`\u2014\u2013|\n]|[ \t]+-)"
+    rf"(?:^|[.!?])[^a-z\n]{{0,12}}{_SEVERITY}(?![ \t*_`:]*[\u2014\u2013-]+[ \t]*$)"
+    r"(?:[ \t]*[\]):*`\u2014\u2013|\n]|[ \t]+-)"
     r"[\W_]*(?=[^\W_])"
-    rf"(?!(?:none|n/a|0|no (?:findings?|issues?|defects?|problems?))\b|{_SEVERITY})",
+    rf"(?!{_EMPTY}|{_SEVERITY})",
     re.IGNORECASE | re.MULTILINE,
 )
 

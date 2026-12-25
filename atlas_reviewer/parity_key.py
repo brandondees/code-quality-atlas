@@ -175,8 +175,10 @@ _SIBLING_CLAUSE = re.compile(r"[:;.](?=\s)")
 _SIBLING_LOOKED = re.compile(
     r"^\W*(?:(?:i|we|also|only)\s+)?"
     r"(?:checked|searched|swept|scanned|reviewed|read|looked)\b"
-    r"|(?<!\bnot )\bguarded\b",
-    re.IGNORECASE,
+    # "lines 10 and 20 are guarded", and never "are never guarded".
+    r"|^(?!.*(?:\b(?:not|never|none|neither|nor|no)\b|n['\u2019]t\b))"
+    r".*\b(?:all|both|each|is|are)(?:\s+\w+)?\s+guarded\W*$",
+    re.IGNORECASE | re.DOTALL,
 )
 _SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")
 _SIBLING_RANGE = re.compile(r"(\d+)(?:\s*[-\u2013]\s*(\d+))?")

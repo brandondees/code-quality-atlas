@@ -180,6 +180,11 @@ def test_assemble_context_raises_when_reference_dir_is_only_deeper_files(tmp_pat
         "No findings on concurrency: it is a minor, contained change.",
         "**No findings.**\n\nBlocker: none.",
         "No findings.\n\n### Blocker\nNone\n\n### Major\n- No issues",
+        "No findings.\n\nBlocker: nothing.",
+        "No findings.\n\nMajor: no new issues.",
+        "No findings.\n\n### Major\n\nNothing to report.",
+        "No findings.\n\n- Blocker: zero\n- Major: \u2014",
+        "No findings.\n\nMajor: \u2014\n\nThe change is small.",
         "No findings. Minor version bump only.",
         # A severity ruled out, or an adjective.
         "No findings: minor version bump only, behaviour unchanged.",
@@ -220,6 +225,9 @@ def test_is_no_findings_true_for_observed_formattings(text):
         "No findings on naming.\n\n- **Major** retry loop drops errors.",
         "No findings on naming.\n\n### Major\n\n- retry loop drops errors.",
         "No findings on naming.\n\nMajor: no timeout on the retry loop.",
+        "No findings on naming.\n\nMajor: nothing validates the token.",
+        "No findings on naming.\n\nMajor: none of the callers check it.",
+        "No findings on naming.\n\nMajor: zero-length input crashes it.",
     ],
 )
 def test_is_no_findings_false_for_real_findings(text):
