@@ -767,7 +767,7 @@ def test_a_trimmed_history_keeps_real_authors_dates_messages_and_merges(
     full.mkdir()
     size = write_history(repo, full, "s") and (full / "history.bundle").stat().st_size
     monkeypatch.setattr(
-        "atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", size - 1
+        "atlas_reviewer.audit_fixture.HISTORY_BUNDLE_MAX_BYTES", size * 9 // 10
     )
     monkeypatch.setattr("atlas_reviewer.audit_fixture._TRIM_STEPS", (4,))
     out = tmp_path / "fx"
