@@ -125,6 +125,8 @@ def test_a_halted_review_deletes_both_runners_before_it_returns(tmp_path):
     for phase in ("mutant sweep", "grounding"):
         assert (phase, "background stopped") in steps
         assert (phase, "background failed") not in steps
+    # The commands the stopped grounding pass did not run are named.
+    assert result.grounding is not None and result.grounding.plan.configured
 
 
 def test_a_pass_whose_delete_is_not_verified_is_named_in_the_draft(tmp_path):
@@ -296,6 +298,8 @@ def test_a_runner_queued_for_a_create_slot_when_stopped_creates_nothing():
     thread.start()
     assert queued.wait(_WAIT_S)
     stop.stop()
+    # Not yet: its own thread could still be about to send the create.
+    assert stop.left_behind == "cqa-rev-queued"
     gate.release()
     thread.join(_WAIT_S)
     assert ended.report.cleanup is CleanupStatus.NOT_CREATED

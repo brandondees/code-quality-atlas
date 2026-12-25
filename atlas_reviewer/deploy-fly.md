@@ -672,7 +672,7 @@ printed, and that Machine's logs then showed the success line and
 
 Read that Machine's logs only
 ([fly logs](https://fly.io/docs/flyctl/cmd/fly_logs) filters with
-`--machine`). Poll until its own success line appears, or until one
+`--machine`). Poll until its own exit line appears, or until one
 hour passes, the same bound as the review poll. Do not take one
 `--no-tail` fetch right after flyctl returns.
 
@@ -682,9 +682,7 @@ start=$(( $(date +%s) ))
 while [ -z "$found" ] && [ "$(date +%s)" -lt "$(( start + 3600 ))" ]; do
   sleep 30
   found=$(flyp logs --app atlas-reviewer --machine "$MACHINE_ID" --no-tail |
-    grep -F -e 'destroyed (verified absent)' \
-      -e 'already absent, nothing deleted (verified absent)' \
-      -e 'Main child exited normally with code:' || true)
+    grep -F -e 'Main child exited normally with code:' || true)
 done
 printf '%s\n' "$found"
 ```
@@ -697,13 +695,13 @@ read reaches was not measured on the 2026-11-11 runs.
 App-wide `--no-tail` keeps only the last 100 lines and can return
 another Machine's `Main child exited normally with code: N`. A
 timeout can also stop a slow but healthy run before this Machine has
-written that line; then the outcome is unknown. The poll stops on a
-success line or on that exit line. Do not keep polling for the hour
-once the exit line is present. For the sweep, the success signal is
-that Machine's own `<name>: destroyed (verified absent)` or
-`<name>: already absent, nothing deleted (verified absent)` line.
-If `$found` is only the exit line, the runner was not verified gone.
-Run the sweep again now. Exit 3 means the same.
+written that line; then the outcome is unknown. For the sweep, the
+success signal is that Machine's own
+`Main child exited normally with code: 0` line: every Sprite the sweep
+found is verified gone, or it found none. One Sprite's
+`<name>: destroyed (verified absent)` line is not enough, because
+`--event` can find several. With any other code, read that Machine's
+full log for the Sprite that is left, then run the sweep again now.
 
 If `$found` is empty after the hour, this Machine may still be
 running. `--rm` destroys it when it stops, not when the poll stops.

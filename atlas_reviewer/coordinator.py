@@ -2764,6 +2764,9 @@ def _review_lenses(
             review,
             changed=changed,
             runners=(*reports, *background.reports()),
+            # Read again after the reports: a grounding pass the stop above
+            # ended names the commands it did not run only then.
+            grounding=review.grounding or shared_grounding.stored(),
             delta_from=delta.delta_from if delta is not None else "",
             delta_paths=frozenset(delta.resolution_paths)
             if delta is not None

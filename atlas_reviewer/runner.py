@@ -1060,9 +1060,12 @@ class _Destroyer:
 
     @property
     def left_behind(self) -> str:
-        """The runner's name while nothing shows it gone or never made."""
-        settled = (CleanupStatus.DESTROYED_VERIFIED, CleanupStatus.NOT_CREATED)
-        return "" if self._status in settled else self._name
+        """The runner's name while nothing shows it gone or never made. A
+        destroy from outside can find no create just before one is sent, so
+        "never made" counts only once the runner's own thread has said it."""
+        if self._status is CleanupStatus.NOT_CREATED and self.ended.is_set():
+            return ""
+        return "" if self.gone else self._name
 
     def rename(self, name: str) -> None:
         """The create retry's fresh name: after a rotation, every delete

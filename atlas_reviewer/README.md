@@ -3238,7 +3238,7 @@ the command runs. A poll nothing answered in time counts as "still
 running", since a command that keeps its Sprite busy can starve the poll:
 the next one asks again, until the command's budget or the review's
 deadline ends the wait. A poll Sprites refuses with a 4xx fails the command
-at once.
+at once, except a 429, which is retried first.
 
 A detached exec also holds its Sprite awake for its own sake: the polls
 are quiet execs, and a Sprite pauses after about 30 seconds without
