@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import contextvars
 import dataclasses
+import itertools
 import json
 import math
 import os
@@ -131,6 +132,13 @@ RENEW_RETRY_S = 5.0
 # How long a queued run may wait for a worker before the coordinator
 # gives it up, on top of the review's own deadline.
 CLAIM_WAIT_S = 600.0
+# The fewest times the coordinator tries a store call before it gives its
+# run up. Outside a cancel it also keeps trying for LEASE_S: until then the
+# worker holds the run and goes on with it.
+RETRY_ATTEMPTS = 5
+# How often a worker tries to hand in a finished review. The waits between
+# (2, 4, 8, 16, 30 and 30 seconds) add up to LEASE_S.
+FINISH_ATTEMPTS = 7
 # The most of one file a single renewal carries; the rest goes with the
 # next one, so a large events file cannot make one row huge.
 CHUNK_BYTES = 512 * 1024
@@ -471,17 +479,25 @@ class PgDispatch:
         )
 
     def renew(
-        self, claim: Claim, chunks: Sequence[Chunk], lease_s: float = LEASE_S
+        self,
+        claim: Claim,
+        chunks: Sequence[Chunk],
+        lease_s: float = LEASE_S,
+        *,
+        finishing: bool = False,
     ) -> bool:
         """Extend the lease and store ``chunks``, in one transaction.
-        Returns whether the coordinator asked the run to stop."""
+        Returns whether the coordinator asked the run to stop. A lapsed
+        lease is refused, unless the review is over and only its files are
+        left to send (``finishing``): then, as in `finish`, it holds until
+        the coordinator gives the run up."""
         with self._session("renew a review run") as cur:
             cur.execute(
                 "UPDATE atlas_runs SET lease_until = now() + %s * interval '1 second',"
                 " updated_at = now()"
                 " WHERE id = %s AND lease_id = %s AND state = %s"
-                " AND lease_until >= now() RETURNING cancel",
-                (lease_s, claim.run_id, claim.lease_id, CLAIMED),
+                " AND (%s OR lease_until >= now()) RETURNING cancel",
+                (lease_s, claim.run_id, claim.lease_id, CLAIMED, finishing),
             )
             row = cur.fetchone()
             if row is None:
@@ -688,6 +704,7 @@ class RemoteRunner:
         deadline_s: float,
         claim_wait_s: float = CLAIM_WAIT_S,
         poll_s: float = POLL_S,
+        outage_s: float = LEASE_S,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
@@ -713,6 +730,7 @@ class RemoteRunner:
         self._wait_s = deadline_s + claim_wait_s
         self._claim_wait_s = claim_wait_s
         self._poll_s = poll_s
+        self._outage_s = outage_s
         self._clock = clock
         self._sleep = sleeper
         self._recovered = False
@@ -833,9 +851,11 @@ class RemoteRunner:
         cancelled = False
         while True:
             if cancel.is_set() and not cancelled:
-                self._retrying(lambda: self._store.cancel(run_id), until)
+                self._retrying(lambda: self._store.cancel(run_id), until, cancel)
                 cancelled = True
-            state = self._retrying(partial(self._store.poll, run_id, seq), until)
+            state = self._retrying(
+                partial(self._store.poll, run_id, seq), until, cancel
+            )
             for seq, chunk in state.chunks:
                 mirror.apply(chunk)
             if len(state.chunks) == POLL_CHUNKS:
@@ -876,21 +896,31 @@ class RemoteRunner:
             # The last poll falls at the deadline, never after it.
             self._sleep(min(self._poll_s, max(0.0, until - self._clock())))
 
-    def _retrying(self, call: Callable[[], Any], until: float) -> Any:
-        """A store call, retried through a short outage: the run goes on
-        on the worker whether or not this thread can read it. The waits
-        between attempts stop at ``until``, the run's own deadline, and
-        there is none after the last attempt. A wait that reaches
+    def _retrying(
+        self, call: Callable[[], Any], until: float, cancel: threading.Event
+    ) -> Any:
+        """A store call, retried through an outage: the run goes on on the
+        worker whether or not this thread can read it, for as long as its
+        lease lasts, so the call is retried for that long too
+        (``outage_s``, #1523) and `RETRY_ATTEMPTS` times at least. After a
+        cancel nobody waits for the review, so the count alone decides. The
+        waits between attempts stop at ``until``, the run's own deadline,
+        and there is none after the last attempt. A wait that reaches
         ``until`` ends the retries: no call starts after the deadline."""
-        attempts = 5
-        for attempt in range(attempts):
+        failing_since: float | None = None
+        for attempt in itertools.count(1):
             try:
                 return call()
             except DispatchError:
-                left = until - self._clock()
-                if attempt == attempts - 1 or left <= 0:
+                now = self._clock()
+                failing_since = now if failing_since is None else failing_since
+                given_up = attempt >= RETRY_ATTEMPTS and (
+                    cancel.is_set() or now - failing_since >= self._outage_s
+                )
+                if given_up or now >= until:
                     raise
-                self._sleep(min(30.0, self._poll_s * (2**attempt), left))
+                backoff = self._poll_s * 2 ** min(attempt - 1, 5)
+                self._sleep(min(30.0, backoff, until - now))
                 if self._clock() >= until:
                     raise
         raise AssertionError("unreachable")  # pragma: no cover
@@ -1092,7 +1122,7 @@ def _finish(
     that names the cause, before its lease lapses."""
     result = run_to_json(run)
     refused = False
-    for attempt in range(6):
+    for attempt in range(FINISH_ATTEMPTS):
         try:
             while True:
                 chunks = take_chunks(tails)
@@ -1105,7 +1135,7 @@ def _finish(
                         )
                     store.finish(claim, result, chunks)
                     return
-                store.renew(claim, chunks)
+                store.renew(claim, chunks, finishing=True)
         except LeaseLost as exc:
             log(f"atlas-reviewer worker: {exc}; the result is dropped")
             return
@@ -1123,7 +1153,8 @@ def _finish(
             log(f"atlas-reviewer worker: {exc}")
             for tail in tails:
                 tail.rewind()
-            sleeper(min(30.0, 2.0 * (2**attempt)))
+            if attempt < FINISH_ATTEMPTS - 1:
+                sleeper(min(30.0, 2.0 * (2**attempt)))
     log(f"atlas-reviewer worker: could not finish run {claim.run_id}")
 
 

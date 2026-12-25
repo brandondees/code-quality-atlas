@@ -192,10 +192,10 @@ class FakeDispatch:
             self.chunks.append((run_id, self.next_seq, chunk))
             self.next_seq += 1
 
-    def renew(self, claim, chunks, lease_s=sd.LEASE_S):
+    def renew(self, claim, chunks, lease_s=sd.LEASE_S, *, finishing=False):
         with self.lock:
             self._maybe_fail("renew")
-            row = self._held(claim, live=True)
+            row = self._held(claim, live=not finishing)
             row["lease_until"] = self.now + lease_s
             self._store(claim.run_id, chunks)
             self.calls.append(("renew", tuple((c.name, c.offset) for c in chunks)))
@@ -304,6 +304,21 @@ def test_a_result_holds_nothing_jsonb_refuses():
     assert run.events_trail == ({"ke\ufffdy": None, "s": 1.5},)
     assert run.report is not None
     assert run.report.lens_summaries == ({"lens": "a\ufffdb", "seconds": None},)
+
+
+@needs_db
+def test_only_a_finished_run_renews_a_lapsed_lease_on_the_server(tmp_path):
+    store = PgTestDispatch()
+    store.submit(EVENT, b"", _token())
+    claim = store.claim("w1", lease_s=-1)
+    with pytest.raises(sd.LeaseLost):
+        store.renew(claim, [])
+    assert store.renew(claim, [], finishing=True) is False
+    store.renew(claim, [], lease_s=-1)
+    assert store.abandon(claim.run_id)
+    with pytest.raises(sd.LeaseLost):
+        store.renew(claim, [], finishing=True)
+    store.close()
 
 
 @needs_db
@@ -593,7 +608,7 @@ def test_a_store_outage_is_retried_then_named(tmp_path):
     store = FakeDispatch()
     store.fail = ["submit"]
     runner = sd.RemoteRunner(
-        store, tmp_path, deadline_s=60, poll_s=0, sleeper=lambda s: None
+        store, tmp_path, deadline_s=60, poll_s=0, outage_s=0, sleeper=lambda s: None
     )
     run = runner(EVENT, threading.Event())
     assert run.error.startswith("could not dispatch the review")
@@ -611,6 +626,7 @@ def test_a_lost_run_still_tells_its_worker_to_stop(tmp_path):
         tmp_path,
         deadline_s=60,
         poll_s=0,
+        outage_s=0,
         sleeper=lambda s: None,
         log=lines.append,
     )
@@ -633,6 +649,7 @@ def test_a_cancel_that_does_not_land_is_logged(tmp_path):
         tmp_path,
         deadline_s=60,
         poll_s=0,
+        outage_s=0,
         sleeper=lambda s: None,
         log=lines.append,
     )
@@ -682,6 +699,77 @@ def test_a_brief_outage_does_not_lose_the_run(tmp_path):
         store, tmp_path / "c", deadline_s=60, poll_s=1, sleeper=sleeper
     )
     assert runner(EVENT, threading.Event()).ok
+
+
+class _Outage:
+    """A coordinator waiting on run 1 with a fake clock, its store down
+    from 10 seconds in for ``seconds``. The worker renews its lease every
+    `RENEW_S` it can reach the store, and is done at ``done``."""
+
+    def __init__(self, root: Path, seconds: float, done: float = 10**9) -> None:
+        self.store = FakeDispatch()
+        self.end, self.done = 10 + seconds, done
+        self.cancel = threading.Event()
+        self.claim: sd.Claim | None = None
+        self.renewed = 0.0
+        self.runner = sd.RemoteRunner(
+            self.store,
+            root,
+            deadline_s=3600,
+            clock=lambda: self.store.now,
+            sleeper=self._sleep,
+            log=lambda line: None,
+        )
+        poll = self.store.poll
+
+        def down(run_id, after):
+            if self._down():
+                raise sd.DispatchError("down")
+            return poll(run_id, after)
+
+        self.store.poll = down
+
+    def _down(self) -> bool:
+        return 10 <= self.store.now < self.end
+
+    def _sleep(self, seconds: float) -> None:
+        store = self.store
+        for _ in range(max(1, round(seconds))):
+            store.now += 1
+            if self._down():
+                continue
+            if self.claim is None:
+                self.claim = store.claim("w1")
+            row = store.rows[1]
+            if row["state"] != sd.CLAIMED or row["lease_until"] < store.now:
+                continue
+            if store.now >= self.done:
+                store.finish(self.claim, sd.run_to_json(ReviewRun(True, _report())), [])
+            elif store.now - self.renewed >= sd.RENEW_S:
+                self.renewed = store.now
+                store.renew(self.claim, [])
+
+    def run(self) -> ReviewRun:
+        return self.runner(EVENT, self.cancel)
+
+
+def test_an_outage_the_workers_lease_outlasts_does_not_lose_the_run(tmp_path):
+    """#1523: the coordinator gave up after 30 seconds, while the worker,
+    whose lease lasts 90, ran the review to its end for nobody."""
+    assert _Outage(tmp_path, 60, done=80).run().ok
+
+
+def test_an_outage_longer_than_the_lease_ends_the_review(tmp_path):
+    outage = _Outage(tmp_path, 10**6)
+    assert outage.run().error == "the review run was lost: down"
+    assert sd.LEASE_S <= outage.store.now - 10 <= sd.LEASE_S + 30
+
+
+def test_an_outage_after_a_cancel_is_not_waited_out(tmp_path):
+    outage = _Outage(tmp_path, 10**6)
+    outage.cancel.set()
+    outage.run()
+    assert outage.store.now - 10 < sd.LEASE_S
 
 
 def test_an_abandoned_run_without_a_cancel_reads_as_a_lost_worker(tmp_path):
@@ -877,10 +965,40 @@ def test_a_finish_after_the_run_was_given_up_is_dropped(tmp_path):
     assert any("dropped" in line for line in lines)
 
 
+def test_a_finished_review_is_handed_in_after_its_lease_lapsed(tmp_path, monkeypatch):
+    """What is left of its files goes ahead of the result as a renewal,
+    which the lapsed lease refused, though the result itself was not."""
+    monkeypatch.setattr(sd, "CHUNK_BYTES", 4)
+    store = FakeDispatch()
+    claim = _claimed(store, tmp_path)
+    draft = tmp_path / "draft.md"
+    draft.write_bytes(b"0123456789")
+    slept: list[float] = []
+
+    def sleeper(seconds):
+        slept.append(seconds)
+        store.now += seconds
+
+    store.fail = ["renew"] * (sd.FINISH_ATTEMPTS - 1)
+    store.now = 1.0
+    sd._finish(
+        store,
+        claim,
+        ReviewRun(True, _report()),
+        [sd.FileTail(draft, "draft.md")],
+        sleeper=sleeper,
+        log=lambda line: None,
+    )
+    assert sum(slept) == sd.LEASE_S
+    assert store.rows[claim.run_id]["lease_until"] is not None
+    assert store.rows[claim.run_id]["state"] == sd.DONE
+    assert b"".join(c.data for _, _, c in store.chunks) == b"0123456789"
+
+
 def test_a_finish_that_never_lands_is_named(tmp_path):
     store = FakeDispatch()
     claim = _claimed(store, tmp_path)
-    store.fail = ["finish"] * 6
+    store.fail = ["finish"] * sd.FINISH_ATTEMPTS
     lines: list[str] = []
     sd.run_claimed(
         store,
@@ -1670,6 +1788,7 @@ def test_retries_stop_at_the_deadline_and_never_sleep_after_the_last(tmp_path):
         tmp_path,
         deadline_s=10**6,
         poll_s=1,
+        outage_s=0,
         clock=lambda: now[0],
         sleeper=sleeper,
     )
