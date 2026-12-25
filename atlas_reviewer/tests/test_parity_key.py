@@ -17,6 +17,7 @@ from atlas_reviewer.parity_key import (
     LOST,
     PARTIAL,
     CitedFinding,
+    FindingGrades,
     KeyFinding,
     Span,
     expand_siblings,
@@ -569,6 +570,24 @@ def test_one_defect_posted_twice_counts_a_duplicate_and_merged_counts_none():
     assert grade_findings([finding], [_cite(queue, 1), _cite(queue, 2)]).duplicates == 0
 
 
+@pytest.mark.parametrize("line", [(390, 420), (353, 353)])
+def test_a_finding_whose_merged_location_took_the_key_finding_is_no_extra(line):
+    """One posted finding, one key finding recovered. Mutant: only the
+    finding's own location marks it used, which counts it as an extra Major
+    and, where its own lines overlap the key's, a duplicate of itself."""
+    key = replace(_span_finding("a", 400, 404), encloses=())
+    other = _cite("a.py", 402)
+    merged = replace(
+        _cite("a.py", line[0], end_line=line[1], severity="major"),
+        also_cited=(other,),
+    )
+    alone = grade_findings([key], [merged])
+    assert alone == FindingGrades((FOUND,), 0, 0, 0)
+    # A second posted finding on the same key finding still counts.
+    twice = grade_findings([key], [merged, _cite("a.py", 700), other])
+    assert (twice.grades, twice.extras, twice.duplicates) == ((FOUND,), 2, 1)
+
+
 def test_two_lenses_on_one_span_count_once_and_a_blocker_is_not_a_major():
     finding = _key("640-m1")
     queue = "atlas_reviewer/service_queue.py"
@@ -931,6 +950,12 @@ def test_sibling_credit_is_marked_and_not_independently_verified():
         ("none", set()),
         ("Nothing beyond line 40", set()),
         ("none found in funding.py", set()),
+        ("None in foo.py: searched lines 3, 4", set()),
+        ("none; checked lines 10, 20 and 30, all guarded", set()),
+        ("No other site. I checked foo.py:3 and lines 10-12.", set()),
+        ("none; lines 10 and 20 are guarded", set()),
+        ("none unguarded; checked line 10; line 40 is not guarded", {40}),
+        ("Checked every caller, lines 40 and 52 share it", {40, 52}),
     ],
 )
 def test_a_note_names_every_line_it_lists(note, lines):

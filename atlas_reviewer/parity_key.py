@@ -168,10 +168,15 @@ class CitedFinding:
 
 
 # The clause a note opens with when the sweep found nothing: a line inside it
-# ("none beyond line 267") names no sibling, and one after it does (#1441).
-_SIBLING_NONE = re.compile(
-    r"^\W*(?:none|no (?:other|further)|nothing)\b.*?(?:[:;.](?=\s)|$)",
-    re.IGNORECASE | re.DOTALL,
+# ("none beyond line 267") names no sibling, and one after it does (#1441),
+# unless its own clause says where the sweep looked or what is safe.
+_SIBLING_NONE = re.compile(r"\W*(?:none|no (?:other|further)|nothing)\b", re.IGNORECASE)
+_SIBLING_CLAUSE = re.compile(r"[:;.](?=\s)")
+_SIBLING_LOOKED = re.compile(
+    r"^\W*(?:(?:i|we|also|only)\s+)?"
+    r"(?:checked|searched|swept|scanned|reviewed|read|looked)\b"
+    r"|(?<!\bnot )\bguarded\b",
+    re.IGNORECASE,
 )
 _SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")
 _SIBLING_RANGE = re.compile(r"(\d+)(?:\s*[-\u2013]\s*(\d+))?")
@@ -194,8 +199,9 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
     carries ``source`` "sibling". ``path:line`` names a line in that path;
     a bare ``line N``, ``lines N, M`` or ``:N`` names one in the finding's
     own file; a range, such as ``lines A-B`` or ``path:A-B``, names up to
-    five lines, also inside a list. The clause a note opens "none" with adds
-    nothing, and a line inside the finding's
+    five lines, also inside a list. In a note that opens "none", that clause
+    adds nothing, nor does a later one that says where the sweep looked
+    ("checked lines 10, 20") or what is guarded. A line inside the finding's
     own cited range is not repeated. This reads free text, so a note that
     names a line it did not mean to cite adds an extra, which the gate
     never fails on. A sibling inherits ``verified`` from its finding but
@@ -208,7 +214,10 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
     for item in candidates:
         if not item.siblings:
             continue
-        note = _SIBLING_NONE.sub("", item.siblings)
+        note = item.siblings
+        if _SIBLING_NONE.match(note):
+            clauses = _SIBLING_CLAUSE.split(note)[1:]
+            note = "; ".join(c for c in clauses if not _SIBLING_LOOKED.search(c))
         seen: set[tuple[str, int]] = set()
         hits: list[tuple[str, int]] = []
 
@@ -516,20 +525,29 @@ def grade_findings(
     majors only, in any capitalization. ``duplicates`` counts unused
     candidates that cite a key finding another candidate already took. A
     location a merged finding also cites is a candidate too, and never an
-    extra or a duplicate: the finding that carries it is the one posted.
+    extra or a duplicate: the finding that carries it is the one posted. That
+    finding is used, and so neither one itself, when such a location is.
     """
     posted = expand_siblings(candidates)
-    merged = [place for item in candidates for place in item.also_cited]
-    candidates = [*posted, *merged]
+    # The findings themselves come first in `posted`, in their own order.
+    merged = [(i, place) for i, f in enumerate(candidates) for place in f.also_cited]
+    candidates = [*posted, *(place for _owner, place in merged)]
     used: set[int] = set()
     grades = [LOST for _finding in findings]
     _assign(findings, candidates, grades, used, FOUND, _is_found)
     _assign(findings, candidates, grades, used, PARTIAL, _is_partial)
-    unused = [candidates[index] for index in range(len(posted)) if index not in used]
+    used |= {
+        owner for at, (owner, _place) in enumerate(merged, len(posted)) if at in used
+    }
+    unused = [item for index, item in enumerate(posted) if index not in used]
     majors = sum(_rank(item) == _RANK["major"] for item in unused)
     taken = [finding for finding, grade in zip(findings, grades) if grade != LOST]
     duplicates = sum(
-        any(_is_found(f, item) or _is_partial(f, item) for f in taken)
+        any(
+            _is_found(f, place) or _is_partial(f, place)
+            for f in taken
+            for place in item.places
+        )
         for item in unused
     )
     return FindingGrades(tuple(grades), len(unused), majors, duplicates)

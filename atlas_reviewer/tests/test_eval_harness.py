@@ -1208,3 +1208,6 @@ def test_a_candidate_that_cites_a_whole_file_matches_nothing_in_it():
     assert recall((1, 1000), (1, 1000)) == 0.0
     assert recall((96, 108), (396, 406)) == 1.0
     assert recall((95, 108), (396, 407)) == 0.0
+    # The bound is on how much it cites, not where: a line within five is a
+    # match, wherever the rest of a short citation lies.
+    assert recall((107, 113), (405, 412)) == 1.0

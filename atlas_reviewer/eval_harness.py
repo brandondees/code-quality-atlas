@@ -125,8 +125,8 @@ class EvalFinding:
 
     def same_issue(self, other: EvalFinding) -> bool:
         """Same path and a nearby line. Severity is ignored. ``other`` is
-        the candidate: one that cites more lines than this span and
-        ``PLACE_LINES`` on either side names no place, so it is no match
+        the candidate: one more than twice ``PLACE_LINES`` longer than this
+        span, wherever it starts, names no place, so it is no match
         (#1441)."""
         if self.path != other.path:
             return False
