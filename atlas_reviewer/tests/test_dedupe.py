@@ -255,3 +255,15 @@ def test_a_line_the_kept_range_covers_adds_no_citation():
     assert kept.also_cited == ()
     (same,) = dedupe([minted("a", 1), minted("b", 2)])
     assert same.also_cited == ()
+
+
+def test_a_removed_lines_finding_keeps_the_head_citation_it_stands_for():
+    """One lens quoted the removed line 2, the other the new line 2. The
+    kept finding has no place in the head file, so without the other's
+    citation the parity grader reads the defect as lost."""
+    removed = replace(minted("a", 1), source="removed lines")
+    (kept,) = dedupe([removed, minted("b", 2)])
+    assert kept.source == "removed lines"
+    assert [(c.id, c.source) for c in kept.also_cited] == [("L2-F1", "head")]
+    drifted = replace(minted("b", 2), source="head near the citation")
+    assert dedupe([minted("a", 1), drifted])[0].also_cited == ()

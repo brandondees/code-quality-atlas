@@ -53,6 +53,7 @@ from dataclasses import replace
 
 from atlas_reviewer.findings import CoCitation, MintedFinding
 from atlas_reviewer.lens_contract import Finding, LineRange, Location, WholeFile
+from atlas_reviewer.quotes import QuoteSource
 
 SPAN_PROXIMITY_LINES = 10
 """How far apart two line ranges may sit and still name one defect: the
@@ -167,22 +168,25 @@ def _representative(cluster: Sequence[MintedFinding]) -> MintedFinding:
         also_cited=co_citations(
             kept,
             cluster,
-            [
-                m
-                for m in cluster
-                if not carries(kept.finding.location, m.finding.location)
-            ],
+            [m for m in cluster if not carries(kept, m)],
         ),
     )
 
 
-def carries(representative: Location, member: Location) -> bool:
+def carries(kept: MintedFinding, merged: MintedFinding) -> bool:
     """Whether the representative's citation still carries a merged-away
     member's own: the same path contained in it, a whole file over
     anything in that file, or the identical location for the kinds that
-    cite no span. A member it does not carry is kept beside it as a
-    `CoCitation` when it cites the same file (D1210); this is
-    containment, not `_overlap`'s proximity question."""
+    cite no span. A quote of removed lines is numbered in the old file, so
+    its lines carry no head citation, nor head lines its own. A member it
+    does not carry is kept beside it as a `CoCitation` when it cites the
+    same file (D1210); this is containment, not `_overlap`'s proximity
+    question."""
+    representative, member = kept.finding.location, merged.finding.location
+    if isinstance(member, LineRange) and isinstance(representative, LineRange):
+        old = QuoteSource.REMOVED
+        if (kept.source == old) != (merged.source == old):
+            return False
     if representative == member:
         return True
     if isinstance(representative, WholeFile):

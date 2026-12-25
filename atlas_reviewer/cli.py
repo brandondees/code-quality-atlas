@@ -4847,11 +4847,10 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
 def _rows_of_run(rows: Sequence[BenchRow], run: ParityRun) -> list[BenchRow]:
     """The run's own pull request's rows. A run file records no repository,
     and two of them can share a number, so the repository is the one with a
-    row annotated at the commit the run reviewed (#1439)."""
+    row annotated at the commit the run reviewed (#1439). A row that names
+    no commit is graded with its repository's others; it identifies none."""
     numbered = [row for row in rows if row.pr == run.pr]
-    repos = {
-        row.repo for row in numbered if other_head_reason(row, run.head_sha) is None
-    }
+    repos = {row.repo for row in numbered if row.head_commit == run.head_sha}
     return [row for row in numbered if row.repo in repos]
 
 
@@ -5273,7 +5272,8 @@ def _probe_vendor(
 
     A row annotated at another commit than the run reviewed is left out of
     the reference side and named, as the span score names it: its lines are
-    another tree's, or another repository's (#1439).
+    another tree's, or another repository's (#1439). A dataset version with
+    no other row is `not_run`: a recall over no reference reads as a zero.
 
     Every branch carries `_step_spend`'s cost and token counts: the live
     judge's own calls during this dataset version's metric (counted from
@@ -5289,6 +5289,14 @@ def _probe_vendor(
             if reason is not None
         ]
     }
+    if not head_rows and (judge_script is not None or args.judge_model):
+        made = 0 if judge_provider is None else len(judge_provider.budget.calls)
+        return {
+            "not_run": "no row of this dataset version was annotated at "
+            f"{recorded.head_sha}, the commit the run reviewed",
+            **skipped,
+            **_step_spend(judge_provider, since=made),
+        }
     if judge_script is not None:
         judge = ScriptedJudge(judge_script)
         return {

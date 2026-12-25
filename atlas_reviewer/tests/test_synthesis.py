@@ -5,6 +5,7 @@ every disposition the reply proposes is checked against the findings
 the controller holds before anything is composed. Pure."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -972,6 +973,39 @@ def test_head_excerpts_clamp_to_the_file_and_skip_what_has_no_head_lines():
     assert list(out) == ["L1-F1"]
     assert out["L1-F1"].splitlines()[0].endswith("| line 1")
     assert out["L1-F1"].splitlines()[-1].endswith("| line 3")
+
+
+def test_a_finding_about_removed_lines_is_shown_no_head_lines():
+    """Its line numbers are the old file's, so the head lines at those
+    numbers are unrelated code the call was told to judge it by. Mutant: the
+    source check dropped from either."""
+    gone = replace(minted("L1-F1", "tracing"), source="removed lines")
+    here = minted("L2-F1", "naming")
+    excerpts = head_excerpts([gone, here], HEAD)
+    assert list(excerpts) == ["L2-F1"]
+    first, second = str(findings_block([gone, here], excerpts).content).split("L2-F1")
+    assert "verified in the removed lines" in first
+    assert "removed" not in second
+
+
+@pytest.mark.parametrize(
+    "sources", [("removed lines", "head"), ("head", "removed lines")]
+)
+def test_a_cluster_keeps_the_citation_of_the_other_side_of_the_diff(sources):
+    """The same number names two lines, one in the old file and one in the
+    new, so neither finding's location carries the other's. Mutant: the
+    ranges compared by number alone."""
+    one, two = (
+        replace(minted(f"L{n}-F1", f"lens-{n}"), source=source)
+        for n, source in enumerate(sources, 1)
+    )
+    kept, _result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}])
+        ),
+        [one, two],
+    )
+    assert [(c.id, c.source) for c in kept[0].also_cited] == [("L2-F1", sources[1])]
 
 
 def test_head_excerpts_are_capped():

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from atlas_reviewer import aacr, cli
+from atlas_reviewer import aacr, bench_key, cli
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.domain import PrEvent
@@ -5271,7 +5271,7 @@ def test_eval_bench_names_a_run_the_rows_do_not_cover(tmp_path):
         assert "no rows" in skipped["reason"]
 
 
-def _bench_runs(tmp_path, *runs):
+def _bench_runs(tmp_path, *runs, foreign_head="f" * 40):
     """`eval-bench` over run files of (pull request, head, path, line) and a
     dataset of two repositories that both have a pull request 7952."""
     ours = json.loads((aacr.FIXTURE_DIR / "v1.json").read_text("utf-8"))
@@ -5279,7 +5279,7 @@ def _bench_runs(tmp_path, *runs):
     foreign = {
         **first,
         "pr_url": "https://github.com/other-org/other-app/pull/7952",
-        "pr_target_commit": "f" * 40,
+        "pr_target_commit": foreign_head,
         "path": "other.py",
     }
     rows = tmp_path / "rows"
@@ -5321,6 +5321,24 @@ def test_eval_bench_tells_two_repositories_with_one_number_apart(tmp_path):
     (skipped,) = report["runs_skipped"]
     assert skipped["run"] == "run-2.json"
     assert "at the commit the run reviewed" in skipped["reason"]
+
+
+def test_eval_bench_never_takes_a_row_without_a_commit_as_the_runs_repository(
+    tmp_path,
+):
+    """The adapter accepts an empty commit. Such a row matched every head, so
+    another repository's lowered this run's recall."""
+    ours = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+    _first, code, out, err = _bench_runs(
+        tmp_path, (7952, ours, "comfy_extras/nodes_string.py"), foreign_head=""
+    )
+    assert code == cli.EXIT_OK, err
+    (report,) = json.loads(out)["benchmarks"]
+    assert [r["own_score"]["recall_on_correct"] for r in report["results"]] == [1]
+    rows = bench_key.load_rows(tmp_path / "rows", aacr.parse_row)
+    ours_run = SimpleNamespace(pr=7952, head_sha=ours)
+    kept = cli._rows_of_run([*rows, replace(rows[0], head_commit="")], ours_run)
+    assert [row.head_commit for row in kept] == [ours, ""]
 
 
 def test_eval_bench_still_refuses_one_repetition_twice(tmp_path):

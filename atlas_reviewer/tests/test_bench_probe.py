@@ -1584,13 +1584,17 @@ def test_probe_live_review_carries_the_provider_the_live_branch_needs(
     ]
 
 
-def _stubbed_probe(tmp_path, monkeypatch, before=(), extra=(), env=None, rows_in=None):
+def _stubbed_probe(
+    tmp_path, monkeypatch, before=(), extra=(), env=None, rows_in=None, v2=None
+):
     """An offline probe whose review is stubbed: its exit code, its stderr
     and the state directory each review ran in. `rows_in` replaces the
-    harness's rows."""
+    harness's rows, and `v2` adds a second dataset version's."""
     rows, judge_script, _verify, fixture = _live_probe_harness(tmp_path)
     if rows_in is not None:
         (rows / "v1.json").write_text(json.dumps(rows_in), encoding="utf-8")
+    if v2 is not None:
+        (rows / "v2.json").write_text(json.dumps(v2), encoding="utf-8")
     states: list[str] = []
 
     def review(args, run):
@@ -1648,6 +1652,23 @@ def test_probe_grades_only_the_fixtures_own_pull_request(tmp_path, monkeypatch):
         (skipped,) = section["rows_skipped"]
         assert skipped["row_id"] == earlier
         assert f"annotated at {'e' * 40}" in skipped["reason"]
+
+
+def test_probe_names_the_version_it_had_no_row_to_judge_for(tmp_path, monkeypatch):
+    """One version annotated only an earlier push, so its judge had nothing
+    to match, and the report read a recall of zero. Mutant: the empty
+    sample sent on to the metric."""
+    code, err, _states = _stubbed_probe(
+        tmp_path, monkeypatch, rows_in=[_OTHER_HEAD], v2=[_OWN]
+    )
+    assert code == cli.EXIT_OK, err
+    report = json.loads((tmp_path / "reports" / "new" / "report.json").read_text())
+    vendors = {b["dataset_version"]: b["vendor_metric"] for b in report["benchmarks"]}
+    assert "no row of this dataset version" in vendors["v1"]["not_run"]
+    assert "file_semantic_recall_rate" not in vendors["v1"]
+    assert len(vendors["v1"]["rows_skipped"]) == 1
+    assert vendors["v1"]["cost_usd"] is None
+    assert "not_run" not in vendors["v2"]
 
 
 @pytest.mark.parametrize(
