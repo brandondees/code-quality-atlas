@@ -2201,6 +2201,9 @@ class LensJob:
     # (rendered and capped), one JSON line. None logs nothing --
     # the production reviews keep their telemetry only.
     tool_log: Callable[[str], None] | None = None
+    # The repo declares a setup (`SharedGrounding.repo_setup`), for a review
+    # of one lens, which has no shared memo.
+    repo_setup: bool = False
     # Where this lens's earlier entries stopped in each file's diff
     # (D1130): the path and the byte offset its next unread page starts
     # at. The attempt's chain for such a file starts there instead of at
@@ -3422,7 +3425,7 @@ def _grounding_evidence(
             shared.budget_s if shared is not None else None,
             ci_backing,
             shared.slow if shared is not None else None,
-            shared is not None and shared.repo_setup,
+            job.repo_setup if shared is None else shared.repo_setup,
         )
 
     outcome = run() if shared is None else shared.outcome(run, wait_s)

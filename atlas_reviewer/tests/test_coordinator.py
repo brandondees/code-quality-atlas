@@ -10461,6 +10461,37 @@ def test_a_command_with_its_own_environment_needs_a_runner_only_with_a_setup():
     assert _grounding_preflight(DIFF, tree, CHANGED, None, repo_setup=True) is not None
 
 
+def _own_environment_trees():
+    from .agentic import BASE_FILES, HEAD_FILES
+
+    workflow = b"name: ci\njobs:\n  gate:\n    steps:\n      - run: uv run pytest\n"
+    extra = {".github/workflows/ci.yml": workflow}
+    return replace(
+        _workflow_trees(),
+        base=source_tarball({**BASE_FILES, **extra}, TOP),
+        head=source_tarball({**HEAD_FILES, **extra}, TOP),
+    )
+
+
+@pytest.mark.parametrize(
+    ("commands", "ran"), [((("true",),), True), ((("false",),), False), (None, False)]
+)
+def test_a_review_of_one_lens_knows_the_repo_declares_a_setup(tmp_path, commands, ran):
+    """It has no shared grounding memo, so the setup has to reach the pass
+    another way. A setup that failed, and no setup, still hold the command
+    back."""
+    setup = SetupSpec(commands, tolerate_failure=True) if commands else None
+    _result, model, _sprites = review(
+        tmp_path,
+        [READ_ALL, final()],
+        the_trees=_own_environment_trees(),
+        setup=setup,
+    )
+    first = str(model.requests[0].messages[0])
+    assert ("- uv run pytest -- exit " in first) is ran
+    assert ("needs its own environment" in first) is not ran
+
+
 def test_the_round_record_names_the_commands_that_were_slow():
     """D1244: the record keeps, by opaque key of the plan's own command,
     each command the bound killed or the review skipped for being slow,

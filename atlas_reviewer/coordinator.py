@@ -3598,6 +3598,7 @@ def _review_one(
         files_listing=files_listing,
         pr_body=pr_body,
         tool_log=tool_log,
+        repo_setup=setup is not None and bool(setup.commands),
         resume=resume,
         unpack=unpack,
     )
