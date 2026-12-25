@@ -370,7 +370,7 @@ def draft_placement(line: str, files: Sequence[DiffFile]) -> Placement:
             "the finding's draft line does not carry a placeable location and quote"
         )
     if parsed.evidence:
-        return place(location, parsed.evidence, files)
+        return place(location, parsed.evidence, files, removed_side=parsed.removed_side)
     return place_at(location, files)
 
 

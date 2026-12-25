@@ -145,7 +145,9 @@ def test_the_registry_answers_only_while_the_run_is_held():
 def test_the_registry_mints_the_read_token_again_at_the_ask():
     registry = ji.JobRegistry()
     registry.put(TOKEN, ji.JobInputs("ghs_submit", None, FUNDING), lambda: "ghs_fresh")
-    assert registry.answer(TOKEN) == ji.JobInputs("ghs_fresh", None, FUNDING)
+    assert registry.answer(TOKEN) == ji.JobInputs(
+        "ghs_fresh", None, FUNDING, token_is_new=True
+    )
     # A refresh that fails or mints nothing keeps the submit-time token.
     for refresh in (lambda: "", _raise(RuntimeError("no mint"))):
         registry.put(TOKEN, ji.JobInputs("ghs_submit"), refresh)

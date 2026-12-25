@@ -179,18 +179,22 @@ class HeadTree:
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "read_file needs a path"
-        path = path.removeprefix("./")
+        path = _repo_path(path)
+        if ".." in path.split("/"):
+            return f"{path} is not a file at the head{_DOTDOT}"
         data = self._files.get(path)
         if data is None:
             if path in self._skipped:
                 return f"{path} is too large to read"
-            return f"{path} is not a file at the head"
+            return f"{path or '/'} is not a file at the head"
         lines = _lines(data)
         start = _int(args.get("start"), 1)
         end = _int(args.get("end"), start + READ_LINES - 1)
         end = min(end, start + READ_LINES - 1, len(lines))
         if start > len(lines):
             return f"{path} has {len(lines)} lines"
+        if end < start:
+            return f"the range is empty: end {end} is before start {start}"
         rows = [
             f"{n:>5}| {_cut(lines[n - 1], LINE_CHARS)}" for n in range(start, end + 1)
         ]
@@ -202,18 +206,15 @@ class HeadTree:
             return "grep needs a pattern"
         if len(pattern) > PATTERN_CHARS:
             return f"the pattern is over {PATTERN_CHARS} characters"
-        prefix = args.get("prefix")
-        prefix = prefix.removeprefix("./") if isinstance(prefix, str) else ""
+        prefix, refused = self._prefix(args)
+        if refused:
+            return refused
         fold = args.get("ignore_case") is True
         needle = pattern.lower() if fold else pattern
         found: list[str] = []
         more = False
         for path in sorted(self._files):
-            if (
-                prefix
-                and path != prefix
-                and not path.startswith(prefix.rstrip("/") + "/")
-            ):
+            if not _under(path, prefix):
                 continue
             data = self._files[path]
             if b"\0" in data[:4096]:
@@ -235,16 +236,40 @@ class HeadTree:
         )
         return "\n".join(found) + tail
 
+    def _prefix(self, args: Mapping[str, Any]) -> tuple[str, str]:
+        """The call's `prefix` as the tree names it, "" for the whole tree,
+        and the answer to give instead of searching: a prefix that names
+        nothing must not read as a search that found nothing (issue #1536)."""
+        raw = args.get("prefix")
+        prefix = _repo_path(raw) if isinstance(raw, str) else ""
+        if any(_under(path, prefix) for path in (*self._files, *self._skipped)):
+            return prefix, ""
+        why = _DOTDOT if ".." in prefix.split("/") else ""
+        return prefix, f"no file or directory {prefix!r} at the head{why}"
+
     def _list(self, args: Mapping[str, Any]) -> str:
-        prefix = args.get("prefix")
-        prefix = prefix.removeprefix("./") if isinstance(prefix, str) else ""
-        under = prefix.rstrip("/") + "/" if prefix else ""
-        paths = [p for p in sorted(self._files) if p.startswith(under)]
+        prefix, refused = self._prefix(args)
+        if refused:
+            return refused
+        paths = [p for p in sorted(self._files) if p != prefix and _under(p, prefix)]
         if not paths:
             return f"no files under {prefix or '/'}"
         shown = paths[:LIST_PATHS]
         tail = f"\n[{len(paths) - LIST_PATHS} more]" if len(paths) > LIST_PATHS else ""
         return "\n".join(shown) + tail
+
+
+_DOTDOT = ": the path has a '..' segment, so name it from the repository root"
+
+
+def _repo_path(raw: str) -> str:
+    """`raw` as the tree names the path. A model may write the root as `.`
+    or `/`, and a path as `./src` or `/src`."""
+    return "/".join(part for part in raw.split("/") if part not in ("", "."))
+
+
+def _under(path: str, prefix: str) -> bool:
+    return not prefix or path == prefix or path.startswith(prefix + "/")
 
 
 def _lines(data: bytes) -> list[str]:

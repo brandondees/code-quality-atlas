@@ -5605,6 +5605,107 @@ def test_the_history_tools_read_the_staged_bundle(tmp_path):
     assert "outside the pull request" in outside.content.text
 
 
+def test_a_lens_can_show_the_commits_the_log_and_the_blame_name(tmp_path):
+    """Issue #1455: the log and the blame printed short ids, and `git_show`
+    takes only a full one. Line 1 is from the root commit, whose id `git
+    blame` cuts to make room for a `^`."""
+    _repo, base, head, bundle = _seed_history(tmp_path)
+    tree = source_tarball(
+        {"calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n"}
+    )
+    named, shown = [], []
+
+    def body(bridge):
+        log = bridge.call("git_log", {}).content.text
+        blame = bridge.call(
+            "git_blame", {"path": "calc.py", "line": 1, "end_line": 2}
+        ).content.text
+        named.extend(re.findall(r"^([0-9a-f^]+) ", f"{log}\n{blame}", re.MULTILINE))
+        shown.extend(bridge.call("git_show", {"rev": rev}) for rev in named)
+        shown.extend(
+            bridge.call("git_show", {"rev": rev}) for rev in (head[:12], "main", "HEAD")
+        )
+        return "done"
+
+    report = run_bridge(
+        LocalSprites(),
+        MemoryLedger(),
+        SourceTrees(tree, tree, base, head),
+        body,
+        redactor=Redactor(),
+        changed=frozenset({"calc.py"}),
+        name="cqa-history-test",
+        deadline_s=300,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        history_bundle=bundle,
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert named == [head, base, head]
+    assert [result.status for result in shown] == [Status.OK] * 3 + [
+        Status.REJECTED
+    ] * 3
+
+
+def test_a_long_log_and_blame_keep_their_full_ids_under_the_cap(tmp_path):
+    """Full ids are 33 characters longer than short ones. The log and the
+    blame still hold as many whole lines as they did with short ids."""
+    repo, base, head, _bundle = _seed_history(tmp_path)
+    stream = "".join(
+        f"commit refs/heads/atlas-history\ncommitter t <t@example.com> {n} +0000\n"
+        f"data 50\n{f'commit {n} '.ljust(50, 'x')}\n"
+        + (f"from {head}\n" if n == 0 else "")
+        + (
+            f"M 100644 inline long.py\ndata {200 * 60}\n"
+            + "".join(f"value_{line} = ".ljust(59, "1") + "\n" for line in range(200))
+            + "\n"
+            if n == 198
+            else "\n"
+        )
+        for n in range(199)
+    )
+
+    def git(*argv, **kwargs):
+        return subprocess.run(
+            ["git", *argv], cwd=repo, check=True, capture_output=True, **kwargs
+        ).stdout
+
+    git("fast-import", "--quiet", input=stream.encode())
+    tip = git("rev-parse", "refs/heads/atlas-history").decode().strip()
+    git("bundle", "create", "long.bundle", "refs/heads/atlas-history")
+    tree = source_tarball({"calc.py": b"x = 1\n"})
+    shown = []
+
+    def body(bridge):
+        shown.append(bridge.call("git_log", {}))
+        shown.append(
+            bridge.call("git_blame", {"path": "long.py", "line": 1, "end_line": 200})
+        )
+        return "done"
+
+    report = run_bridge(
+        LocalSprites(),
+        MemoryLedger(),
+        SourceTrees(tree, tree, base, tip),
+        body,
+        redactor=Redactor(),
+        changed=frozenset({"calc.py"}),
+        name="cqa-history-test",
+        deadline_s=300,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        history_bundle=(repo / "long.bundle").read_bytes(),
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    for result in shown:
+        lines = result.content.text.strip().split("\n")
+        assert result.status is Status.OK and not result.truncated
+        assert len(lines) == 200
+        assert all(re.match(r"[0-9a-f]{40} ", line) for line in lines)
+
+
 def test_the_history_tools_report_a_run_with_no_bundle(tmp_path):
     (no_log,) = calls(tmp_path, ("git_log", {}))[0]
     assert no_log.status is Status.UNAVAILABLE

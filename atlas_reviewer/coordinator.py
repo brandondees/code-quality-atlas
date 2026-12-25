@@ -133,6 +133,7 @@ from atlas_reviewer.dedupe import dedupe
 from atlas_reviewer.delta import (
     DELTA_DIFF_CHARS,
     DESCRIPTION_CHARS,
+    NO_PATCH_LABEL,
     CarryResult,
     DeltaScope,
     LensDecision,
@@ -181,6 +182,7 @@ from atlas_reviewer.grounding import (
     grounding_plan,
     merge_grounding_results,
     scope_commands,
+    skip_own_environment,
     skip_slow,
     workflows_touched_in_diff,
 )
@@ -246,6 +248,7 @@ from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.merge_verdict import MergeVerdict
 from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import (
+    EVIDENCE_CHARS,
     GAP_DELTA_FILE,
     GAP_FINDING_DROPPED,
     GAP_LENS_NOT_RUN,
@@ -378,7 +381,6 @@ from atlas_reviewer.verify_tools import HeadTree
 from atlas_reviewer.verify_tools import schemas as verify_schemas
 
 QUOTED_CHARS = 600
-EVIDENCE_CHARS = 1_200
 NONCE_BYTES = 8
 # The incremental diff's cap lives beside the delta pieces (`delta.py`'s
 # DELTA_DIFF_CHARS): the decision turn, the lenses' highlight block and
@@ -2037,6 +2039,7 @@ def _grounding_preflight(
     changed: frozenset[str],
     ci_backing: Mapping[tuple[str, str], Conclusion] | None,
     slow: Mapping[str, str] | None = None,
+    repo_setup: bool = False,
 ) -> GroundingOutcome | None:
     """Whether the review's grounding pass has work for a runner (D1242):
     a declared command the head's CI runs do not back and that the pass's
@@ -2058,6 +2061,7 @@ def _grounding_preflight(
     backed, remaining = ci_backed_results(plan.commands, backing)
     # The commands the pass skips for being slow (D1244) need no runner.
     skipped, remaining = skip_slow(remaining, slow or {})
+    own_environment, remaining = skip_own_environment(remaining, repo_setup)
     scoped = scope_commands(remaining, changed, exists=lambda path: path in head)
     if not any(command.scope is not None for command in scoped):
         return None
@@ -2065,7 +2069,10 @@ def _grounding_preflight(
         GroundingResult(command, note=GROUNDING_RUNNER_ENDED) for command in remaining
     )
     return GroundingOutcome(
-        plan, merge_grounding_results(plan.commands, {**backed, **skipped}, not_run)
+        plan,
+        merge_grounding_results(
+            plan.commands, {**backed, **skipped, **own_environment}, not_run
+        ),
     )
 
 
@@ -2112,7 +2119,12 @@ def _start_background_grounding(
     if spend.halted:
         return
     fallback = _grounding_preflight(
-        diff, trees, changed, ci_backing, shared_grounding.slow
+        diff,
+        trees,
+        changed,
+        ci_backing,
+        shared_grounding.slow,
+        shared_grounding.repo_setup,
     )
     if fallback is None or not shared_grounding.claim_background():
         return
@@ -2128,6 +2140,7 @@ def _start_background_grounding(
             shared_grounding.budget_s,
             ci_backing,
             shared_grounding.slow,
+            shared_grounding.repo_setup,
         )
         shared_grounding.complete(outcome)
         if telemetry is not None:
@@ -2320,6 +2333,7 @@ def _review_lenses(
         event,
         planned,
         delta,
+        changed,
         round_log,
         model,
         spend,
@@ -2390,6 +2404,7 @@ def _review_lenses(
         lenses=frozenset(names),
         budget_s=grounding_budget_s,
         slow=slow,
+        repo_setup=setup is not None and bool(setup.commands),
     )
     # The prompt-cache write barrier (speed item 4): the review's one
     # barrier, so the lenses' identical first calls converge on one write.
@@ -3583,6 +3598,7 @@ def _review_one(
         files_listing=files_listing,
         pr_body=pr_body,
         tool_log=tool_log,
+        repo_setup=setup is not None and bool(setup.commands),
         resume=resume,
         unpack=unpack,
     )
@@ -4317,6 +4333,7 @@ def _delta_prelude(
     event: PrEvent,
     planned: Sequence[str],
     delta: DeltaScope | None,
+    changed: frozenset[str],
     round_log: RoundLog | None,
     model: LensModel,
     spend: Spend,
@@ -4343,6 +4360,7 @@ def _delta_prelude(
         planned,
         _reuse_eligible(records),
         delta,
+        changed,
         records,
         model,
         spend,
@@ -4419,6 +4437,7 @@ def _decide_lenses(
     planned: Sequence[str],
     eligible: frozenset[str],
     delta: DeltaScope,
+    changed: frozenset[str],
     records: Sequence[RoundRecord],
     model: LensModel,
     spend: Spend,
@@ -4447,10 +4466,19 @@ def _decide_lenses(
     is an ordinary full review. It is also skipped when the offer is
     empty (round-1 review of #760, Minor E): nothing is reusable, every
     lens re-runs structurally, and a billed call could not change the
-    outcome. An empty established delta -- a merge-only push, or an
-    established comparison with no readable patch -- is judged without a
-    call: no incoming change can affect any concern, so every eligible
-    lens's settled result stands and the carry-forward does the carrying.
+    outcome. An empty established delta -- a merge-only push, or a diff
+    proved identical -- touches no file of the pull request (`changed`) and
+    is judged without a call: no incoming change can affect any concern, so
+    every eligible lens's settled result stands and the carry-forward does
+    the carrying.
+
+    A push that touched a file of the pull request needs at least one lens to
+    run, because a reused result cannot have read the file as it is now
+    (`_delta_uncovered`), and the review would end incomplete (issue #1475).
+    With no readable patch there is nothing to judge from, so every eligible
+    lens re-runs. When the judgment reuses every lens, the controller re-runs
+    the first eligible one in plan order and its reason says so.
+
     A failed or refused judgment call falls back to re-running every
     eligible lens, with the failure named; a reuse is never silently
     invented, and never silently kept on a broken reply."""
@@ -4461,6 +4489,7 @@ def _decide_lenses(
         for lens in eligible_in_order
     )
     failure = ""
+    pushed = touched & changed
     if delta.note:
         decided = fallback_decisions(
             eligible_in_order,
@@ -4471,13 +4500,20 @@ def _decide_lenses(
         # Nothing is reusable: no billed judgment call, every planned
         # lens re-runs structurally below.
         decided = ()
+    elif pushed and not delta.range_diff:
+        decided = fallback_decisions(
+            eligible_in_order,
+            "the push changed files of the pull request, but GitHub gave no "
+            "patch to judge from",
+        )
     elif not delta.range_diff:
         decided = tuple(
             LensDecision(
                 lens,
                 True,
-                "the incremental diff is empty, so no incoming change "
-                "could affect any lens's concern",
+                "the incremental diff is empty: the push changed no file of "
+                "the pull request, so no incoming change could affect any "
+                "lens's concern",
             )
             for (lens, _concern, _flagged) in offered
         )
@@ -4489,6 +4525,7 @@ def _decide_lenses(
                 event,
                 offered,
                 delta,
+                pushed,
                 lens_trace.wrap_model(model),
                 spend,
                 resolved,
@@ -4504,6 +4541,8 @@ def _decide_lenses(
                 f"the coordinator's decision call failed ({failure}); every "
                 "lens re-runs on the whole pull request",
             )
+        if pushed and all(decision.reuse for decision in decided):
+            decided = _one_re_run(decided, planned)
     by_lens = {decision.lens: decision for decision in decided}
     for lens in planned:
         by_lens.setdefault(
@@ -4523,6 +4562,23 @@ def _decide_lenses(
         for lens in planned
     )
     return every, failure
+
+
+def _one_re_run(
+    decided: tuple[LensDecision, ...], planned: Sequence[str]
+) -> tuple[LensDecision, ...]:
+    """The judgment's all-reuse answer with its first lens re-run, unless a
+    planned lens it was not offered runs anyway."""
+    if len(decided) < len(planned):
+        return decided
+    first = decided[0]
+    chosen = replace(
+        first,
+        reuse=False,
+        reason="the controller chose to re-run it: the decision reused every "
+        "lens, and a file the push changed has to be read this round",
+    )
+    return (chosen, *decided[1:])
 
 
 def _cites_delta(
@@ -4608,6 +4664,7 @@ def _decision_call(
     event: PrEvent,
     offered: Sequence[tuple[str, str | None, bool]],
     delta: DeltaScope,
+    pushed: frozenset[str],
     traced_model: LensModel,
     spend: Spend,
     resolved: Limits,
@@ -4626,15 +4683,19 @@ def _decision_call(
     any turn; a BYOK refusal halts the review's spend the way one in the
     lens loop does."""
     block = (
-        UntrustedBlock(
-            "delta-diff", RepoText(capped(delta.range_diff, DELTA_DIFF_CHARS))
-        )
+        UntrustedBlock("delta-diff", RepoText(capped(delta.shown(), DELTA_DIFF_CHARS)))
         if delta.range_diff
         else None
     )
     # The turn's own delta block is the guaranteed copy; a context block
     # the CLI built for the lenses would duplicate it.
     extra = tuple(block_ for block_ in blocks if block_.label != "delta-diff")
+    if unshown := sorted(delta.patchless & pushed):
+        names = "\n".join(unshown)
+        extra = (
+            UntrustedBlock(NO_PATCH_LABEL, RepoText(capped(names, DELTA_DIFF_CHARS))),
+            *extra,
+        )
     request = TurnRequest(
         decision_system(fence_nonce),
         (UserText(decision_turn(event, offered, block, extra, fence_nonce)),),
@@ -4783,8 +4844,14 @@ def _with_carryforward(
             [(identifier, finding) for identifier, finding, _lens in prior],
             # The assessor's readable content: the incremental diff when
             # the delta is established, the whole pull request's diff
-            # only on the fallback (D83).
-            delta.range_diff if not delta.note else diff,
+            # only on the fallback (D83). A file only the merged base
+            # changed is in it when a prior finding cites that file, so a
+            # fix that came in with the merge can still be named.
+            delta.shown(
+                {_cited_path(finding.location) for _id, finding, _lens in prior}
+            )
+            if not delta.note
+            else diff,
             trees,
             changed,
             delta.resolution_paths,
@@ -5570,7 +5637,9 @@ def _plural(n: int) -> str:
 def _priors_block(round_log: RoundLog | None, event: PrEvent) -> UntrustedBlock | None:
     """The pull request's prior rounds' recorded findings, as one fenced
     block the merge call checks disputes and repeat findings against.
-    An unreadable log or a pull request with no records carries no
+    When they do not all fit, the newest rounds are kept whole and the
+    block says how many older ones it left out (issue #1509): the last
+    round is the one the author has just answered. An unreadable log or a pull request with no records carries no
     block: the call then judges against the conversation alone, and no
     prior round is claimed that the log cannot show."""
     if round_log is None:
@@ -5579,15 +5648,33 @@ def _priors_block(round_log: RoundLog | None, event: PrEvent) -> UntrustedBlock 
     if loaded.file_unreadable:
         return None
     mine, _others = records_for(loaded.records, event.repo, event.pr_number)
-    lines = []
-    for record in mine:
-        lines.append(f"round at {record.head_sha[:12]}: {record.event}")
-        lines.extend(f"  {line}" for line in record.findings)
-    if not lines:
+    if not mine:
         return None
-    return UntrustedBlock(
-        "prior-rounds", RepoText(capped("\n".join(lines), MERGE_PRIORS_CHARS))
-    )
+    rounds = [
+        "\n".join(
+            (
+                f"round at {record.head_sha[:12]}: {record.event}",
+                *(f"  {line}" for line in record.findings),
+            )
+        )
+        for record in mine
+    ]
+    text = "\n".join(rounds)
+    if len(text) > MERGE_PRIORS_CHARS:
+        # As few rounds left out as fit beside the note that counts them. A
+        # newest round that does not fit alone is cut.
+        note = ""
+        for left_out in range(1, len(rounds)):
+            note = _rounds_left_out(left_out)
+            text = "\n".join(rounds[left_out:])
+            if len(note) + len(text) <= MERGE_PRIORS_CHARS:
+                break
+        text = note + capped(text, MERGE_PRIORS_CHARS - len(note))
+    return UntrustedBlock("prior-rounds", RepoText(text))
+
+
+def _rounds_left_out(count: int) -> str:
+    return f"({count} older round{_plural(count)} left out of this block for room)\n"
 
 
 def _grounding_slow(

@@ -351,7 +351,11 @@ def gather(
         try:
             return read()
         except Exception as exc:  # noqa: BLE001 -- a failed read is an unknown
-            log(f"merge verdict: {what} read failed: {type(exc).__name__}")
+            status = getattr(exc, "http_status", None)
+            why = f" (HTTP {status})" if status else ""
+            if status == 401:
+                why = " (HTTP 401: the read token was refused; it has expired or was revoked)"
+            log(f"merge verdict: {what} read failed: {type(exc).__name__}{why}")
             return None
 
     listing = attempt("check runs", lambda: github.list_check_runs(repo, head_sha))

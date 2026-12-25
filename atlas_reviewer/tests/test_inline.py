@@ -3,6 +3,8 @@
 the diff text itself -- the hunk headers' own arithmetic -- not from the
 code under test."""
 
+from dataclasses import replace
+
 from atlas_reviewer.inline import (
     AMBIGUOUS,
     NO_LINE,
@@ -18,6 +20,7 @@ from atlas_reviewer.inline import (
     place_at,
 )
 from atlas_reviewer.lens_contract import DesignRef, LineRange, WholeFile
+from atlas_reviewer.notes import EVIDENCE_CHARS
 
 # One change to calc.py's rounding, one deletion of gone.py's os.system
 # call, one rename of src/old_name.py with its content changed. The
@@ -448,3 +451,110 @@ def test_a_carried_finding_on_a_path_outside_the_diff_is_named():
 def test_a_carried_finding_without_a_span_cites_no_line():
     result = place_at(WholeFile(CALC), FILES)
     assert result == NotPlaceable(NO_LINE)
+
+
+# ------------------------------------------- as the draft writes the quote
+
+
+def _placed(diff: str, location: str, evidence: str, source: str = "head"):
+    """The placement of a finding whose line the real draft writer wrote."""
+    from atlas_reviewer.coordinator import _finding_line
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.lens_contract import parse_location
+    from atlas_reviewer.service_post import draft_placement
+
+    from .test_attestation import finding
+
+    minted = MintedFinding(
+        "L1-F1",
+        "tracing-correctness-and-invariants",
+        replace(finding(evidence), location=parse_location(location)),
+        verified=True,
+        source=source,
+    )
+    line = _finding_line(minted, str).removeprefix("- ")
+    where = draft_placement(line, parse(diff))
+    return where if isinstance(where, NotPlaceable) else (where.side, str(where))
+
+
+def _new_file(lines: list[str], sign: str = "+") -> str:
+    counts = f"+1,{len(lines)}" if sign == "+" else "+0,0"
+    old = "-0,0" if sign == "+" else f"-1,{len(lines)}"
+    return (
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n"
+        f"@@ {old} {counts} @@\n" + "".join(f"{sign}{line}\n" for line in lines)
+    )
+
+
+SPACED = ["import b", "", "b = compute(a)", "", "return b_total(b)", "", "x = 1"]
+
+
+def test_a_quote_with_a_blank_line_inside_is_placed():
+    """Issue #1372: the draft collapses the quote's whitespace, so a blank
+    line in the diff made the two texts differ by one space."""
+    quote = "\n".join(SPACED[2:5])
+    assert _placed(_new_file(SPACED), "m.py:3-5", quote) == (Side.RIGHT, "m.py:3-5")
+    # Cited two lines off: the window is found once, not once more with the
+    # blank line before or after it.
+    assert _placed(_new_file(SPACED), "m.py:1-3", quote) == (Side.RIGHT, "m.py:3-5")
+    assert _placed(_new_file(SPACED, "-"), "m.py:3-5", quote) == (
+        Side.LEFT,
+        "m.py:3-5",
+    )
+
+
+def test_a_spaced_quote_that_sits_in_two_places_is_still_ambiguous():
+    twice = [*SPACED[2:5], "", *SPACED[2:5]]
+    quote = "\n".join(SPACED[2:5])
+    assert _placed(_new_file(twice, "-"), "m.py:1-3", quote) == NotPlaceable(AMBIGUOUS)
+    near = _new_file(["", "", *twice, ""])
+    # Lines 3-5 and 7-9 are equally far from a citation at line 5.
+    assert _placed(near, "m.py:5-7", quote) == NotPlaceable(AMBIGUOUS)
+
+
+LONG = [
+    f"    total_{n} = compute_the_value_of_a_line_that_is_long({n})" for n in range(25)
+]
+LONG[7] = ""
+
+
+def test_a_quote_the_draft_cut_is_placed_at_its_cited_range():
+    quote = "\n".join(LONG)
+    assert len(quote) > EVIDENCE_CHARS
+    assert _placed(_new_file(LONG), "m.py:1-25", quote) == (Side.RIGHT, "m.py:1-25")
+    assert _placed(_new_file(LONG, "-"), "m.py:1-25", quote) == (
+        Side.LEFT,
+        "m.py:1-25",
+    )
+
+
+def test_a_cut_quote_of_removed_lines_stays_on_the_removed_side():
+    """Only the last line changed, after the part of the quote the draft
+    keeps, so the old text and the new one start alike. The review verified
+    the quote against the removed lines, and the line's tag says so."""
+    from atlas_reviewer.quotes import QuoteSource
+
+    new = [*LONG[:-1], "    total_24 = 0"]
+    diff = (
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1,25 +1,25 @@\n"
+        + "".join(f"-{line}\n" for line in LONG)
+        + "".join(f"+{line}\n" for line in new)
+    )
+    removed = _placed(diff, "m.py:1-25", "\n".join(LONG), QuoteSource.REMOVED.value)
+    assert removed == (Side.LEFT, "m.py:1-25")
+    assert _placed(diff, "m.py:1-25", "\n".join(new)) == (Side.RIGHT, "m.py:1-25")
+
+
+def test_a_cut_quote_is_not_placed_on_a_guess():
+    quote = "\n".join(LONG)
+    # The kept part does not match.
+    wrong = _placed(_new_file(LONG), "m.py:1-25", quote.replace("total_3 ", "tota1_3 "))
+    assert wrong == NotPlaceable(NOT_IN_HUNKS)
+    # It matches, but what was cut is not there: the cited lines are fewer.
+    assert _placed(_new_file(LONG), "m.py:1-20", quote) == NotPlaceable(NOT_IN_HUNKS)
+    # The same removed lines twice.
+    twice = _new_file([*LONG, *LONG], "-")
+    assert _placed(twice, "m.py:1-25", quote) == NotPlaceable(AMBIGUOUS)
+    # A whole quote that ends in dots is not a cut one.
+    dots = ["raise Later  # to do...", "", "return None"]
+    assert _placed(_new_file(dots), "m.py:1-1", dots[0]) == (Side.RIGHT, "m.py:1")

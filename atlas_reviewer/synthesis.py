@@ -114,10 +114,10 @@ material."""
 
 MERGE_PRIORS_CHARS = 8_192
 """The prior rounds' block cap in the merge turn: the recorded findings
-the call checks disputes and repeat findings against, cut with the
-truncation marker when a long history outgrows it -- a cut block still
-judges safely, because every proposal stays an annotation the
-controller reconciles either way."""
+the call checks disputes and repeat findings against. When a long history
+outgrows it, the newest rounds are kept whole and the block names how many
+older ones it leaves out; a newest round over the cap by itself is cut with
+the truncation marker (issue #1509)."""
 
 EXCERPT_RADIUS = 8
 """How many lines either side of a finding's cited range the merge turn
