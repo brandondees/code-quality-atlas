@@ -135,6 +135,12 @@ class RoundRecord:
     # alone can't take back an earlier round's clean result at the same
     # head: `_reuse_eligible` also reads this list to do so.
     dropped_lenses: tuple[str, ...] = ()
+    # Per finding line, parallel to `findings`: the verified quote of a
+    # finding about the pull request's description, "" for every other line
+    # (issue #1426). A follow-up accepts such a finding as fixed only when
+    # these words are gone from the description, so a quote is stored whole
+    # or not at all. Empty on a record from before the field.
+    quotes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -370,10 +376,15 @@ def fit_record(record: RoundRecord) -> RoundRecord:
     post and the telemetry each carry them, and the chain's reuse reads
     the lens list, not the decision lines -- while the finding lines are
     the payload the whole carry-forward chain builds on, so a record too
-    big for both gives the findings the room."""
+    big for both gives the findings the room. The description quotes go next:
+    without them a finding stands until a full review, without its line it is
+    lost."""
     if len(json.dumps(_dump(record), sort_keys=True)) <= RECORD_CHARS:
         return record
     trimmed = replace(record, decisions=())
+    if len(json.dumps(_dump(trimmed), sort_keys=True)) <= RECORD_CHARS:
+        return trimmed
+    trimmed = replace(trimmed, quotes=())
     if len(json.dumps(_dump(trimmed), sort_keys=True)) <= RECORD_CHARS:
         return trimmed
     return RoundRecord(
@@ -541,6 +552,7 @@ def _dump(record: RoundRecord) -> dict[str, object]:
         "limit_stop": record.limit_stop,
         "decisions": list(record.decisions),
         "attributions": list(record.attributions),
+        **({"quotes": list(record.quotes)} if any(record.quotes) else {}),
         **(
             {}
             if record.clean_lenses is None
@@ -639,6 +651,11 @@ def _parse(line: str) -> RoundRecord | None:
         dropped = tuple(
             name.strip() for name in data["lens"].split(",") if name.strip()
         )
+    # A damaged or misaligned quote list reads as absent: no quote accepts no
+    # fix, while a quote read for the wrong finding could.
+    quotes = _strings(data.get("quotes", []))
+    if quotes is None or len(quotes) != len(findings):
+        quotes = ()
     return RoundRecord(
         data["repo"],
         pr,
@@ -658,6 +675,7 @@ def _parse(line: str) -> RoundRecord | None:
         ran,
         base if isinstance(base := data.get("base_sha"), str) else "",
         dropped,
+        quotes,
     )
 
 

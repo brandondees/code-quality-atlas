@@ -26,12 +26,14 @@ from atlas_reviewer.synthesis import (
     MERGE_REASON_CHARS,
     MERGE_TARGET_PREFIX,
     MergeReply,
+    MergeResult,
     findings_block,
     head_excerpts,
     merge_system,
     merge_turn,
     parse_merge_reply,
     reconcile,
+    rehomed,
 )
 
 
@@ -1109,3 +1111,20 @@ def test_merge_instructions_carry_the_cross_file_and_sandbox_downgrade_rules():
     assert "that one fix resolves, reported in different files" in flat
     assert "separate sites that each need their own fix" in flat
     assert "not merely on the head copy" in flat
+
+
+def test_a_note_on_a_finding_folded_away_later_moves_to_its_survivor():
+    """Issue #1424: the carry-forward's dedupe can fold a finding the merge
+    call annotated. Its proposal moves and names the finding it was made
+    for, and the ids merged under it are listed under the survivor."""
+    before = MergeResult(
+        True,
+        merged=(("L1-F1", ("L2-F1",)), ("L3-F1", ("L4-F1",))),
+        proposals=(("L5-F1", "merge proposal: drop -- no"), ("L3-F1", "stays")),
+    )
+    after = rehomed(before, {"L1-F1": "P1", "L5-F1": "P1"})
+    assert after.merged == (("P1", ("L1-F1", "L2-F1")), ("L3-F1", ("L4-F1",)))
+    assert after.proposals == (
+        ("P1", "on L5-F1, merge proposal: drop -- no"),
+        ("L3-F1", "stays"),
+    )

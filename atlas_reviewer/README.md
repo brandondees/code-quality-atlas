@@ -461,7 +461,9 @@ the `review_severity_floor:` key and the level that took effect.
 The manifest's `tier: floor` split carries over unchanged (D81 Q3): the
 five floor-tier lenses' findings post at any severity under any floor —
 the same protection the merge-base lens preference's exclude cannot
-cross. The team-preferences overlay's `acknowledge` rule carries over
+cross. That holds for a finding several lenses reported when one of them is
+floor-tier; when none is, a merged finding, and one a follow-up review
+carries, is held like any other (#1412). The team-preferences overlay's `acknowledge` rule carries over
 with it: the service reads no overlay today, so the floor is the only
 suppression this post path applies, and it applies only to
 preference-tier findings.
@@ -756,9 +758,18 @@ call** judges the earlier review's findings — the round log's records at
   quoted line must sit within the finding's cited span widened by the
   quote tolerance, so any removed line in the file does not clear the
   gate (round-2 a2) — alongside the file being one the established delta
-  touched. A withdrawal without that evidence is recorded as the proposal
+  touched. A line copied with the diff's own `-` marker counts as the
+  line without it (#1476). A withdrawal without that evidence is recorded as the proposal
   it is and the finding stands carried — a withdrawal never removes a
   finding on the model's say-so alone, the D73 path's rule;
+- a finding about the pull request's own description
+  (`pull_request.body`) is in no patch (#1426). The turn shows the
+  description as it reads now, and a restatement's quote is checked
+  against it. The round record keeps the quote the finding was verified
+  with, and a proposed resolution is accepted only when those words are
+  gone from the description. With no stored quote (an older record), no
+  description, or a range that could not be established, the finding
+  stands;
 - the carry turn shows the range's own patches, so the assessor quotes
   what the commits between the heads actually changed; a comparison with
   no readable merge base is untrusted like every other malformed shape
@@ -766,7 +777,11 @@ call** judges the earlier review's findings — the round log's records at
   truncation marker (round-2 a4);
 - everything else is carried as the record stored it, in the draft's
   `Carried, not re-verified` section and back into the round record, so
-  the next review re-offers it — including a line that does not parse,
+  the next review re-offers it. Only its place is brought up to date: the
+  range's hunks move the line numbers, and a rename the path, to this
+  head, which the next follow-up's removed lines are measured from. Lines
+  that cannot be followed keep the old numbers, and the note says so
+  (#1476). That covers everything not re-anchored — including a line that does not parse,
   which travels as the record's raw text verbatim (round-1 review of
   #748, M3), and a record whose finding lines did not fit the record
   cap, whose `findings_omitted` count the draft states rather than
@@ -780,8 +795,10 @@ call** judges the earlier review's findings — the round log's records at
   nothing was recorded (round-1 m1).
 
 A finding identical to a carried one (same re-anchored location and
-text) is posted once, as the carried copy; two records at the same
-`delta_from` carrying the same finding are carried once too. The carry
+text) is posted once, as the carried copy. A commit reviewed twice has
+two records at `delta_from`: a finding both hold, with the same location,
+severity and text, is one prior under one label, and a finding either
+holds alone is carried (#1425). The carry
 assessor adds no findings: the instructions ask for dispositions only,
 and an entry with no `revises` label is dropped and named (round-1 m5).
 The delta review's post cites the review it builds on — the post says
@@ -3429,6 +3446,11 @@ a `Bridge` to the caller.
   `list_files` read git's NUL-separated output, so a newline in a file
   name cannot move a match to another file, and every name `list_files`
   shows plainly reads back through `read_file` (the rest are marked).
+  A symlink is listed as `link -> target` and reads as its target path,
+  never followed. A `read_file` result that is not the whole file says
+  which lines it holds, of how many, and the next start; a `start` past
+  the end says so. Only a newline ends a line, in all three tools. A null
+  for an optional argument reads as if it were left out (#1370).
   `diff_file` shows a renamed file as a rename from either path.
 - **Execution (D80, corrected 2026-11-18 rounds 1-2; amended for the
   between-call daemon; the regex `grep` mode kept runner-side in round
@@ -4157,8 +4179,8 @@ D41 records the 2026-11-12 probe that did.
 | `agentic_config.py` | the one reader for those limits: a flag, else `ATLAS_*`, else the default | no |
 | `limit_stop.py` | the text and ledger fields for a limit that stopped a lens | no |
 | `coordinator.py` | one lens under the ledger in one runner session (`review_lens`), minted IDs, ranking, the mechanical verdict, the status line and draft; holds the Sprite for the lens (`keepalive.lens_hold`) | via ports, the ledger |
-| `dedupe.py` | the synthesis's controller-side dedupe (issue #822): findings from different lenses naming the same defect — the same target (path and overlapping or nearby span) and the same claim (statement, valence and attribution) — collapse into one representative that carries every lens attribution; a verified finding and an unverified one never merge | no |
-| `findings.py` | `MintedFinding`, the synthesis's finding record: the minted id, the lens it stands under, and the cross-lens attribution list a dedupe cluster's representative carries | no |
+| `dedupe.py` | the synthesis's controller-side dedupe (issue #822): findings naming the same defect — the same target (path and overlapping or nearby span) and the same claim (statement, valence and attribution) — collapse into one representative that carries every lens attribution, and every citation its own location does not cover (D1210's rule, #1424); a verified finding and an unverified one never merge | no |
+| `findings.py` | `MintedFinding`, the synthesis's finding record: the minted id, the lens it stands under, and the cross-lens attributions and kept citations a cluster's representative carries | no |
 | `rounds.py` | the prior-round log (`RoundLog`): append-only JSONL, mode 0600, one record per finished review, fenced back as untrusted data. The `agentic-review` command builds the path at `<state dir>/rounds.jsonl` unless `--round-log` names another one (D67, D74) | writes the log file |
 | `tool_model.py` | the live tool-calling adapter (`OpenRouterLensModel`): one pinned Chat Completions request per `LensModel` turn, `reasoning` only when the selected endpoints list it, `cache_control` on every Anthropic-family route plus the explicit part-level breakpoint on a shared prefix's fenced diff, strict tool-call arguments, cost from `_actual_cost` (BYOK upstream included; endpoint rates when the cost is missing but the token counts are usable, with cache read and write counts at the endpoints' cache rates when the response reports them, and the output count priced as one token, one rate -- the reported reasoning count split out of the completion count, the whole completion count at the higher rate when the count is missing, so it settles rather than keeping the reservation -- D82), and per-session prompt-cache accounting fed to `cache_stats.CacheLedger` (#695). Not on the CLI. Tested with recorded HTTP only | via the OpenRouter client |
 | `cache_stats.py` | per-session prompt-cache accounting from a model's reported usage (#695): sessions bounded by the system prompt, the miss rule (cached tokens below the previous turn's prompt, or unreported), each session's opening-turn cache read — the shared diff prefix's read (D65) — and the run summary's session and total lines. Pure; no I/O | no |
