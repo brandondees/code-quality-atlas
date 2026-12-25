@@ -4033,6 +4033,12 @@ def test_imports_module_matches_the_from_package_form():
         ("pkg/__init__.py", "pkg/tests/test_pkg.py", "from .. import g", ()),
         # A plain directory whose files import each other by bare name.
         ("tools/calc.py", "tools/test_calc.py", "from calc import f", ()),
+        # A `conftest.py` puts its own directory on the import path.
+        ("services/api/calc.py", "services/api/tests/test_calc.py", "import calc",
+         ("services/api/conftest.py",)),
+        # A package comes before a module of the same name.
+        ("pkg/calc/__init__.py", "pkg/test_calc.py", "from . import calc",
+         ("pkg/__init__.py", "pkg/calc.py")),
     ],
 )  # fmt: skip
 def test_the_sweep_matches_a_test_by_the_name_the_layout_gives(
@@ -4063,6 +4069,16 @@ def test_the_sweep_matches_a_test_by_the_name_the_layout_gives(
         # An installed package, and one of the standard library's.
         ("app/clients/stripe.py", "tests/test_pay.py", "import stripe", ()),
         ("src/platform/__init__.py", "tests/test_os.py", "import platform", ()),
+        ("tools/logging/config.py", "tests/test_log.py", "import logging.config", ()),
+        ("clients/google/auth.py", "tests/test_x.py", "from google import auth", ()),
+        # Above the test, but pytest puts only `clients/tests` on the path.
+        ("clients/stripe.py", "clients/tests/test_x.py", "import stripe", ()),
+        # Neither is nearer the test than the other.
+        ("examples/app/x.py", "tests/test_x.py", "from app import x",
+         ("services/api/app/x.py",)),
+        # A module that a package of the same name hides.
+        ("pkg/calc.py", "pkg/test_calc.py", "from . import calc",
+         ("pkg/__init__.py", "pkg/calc/__init__.py")),
         # A package file means the directory is no root.
         ("pkg/sub/calc.py", "pkg/sub/test_calc.py", "import calc",
          ("pkg/__init__.py", "pkg/sub/__init__.py")),
@@ -4083,7 +4099,7 @@ def test_the_sweep_matches_no_test_that_imports_another_module(
         ("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = ["lib/py"]\n'),
         ("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = "x lib/py"\n'),
         ("pyproject.toml", '[tool.pytest]\npythonpath = ["lib/py"]\n'),
-        ("lib/pytest.toml", '[pytest]\npythonpath = ["./py"]\n'),
+        ("tests/pytest.toml", '[pytest]\npythonpath = ["../lib/py"]\n'),
         ("pytest.ini", "[pytest]\npythonpath = x lib/py\n"),
         ("setup.cfg", "[tool:pytest]\npythonpath =\n    x\n    lib/py\n"),
     ],
@@ -4114,6 +4130,32 @@ def test_settings_that_name_no_pythonpath_do_not_stop_the_match(settings, text):
     source = "from pkg.calc import f"
     test = "tests/test_calc.py"
     assert _matched("src/pkg/calc.py", test, source, tree=tree) == (test,)
+
+
+def test_only_the_settings_pytest_would_read_name_import_roots():
+    """pytest reads one settings file, the nearest above the tests, and in
+    one directory a `pytest.ini` before a `pyproject.toml`."""
+    names_lib = b'[tool.pytest.ini_options]\npythonpath = ["lib"]\n'
+    test, source = "tests/test_calc.py", "import calc"
+    lib = {"pyproject.toml": names_lib}
+    assert _matched("lib/calc.py", test, source, tree=lib) == (test,)
+    for nearer in ("pytest.ini", "tests/pytest.ini"):
+        tree = {**lib, nearer: b"[pytest]\n"}
+        assert _matched("lib/calc.py", test, source, tree=tree) == ()
+    tree = {**lib, "tox.ini": b"[testenv]\n", "tests/setup.cfg": b"[metadata]\n"}
+    assert _matched("lib/calc.py", test, source, tree=tree) == (test,)
+
+
+def test_a_root_on_the_import_path_comes_before_one_that_only_sits_nearer():
+    test = "services/api/tests/test_x.py"
+    tree = {
+        "pytest.ini": b"[pytest]\npythonpath = services/web\n",
+        "services/api/app/x.py": b"",
+        "services/web/app/x.py": b"",
+    }
+    source = "from app.x import f"
+    assert _matched("services/api/app/x.py", test, source, tree=tree) == ()
+    assert _matched("services/web/app/x.py", test, source, tree=tree) == (test,)
 
 
 def test_each_test_file_is_parsed_once_for_all_the_swept_modules(monkeypatch):
