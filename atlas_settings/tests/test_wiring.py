@@ -155,7 +155,8 @@ def test_the_settings_page_refuses_when_the_store_is_broken(
     world.app.store = broken
     response = world.app.get("/settings", "", world.cookie, "1.2.3.4")
     assert response.status == 503
-    assert "the installation store refused the change" in response.body.decode()
+    # Nobody asked for a change, so none was refused.
+    assert "the installation store could not be read: " in response.body.decode()
 
 
 def test_the_refusal_render_falls_back_when_the_account_cannot_be_read(

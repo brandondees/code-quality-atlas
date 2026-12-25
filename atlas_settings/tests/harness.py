@@ -119,7 +119,7 @@ class FakeGitHub:
         self.requests: list[Recorded] = []
         self.user = {"id": ADMIN_ID, "login": ADMIN_LOGIN}
         self.account = {"id": ADMIN_ID, "login": ADMIN_LOGIN, "type": "User"}
-        self.membership: dict[str, str] | None = {"role": "admin", "state": "active"}
+        self.membership: dict[str, Any] | None = {"role": "admin", "state": "active"}
         self.repos: list[str] = [ALLOWLISTED_REPO]
         self.exchange_status = 200
         self.exchange_body: dict[str, Any] = {
@@ -179,7 +179,9 @@ class FakeGitHub:
         if path.startswith("/orgs/") and "/memberships/" in path:
             if self.membership is None:
                 return _json(404, {"message": "Not Found"})
-            return _json(self.membership_status, self.membership)
+            return _json(self.membership_status, {"user": self.user, **self.membership})
+        if path == f"/user/{ADMIN_ID}":
+            return _json(self.user_status, self.user)
         if path == "/installation/repositories":
             if self.repos_error is not None:
                 exc, self.repos_error = self.repos_error, None

@@ -23,6 +23,7 @@ from atlas_settings.phrases import (
     DELETE_MISMATCH,
     GATE_REFUSED,
     GITHUB_CHECK_FAILED,
+    LOGIN_CHANGED,
     SESSION_EXPIRED,
 )
 from atlas_settings.server import serve
@@ -153,6 +154,22 @@ def test_admin_rights_lost_mid_session_refuse_every_write(tmp_path: Path) -> Non
     reloaded = world.app.store.load("42")
     assert reloaded is not None
     assert reloaded.daily_cap_usd == Decimal(5)
+
+
+def test_an_admin_who_renamed_the_account_is_asked_to_sign_in_again(
+    tmp_path: Path,
+) -> None:
+    """Issue #1402: the membership is read by the name saved at sign-in, so
+    a rename read as "not an administrator" until the session ended."""
+    world = build_world(tmp_path)
+    sign_in(world, org=True)
+    world.github.user = {"id": ADMIN_ID, "login": "new-name"}
+    world.github.membership = None  # GitHub has no user of the old name
+    response = world.app.get("/settings", "", world.cookie, "1.2.3.4")
+    assert response.status == 403
+    assert LOGIN_CHANGED in response.body.decode()
+    assert response.set_cookie is not None and "Max-Age=0" in response.set_cookie
+    assert world.app.sessions.get(world.cookie) is None
 
 
 def test_the_gate_is_re_checked_on_every_write(tmp_path: Path) -> None:
@@ -346,7 +363,8 @@ def test_writes_are_rate_limited_per_session(tmp_path: Path) -> None:
         world.app.post("/settings/cap", fields, world.cookie, "1.2.3.4")
     response = world.app.post("/settings/cap", fields, world.cookie, "1.2.3.4")
     assert response.status == 429
-    assert "too many requests" in response.body.decode()
+    assert "too many requests; wait 5 minutes" in response.body.decode()
+    assert response.headers == (("Retry-After", "300"),)
 
 
 # ---- the fake key and tokens never appear ---------------------------

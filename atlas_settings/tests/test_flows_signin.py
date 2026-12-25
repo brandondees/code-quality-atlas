@@ -33,6 +33,7 @@ from atlas_settings.phrases import (
     RATE_LIMITED,
     SESSION_EXPIRED,
     STORE_REFUSED_PREFIX,
+    STORE_UNREAD_PREFIX,
 )
 from atlas_settings.sessions import Session
 
@@ -410,7 +411,7 @@ def test_a_refused_write_shows_the_verified_allowlist_count(
     sign_in(world)
     response = world.submit("consent")
     assert response.status == 400
-    assert "1 repo(s) on the reviewer's allowlist" in response.body.decode()
+    assert "1 repository on the reviewer's allowlist" in response.body.decode()
 
 
 def test_credentials_missing_a_field_refuse_with_the_prefill(tmp_path: Path) -> None:
@@ -436,7 +437,7 @@ def test_an_unconfigured_store_refuses_the_consent_write(tmp_path: Path) -> None
     # the coverage count the request's own gate check just verified,
     # not a hardcoded zero (kills the keep-the-zero mutant on the
     # store-refusal path).
-    assert "1 repo(s) on the reviewer's allowlist" in response.body.decode()
+    assert "1 repository on the reviewer's allowlist" in response.body.decode()
 
 
 def test_a_store_write_error_refuses_the_consent_write(tmp_path: Path) -> None:
@@ -671,7 +672,8 @@ def test_a_store_failure_names_itself_and_changes_nothing(tmp_path: Path) -> Non
         "1.2.3.4",
     )
     assert response.status == 503
-    assert "the installation store refused the change" in response.body.decode()
+    page = response.body.decode()
+    assert STORE_UNREAD_PREFIX in page and "nothing was changed" in page
     # The consent record stands; the refused credentials stored nothing.
     working = InstallationStore.open(
         world.state_dir, {"ATLAS_INSTALLATION_STORE_KEY": world.store_key}
@@ -814,6 +816,7 @@ def test_sign_in_is_rate_limited_per_ip(tmp_path: Path) -> None:
         world.app.get("/login", "", "", "9.9.9.9")
     limited = world.app.get("/login", "", "", "9.9.9.9")
     assert limited.status == 429
+    assert limited.headers == (("Retry-After", "300"),)
     # A different IP still gets through.
     assert world.app.get("/login", "", "", "8.8.8.8").status == 302
 
@@ -925,7 +928,7 @@ def test_a_read_only_state_volume_is_the_store_unavailable_refusal(
     monkeypatch.setattr(store_module, "make_private_dirs", no_dirs)
     refused = world.app.get("/settings", "", world.cookie, "1.2.3.4")
     assert refused.status == 503
-    assert STORE_REFUSED_PREFIX in refused.body.decode()
+    assert STORE_UNREAD_PREFIX in refused.body.decode()
     assert "cannot be locked" in refused.body.decode()
 
 

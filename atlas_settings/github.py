@@ -72,6 +72,11 @@ class GitHubRefused(BoundaryError):
     never carries a response body, a token, or the code."""
 
 
+class GitHubLoginChanged(Exception):
+    """The signed-in account no longer has the login it signed in with, so
+    a read by that login says nothing about it."""
+
+
 @dataclass(frozen=True)
 class GitHubUser:
     id: int
@@ -222,7 +227,8 @@ class GitHubClient:
         account's id; for an organization the user's membership in that
         org is `admin` and `active`, checked with the App's installation
         token minted for Organization "Members: read". Any API error,
-        timeout, or unexpected shape refuses. The installation's account
+        timeout, or unexpected shape refuses, and a login that is no longer
+        this user's raises `GitHubLoginChanged`. The installation's account
         comes back beside the verdict, for the page's own display."""
         account = self.installation_account()
         if account.type == "User":
@@ -234,21 +240,43 @@ class GitHubClient:
                 f"/orgs/{_urlquote(account.login)}/memberships/{_urlquote(user.login)}",
                 token=token,
             )
+            if status == 404 and self._renamed(user, token):
+                raise GitHubLoginChanged
         finally:
             del token
-        # 404 is GitHub's definitive "not a member": a negative answer,
-        # not a failure — the admin verdict is False, fail-closed in the
-        # same direction. Any other non-200 stays the named refusal, and
-        # so does a 404 whose body is not a JSON object: the reader
-        # parses every reply before it returns a status.
+        # 404 is GitHub's definitive "not a member" of whoever has the
+        # login: a negative answer, not a failure — the admin verdict is
+        # False, fail-closed in the same direction. Any other non-200
+        # stays the named refusal, and so does a 404 whose body is not a
+        # JSON object: the reader parses every reply before it returns a
+        # status.
         if status == 404:
             return False, account
         if status != 200:
             raise GitHubRefused(
                 "GitHub did not answer this check as it must; the request is refused"
             )
+        member = data.get("user")
+        ident = member.get("id") if isinstance(member, dict) else None
+        if not _valid_id(ident):
+            raise GitHubRefused(
+                "GitHub did not answer this check as it must; the request is refused"
+            )
+        if ident != user.id:
+            raise GitHubLoginChanged
         role, state = data.get("role"), data.get("state")
         return role == "admin" and state == "active", account
+
+    def _renamed(self, user: GitHubUser, token: str) -> bool:
+        """Whether the account goes by another login than the one it signed
+        in with. Read by id, which a rename keeps."""
+        status, data = self._api_status("GET", f"/user/{user.id}", token=token)
+        login = data.get("login")
+        return (
+            status == 200
+            and isinstance(login, str)
+            and login.casefold() != user.login.casefold()
+        )
 
     def installation_repositories(self) -> tuple[str, ...]:
         """The full names of the repositories the installation covers,

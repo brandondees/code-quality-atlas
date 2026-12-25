@@ -43,6 +43,7 @@ from atlas_settings.config import (
 )
 from atlas_settings.github import (
     GitHubClient,
+    GitHubLoginChanged,
     GitHubRefused,
     GitHubUser,
     InstallationAccount,
@@ -60,16 +61,19 @@ from atlas_settings.phrases import (
     GITHUB_CHECK_FAILED,
     KEY_REFUSED,
     KEY_REFUSED_PREFIX,
+    LOGIN_CHANGED,
     LOGIN_FAILED,
     MODE_CAP_REFUSED,
     MODEL_REFUSED_PREFIX,
     RATE_LIMITED,
     SESSION_EXPIRED,
     STORE_REFUSED_PREFIX,
+    STORE_UNREAD_PREFIX,
     TIER_FLOOR_REFUSED,
 )
 from atlas_settings.ratelimit import RateLimiter
 from atlas_settings.sessions import (
+    PRE_LOGIN_TTL_S,
     Session,
     SessionError,
     SessionStore,
@@ -98,6 +102,7 @@ class Response:
     content_type: str = "text/html; charset=utf-8"
     location: str | None = None
     set_cookie: str | None = None
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 class AuthorizationRefused(Exception):
@@ -129,7 +134,7 @@ class SettingsApp:
     # The named seam for part B2 (the per-repo pre-approved command list,
     # D88's 12:05 PM CT update): part B2's management actions slot into
     # this dispatch beside these actions, on the same page and the same
-    # session/admin/gate machinery, when #775 merges. The third argument
+    # session/admin/gate machinery. The third argument
     # is the allowlist coverage `post` verified for the request.
     write_actions: dict[str, Callable[[Session, dict[str, str], int], Response]] = (
         field(default_factory=dict)
@@ -153,6 +158,14 @@ class SettingsApp:
             return self._stylesheet()
         return self._not_found()
 
+    def head(self, path: str, query: str, cookie: str, remote_addr: str) -> Response:
+        """A GET's answer, whose body the server leaves out. The two routes
+        that act on a visit take none: a link checker must not start a
+        sign-in or use up its code."""
+        if path in ("/login", "/callback"):
+            return Response(405, b"", headers=(("Allow", "GET"),))
+        return self.get(path, query, cookie, remote_addr)
+
     # ---- POST ------------------------------------------------------
 
     def post(
@@ -173,7 +186,7 @@ class SettingsApp:
         ) or not self.limiter.allow(
             f"write-ip:{remote_addr}", WRITE_IP_LIMIT, WRITE_WINDOW_S
         ):
-            return self._page(pages.error_page("Refused", RATE_LIMITED), 429)
+            return self._rate_limited(WRITE_WINDOW_S)
         submitted = form.get("csrf", "")
         # Compared as encoded bytes: `compare_digest` refuses non-ASCII
         # `str` outright, and a hostile token is not allowed to become
@@ -190,7 +203,7 @@ class SettingsApp:
             # write, fail closed: any GitHub error refuses, never waves
             # the write through.
             self._require_admin_user(
-                GitHubUser(session.user_id or 0, session.login or "")
+                GitHubUser(session.user_id or 0, session.login or ""), session
             )
             covered = self._require_gate()
         except AuthorizationRefused as refused:
@@ -496,15 +509,27 @@ class SettingsApp:
 
     # ---- authorization ----------------------------------------------
 
-    def _require_admin_user(self, user: GitHubUser) -> InstallationAccount:
+    def _require_admin_user(
+        self, user: GitHubUser, session: Session
+    ) -> InstallationAccount:
         """The issue's admin rule, fail closed: for a user-account
         installation the signed-in user's id equals the installation
         account's id; for an organization the user's membership in that
         org is `admin` and `active`, checked with the App's installation
         token minted for Organization "Members: read". Any API error,
-        timeout, or unexpected shape refuses."""
+        timeout, or unexpected shape refuses. A login that is no longer the
+        user's ends `session`: only a new sign-in reads the new one."""
         try:
             admin, account = self.github.admin_status(user)
+        except GitHubLoginChanged as exc:
+            self.sessions.destroy(session)
+            raise AuthorizationRefused(
+                self._page(
+                    pages.error_page("Sign in again", LOGIN_CHANGED),
+                    403,
+                    set_cookie=cleared_cookie_header(),
+                )
+            ) from exc
         except GitHubRefused as exc:
             raise AuthorizationRefused(self._github_error_page()) from exc
         if not admin:
@@ -529,6 +554,13 @@ class SettingsApp:
             )
         return covered
 
+    def _rate_limited(self, window_s: float) -> Response:
+        return Response(
+            429,
+            pages.error_page("Refused", RATE_LIMITED).encode("utf-8"),
+            headers=(("Retry-After", str(int(window_s))),),
+        )
+
     def _github_error_page(self) -> Response:
         return self._page(pages.error_page("Refused", GITHUB_CHECK_FAILED), 502)
 
@@ -538,7 +570,7 @@ class SettingsApp:
         if not self.limiter.allow(
             f"login-ip:{remote_addr}", LOGIN_LIMIT, LOGIN_WINDOW_S
         ):
-            return self._page(pages.error_page("Refused", RATE_LIMITED), 429)
+            return self._rate_limited(LOGIN_WINDOW_S)
         challenge = new_login_challenge()
         _session, value = self.sessions.start_login(challenge.state, challenge.verifier)
         url = self.github.authorize_url(challenge, self._redirect_uri())
@@ -548,14 +580,17 @@ class SettingsApp:
         # cookie is not sent on one, so the callback would never see
         # the binding it issued.
         return Response(
-            302, b"", location=url, set_cookie=cookie_header(value, samesite="Lax")
+            302,
+            b"",
+            location=url,
+            set_cookie=cookie_header(value, samesite="Lax", max_age_s=PRE_LOGIN_TTL_S),
         )
 
     def _callback(self, query: str, cookie: str, remote_addr: str) -> Response:
         if not self.limiter.allow(
             f"login-ip:{remote_addr}", LOGIN_LIMIT, LOGIN_WINDOW_S
         ):
-            return self._page(pages.error_page("Refused", RATE_LIMITED), 429)
+            return self._rate_limited(LOGIN_WINDOW_S)
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
         state = (params.get("state") or [""])[0]
         code = (params.get("code") or [""])[0]
@@ -583,7 +618,7 @@ class SettingsApp:
         except GitHubRefused:
             return self._page(pages.error_page("Refused", LOGIN_FAILED), 502)
         try:
-            self._require_admin_user(user)
+            self._require_admin_user(user, session)
             self._require_gate()
         except AuthorizationRefused as refused:
             return refused.response
@@ -618,7 +653,7 @@ class SettingsApp:
         assert session.user_id is not None and session.login is not None
         try:
             account = self._require_admin_user(
-                GitHubUser(session.user_id, session.login)
+                GitHubUser(session.user_id, session.login), session
             )
             covered = self._require_gate()
         except AuthorizationRefused as refused:
@@ -627,7 +662,7 @@ class SettingsApp:
             record = self._load_record()
         except InstallationStoreError as exc:
             return self._page(
-                pages.error_page("Store unavailable", f"{STORE_REFUSED_PREFIX}{exc}"),
+                pages.error_page("Store unavailable", f"{STORE_UNREAD_PREFIX}{exc}"),
                 503,
             )
         body = self._render_settings(account, covered, record, session.csrf, flash=None)
@@ -660,7 +695,10 @@ class SettingsApp:
             record = self._load_record()
         except InstallationStoreError as exc:
             return self._page(
-                pages.error_page("Store unavailable", f"{STORE_REFUSED_PREFIX}{exc}"),
+                pages.error_page(
+                    "Store unavailable",
+                    f"{STORE_UNREAD_PREFIX}{exc}; nothing was changed",
+                ),
                 503,
             )
         body = self._render_settings(

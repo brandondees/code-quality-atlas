@@ -66,6 +66,20 @@ def test_the_layout_escapes_and_carries_the_flash_only_when_given() -> None:
     assert '<p class="flash" role="status">the fixed phrase</p>' in flashed
 
 
+def test_the_coverage_row_counts_in_words_and_every_row_has_its_header() -> None:
+    assert "1 repository on the reviewer's allowlist" in _render()
+    page = _render(allowlisted_repo_count=2)
+    assert "2 repositories on the reviewer's allowlist" in page
+    assert page.count('<th scope="row">') == page.count("<th") == 3
+
+
+def test_the_consent_prompt_is_one_sentence() -> None:
+    assert (
+        "I acknowledge that reviews for this installation run on its own model "
+        "endpoint and that the PR diff is sent to the installation's own endpoint."
+    ) in _render()
+
+
 def test_the_login_page_asks_for_github_sign_in() -> None:
     page = login_page()
     assert 'href="/login"' in page

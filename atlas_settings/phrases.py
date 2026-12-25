@@ -27,7 +27,7 @@ CONSENT_STATEMENT = "The PR diff is sent to the installation's own endpoint."
 
 CONSENT_PROMPT = (
     "I acknowledge that reviews for this installation run on its own "
-    "model endpoint and that " + CONSENT_STATEMENT
+    "model endpoint and that the" + CONSENT_STATEMENT.removeprefix("The")
 )
 
 # Saving credentials while the consent is unacknowledged stores nothing
@@ -51,15 +51,23 @@ CSRF_REFUSED = (
     "the form's cross-site request token was missing or stale; nothing was changed"
 )
 
+LOGIN_CHANGED = (
+    "the GitHub account you signed in with goes by another name now; sign in again"
+)
+
 SESSION_EXPIRED = "the session expired; sign in again"
 
-RATE_LIMITED = "too many requests; wait and try again"
+# The minutes are `app.LOGIN_WINDOW_S` and `app.WRITE_WINDOW_S`: past a whole
+# window no earlier request counts. The tests pin them together.
+RATE_LIMITED = "too many requests; wait 5 minutes and try again"
 
 LOGIN_FAILED = "GitHub sign-in did not complete; try again"
 
 GITHUB_CHECK_FAILED = (
     "GitHub could not confirm what this request needs; nothing was changed"
 )
+
+STORE_UNREAD_PREFIX = "the installation store could not be read: "
 
 STORE_REFUSED_PREFIX = "the installation store refused the change: "
 
@@ -189,6 +197,7 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     ADMIN_REFUSED,
     GATE_REFUSED,
     CSRF_REFUSED,
+    LOGIN_CHANGED,
     SESSION_EXPIRED,
     RATE_LIMITED,
     LOGIN_FAILED,
@@ -207,6 +216,7 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     MODE_CAP_STATEMENT,
     MODE_CAP_REFUSED,
     STORE_REFUSED_PREFIX,
+    STORE_UNREAD_PREFIX,
     ENDPOINT_REFUSED_PREFIX,
     MODEL_REFUSED_PREFIX,
     KEY_REFUSED,

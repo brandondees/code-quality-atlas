@@ -133,12 +133,13 @@ def settings_page(
 def _installation_section(
     installation_id: str, account_login: str, account_type: str, repos: int
 ) -> str:
+    covered = "1 repository" if repos == 1 else f"{repos} repositories"
     return f"""<section id="installation">
 <h2>Installation</h2>
 <table>
-<tr><th>Installation</th><td>{esc(installation_id)}</td></tr>
-<tr><th>Account</th><td>{esc(account_login)} ({esc(account_type)})</td></tr>
-<tr><th>Allowlist coverage</th><td>{repos} repo(s) on the reviewer's allowlist</td></tr>
+<tr><th scope="row">Installation</th><td>{esc(installation_id)}</td></tr>
+<tr><th scope="row">Account</th><td>{esc(account_login)} ({esc(account_type)})</td></tr>
+<tr><th scope="row">Allowlist coverage</th><td>{covered} on the reviewer's allowlist</td></tr>
 </table>
 </section>"""
 

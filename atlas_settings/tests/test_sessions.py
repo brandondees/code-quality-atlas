@@ -5,6 +5,7 @@ forgery refusal, the login upgrade's fresh id and CSRF token, and the
 destroy."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +18,7 @@ from atlas_settings.sessions import (
     cookie_header,
 )
 
-from .harness import ADMIN_ID, ADMIN_LOGIN, SESSION_KEY, FakeClock
+from .harness import ADMIN_ID, ADMIN_LOGIN, SESSION_KEY, FakeClock, build_world
 
 OTHER_KEY = "a-different-signing-key-0123456789"
 
@@ -274,6 +275,14 @@ def test_the_cookie_max_age_follows_the_absolute_cap(
     store = _store(clock)
     _session, value = store.start_login("s", "v")
     assert "Max-Age=99" in cookie_header(value)
+
+
+def test_the_cookie_before_sign_in_lives_as_long_as_its_session(
+    tmp_path: Path,
+) -> None:
+    started = build_world(tmp_path).app.get("/login", "", "", "1.2.3.4")
+    assert started.set_cookie is not None
+    assert started.set_cookie.endswith("Max-Age=600")
 
 
 def test_expiry_runs_on_the_monotonic_clock_not_the_wall_clock() -> None:
