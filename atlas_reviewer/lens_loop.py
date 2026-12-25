@@ -193,7 +193,7 @@ from atlas_reviewer.call_facts import (
 )
 from atlas_reviewer.diffs import scope_text, split_files
 from atlas_reviewer.domain import Conclusion
-from atlas_reviewer.egress import EgressRefused
+from atlas_reviewer.egress import EgressRefused, RequestNotSent
 from atlas_reviewer.grounding import (
     GroundingCommand,
     GroundingOutcome,
@@ -2499,6 +2499,8 @@ class _Progress:
     last_worst: Decimal | None = None
     # The wait the newest failed call's answer named, 0 for none.
     retry_after_s: float = 0.0
+    # Why the newest failed call failed: the lens's cause once none is left.
+    failed_as: Cause = Cause.MODEL_ERROR
 
     def unread(self) -> tuple[str, ...]:
         """The changed files this attempt has not read the whole diff of.
@@ -2617,9 +2619,12 @@ def _stopped(found: LimitHit) -> tuple[Cause, str, LimitHit]:
 def _refusal_cause(exc: BoundaryError) -> Cause:
     """A ZDR, pricing or egress refusal raised before any request was sent
     (#664, #1393) is its own cause, so a report can tell it from a model failure.
-    Any other boundary error stays `MODEL_ERROR`."""
+    A request that could not be sent just now failed on the transport, which an
+    attempt may try again. Any other boundary error stays `MODEL_ERROR`."""
     if isinstance(exc, BudgetRefusedError | PricingUnknownError | EgressRefused):
         return Cause.MODEL_REFUSED
+    if isinstance(exc, RequestNotSent):
+        return Cause.TRANSPORT_ERROR
     return Cause.MODEL_ERROR
 
 
@@ -2852,7 +2857,8 @@ def _place_call(
             # runs): the attempt ends, and the attempt-level retry sends
             # a fresh attempt with the retry preamble.
             return p.cut(Cause.CONTENT_FILTER, _failure_detail(exc))
-        if _refusal_cause(exc) == Cause.MODEL_REFUSED:
+        p.failed_as = _refusal_cause(exc)
+        if p.failed_as == Cause.MODEL_REFUSED:
             # A ZDR, a worst-case pricing or an egress refusal is a
             # decision, not a failure: it is not retried (D49).
             return p.cut(Cause.MODEL_REFUSED, str(exc))
@@ -4017,7 +4023,7 @@ def run_attempt(
                 break
             failures.append(placed)
             if len(failures) > limits.call_retries:
-                return _finish(p.cut(Cause.MODEL_ERROR, _failed_calls(failures)), p)
+                return _finish(p.cut(p.failed_as, _failed_calls(failures)), p)
             # The same request is sent again after a backoff of 2s times
             # the failed calls so far, or the longer wait the provider named
             # (#1393), once the clocks still allow a turn (D49). The resend's

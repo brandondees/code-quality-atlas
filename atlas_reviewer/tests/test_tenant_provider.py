@@ -990,6 +990,8 @@ def test_an_unsent_lens_turn_is_not_held_or_sent_again(tmp_path):
 
 
 def test_a_lens_turn_not_sent_for_now_is_sent_again_and_owes_nothing(tmp_path):
+    from atlas_reviewer.attestation import Cause
+
     from .test_lens_loop import attempt
 
     provider, transport = _provider([RequestNotSent("busy"), RequestNotSent("busy")])
@@ -997,8 +999,11 @@ def test_a_lens_turn_not_sent_for_now_is_sent_again_and_owes_nothing(tmp_path):
     model = TenantLensModel(provider, per_call=_resolved())
     transport.calls.clear()
     spend = Spend(AgenticLimits().resolve())
-    attempt(tmp_path, [], model=model, spend=spend)
+    outcome, _model, _spend = attempt(tmp_path, [], model=model, spend=spend)
     assert len(transport.calls) == 2
+    # The transport's failure, so a lens that read its files gets a new attempt.
+    assert Cause.TRANSPORT_ERROR in outcome.causes
+    assert Cause.MODEL_ERROR not in outcome.causes
     assert spend.snapshot()[1:] == (Decimal(0), Decimal(0))
 
 
