@@ -381,8 +381,10 @@ def _scrub_known(
     forms = [
         form
         for secret in known_secrets
-        if len(secret) >= _MIN_KNOWN_SECRET_LEN
-        for form in _encodings(secret)
+        # A key pasted with a line break is used without it (`usable_key`).
+        for value in (secret, secret.strip())
+        if len(value) >= _MIN_KNOWN_SECRET_LEN
+        for form in _encodings(value)
     ]
     text, count = raw, 0
     for form in sorted(dict.fromkeys(forms), key=len, reverse=True):

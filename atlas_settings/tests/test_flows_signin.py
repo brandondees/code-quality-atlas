@@ -19,7 +19,6 @@ from atlas_reviewer.installation_store import InstallationStore, InstallationSto
 from atlas_reviewer.tenant_provider import PricingUnknownError
 from atlas_settings.app import LOGIN_LIMIT, WRITE_SESSION_LIMIT
 from atlas_settings.audit import AUDIT_FILE_NAME, AuditLog
-from atlas_settings.checks import REDACTION_GUARD_TEXTS
 from atlas_settings.phrases import (
     ADMIN_REFUSED,
     CONSENT_REFUSED,
@@ -51,6 +50,7 @@ from .harness import (
     ZERO_MODEL,
     build_world,
     default_resolve,
+    form_on,
     sign_in,
 )
 
@@ -537,7 +537,7 @@ def test_a_key_colliding_with_the_controller_text_is_an_intake_refusal(
     world = build_world(tmp_path)
     sign_in(world)
     world.submit("consent", acknowledge="1")
-    response = world.save_credentials(key=REDACTION_GUARD_TEXTS[0][:12])
+    response = world.save_credentials(key="installation")
     assert response.status == 400
     assert KEY_REFUSED in response.body.decode()
     assert "the installation store refused" not in response.body.decode()
@@ -547,6 +547,38 @@ def test_a_key_colliding_with_the_controller_text_is_an_intake_refusal(
 
 
 # ---- consent --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "key", ["   ", "\u201csk-key\u201d", "sk\nkey-0123456789", "k" * 4097]
+)
+def test_a_key_no_review_could_use_is_refused_and_keeps_the_rest(
+    tmp_path: Path, key: str
+) -> None:
+    """Issue #1388: this is the only moment to catch a bad paste, since the
+    page makes no test call."""
+    world = build_world(tmp_path)
+    sign_in(world)
+    world.submit("consent", acknowledge="1")
+    response = world.save_credentials(key=key)
+    page = response.body.decode()
+    assert response.status == 400
+    assert STORE_REFUSED_PREFIX not in page
+    assert key not in page
+    fields = form_on(page, "credentials").fields
+    assert (fields["base_url"], fields["model"]) == (GOOD_ENDPOINT, GOOD_MODEL)
+    assert fields["key"] == ""
+    record = world.app.store.load("42")
+    assert record is not None and not record.has_credentials
+
+
+def test_a_key_is_stored_without_the_white_space_of_its_paste(tmp_path: Path) -> None:
+    world = build_world(tmp_path)
+    sign_in(world)
+    world.submit("consent", acknowledge="1")
+    assert world.save_credentials(key=f" {FAKE_KEY}\n").status == 303
+    record = world.app.store.load("42")
+    assert record is not None and record.key == FAKE_KEY
 
 
 def test_saving_credentials_without_consent_stores_nothing(tmp_path: Path) -> None:

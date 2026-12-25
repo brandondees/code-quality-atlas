@@ -56,6 +56,7 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from atlas_reviewer.http import usable_key
 from atlas_reviewer.ledger import make_private_dirs
 from atlas_reviewer.model_tier import TIERS
 from atlas_reviewer.review_mode import MODES
@@ -69,7 +70,6 @@ DEFAULT_RETENTION_DAYS = 30
 _STORE_VERSION = 1
 _MAX_ID_CHARS = 64
 _MAX_URL_CHARS = 2048
-_MAX_SECRET_CHARS = 4096
 _MAX_MODEL_CHARS = 200
 # The record document's own keys, so an unknown field fails closed
 # instead of being carried silently.
@@ -380,7 +380,8 @@ class InstallationStore:
         store and rotate calls). The base URL must be an HTTPS URL with
         a hostname and no userinfo, query, or fragment -- the full
         egress check runs per connection, not here; the key and model
-        must be non-empty and bounded. A failed validation raises
+        must be of a usable shape, and the key is kept without the white
+        space around it. A failed validation raises
         before anything is written. The data-policy consent
         acknowledgement must be on the record at commit time -- the
         check and the write run under the same per-installation lock,
@@ -388,11 +389,7 @@ class InstallationStore:
         credential record with no consent on it."""
         ident = installation_id(installation)
         checked = _check_base_url(base_url)
-        if not key or len(key) > _MAX_SECRET_CHARS or "\x00" in key:
-            raise InstallationStoreError(
-                "the installation's API key must be 1 to "
-                f"{_MAX_SECRET_CHARS} characters"
-            )
+        checked_key = _check_key(key)
         checked_model = _check_model(model)
 
         def compose(current: InstallationRecord | None) -> InstallationRecord:
@@ -401,7 +398,7 @@ class InstallationStore:
             return replace(
                 current,
                 base_url=checked,
-                key=key,
+                key=checked_key,
                 model=checked_model,
                 updated_at=self.clock(),
             )
@@ -856,6 +853,13 @@ def _check_base_url(raw: str) -> str:
             "the installation's endpoint base URL must not carry a query or a fragment"
         )
     return raw
+
+
+def _check_key(raw: str) -> str:
+    try:
+        return usable_key(raw)
+    except ValueError as exc:
+        raise InstallationStoreError(f"the installation's API key: {exc}") from None
 
 
 def _check_model(raw: str) -> str:

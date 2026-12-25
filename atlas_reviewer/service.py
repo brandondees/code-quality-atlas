@@ -57,6 +57,7 @@ from atlas_reviewer.domain import InvalidEventError, PrEvent
 from atlas_reviewer.funding import (
     ENV_SELF_TEST_KEYS,
     KIND_OPENROUTER,
+    PILOT_KEY_ENV,
     FundingChoice,
     FundingSelector,
     active_choice,
@@ -84,6 +85,7 @@ from atlas_reviewer.head_change import (
     last_run_progress,
     read_progress,
 )
+from atlas_reviewer.http import usable_key
 from atlas_reviewer.installation_store import (
     CONSENT_REQUIRED,
     DEFAULT_RETENTION_DAYS,
@@ -3846,6 +3848,12 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         self_test_interval = self_test_interval_from(env)
         self_test_delay = self_test_first_delay_from(env)
         sources = load_funding_sources(env)
+        operator_key = env.get(PILOT_KEY_ENV, "")
+        if sources is None and operator_key.strip():
+            try:
+                usable_key(operator_key)
+            except ValueError as exc:
+                raise ValueError(f"{PILOT_KEY_ENV}: {exc}") from None
         if sources is not None:
             standard = configured_model(env, MODEL_ID)
             sources_cover(sources, standard)

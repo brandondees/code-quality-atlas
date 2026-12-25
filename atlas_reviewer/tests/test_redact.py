@@ -925,3 +925,9 @@ def test_the_new_shapes_stay_linear_on_adversarial_input(unit):
     redact(text)
     detect_secrets(text)
     assert time.monotonic() - start < 2.0
+
+
+def test_a_known_key_pasted_with_a_line_break_is_scrubbed_without_it():
+    """Issue #1388: the key is used stripped, so that is how it can leak."""
+    out = redact("the call used pastedvalue0123 here", ["pastedvalue0123\n"])
+    assert "pastedvalue0123" not in out.text

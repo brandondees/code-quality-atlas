@@ -11,6 +11,7 @@ from atlas_reviewer.budget import (
     CAP_REACHED,
     STORE_UNAVAILABLE,
 )
+from atlas_reviewer.http import KEY_UNUSABLE
 from atlas_reviewer.installation_store import (
     CONSENT_MISSING_AT_COMMIT,
     CONSENT_REQUIRED,
@@ -68,6 +69,7 @@ MODEL_REFUSED_PREFIX = "the model was refused: "
 # condition): a key that would collide with the fixed log text is
 # refused before the store is touched, with the typed endpoint and
 # model prefilled back like every other intake refusal.
+KEY_REFUSED_PREFIX = "the API key was refused: "
 KEY_REFUSED = (
     "the API key was refused: it would collide with the service's own "
     "fixed log text, so nothing was stored"
@@ -187,6 +189,8 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     ENDPOINT_REFUSED_PREFIX,
     MODEL_REFUSED_PREFIX,
     KEY_REFUSED,
+    KEY_REFUSED_PREFIX,
+    KEY_UNUSABLE,
     CONSENT_REQUIRED,
     STORE_BROKEN,
     CONSENT_MISSING_AT_COMMIT,

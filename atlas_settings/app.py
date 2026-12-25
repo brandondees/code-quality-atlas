@@ -20,6 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from atlas_reviewer import egress
+from atlas_reviewer.http import usable_key
 from atlas_reviewer.installation_store import (
     STORE_BROKEN,
     InstallationRecord,
@@ -56,6 +57,7 @@ from atlas_settings.phrases import (
     GATE_REFUSED,
     GITHUB_CHECK_FAILED,
     KEY_REFUSED,
+    KEY_REFUSED_PREFIX,
     LOGIN_FAILED,
     MODE_CAP_REFUSED,
     MODEL_REFUSED_PREFIX,
@@ -244,78 +246,60 @@ class SettingsApp:
             # values.
             return self._settings_render(session, CONSENT_REFUSED, 403, covered)
         base_url = form.get("base_url", "").strip()
-        key = form.get("key", "")
+        key = form.get("key", "").strip()
         model = form.get("model", "").strip()
         # The prefill shows the endpoint the admin typed, minus anything
         # credential-bearing: userinfo in the URL is a credential, and a
         # refusal page must not return one. The raw `base_url` stays
         # what the egress check judges.
         prefill_url = _prefill_endpoint(base_url)
-        if not base_url or not key or not model:
+
+        def refused(text: str) -> Response:
             return self._settings_render(
                 session,
-                "the endpoint, the key and the model are all required",
+                text,
                 400,
                 covered,
                 prefill_base_url=prefill_url,
                 prefill_model=model,
             )
+
+        if not base_url or not key or not model:
+            return refused("the endpoint, the key and the model are all required")
         try:
             checks.validate_endpoint(base_url, resolve=self.resolve)
         except egress.EgressRefused as exc:
-            return self._settings_render(
-                session,
-                f"{ENDPOINT_REFUSED_PREFIX}{exc}",
-                400,
-                covered,
-                prefill_base_url=prefill_url,
-                prefill_model=model,
-            )
+            return refused(f"{ENDPOINT_REFUSED_PREFIX}{exc}")
         try:
             model_fn = self.validate_model_fn or checks.validate_model
             model_fn(model)
         except PricingUnknownError as exc:
-            return self._settings_render(
-                session,
-                f"{MODEL_REFUSED_PREFIX}{exc}",
-                400,
-                covered,
-                prefill_base_url=prefill_url,
-                prefill_model=model,
-            )
+            return refused(f"{MODEL_REFUSED_PREFIX}{exc}")
+        try:
+            usable_key(key)
+        except ValueError as exc:
+            return refused(f"{KEY_REFUSED_PREFIX}{exc}")
         try:
             checks.check_key_against_controller_text(key)
         except InstallationStoreError:
-            # The page's own intake check, not a store condition: the
-            # refusal is a 400 with its own phrase and the same prefill
-            # as the other intake refusals, not a store-attributed 503
-            # with a blank form.
-            return self._settings_render(
-                session,
-                KEY_REFUSED,
-                400,
-                covered,
-                prefill_base_url=prefill_url,
-                prefill_model=model,
-            )
-        try:
-            # Every write goes through `_write`: the store refusal, the
-            # unconfigured store, and the audit line are one path, so a
-            # stored key can never be answered with a bare 500 as if
-            # nothing happened, and an audit gap is answered with the
-            # phrase that says the write landed.
-            self._write(
-                session,
-                "store-credentials",
-                lambda: self.store.store_credentials(
-                    self.config.installation_id, base_url, key, model
-                ),
-                covered,
-                prefill_base_url=prefill_url,
-                prefill_model=model,
-            )
-        except AuthorizationRefused as refused:
-            return refused.response
+            # The page's own intake check, not a store condition: a 400
+            # with its own phrase, not a store-attributed 503.
+            return refused(KEY_REFUSED)
+        # Every write goes through `_write`: the store refusal, the
+        # unconfigured store, and the audit line are one path, so a
+        # stored key can never be answered with a bare 500 as if
+        # nothing happened, and an audit gap is answered with the
+        # phrase that says the write landed.
+        self._write(
+            session,
+            "store-credentials",
+            lambda: self.store.store_credentials(
+                self.config.installation_id, base_url, key, model
+            ),
+            covered,
+            prefill_base_url=prefill_url,
+            prefill_model=model,
+        )
         return self._redirect("/settings")
 
     def _post_revoke(

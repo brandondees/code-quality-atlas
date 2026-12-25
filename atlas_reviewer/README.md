@@ -1785,7 +1785,9 @@ only, no userinfo, and the host must pass the egress guard's
 resolution check) and the model against the operator's price table
 (the same public-catalog read part A's provider runs; no entry
 refuses, a zero-priced model is allowed) — and makes **no test model
-call**, which would spend the installation's money. Rotation is the
+call**, which would spend the installation's money. A key with a space,
+a line break or a non-ASCII character inside is refused, since no request
+could carry it; white space around a paste is dropped. Rotation is the
 same form again; revocation removes the key (the cap and the consent
 survive); deleting everything removes credentials, cap, and consent
 together behind a typed confirmation.

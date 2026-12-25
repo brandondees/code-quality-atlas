@@ -46,6 +46,7 @@ from urllib.parse import SplitResult, urlsplit
 from atlas_reviewer.http import (
     HttpResponse,
     WallClock,
+    check_headers,
     read_body,
     transport_error,
 )
@@ -254,6 +255,7 @@ class TenantEndpointTransport:
         max_bytes: int | None = None,
     ) -> HttpResponse:
         parts = check_url(url)
+        check_headers(method, url, headers)
         host = parts.hostname or ""
         port = parts.port if parts.port is not None else 443
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)

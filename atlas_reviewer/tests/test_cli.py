@@ -1056,6 +1056,28 @@ def test_openrouter_needs_its_key(tmp_path):
     assert cli.ENV_OPENROUTER_KEY in err
 
 
+@pytest.mark.parametrize("raw", ["sk-or-v1-x\n", "sk-or\n-v1-x"])
+def test_a_pasted_key_is_used_stripped_or_refused(tmp_path, raw):
+    """Issue #1388: a review child reads the key the service holds."""
+    made = []
+
+    def factory(key, limits):
+        made.append(key)
+        raise cli.UsageError("far enough")
+
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "review", "--event", EVENT, "--provider", "openrouter", "--allow-live-inference"],
+        env={**APP_ENV, cli.ENV_OPENROUTER_KEY: raw},
+        out=io.StringIO(), err=(err := io.StringIO()), openrouter_factory=factory,
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE
+    assert "-v1-x" not in err.getvalue()
+    if made:
+        assert made == ["sk-or-v1-x"]
+    else:
+        assert "sk-or\n-v1-x" == raw and "visible ASCII" in err.getvalue()
+
+
 def test_openrouter_preflight_refusal_stops_before_any_review(tmp_path, monkeypatch):
     monkeypatch.setattr(
         cli, "AppInstallationTokens", lambda *a, **k: pytest.fail("wired")

@@ -1002,3 +1002,17 @@ def test_a_record_with_an_unknown_tier_floor_fails_closed(tmp_path, raw):
     )
     with pytest.raises(InstallationStoreError, match="corrupt"):
         _store(tmp_path).load("12345")
+
+
+def test_a_stored_key_is_kept_stripped_and_an_unusable_one_is_refused(tmp_path):
+    """Issue #1388: neither caller of the store can keep a bad paste."""
+    store = _store(tmp_path)
+    store.record_consent("12345", at=NOW)
+    url, model = "https://models.example.invalid/v1", "openai/gpt-4o"
+    for bad in ("sk\nkey", "\u201csk\u201d", "  ", "k" * 4097):
+        with pytest.raises(InstallationStoreError, match="API key: ") as exc:
+            store.store_credentials("12345", url, bad, model)
+        assert bad.strip() == "" or bad not in str(exc.value)
+    assert store.store_credentials("12345", url, f"{TENANT_KEY}\n", model).key == (
+        TENANT_KEY
+    )
