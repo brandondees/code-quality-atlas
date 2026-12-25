@@ -501,7 +501,8 @@ def skip_own_environment(
     environment the sandbox has no network for, each a named not-run result,
     and the rest. Run, they would fail for a reason that has nothing to do
     with the change. A repo with a declared setup has had its chance to
-    prepare one, so all of its commands run."""
+    prepare one, so all of its commands run, and a red exit says that it may
+    still be the environment (`_environment_doubt`)."""
     named = {
         command: GroundingResult(command, note=OWN_ENVIRONMENT_NOTE)
         for command in remaining
@@ -1858,6 +1859,19 @@ def _orphan_assignments(
     return assignments
 
 
+def _environment_doubt(result: GroundingResult) -> str:
+    """What a red exit says of a command that builds its own environment: a
+    declared setup need not have prepared that one, and with no network the
+    build fails with an exit like the check's own. The exit and the output
+    stay in the evidence, because a real failure looks the same."""
+    if not result.command.own_environment or not result.exit:
+        return ""
+    return (
+        "; the failure may be the environment this command builds first, "
+        "with no network here, and not the check"
+    )
+
+
 def _exit_line(result: GroundingResult) -> str:
     """The command, its exit and its scope, no output tail: the family's
     hits go to the lenses that own it (skill step 3), and what another
@@ -1873,7 +1887,7 @@ def _exit_line(result: GroundingResult) -> str:
         )
     return (
         f"- {result.command.command} -- exit {result.exit} "
-        f"({state}{result.command.scope.value})"
+        f"({state}{result.command.scope.value}{_environment_doubt(result)})"
     )
 
 
@@ -1914,7 +1928,8 @@ def grounding_coverage_lines(
                 f"the CI job passed ({result.command.scope.value}"
                 f"; in CI: {quote(result.via)})"
                 if result.via
-                else f"exit {result.exit} ({result.command.scope.value})"
+                else f"exit {result.exit} ({result.command.scope.value}"
+                f"{_environment_doubt(result)})"
             )
             for result in ran
         )

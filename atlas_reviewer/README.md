@@ -1474,7 +1474,9 @@ assignment (`PYTHONPATH=. pytest`), `coverage run`, or a tool that
 prepares its own environment (`uv run`, `poetry run`, `pipenv run`,
 `hatch run`, `bundle exec`) is found too. The last kind needs a network
 the sandbox does not have: its CI result counts, and without one it is
-named as not run, unless the repo declares `review_setup_commands:`. A line
+named as not run, unless the repo declares `review_setup_commands:`. Then it
+runs, and a red exit is marked as one that may come from the environment and
+not from the check. A line
 that names a known tool in any other form is reported as not recognised,
 not as nothing configured, unless it only looks for the tool or handles
 its files (`command -v shellcheck`, `mkdir -p reports/pytest`). Lines that

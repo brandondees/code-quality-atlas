@@ -338,6 +338,37 @@ def test_a_command_with_its_own_environment_counts_only_through_ci():
     assert skip_own_environment(plan.commands, repo_setup=True) == ({}, plan.commands)
 
 
+def test_a_red_run_in_its_own_environment_says_that_it_may_not_be_the_check():
+    """A declared setup need not have prepared the environment `uv run`
+    builds. The exit and the output stay, so a real failure is not hidden."""
+    plan = _plan_of("uv run pytest", "mypy")
+    own, plain = plan.commands
+    doubt = "may be the environment"
+
+    def shown(*results):
+        outcome = GroundingOutcome(plan, results)
+        block = grounding_evidence(
+            outcome, lens="reviewing-test-quality", changed=set(), nonce="f00dfeed"
+        )
+        return block, " ".join(grounding_coverage_lines(outcome, set()))
+
+    red = "error: No solution found when resolving dependencies"
+    for text in shown(
+        GroundingResult(own, exit=1, stderr_tail=red), GroundingResult(plain, exit=1)
+    ):
+        assert text.count(doubt) == 1
+        assert "uv run pytest" in text.split(doubt)[0] and "exit 1" in text
+    block, _lines = shown(GroundingResult(own, exit=1, stderr_tail=red))
+    assert red in block
+    for result in (
+        GroundingResult(own, exit=0),
+        GroundingResult(own, exit=0, via="ci / gate"),
+        GroundingResult(own, note="timed out"),
+        GroundingResult(plain, exit=1),
+    ):
+        assert not any(doubt in text for text in shown(result))
+
+
 def test_the_evidence_block_routes_the_results_by_family():
     plan = grounding_plan(WORKFLOW)
     lint, mypy_type, test = plan.commands
