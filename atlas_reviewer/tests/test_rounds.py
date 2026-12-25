@@ -702,6 +702,20 @@ def test_the_limit_stop_is_fenced_back_into_the_next_round():
     assert "stopped on a limit" not in plain.content.text
 
 
+def test_the_description_quotes_round_trip_and_go_before_the_findings():
+    """Issue #1426: the quotes cost their room before a finding line does,
+    and a damaged or misaligned list reads as none."""
+    stored = record(quotes=("All tests pass",))
+    assert _parse(json.dumps(_dump(stored))) == stored
+    assert "quotes" not in _dump(record())
+    assert _parse(json.dumps(_dump(record()))).quotes == ()
+    for damaged in ([1], "All tests pass", ["", "All tests pass"], None):
+        line = json.dumps({**_dump(stored), "quotes": damaged})
+        assert _parse(line) == record()
+    big = record(quotes=("y" * RECORD_CHARS,))
+    assert fit_record(big) == record()
+
+
 def test_the_dropped_lenses_round_trip_also_in_a_record_cut_to_fit():
     """Issue #680: a record that lost them would bring back the reuse the
     drop ended."""

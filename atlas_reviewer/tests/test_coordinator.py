@@ -1804,6 +1804,88 @@ def test_a_bad_line_charges_nobody_it_cannot_tie_to_the_current_head(tmp_path):
     assert own.coverage_complete
 
 
+def _merge_priors(tmp_path, *lines_by_round):
+    from atlas_reviewer.coordinator import _priors_block
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    for number, lines in enumerate(lines_by_round):
+        log.append(
+            RoundRecord(
+                EVENT.repo,
+                EVENT.pr_number,
+                str(number) * 40,
+                LENS,
+                "COMMENT",
+                lines,
+                False,
+            )
+        )
+    block = _priors_block(log, EVENT)
+    assert block is not None
+    return block.content.text
+
+
+def _round_lines(number, count=10, width=180):
+    return tuple(
+        f'L1-F{i} major "calc.py:{i}" ROUND{number} ' + "x" * width
+        for i in range(1, count + 1)
+    )
+
+
+def test_the_merge_call_sees_the_newest_rounds_whole(tmp_path):
+    """Issue #1509: the block was cut from the end, so a long history hid the
+    round the author had just answered."""
+    from atlas_reviewer.synthesis import MERGE_PRIORS_CHARS
+
+    text = _merge_priors(tmp_path, *(_round_lines(n) for n in range(6)))
+    assert len(text) <= MERGE_PRIORS_CHARS
+    assert [n for n in range(6) if f"ROUND{n} " in text] == [3, 4, 5]
+    assert [text.count(f"ROUND{n} ") for n in (3, 4, 5)] == [10, 10, 10]
+    assert text.index("ROUND3") < text.index("ROUND4") < text.index("ROUND5")
+    assert text.startswith("(3 older rounds left out of this block for room)\n")
+
+
+def test_two_rounds_that_fit_with_the_shorter_note_are_both_kept(tmp_path):
+    """The room for the note was taken for all the rounds ("3 older rounds"),
+    one character more than the note that was written ("1 older round")."""
+    from atlas_reviewer.synthesis import MERGE_PRIORS_CHARS
+
+    note = "(1 older round left out of this block for room)\n"
+    head = "round at 000000000000: COMMENT\n  "
+    fits = MERGE_PRIORS_CHARS - len(note) - 1 - 4_000
+
+    def lines(size):
+        return ("x" * (size - len(head)),)
+
+    text = _merge_priors(tmp_path, lines(100), lines(fits), lines(4_000))
+    assert len(text) == MERGE_PRIORS_CHARS
+    assert text.startswith(note + "round at 111111111111")
+    assert "\nround at 222222222222" in text
+
+
+def test_a_newest_round_over_the_merge_budget_is_cut_not_lost(tmp_path):
+    from atlas_reviewer.redact import TRUNCATION_MARKER
+    from atlas_reviewer.synthesis import MERGE_PRIORS_CHARS
+
+    big = _round_lines(1, count=3, width=2_700)
+    text = _merge_priors(tmp_path, _round_lines(0, count=1), big)
+    assert len(text) <= MERGE_PRIORS_CHARS
+    assert text.startswith(
+        "(1 older round left out of this block for room)\nround at 111111111111: COMMENT"
+    )
+    assert "ROUND1 " in text and text.endswith(TRUNCATION_MARKER)
+
+
+def test_a_history_that_fits_the_merge_budget_has_no_note(tmp_path):
+    text = _merge_priors(tmp_path, ("one",), (), ("two", "three"))
+    assert text == (
+        "round at 000000000000: COMMENT\n  one\n"
+        "round at 111111111111: COMMENT\n"
+        "round at 222222222222: COMMENT\n  two\n  three"
+    )
+
+
 def test_a_log_write_failure_keeps_the_review(tmp_path):
     from atlas_reviewer.rounds import RoundLog
 
@@ -4841,7 +4923,7 @@ def test_a_review_whose_lenses_are_all_reused_prepares_no_base(tmp_path):
             tmp_path, PLAN, ScriptedLensModel([], decisions=tuple(reuse)),
             models=[ScriptedLensModel([], decisions=tuple(reuse))] * len(PLAN),
             library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
-            round_log=log, delta=_delta_scope(),
+            round_log=log, delta=_delta_scope(resolution_paths=TAKEN_OUT),
         )  # fmt: skip
     finally:
         fleet.dispose()
@@ -6793,6 +6875,12 @@ def _round_log_with_prior(tmp_path, head: str = OLD, line: str = PRIOR_LINE):
     return log
 
 
+TAKEN_OUT = frozenset({"gone.py"})
+"""The touched paths of a push that only took a file out of the pull
+request: the decision call judges its patch, and no lens has to read a file,
+so the reply may reuse every lens (issue #1475)."""
+
+
 def _delta_scope(
     delta_from=OLD,
     resolution_paths=frozenset({"calc.py", "config/keys.py"}),
@@ -6810,8 +6898,9 @@ def _delta_scope(
     """The delta scope the CLI would thread in: an established delta
     with material (the review runs its lenses and the coordinator's
     decision call over it), the range's own removed-line pool, unless
-    the test narrows either. An empty `range_diff` is the merge-only
-    case, which reuses every eligible lens without a decision call."""
+    the test narrows either. An empty `range_diff` with no touched path of
+    the pull request is the merge-only case, which reuses every eligible
+    lens without a decision call."""
     from atlas_reviewer.delta import DeltaScope
 
     return DeltaScope(
@@ -7135,6 +7224,50 @@ def test_a_delta_review_never_posts_the_same_finding_twice(tmp_path):
     ]
 
 
+def test_a_carried_copy_keeps_what_the_merge_call_put_on_the_finding(tmp_path):
+    """Issue #1424: the merge call folds a second lens's finding under
+    L1-F1, then the carry-forward's copy of the same defect stands for it.
+    The other lens, its citation and the merge note follow to P1's line."""
+    wide = finding(
+        location="calc.py:1-2",
+        evidence="def total(xs):\n    return sum(round(x, 2) for x in xs)",
+        finding="the whole total function loses cents",
+    )
+    model = merge_model(
+        script=[_carry_reply((_restated(),))],
+        merge={"clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}]},
+    )
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS, OTHER],
+        model,
+        models=[
+            ScriptedLensModel([READ_ALL, final(finding())]),
+            ScriptedLensModel(
+                [READ_ALL, final(wide, lens=OTHER, digest=body_digest(OTHER_BODY))]
+            ),
+        ],
+        pool=2,
+        limits=replace(LIMITS, pool_size=2),
+        round_log=_round_log_with_prior(tmp_path),
+        delta=_delta_scope(),
+    )
+    (kept,) = result.findings
+    assert (kept.id, kept.carried) == ("P1", True)
+    assert kept.lenses == (LENS, OTHER)
+    assert [(c.id, str(c.location)) for c in kept.also_cited] == [
+        ("L2-F1", "calc.py:1-2")
+    ]
+    (line,) = [
+        x
+        for x in render_draft(result, Redactor()).splitlines()
+        if x.startswith("- **P1**")
+    ]
+    assert '. Also cited at: `"calc.py:1-2"`' in line
+    assert '"L2-F1: the whole total function loses cents"' in line
+    assert 'Merge: `"merged: L1-F1, L2-F1"`' in line
+
+
 def test_the_evidence_pool_is_the_range_not_the_restricted_diff(tmp_path):
     """The two diffs are distinguished (round-2 a3, Major A): the review
     runs on the restricted pull-request diff, whose removed lines carry
@@ -7259,6 +7392,235 @@ def test_two_records_carrying_the_same_finding_post_it_once(tmp_path):
         tmp_path, [LENS], model, round_log=log, delta=_delta_scope()
     )
     assert [(f.id, f.carried) for f in result.findings] == [("P1", True)]
+
+
+def test_a_finding_carried_as_recorded_is_stored_at_this_heads_lines(tmp_path):
+    """Issue #1476: a finding the reply said nothing about goes into this
+    head's record at this head's line numbers, also when the carry-forward
+    call itself failed, because the next follow-up measures from here."""
+    from atlas_reviewer.delta import FileMove, _Hunk
+
+    moves = {"calc.py": FileMove("calc.py", (_Hunk(1, 0, 40, {}),))}
+    for name, reply in (("silent", _carry_reply(())), ("failed", _carry_raw("no"))):
+        log = _round_log_with_prior(tmp_path / name)
+        _lenses(
+            tmp_path / name,
+            [LENS],
+            ScriptedLensModel([READ_ALL, final(), reply]),
+            round_log=log,
+            delta=replace(_delta_scope(), moves=moves),
+        )
+        assert log.read().records[-1].findings == (
+            f'P1 major "calc.py:42" {PRIOR_TEXT}',
+        )
+
+
+BODY_TEXT = "the description says tests pass but CI is red"
+BODY_LINE = f'L1-F1 major "pull_request.body" {BODY_TEXT}'
+
+
+def _description_round(tmp_path, reply, pr_body: str, quotes=("All tests pass",)):
+    """One follow-up over a prior finding about the description."""
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    log.append(
+        RoundRecord(
+            EVENT.repo, EVENT.pr_number, OLD, LENS, "COMMENT", (BODY_LINE,), False,
+            quotes=quotes,
+        )
+    )  # fmt: skip
+    model = ScriptedLensModel([READ_ALL, final(), reply])
+    result, _sprites = _lenses(
+        tmp_path, [LENS], model, round_log=log, delta=_delta_scope(), pr_body=pr_body
+    )
+    turn = next(
+        r.messages[0].text
+        for r in model.requests
+        if r.messages[0].text.startswith("Carry-forward target")
+    )
+    return result, log.read().records[-1], turn
+
+
+def test_a_finding_about_the_description_is_re_checked_against_it(tmp_path):
+    """Issue #1426: the assessor sees the description, its restated quote is
+    checked there, and the new record keeps the quote for the next round."""
+    restated = _restated(
+        location="pull_request.body", evidence="All tests pass", finding=BODY_TEXT
+    )
+    result, record, turn = _description_round(
+        tmp_path, _carry_reply((restated,)), "Intro\nAll tests pass\n", quotes=()
+    )
+    ((kept),) = result.findings
+    assert (kept.id, str(kept.finding.location)) == ("P1", "pull_request.body")
+    assert result.carried_unverified == ()
+    assert record.quotes == ("All tests pass",)
+    assert "pull-request-description" in turn and "Intro" in turn
+
+
+def test_a_corrected_description_resolves_its_finding(tmp_path):
+    fixed = _carry_reply((), (("P1", "it names the red job now", "All tests pass"),))
+    result, record, _turn = _description_round(tmp_path, fixed, "CI is red on lint\n")
+    assert [identifier for identifier, _r, _f in result.resolved] == ["P1"]
+    assert result.verdict is Verdict.APPROVE and record.findings == ()
+
+
+@pytest.mark.parametrize(
+    ("quotes", "pr_body", "why"),
+    [
+        (("All tests pass",), "Intro\nAll tests pass\n", "are still in"),
+        ((), "CI is red on lint\n", "holds no quote"),
+        (("All tests pass",), "", "was not available"),
+    ],
+)
+def test_a_description_finding_stands_without_proof_it_was_corrected(
+    tmp_path, quotes, pr_body, why
+):
+    """It stands, sets the verdict, and goes on with the quote it had."""
+    fixed = _carry_reply((), (("P1", "corrected", "All tests pass"),))
+    result, record, _turn = _description_round(tmp_path, fixed, pr_body, quotes)
+    assert result.resolved == () and why in result.delta_note
+    assert result.verdict is Verdict.APPROVE_WITH_CHANGES
+    assert record.findings == (f'P1 major "pull_request.body" {BODY_TEXT}',)
+    assert record.quotes == quotes
+
+
+def test_two_records_different_quotes_prove_nothing_about_one_finding():
+    from atlas_reviewer.coordinator import _prior_findings
+    from atlas_reviewer.rounds import RoundRecord
+
+    def held(*quotes: str) -> str:
+        records = [
+            RoundRecord(
+                EVENT.repo, EVENT.pr_number, OLD, LENS, "COMMENT", (BODY_LINE,), False,
+                quotes=(quote,) if quote else (),
+            )
+            for quote in quotes
+        ]  # fmt: skip
+        ((_id, finding, _lens),), _raw = _prior_findings(records, frozenset())
+        return finding.evidence
+
+    assert held("All tests pass", "") == held("", "All tests pass") == "All tests pass"
+    assert held("All tests pass", "CI is green") == ""
+
+
+def test_a_quote_the_scrub_changes_is_not_stored():
+    """Its scrubbed form is in no description, so it would read as gone."""
+    from atlas_reviewer.coordinator import _description_quote
+    from atlas_reviewer.lens_contract import PullBody
+
+    about = replace(
+        checked(Severity.MAJOR).finding, location=PullBody(), evidence="key is hunter2"
+    )
+    assert _description_quote(about, str) == "key is hunter2"
+    assert _description_quote(about, lambda t: t.replace("hunter2", "[x]")) == ""
+
+
+def _twice_reviewed(tmp_path, first: tuple[str, ...], second: tuple[str, ...], **kw):
+    """A round log whose delta base was reviewed twice (D1160)."""
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    for lines in (first, second):
+        log.append(
+            RoundRecord(
+                EVENT.repo, EVENT.pr_number, OLD, LENS, "COMMENT", lines, False, **kw
+            )
+        )
+    return log
+
+
+def test_a_finding_two_records_hold_resolves_under_its_one_label(tmp_path):
+    """Issue #1425: a commit reviewed twice has two records. The finding
+    both hold is one prior, so accepting its fix leaves no copy standing."""
+    log = _twice_reviewed(tmp_path, (PRIOR_LINE,), (PRIOR_LINE,))
+    model = ScriptedLensModel(
+        [READ_ALL, final(), _carry_reply((), (("P1", "fixed", REMOVED_LINE),))]
+    )
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        delta=_delta_scope(removed={"calc.py": ((2, REMOVED_LINE),)}),
+    )
+    assert [identifier for identifier, _r, _f in result.resolved] == ["P1"]
+    assert result.carried_unverified == ()
+    assert result.verdict is Verdict.APPROVE
+
+
+def test_two_records_priors_are_carried_whole_and_once(tmp_path):
+    """Issue #1425: what the reply says nothing about goes back into the new
+    record once, a finding or an unparsed line only one record holds
+    included, and the omissions both records name are not added up."""
+    other = 'L1-F2 minor "config/keys.py:1" a hard-coded credential'
+    raw = "not a finding line"
+    log = _twice_reviewed(
+        tmp_path, (PRIOR_LINE, raw), (PRIOR_LINE, other, raw), findings_omitted=3
+    )
+    model = ScriptedLensModel([READ_ALL, final(), _carry_reply(())])
+    result, _sprites = _lenses(
+        tmp_path, [LENS], model, round_log=log, delta=_delta_scope()
+    )
+    record = log.read().records[-1]
+    assert record.findings == (
+        f'P1 major "calc.py:2" {PRIOR_TEXT}',
+        'P2 minor "config/keys.py:1" a hard-coded credential',
+        raw,
+    )
+    assert record.findings_omitted == result.carried_omitted == 3
+
+
+def test_the_same_text_at_another_severity_or_line_stays_its_own_prior(tmp_path):
+    from atlas_reviewer.coordinator import _prior_findings
+
+    lines = (PRIOR_LINE, PRIOR_LINE.replace("major", "blocker"))
+    log = _twice_reviewed(tmp_path, lines, (PRIOR_LINE.replace(":2 ", ":9 "),))
+    prior, raw = _prior_findings(log.read().records, frozenset())
+    assert [(f.severity.value, str(f.location)) for _id, f, _lens in prior] == [
+        ("major", "calc.py:2"),
+        ("blocker", "calc.py:2"),
+        ("major", "calc.py:9"),
+    ]
+    assert raw == []
+
+
+@pytest.mark.parametrize(
+    ("names", "kept"),
+    [
+        (("", "tracing"), "tracing"),
+        (("tracing", "naming"), "tracing"),
+        (("issues", "tracing"), "tracing"),
+        (("issues", ""), ""),
+        (("issues", "issues"), "issues"),
+        (("naming", "hunting-silent-failures"), "hunting-silent-failures"),
+        (("", ""), ""),
+    ],
+)
+def test_an_optional_lens_never_takes_a_shared_prior_off_the_verdict(names, kept):
+    """An optional lens's findings do not count toward the verdict, so its
+    name is kept only when no required or unknown lens reported it too."""
+    from atlas_reviewer.coordinator import _one_attribution
+
+    assert _one_attribution(names, frozenset({"issues"})) == kept
+
+
+def test_the_record_names_a_floor_tier_lens_a_merged_finding_has():
+    """Issue #1412: the next follow-up reads one lens from the record, and
+    the post's severity floor never holds a floor-tier lens's finding."""
+    from atlas_reviewer.coordinator import _round_record
+
+    review = synthesize([lens_result(clean(checked(Severity.NIT)))])
+    (nit,) = review.findings
+
+    def recorded(*lenses: str) -> tuple[str, ...]:
+        merged = replace(nit, lens="naming", lenses=lenses)
+        shown = replace(review, findings=(merged,))
+        return _round_record(EVENT, LENS, shown, str).attributions
+
+    floor = "hunting-silent-failures"
+    assert recorded("naming", floor) == (floor,)
+    assert recorded("naming", "other") == recorded() == ("naming",)
 
 
 def test_a_delta_review_with_no_prior_findings_says_so(tmp_path):
@@ -7558,6 +7920,7 @@ def test_a_decision_call_crossing_the_deadline_mid_reservation_releases_the_room
             EVENT,
             [(LENS, "concern", False)],
             _delta_scope(),
+            frozenset(),
             model,
             spend,
             LIMITS.resolve(cross_limits=False),
@@ -7811,7 +8174,11 @@ def test_the_payload_carries_the_incremental_diff_not_the_full_diff(tmp_path):
         decisions=(_decided(lens=LENS, decision="reuse", reason="docs only"),),
     )
     result, _sprites = _lenses(
-        tmp_path, [LENS], model, round_log=log, delta=_delta_scope()
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
     )
     decision_text, carry_text = (request.messages[0].text for request in model.requests)
     for turn in (decision_text, carry_text):
@@ -7977,10 +8344,11 @@ def test_a_delta_touched_file_no_lens_read_is_unreviewed_and_blocks_coverage(tmp
     incomplete, and an otherwise-clean review cannot approve. This is an
     accounting rule, not a lens scope: no lens is narrowed. Mutant: the
     delta accounting dropped, which claims complete coverage over a file
-    no model saw this round."""
+    no model saw this round. The controller now re-runs a lens when all are
+    reused (issue #1475), so the case left is a run that dies unread."""
     log = _round_log_with_prior(tmp_path, line=f"L1-F1 nit calc.py:2 {PRIOR_TEXT}")
     model = ScriptedLensModel(
-        [_carry_reply(())],
+        [BoundaryError("the provider is down"), _carry_reply(())],
         decisions=(_decided(lens=LENS, decision="reuse", reason="docs only"),),
     )
     result, _sprites = _lenses(
@@ -7991,13 +8359,83 @@ def test_a_delta_touched_file_no_lens_read_is_unreviewed_and_blocks_coverage(tmp
         delta=_delta_scope(resolution_paths=frozenset({"newmod.py"})),
         diff=DELTA_ADDED_DIFF,
     )
-    assert result.lenses == ()
+    assert [d.reuse for d in result.lens_decisions] == [False]
     assert "newmod.py" in result.unreviewed_paths
     assert not result.coverage_complete
     # The approval the findings alone would allow is held at COMMENT.
     assert result.proposed_event is ReviewEvent.APPROVE
     assert result.event is ReviewEvent.COMMENT
     assert "a delta-touched file no lens read" in render_draft(result, Redactor())
+
+
+def test_a_push_with_no_readable_patch_re_runs_every_lens(tmp_path):
+    """Issue #1475: `calc.py` was touched and GitHub showed no patch, so the
+    plan reused every lens as if nothing had changed, and the review could
+    only end incomplete."""
+    log = _round_log_with_prior(tmp_path)
+    model = ScriptedLensModel([READ_ALL, final(), _carry_reply((_restated(),))])
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        delta=_delta_scope(range_diff="", resolution_paths=frozenset({"calc.py"})),
+    )
+    [decision] = result.lens_decisions
+    assert not decision.reuse and "no patch to judge from" in decision.reason
+    turns = [request.messages[0].text for request in model.requests]
+    assert not any(t.startswith("Lens decisions target") for t in turns)
+    assert result.coverage_complete
+
+
+def test_an_all_reuse_answer_re_runs_the_first_lens(tmp_path):
+    """The model may reuse every lens, but a file the push changed has to be
+    read this round, so the controller picks the first one and says so."""
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    both = (OTHER, LENS)
+    log.append(
+        RoundRecord(
+            EVENT.repo,
+            EVENT.pr_number,
+            OLD,
+            ",".join(both),
+            "COMMENT",
+            (),
+            False,
+            clean_lenses=both,
+        )
+    )
+    model = ScriptedLensModel(
+        [],
+        decisions=tuple(
+            _decided(lens=lens, decision="reuse", reason="docs only") for lens in both
+        ),
+    )
+    result, _sprites = _lenses(
+        tmp_path,
+        list(both),
+        model,
+        round_log=log,
+        delta=replace(_delta_scope(), patchless=frozenset({"config/keys.py", "x.py"})),
+        models=[
+            ScriptedLensModel(
+                [READ_ALL, final(lens=OTHER, digest=body_digest(OTHER_BODY))]
+            )
+        ],
+    )
+    assert [(d.lens, d.reuse) for d in result.lens_decisions] == [
+        (OTHER, False),
+        (LENS, True),
+    ]
+    assert "the controller chose to re-run it" in result.lens_decisions[0].reason
+    assert result.coverage_complete
+    # The touched file of the pull request that has no patch is named to the
+    # judgment; the one outside the pull request is not.
+    turn = model.requests[0].messages[0].text
+    assert "files-without-a-patch" in turn and "config/keys.py" in turn
+    assert "x.py" not in turn
 
 
 def test_a_delta_touched_file_a_re_run_lens_read_is_covered(tmp_path):
@@ -8083,7 +8521,7 @@ def test_a_reused_lens_reassesses_when_the_evidence_moved(tmp_path):
         [LENS],
         model,
         round_log=RoundLog(path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="b" * 64,
         telemetry=telemetry,
     )
@@ -8144,7 +8582,7 @@ def test_a_reused_lens_with_unchanged_evidence_makes_no_reassessment_call(tmp_pa
         [LENS],
         model,
         round_log=RoundLog(path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="c" * 64,
     )
     assert len(model.requests) == 2
@@ -8166,7 +8604,7 @@ def test_a_reused_lens_with_no_attributed_finding_makes_no_reassessment_call(tmp
         [LENS],
         model,
         round_log=log,
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="b" * 64,
     )
     assert len(model.requests) == 2
@@ -8475,7 +8913,7 @@ def test_chained_delta_rounds_persist_and_honor_the_evidence_digest(tmp_path):
         model_b,
         event=delta_event,
         round_log=RoundLog(log_path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest=unchanged,
     )
     turns_b = [request.messages[0].text for request in model_b.requests]
@@ -8503,7 +8941,7 @@ def test_chained_delta_rounds_persist_and_honor_the_evidence_digest(tmp_path):
         model_c,
         event=delta_event,
         round_log=RoundLog(log_path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest=moved,
     )
     reassess_turns = [
@@ -8541,7 +8979,7 @@ def test_a_reused_lens_reassessment_adding_a_blocker_flips_the_verdict(tmp_path)
         [LENS],
         model,
         round_log=log,
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="b" * 64,
     )
     assert any(
@@ -8706,7 +9144,7 @@ def test_the_post_synthesis_overruns_reach_the_drafts_tripwire_line(tmp_path):
         [LENS],
         model,
         round_log=RoundLog(path),
-        delta=_delta_scope(),
+        delta=_delta_scope(resolution_paths=TAKEN_OUT),
         evidence_digest="b" * 64,
     )
     assert len(model.requests) == 3
@@ -10036,6 +10474,70 @@ def test_a_command_skipped_for_being_slow_needs_no_runner():
     assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None, {}) is not None
 
 
+def test_a_command_with_its_own_environment_needs_a_runner_only_with_a_setup():
+    from atlas_reviewer.coordinator import _grounding_preflight
+
+    from .agentic import BASE_FILES
+
+    workflow = b"name: ci\njobs:\n  gate:\n    steps:\n      - run: uv run pytest\n"
+    tree = _workflow_trees()
+    files = {**BASE_FILES, ".github/workflows/ci.yml": workflow}
+    tree = replace(tree, base=source_tarball(files, TOP))
+    assert _grounding_preflight(DIFF, tree, CHANGED, None) is None
+    assert _grounding_preflight(DIFF, tree, CHANGED, None, repo_setup=True) is not None
+
+
+@pytest.mark.parametrize(
+    ("setup", "told"),
+    [(SetupSpec((("true",),), tolerate_failure=True), True), (None, False)],
+)
+def test_the_background_check_knows_the_repo_declares_a_setup(
+    tmp_path, monkeypatch, setup, told
+):
+    from atlas_reviewer import coordinator
+
+    seen: list[bool] = []
+
+    def preflight(diff, trees, changed, ci_backing, slow, repo_setup):
+        seen.append(repo_setup)
+
+    monkeypatch.setattr(coordinator, "_grounding_preflight", preflight)
+    model = ScriptedLensModel([READ_ALL, final()])
+    _lenses(tmp_path, [LENS], model, setup=setup)
+    assert seen == [told]
+
+
+def _own_environment_trees():
+    from .agentic import BASE_FILES, HEAD_FILES
+
+    workflow = b"name: ci\njobs:\n  gate:\n    steps:\n      - run: uv run pytest\n"
+    extra = {".github/workflows/ci.yml": workflow}
+    return replace(
+        _workflow_trees(),
+        base=source_tarball({**BASE_FILES, **extra}, TOP),
+        head=source_tarball({**HEAD_FILES, **extra}, TOP),
+    )
+
+
+@pytest.mark.parametrize(
+    ("commands", "ran"), [((("true",),), True), ((("false",),), False), (None, False)]
+)
+def test_a_review_of_one_lens_knows_the_repo_declares_a_setup(tmp_path, commands, ran):
+    """It has no shared grounding memo, so the setup has to reach the pass
+    another way. A setup that failed, and no setup, still hold the command
+    back."""
+    setup = SetupSpec(commands, tolerate_failure=True) if commands else None
+    _result, model, _sprites = review(
+        tmp_path,
+        [READ_ALL, final()],
+        the_trees=_own_environment_trees(),
+        setup=setup,
+    )
+    first = str(model.requests[0].messages[0])
+    assert ("- uv run pytest -- exit " in first) is ran
+    assert ("needs its own environment" in first) is not ran
+
+
 def test_the_round_record_names_the_commands_that_were_slow():
     """D1244: the record keeps, by opaque key of the plan's own command,
     each command the bound killed or the review skipped for being slow,
@@ -10219,7 +10721,9 @@ def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
         "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
     )
 
-    def recorded_pass(bridge, diff, changed, clock, budget_s, ci_backing, slow):
+    def recorded_pass(
+        bridge, diff, changed, clock, budget_s, ci_backing, slow, repo_setup
+    ):
         ran_on.append("background")
         return GroundingOutcome(
             GroundingPlan((command,)),

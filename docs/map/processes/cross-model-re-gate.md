@@ -14,7 +14,7 @@ suite discriminates on the weakest supported model, not just a strong one.
 ## Input → Movement → Output
 
 Input: a lens's `EvalScenario` set and a local model substrate (Ollama,
-`qwen2.5-coder:7b` as floor-of-record). Movement: run the suite through
+qwen3.5:4b as floor-of-record). Movement: run the suite through
 `tooling/run_evals.py` against the model, grade each response against its
 `expected_behavior`. Output: a recall figure and a separate precision
 figure, folded into the lens's `Decision` (Q21) entry as the re-gate
@@ -43,7 +43,7 @@ genuinely discriminating 10/24.
    suite's real first request doesn't compete with it and trip a timeout
    (`docs/runbooks/cross-model-re-gate.md:28-66`).
 2. Run: `python -m tooling.run_evals --skill <name> --model
-   qwen2.5-coder:7b` (`docs/runbooks/cross-model-re-gate.md:74-76`); check
+   qwen3.5:4b` (`docs/runbooks/cross-model-re-gate.md:74-76`); check
    the exit code — a failed scenario's empty response is byte-identical to
    a genuine "no findings" miss, so an uncaught transport failure silently
    inflates the miss count (`docs/runbooks/cross-model-re-gate.md:91-93`).

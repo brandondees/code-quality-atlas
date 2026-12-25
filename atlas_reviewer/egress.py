@@ -42,7 +42,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from urllib.parse import SplitResult, urlsplit
 
-from atlas_reviewer.http import HttpResponse, failure_text, read_body, safe_url
+from atlas_reviewer.http import (
+    HttpResponse,
+    WallClock,
+    read_body,
+    transport_error,
+)
 from atlas_reviewer.ports import BoundaryError
 
 BLOCKED_V4 = (
@@ -206,7 +211,7 @@ def _default_connect(host: str, port: int, timeout: float, pinned: Pinned):
 
 class TenantEndpointTransport:
     """The transport a tenant model call runs on: the URL-level check,
-    the pinned connect, the per-operation timeout, and the byte cap.
+    the pinned connect, the timeout for the whole exchange, and the byte cap.
     Redirects are never followed -- a 3xx reaches the caller, and the
     provider refuses it by name."""
 
@@ -227,19 +232,35 @@ class TenantEndpointTransport:
         parts = urlsplit(url)
         host = parts.hostname or ""
         port = parts.port if parts.port is not None else 443
-        pinned = resolve_and_check(host, port)
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)
-        conn = self._connect(host, port, timeout_s, pinned)
+        with WallClock(timeout_s) as clock:
+            pinned = resolve_and_check(host, port)
+            conn = self._connect(host, port, timeout_s, pinned)
+            clock.watch(conn)
+            return self._exchange(
+                conn, method, url, _target(parts), headers, body, cap, clock
+            )
+
+    def _exchange(
+        self,
+        conn: PinnedHTTPSConnection,
+        method: str,
+        url: str,
+        target: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        cap: int,
+        clock: WallClock,
+    ) -> HttpResponse:
         resp: http.client.HTTPResponse | None = None
         try:
-            conn.request(method, _target(parts), body=body, headers=dict(headers))
+            conn.request(method, target, body=body, headers=dict(headers))
             resp = conn.getresponse()
             data = read_body(resp, cap, url)
+            clock.check()
             return HttpResponse(resp.status, dict(resp.getheaders()), data)
         except (OSError, http.client.HTTPException, ValueError) as exc:
-            error = BoundaryError(
-                f"{method} {safe_url(url)} failed: {failure_text(exc)}"
-            )
+            error = transport_error(method, url, clock.cause(exc))
             if resp is not None and not 200 <= resp.status < 300:
                 # The endpoint's verdict arrived even though its words did
                 # not, so a refused key is still one (`http.answered`).

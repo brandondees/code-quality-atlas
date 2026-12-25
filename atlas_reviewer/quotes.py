@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import io
 import tarfile
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -272,6 +273,25 @@ def check_quote(
             return Unverified(finding, "the path is not in the head tree or the diff")
         case LineRange():
             return _check_range(finding, location, sources, tolerance)
+
+
+def still_described(quote: str, body: str) -> bool:
+    """Whether the description still holds a quote an earlier review verified
+    in it: the question a proposed fix is judged on (issue #1426). It is
+    looser than the quote check, because here a miss clears a finding: a
+    reflow, another case, emphasis marks or an invisible character do not make
+    the words gone. A quote with no words left is taken as still there."""
+    words = _plain(quote)
+    return not words or words in _plain(body)
+
+
+def _plain(text: str) -> str:
+    shown = "".join(
+        char
+        for char in unicodedata.normalize("NFKC", text)
+        if char not in "*_~`" and unicodedata.category(char) != "Cf"
+    )
+    return _squash(shown).casefold()
 
 
 def _check_range(

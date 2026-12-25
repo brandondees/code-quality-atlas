@@ -354,9 +354,11 @@ DEFAULT_LIMITS: Mapping[str, ToolLimits] = MappingProxyType(
         # The read-only history tools (D80's git-history update): a log
         # and a blame are line-shaped reads, a show is byte-shaped; all
         # three are read-only over the staged repository's real history.
-        "git_log": ToolLimits(16 * 1024, 15, 200),
+        # The log's and the blame's room holds a full commit id on each of
+        # their 200 lines (issue #1455).
+        "git_log": ToolLimits(24 * 1024, 15, 200),
         "git_show": ToolLimits(16 * 1024, 15),
-        "git_blame": ToolLimits(16 * 1024, 15, 200),
+        "git_blame": ToolLimits(24 * 1024, 15, 200),
         # The bash tool (D80's bash-tool update): one bounded command in
         # the copy, the same output cap and a line cap like a read, and a
         # clock like the execution tools'.
@@ -626,12 +628,14 @@ def history_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
     """One history tool's exec, framed like the other git tools'. The rev
     guard runs first inside the exec: a revision neither the head nor the
     base tip reaches exits 99, which the controller reports as a rejected
-    call carrying the guard's own text."""
+    call carrying the guard's own text. The log and the blame print full
+    commit ids, the only form `git_show` accepts (issue #1455); without
+    `--root`, a blame cuts a root commit's id by one to mark it with `^`."""
     git = " ".join((quote(staged.git), "--git-dir=repo.git", *GIT_OPTIONS))
     head = quote(staged.history_head)
     base = quote(staged.history_base)
     if call.tool == "git_log":
-        argv = f"log --oneline --no-decorate {base}..{head}"
+        argv = f"log --oneline --no-abbrev-commit --no-decorate {base}..{head}"
         precheck = "true"
     elif call.tool == "git_show":
         rev = quote(call.get("rev"))
@@ -649,7 +653,7 @@ def history_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
         path = quote(call.get("path"))
         start = call.get("line")
         end = call.get("end_line") or start
-        argv = f"blame --date=short -L {start},{end} {head} -- {path}"
+        argv = f"blame -l --root --date=short -L {start},{end} {head} -- {path}"
         precheck = "true"
     shown_source = (
         f"head -n {limits.max_lines} out | head -c {limits.max_bytes}"
@@ -852,6 +856,10 @@ class BridgeResult:
     outcome: MutantOutcome | None = None
     outcome_reason: str = ""
     head_sha: str = ""
+    # Where a `read_file` result sits in its file (issue #1370), as the
+    # rendered line says it: controller text, empty when the result is the
+    # whole file.
+    place: str = ""
     # The proposed command a pre-approved addition ran (S7, D88):
     # the proposal's validated name, empty for every other result. The
     # name may be shown because it is schema-validated config (the
@@ -887,6 +895,7 @@ class _Reply:
     shown_bytes: int
     content: bytes
     stderr: bytes
+    place: str = ""
 
     def problem(self) -> str | None:
         """Why the reply cannot be trusted as the tool's output, if it can't."""
@@ -1115,10 +1124,18 @@ def _selector(selector: str) -> str:
 
 
 def tree_files(tarball: bytes) -> dict[str, bytes]:
+    """The regular files of one staged tree (`tree_entries`), for the
+    callers that read content as source text. A symlink is not in it."""
+    return tree_entries(tarball)[0]
+
+
+def tree_entries(tarball: bytes) -> tuple[dict[str, bytes], dict[str, bytes]]:
     """The controller's own copy of one staged tree, extracted in memory
     from the tarball it already holds (`D80` round 2): the same
-    `--strip-components=1` shape the runner's extraction uses, keeping
-    every regular file. Names decode the way tar names do (the
+    `--strip-components=1` shape the runner's extraction uses. Returns
+    every regular file's bytes and, apart from them, every symlink's
+    target path, which is what git stores as its content; no link is
+    followed (issue #1370). Names decode the way tar names do (the
     filesystem encoding, with surrogates for bytes that are not UTF-8);
     a name the read tools would refuse (`path_problem`'s rules) still
     lives in the map -- `list_files` lists it and marks it unreadable,
@@ -1126,18 +1143,21 @@ def tree_files(tarball: bytes) -> dict[str, bytes]:
     while `read_file` can never name it: `validate` rejects such a path
     before anything runs. Nothing is extracted to disk."""
     files: dict[str, bytes] = {}
+    links: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as archive:
         for member in archive:
-            if not member.isreg():
-                continue
             _, _, name = member.name.partition("/")
             if not name or name.endswith("/"):
+                continue
+            if member.issym():
+                links[name] = member.linkname.encode("utf-8", "surrogateescape")
+            if not member.isreg():
                 continue
             extracted = archive.extractfile(member)
             if extracted is None:  # pragma: no cover - isreg implies bytes
                 continue
             files[name] = extracted.read()
-    return files
+    return files, links
 
 
 # The comparison flip's spelling pairs, keyed by the ast operator class
@@ -1382,7 +1402,7 @@ class _MissingPath(ValueError):
 
 
 def _local_reply(
-    code: int, content: bytes, total_bytes: int, total_lines: int
+    code: int, content: bytes, total_bytes: int, total_lines: int, place: str = ""
 ) -> _Reply:
     """The framed reply a controller-served read would have produced: the
     same fields the exec framing carries, so `_result`'s capping,
@@ -1395,6 +1415,7 @@ def _local_reply(
         shown_bytes=len(content),
         content=content,
         stderr=b"",
+        place=place,
     )
 
 
@@ -1408,16 +1429,29 @@ def _shown_bytes(data: bytes, max_bytes: int) -> bytes:
     return cut[: len(cut) - _incomplete_tail(cut)]
 
 
-def _local_read(files: Mapping[str, bytes], call: Call, limits: ToolLimits) -> _Reply:
+def _file_lines(content: bytes) -> list[bytes]:
+    """`content`'s lines with their newlines. Only `\\n` ends one, as in
+    grep and the diff: `bytes.splitlines` also breaks on a lone `\\r`, and
+    every line number after it would drift (issue #1370)."""
+    return re.findall(rb"[^\n]*\n|[^\n]+", content)
+
+
+def _local_read(
+    files: Mapping[str, bytes],
+    call: Call,
+    limits: ToolLimits,
+    links: Mapping[str, bytes] = MappingProxyType({}),
+) -> _Reply:
     """`read_file` from the controller's copy: the same `sed -n
-    start,end p` window, byte and line caps, and cut semantics."""
-    content = files.get(call.get("path"))
+    start,end p` window, byte and line caps, and cut semantics. The totals
+    are the window's; the reply's `place` says where the window sits in the
+    file. A symlink reads as its target path, never followed."""
+    path, start = call.get("path"), call.get("start")
+    content = files.get(path, links.get(path))
     if content is None:
-        raise _MissingPath(
-            f"fatal: path '{call.get('path')}' does not exist in the staged tree"
-        )
-    lines = content.splitlines(keepends=True)
-    window_lines = lines[call.get("start") - 1 : call.get("end")]
+        raise _MissingPath(f"fatal: path '{path}' does not exist in the staged tree")
+    lines = _file_lines(content)
+    window_lines = lines[start - 1 : call.get("end")]
     window = b"".join(window_lines)
     shown_lines = (
         window_lines[: limits.max_lines]
@@ -1425,7 +1459,34 @@ def _local_read(files: Mapping[str, bytes], call: Call, limits: ToolLimits) -> _
         else window_lines
     )
     shown = _shown_bytes(b"".join(shown_lines), limits.max_bytes)
-    return _local_reply(0, shown, len(window), window.count(b"\n"))
+    place = _read_place(start, shown, len(window_lines), len(window), len(lines))
+    if path not in files:
+        place = "; ".join(
+            filter(None, ("a symlink, shown as its target path, not followed", place))
+        )
+    return _local_reply(0, shown, len(window), window.count(b"\n"), place)
+
+
+def _read_place(
+    start: int, shown: bytes, window_lines: int, window_bytes: int, total: int
+) -> str:
+    """Which of the file's lines a read shows and where the next one
+    starts (issue #1370); empty when it shows the whole file. A window cut
+    inside a line continues at that line, except when that line alone
+    overfills a result: the next read then starts after it."""
+    if total == 0:
+        return "the file is empty"
+    if start > total:
+        return f"nothing shown: the file has {total} lines, and start is past its end"
+    whole = window_lines if len(shown) == window_bytes else shown.count(b"\n")
+    if whole == total:
+        return ""
+    if whole == 0:
+        text = f"line {start} of {total}, cut: it alone overfills a result"
+    else:
+        text = f"lines {start}-{start + whole - 1} of {total}"
+    after = start + max(whole, 1)
+    return text if after > total else f"{text}; next start {after}"
 
 
 def _local_grep(
@@ -1469,11 +1530,7 @@ def _local_grep(
     # The runner's cut was newline-based for grep (only the fields within
     # a record are NUL-separated; the records end with newlines), so the
     # line cap keeps whole records and the count is the record count.
-    shown_lines = (
-        text.splitlines(keepends=True)[: limits.max_lines]
-        if limits.max_lines is not None
-        else text.splitlines(keepends=True)
-    )
+    shown_lines = _file_lines(text)[: limits.max_lines]
     shown = _shown_bytes(b"".join(shown_lines), limits.max_bytes)
     code = 0 if text else _GREP_NO_MATCH
     return _local_reply(code, shown, len(text), text.count(b"\n"))
@@ -1490,26 +1547,35 @@ def _capped_nul_records(text: bytes, limits: ToolLimits) -> bytes:
     return _shown_bytes(text, limits.max_bytes)
 
 
-def _local_list(files: Mapping[str, bytes], call: Call, limits: ToolLimits) -> _Reply:
+def _local_list(
+    files: Mapping[str, bytes],
+    call: Call,
+    limits: ToolLimits,
+    links: Mapping[str, bytes] = MappingProxyType({}),
+) -> _Reply:
     """`list_files` from the controller's copy: the names under the
     prefix, in tree order (`ls-tree -r --name-only`'s sorted order), the
-    NUL-record framing and caps the runner's listing had."""
+    NUL-record framing and caps the runner's listing had. A symlink's
+    record is an empty field, its name and its target: no name is empty,
+    so `_list_view` cannot take one for a file, however the cap cuts it."""
     prefix = call.get("prefix")
     names = sorted(
         path
-        for path in files
+        for path in {**files, **links}
         if not prefix or path == prefix or path.startswith(f"{prefix}/")
     )
-    encoded = [name.encode("utf-8", "surrogateescape") for name in names]
-    cut = limits.max_lines is not None and len(encoded) > limits.max_lines
-    shown_names = encoded[: limits.max_lines] if cut else encoded
     # Every record carries its own NUL, exactly as `ls-tree -z` emitted
     # them, so a cut listing stays parse-complete and the cut is reported
     # by the byte totals.
-    raw = b"".join(name + b"\0" for name in shown_names)
-    total = b"".join(name + b"\0" for name in encoded)
-    shown = _shown_bytes(raw, limits.max_bytes)
-    return _local_reply(0, shown, len(total), total.count(b"\0"))
+    records = [
+        b"\0" + encoded + b"\0" + links[name] + b"\0"
+        if name in links
+        else encoded + b"\0"
+        for name in names
+        for encoded in (name.encode("utf-8", "surrogateescape"),)
+    ]
+    shown = _shown_bytes(b"".join(records[: limits.max_lines]), limits.max_bytes)
+    return _local_reply(0, shown, len(b"".join(records)), len(records))
 
 
 def run_test_script(
@@ -2313,13 +2379,27 @@ def _list_view(raw: bytes, missing: str = "") -> _View:
     matches: `ls-tree` takes it as a whole path, so a lens that passed
     the start of a name (`package` for `package.json`) read the empty
     listing as "no such file" and reported files on main as missing.
+    A symlink is listed as `link -> target`.
     `missing` is that prefix, passed only when the whole listing was
     empty: a first name the byte cap cut (even to nothing, when the cap
     lands inside a UTF-8 character) is a path that exists."""
-    *names, last = raw.split(b"\0")
     if missing and not raw:
         return _View(empty_listing_note(missing), [], True)
-    return _View("\n".join(map(_listed, names)), [], last == b"")
+    *names, last = raw.split(b"\0")
+    complete = last == b""
+    lines = []
+    fields = iter(names)
+    for name in fields:
+        if name:
+            lines.append(_listed(name))
+            continue
+        # A symlink's record: an empty field, the link, its target.
+        link, target = next(fields, None), next(fields, None)
+        if link is None or target is None:
+            complete = False
+            break
+        lines.append(f"{_listed(link)} -> {_shown_target(target)}")
+    return _View("\n".join(lines), [], complete)
 
 
 def empty_listing_note(prefix: str) -> str:
@@ -2330,6 +2410,13 @@ def empty_listing_note(prefix: str) -> str:
         " parent directory, or the root with an empty prefix, to look for"
         " names that begin with it)"
     )
+
+
+def _shown_target(target: bytes) -> str:
+    """A link's target on its listing line: as it is, or as a JSON string
+    when it could be read as more than one line or is not text."""
+    text = target.decode("utf-8", errors="replace")
+    return text if text.isprintable() and text.encode() == target else json.dumps(text)
 
 
 def _listed(name: bytes) -> str:
@@ -2566,6 +2653,10 @@ class Bridge:
     # mutation's splice for MUTANT. `read_file`, `grep` and `list_files`
     # answer from these maps and never from the runner's state.
     _contents: dict[Rev, dict[str, bytes]] = field(default_factory=dict, repr=False)
+    # The same trees' symlinks, each with its target path (issue #1370).
+    # `read_file` and `list_files` show them; every reader that takes
+    # content as source text, and `grep` as git does, never sees one.
+    _links: dict[Rev, dict[str, bytes]] = field(default_factory=dict, repr=False)
     # The attempt now running, as `_spent`'s refusals name it, and the
     # counters its budget spends. Empty/unspent until `begin_attempt`.
     _attempt: str = field(default="", repr=False)
@@ -2593,7 +2684,7 @@ class Bridge:
             self.commits = self.staged.commits
         for rev, data in self.trees.staged():
             if rev in self.staged.commits:
-                self._contents[rev] = tree_files(data)
+                self._contents[rev], self._links[rev] = tree_entries(data)
 
     def _mutant_contents(self) -> dict[str, bytes]:
         """MUTANT's controller-side map: the head tree with the recorded
@@ -3334,13 +3425,14 @@ class Bridge:
             return self._failed(
                 call, Status.UNAVAILABLE, f"no controller copy of {rev}", started
             )
+        links = self._links.get(Rev.HEAD if rev == Rev.MUTANT else rev, {})
         try:
             if call.tool == "read_file":
-                reply = _local_read(files, call, limits)
+                reply = _local_read(files, call, limits, links)
             elif call.tool == "grep":
                 reply = _local_grep(files, call, limits, self.commits[rev])
             else:
-                reply = _local_list(files, call, limits)
+                reply = _local_list(files, call, limits, links)
         except _MissingPath as exc:
             return self._failed(call, Status.FAILED, str(exc), started)
         return self._result(call, reply, (), self.clock.monotonic() - started)
@@ -3811,7 +3903,7 @@ class Bridge:
             outcome,
             outcome_reason,
             self.staged.head_sha,
-            call.get("command") if call.tool == "run_tests" else "",
+            approved=call.get("command") if call.tool == "run_tests" else "",
         )
 
     def _exec(
@@ -4043,6 +4135,7 @@ class Bridge:
                 else None
             ),
             scan.values,
+            place=reply.place,
         )
 
     def _preexisting(self, rev: Rev, path: str) -> bool:
@@ -4091,6 +4184,8 @@ def render(result: BridgeResult) -> str:
             f"; output cut: {result.shown_bytes} of {result.total_bytes} bytes shown"
             f" ({result.total_lines} lines in all)"
         )
+    if result.place:
+        head += f"; {result.place}"
     if result.next_offset is not None:
         head += f"; next page at offset {result.next_offset}"
     if result.secrets:

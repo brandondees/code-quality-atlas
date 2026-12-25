@@ -251,6 +251,11 @@ def test_an_https_url_with_a_host_passes_the_url_level_check():
 
 
 class _FakeConn:
+    sock = None
+
+    def connect(self):
+        pass
+
     def __init__(self, status=200, body=b"{}", headers=None, fail=None):
         self.status = status
         self.body = body

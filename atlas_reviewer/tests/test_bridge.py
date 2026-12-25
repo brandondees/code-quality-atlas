@@ -24,8 +24,9 @@ from atlas_reviewer.bridge import (
     empty_listing_note,
     render,
     run_bridge,
+    tree_files,
 )
-from atlas_reviewer.bridge_args import Rev, validate
+from atlas_reviewer.bridge_args import RejectedError, Rev, validate
 from atlas_reviewer.bridge_staging import (
     ATTRIBUTES,
     GIT_ENV,
@@ -1053,3 +1054,138 @@ def test_a_begun_attempt_gets_its_own_output_budget(tmp_path):
     assert "output bytes of this attempt shown" in third.error.text
     assert fourth.status is Status.OK
     assert (fourth.shown_bytes, fourth.truncated) == (size, False)
+
+
+BIG = b"".join(b"x = %d\n" % n for n in range(1, 1001))
+
+
+def linked_source(files, links):
+    """BASE_FILES against a head tree of `files` plus symlinks."""
+    buffer = io.BytesIO(gzip.decompress(tarball(files)))
+    with tarfile.open(fileobj=buffer, mode="a:") as archive:
+        top = archive.getnames()[0].partition("/")[0]
+        for name, target in links.items():
+            info = tarfile.TarInfo(f"{top}/{name}")
+            info.type, info.linkname = tarfile.SYMTYPE, target
+            archive.addfile(info)
+    return SourceTrees(tarball(BASE_FILES), gzip.compress(buffer.getvalue()), OLD, HEAD)
+
+
+def test_a_read_that_is_not_the_whole_file_says_which_lines_it_holds(tmp_path):
+    """Issue #1370: the first 400 lines of a longer file read as the file."""
+    source = SourceTrees(
+        tarball(BASE_FILES), tarball({**HEAD_FILES, "big.py": BIG}), OLD, HEAD
+    )
+    first, last, past, whole = (
+        render(result)
+        for result in calls(
+            tmp_path,
+            ("read_file", {"path": "big.py"}),
+            ("read_file", {"path": "big.py", "start": 801}),
+            ("read_file", {"path": "big.py", "start": 5000}),
+            ("read_file", {"path": "calc.py"}),
+            source=source,
+        )[0]
+    )
+    assert first.splitlines()[0].endswith(": ok; lines 1-400 of 1000; next start 401")
+    assert last.splitlines()[0].endswith(": ok; lines 801-1000 of 1000")
+    assert past.splitlines()[0].endswith(
+        ": ok; nothing shown: the file has 1000 lines, and start is past its end"
+    )
+    assert whole.splitlines()[0].endswith(": ok")
+
+
+@pytest.mark.parametrize(
+    ("cap", "place"),
+    [
+        (12, "lines 1-2 of 1000; next start 3"),
+        (14, "lines 1-2 of 1000; next start 3"),
+        (3, "line 1 of 1000, cut: it alone overfills a result; next start 2"),
+    ],
+)
+def test_a_read_the_byte_cap_cut_continues_at_the_cut_line(tmp_path, cap, place):
+    source = SourceTrees(
+        tarball(BASE_FILES), tarball({**HEAD_FILES, "big.py": BIG}), OLD, HEAD
+    )
+    limits = {**DEFAULT_LIMITS, "read_file": ToolLimits(cap, 10, 400)}
+    result = one(
+        tmp_path, "read_file", {"path": "big.py"}, source=source, limits=limits
+    )
+    assert result.truncated and result.place == place
+
+
+def test_an_empty_file_reads_as_empty_not_as_past_its_end(tmp_path):
+    source = SourceTrees(
+        tarball(BASE_FILES), tarball({**HEAD_FILES, "empty.py": b""}), OLD, HEAD
+    )
+    result = one(tmp_path, "read_file", {"path": "empty.py"}, source=source)
+    assert (result.status, result.place) == (Status.OK, "the file is empty")
+
+
+def test_a_null_optional_argument_reads_as_left_out(tmp_path):
+    nulled, plain = calls(
+        tmp_path,
+        ("read_file", {"path": "calc.py", "rev": None, "start": None, "end": None}),
+        ("read_file", {"path": "calc.py"}),
+    )[0]
+    assert (nulled.status, nulled.args) == (Status.OK, plain.args)
+    revs = frozenset({Rev.HEAD})
+    blame = validate("git_blame", {"path": "a", "line": 1, "end_line": None}, revs)
+    assert blame.get("end_line") is None
+    mutate = {"path": "a", "line": 1, "operator": "remove-guard", "operand": None}
+    assert validate("mutate", mutate, revs).get("operand") is None
+    with pytest.raises(RejectedError, match="path must be a string"):
+        validate("read_file", {"path": None}, revs)
+
+
+def test_a_symlink_is_listed_and_read_as_its_target_and_not_followed(tmp_path):
+    source = linked_source(
+        HEAD_FILES, {"link.py": "calc.py", "odd.py": "a\nb", "z": "../../etc/passwd"}
+    )
+    listing, read, grep = calls(
+        tmp_path,
+        ("list_files", {}),
+        ("read_file", {"path": "link.py"}),
+        ("grep", {"pattern": "calc.py"}),
+        source=source,
+    )[0]
+    names = listing.content.text.splitlines()
+    assert "link.py -> calc.py" in names
+    assert 'odd.py -> "a\\nb"' in names
+    assert "z -> ../../etc/passwd" in names
+    assert "calc.py" in names
+    assert (read.status, read.content.text) == (Status.OK, "calc.py")
+    assert "a symlink, shown as its target path, not followed" in render(read)
+    assert "link.py" not in grep.content.text
+
+
+def test_a_listing_cut_inside_a_links_record_never_shows_the_link_as_a_file(tmp_path):
+    source = linked_source({"a.py": b"x\n"}, {"b.py": "a.py"})
+    whole = len(b"a.py\0" + b"\0b.py\0a.py\0")
+    for cap in range(1, whole + 1):
+        limits = {**DEFAULT_LIMITS, "list_files": ToolLimits(cap, 10, 2_000)}
+        result = one(tmp_path / str(cap), "list_files", source=source, limits=limits)
+        assert "b.py" not in result.content.text.splitlines()
+        assert result.truncated is (cap < whole)
+    assert result.content.text.splitlines() == ["a.py", "b.py -> a.py"]
+    assert result.total_lines == 2
+
+
+def test_the_source_readers_never_get_a_link(tmp_path):
+    source = linked_source(HEAD_FILES, {"link.py": "calc.py"})
+    assert "link.py" not in tree_files(source.head)
+
+
+def test_grep_and_read_file_number_lines_alike_past_a_lone_carriage_return(tmp_path):
+    odd = b"a = 1\nb = 'x\ry'\nc = 3\nNEEDLE = 4\n"
+    source = SourceTrees(
+        tarball(BASE_FILES), tarball({**HEAD_FILES, "odd.py": odd}), OLD, HEAD
+    )
+    hits, line = calls(
+        tmp_path,
+        ("grep", {"pattern": "NEEDLE", "prefix": "odd.py"}),
+        ("read_file", {"path": "odd.py", "start": 4, "end": 4}),
+        source=source,
+    )[0]
+    assert hits.content.text.strip() == "odd.py:4:NEEDLE = 4"
+    assert line.content.text == "NEEDLE = 4\n"

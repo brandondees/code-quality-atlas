@@ -55,7 +55,8 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,7 @@ from atlas_reviewer.agentic_config import load_agentic_limits
 from atlas_reviewer.approval import ENV_PREAPPROVED_TEST_COMMANDS
 from atlas_reviewer.attribution import ENV_DEPLOY_ENV, FLY_APP_NAME
 from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.findings import OPTIONAL_TAG
 from atlas_reviewer.funding import (
     ENV_FUNDING_BYOK,
     ENV_FUNDING_SOURCE,
@@ -78,7 +80,7 @@ from atlas_reviewer.funding import (
 )
 from atlas_reviewer.installation_store import InstallationStoreError
 from atlas_reviewer.ledger import make_private_dirs
-from atlas_reviewer.lens_contract import Severity
+from atlas_reviewer.lens_contract import Attribution, Route, Severity, Valence
 from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.model_tier import (
     ENV_FAST_WALL_FACTOR,
@@ -101,6 +103,7 @@ from atlas_reviewer.openrouter import (
 )
 from atlas_reviewer.picker import FLOOR_TIER
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT, TransportError
+from atlas_reviewer.quotes import QuoteSource
 from atlas_reviewer.retry import RetryingTransport, rate_limited
 from atlas_reviewer.review_mode import ENV_MODE_MAX
 from atlas_reviewer.review_wide import (
@@ -132,6 +135,11 @@ from atlas_reviewer.verdict import parse_status
 WEBHOOK_SECRET_ENV = "ATLAS_GITHUB_WEBHOOK_SECRET"
 APP_KEY_ENV = "ATLAS_GITHUB_APP_PRIVATE_KEY"
 READ_TOKEN_ENV = "ATLAS_GITHUB_INSTALLATION_TOKEN"
+# The file a child reads a renewed read-only token from. Set by `child_env`.
+READ_TOKEN_FILE_ENV = "ATLAS_GITHUB_INSTALLATION_TOKEN_FILE"
+# GitHub's installation tokens last an hour, and a review may run longer.
+TOKEN_REFRESH_S = 45 * 60.0
+TOKEN_REFRESH_RETRY_S = 60.0
 # The operator's model key. The child receives it on the operator path;
 # a tenant-path child does not (`child_env` drops it), because the
 # operator's key must never be available to a tenant review.
@@ -284,6 +292,7 @@ CHILD_WITHHELD: dict[str, str] = {
     "ATLAS_TENANT": "prefix check in funding, not a setting",
     "ATLAS_AUDIT_": "prefix of the repo-audit planner settings; the planner runs in the parent or the audit-plan command, not a review child",
     "ATLAS_SELF_TEST_MODEL_KEYS": "the service sets it on the self-test child only",
+    "ATLAS_GITHUB_INSTALLATION_TOKEN_FILE": "set by child_env",
     # Set by `child_env` from the installation store, never passed raw.
     "ATLAS_INSTALLATION_REVIEW_CEILING_USD": "set by child_env",
     "ATLAS_INSTALLATION_REVIEW_WALL_S": "set by child_env",
@@ -780,12 +789,14 @@ def child_env(
     env: Mapping[str, str],
     *,
     token: str = "",
+    token_file: Path | None = None,
     tenant: TenantCredentials | None = None,
     funding: FundingChoice | None = None,
     installation: InstallationLimits | None = None,
 ) -> dict[str, str]:
     """The review process gets only ``_CHILD_ALLOWED``. ``token`` is a
-    read-only installation token, when the parent minted one. A
+    read-only installation token, when the parent minted one, and
+    ``token_file`` the path its renewals are written to. A
     tenant-path run (config slice S10) adds the installation's own
     endpoint credentials and **drops the operator's key**: the tenant
     child has no use for it, and the two paths never share a child
@@ -816,6 +827,8 @@ def child_env(
         cleaned["HOME"] = "/home/atlas"
     if token:
         cleaned[READ_TOKEN_ENV] = token
+        if token_file is not None:
+            cleaned[READ_TOKEN_FILE_ENV] = str(token_file)
     if tenant is not None:
         cleaned[ENV_TENANT_MODEL_KEY] = tenant.key
         cleaned[ENV_TENANT_BASE_URL] = tenant.base_url
@@ -853,6 +866,9 @@ def make_runner(
     tenant_source: Callable[[], TenantCredentials | None] | None = None,
     tenant_secrets: RunSecrets | None = None,
     limits_source: Callable[[], InstallationLimits] | None = None,
+    refresh_token: Callable[[Mapping[str, str], PrEvent], tuple[str, str]]
+    | None = None,
+    token_refresh_s: float = TOKEN_REFRESH_S,
 ) -> Callable[[PrEvent, threading.Event], ReviewRun]:
     """``tenant_source`` (config slice S10) resolves the installation's
     own endpoint credentials at run time -- fresh, so a rotation between
@@ -866,8 +882,12 @@ def make_runner(
     ``limits_source`` (D1169) resolves the installation's review-limit
     defaults the same way, fresh at run time. A store it cannot read
     fails the review with the failure named: an unreadable store is not
-    evidence that the installation set no limit."""
+    evidence that the installation set no limit.
+
+    ``refresh_token`` mints the read-only token a long review goes on with
+    (issue #1391); without one, ``read_token`` is asked again."""
     mint = read_token or _read_token
+    remint = refresh_token or mint
 
     def run(event: PrEvent, cancel: threading.Event) -> ReviewRun:
         if tenant_source is not None:
@@ -916,22 +936,29 @@ def make_runner(
         token, mint_error = mint(env, event)
         if mint_error:
             return ReviewRun(False, error=mint_error)
-        code = run_process(
-            argv,
-            child_env(
-                env,
-                token=token,
-                tenant=tenant,
-                funding=None if tenant is not None else active_choice.get(),
-                installation=installation,
-            ),
-            cancel,
-            stderr_path,
-            popen=popen,
-            sleeper=sleeper,
-            deadline_s=deadline_s,
-            clock=clock,
-        )
+        token_file = directory / "read-token"
+        with _renewed_token(
+            token_file,
+            (lambda: remint(env, event)) if token else None,
+            refresh_s=token_refresh_s,
+        ):
+            code = run_process(
+                argv,
+                child_env(
+                    env,
+                    token=token,
+                    token_file=token_file,
+                    tenant=tenant,
+                    funding=None if tenant is not None else active_choice.get(),
+                    installation=installation,
+                ),
+                cancel,
+                stderr_path,
+                popen=popen,
+                sleeper=sleeper,
+                deadline_s=deadline_s,
+                clock=clock,
+            )
         failures = sprites_failures(*event_files, start_offsets=offsets)
         if code == _DEADLINE_EXIT:
             return ReviewRun(False, error="review deadline", sprites_failures=failures)
@@ -985,6 +1012,73 @@ def make_runner(
         )
 
     return run
+
+
+@contextmanager
+def _renewed_token(
+    path: Path,
+    remint: Callable[[], tuple[str, str]] | None,
+    *,
+    refresh_s: float = TOKEN_REFRESH_S,
+    retry_s: float = TOKEN_REFRESH_RETRY_S,
+) -> Iterator[None]:
+    """While the child runs, write a new read-only token to ``path`` before
+    the one it holds expires (issue #1391). The App key stays here. A renewal
+    that fails is logged and tried again; the child then keeps the token it
+    has, and its late reads are refused as before. The file is private,
+    replaced whole, and removed when the child has ended; one an earlier
+    attempt left behind holds an old token, so it goes first."""
+    path.unlink(missing_ok=True)
+    if remint is None:
+        yield
+        return
+    ended = threading.Event()
+    writing = threading.Lock()
+
+    def renew() -> None:
+        wait, said = refresh_s, ""
+        while not ended.wait(wait):
+            try:
+                token, error = remint()
+                error = error or ("" if token else "no token was minted")
+                if not error:
+                    with writing:
+                        if ended.is_set():
+                            return
+                        _write_private(path, token)
+            except Exception as exc:  # noqa: BLE001 -- the review goes on without it
+                error = type(exc).__name__
+            wait = min(retry_s, refresh_s) if error else refresh_s
+            if error and error != said:
+                print(
+                    "atlas-reviewer: a running review's read token was not "
+                    f"renewed, so its reads fail once it expires: {error}",
+                    file=sys.stderr,
+                )
+            said = error
+
+    threading.Thread(target=renew, name="read-token", daemon=True).start()
+    try:
+        yield
+    finally:
+        with writing:
+            ended.set()
+            for left in (path, _unfinished(path)):
+                with suppress(OSError):
+                    left.unlink()
+
+
+def _unfinished(path: Path) -> Path:
+    return path.with_name(path.name + ".new")
+
+
+def _write_private(path: Path, text: str) -> None:
+    fresh = _unfinished(path)
+    fresh.unlink(missing_ok=True)
+    fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(fresh, path)
 
 
 def run_process(
@@ -1365,8 +1459,9 @@ def _diff_secrets(draft: str) -> tuple[str, ...]:
 # minted id, the controller-made tags bracket -- whose first tag is the
 # finding's severity, after the carried tag's own word when the finding
 # was carried forward (#702) -- the location as one inert code span, and
-# the lens that raised the finding in the parenthesis that names it,
-# before the finding text's own code span begins. The leading `- ` is
+# the lens or lenses that raised the finding in the parenthesis that names
+# them, plain or, on a carried line, as a code span of their own, before
+# the finding text's own code span begins. The leading `- ` is
 # the draft's own bullet; `summarize_draft` strips it from the report's
 # findings, so the parse reads both shapes. Every field the tags bracket
 # and the lens parenthesis name is controller-made (`Severity`'s own
@@ -1375,19 +1470,57 @@ def _diff_secrets(draft: str) -> tuple[str, ...]:
 # and a code span never carries a raw backtick (`quote_untrusted` escapes
 # them), so the span boundary is unambiguous.
 _FINDING_LINE = re.compile(
-    r"^(?:- )?\*\*[^*]+\*\* "
+    r"^(?:- )?\*\*(?P<id>[^*]+)\*\* "
     r"\[(?P<tags>[^\]]*)\] "
     r"`(?P<location>[^`]*)` "
-    r"\((?P<lens>`?[a-z0-9]+(?:-[a-z0-9]+)*`?)\): "
+    r"\((?P<lenses>`[^`]*`|[^)]*)\): "
+)
+_LENS_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# Every tag that says nothing about where the quote was found. The rest are
+# the quote check's own (a removed line, a drift label), and one this parser
+# does not know reads as such a tag too: it costs a suggestion block, never
+# one on the wrong lines (D1328).
+_PLACE_FREE_TAGS = frozenset(
+    (
+        "carried",
+        OPTIONAL_TAG,
+        *(severity.value for severity in Severity),
+        *(valence.value for valence in Valence),
+        *(f"route: {route.value}" for route in Route),
+        *(attribution.value for attribution in Attribution),
+    )
 )
 
 
+def _span_text(content: str) -> str:
+    """A code span's text: `quote_untrusted` writes the JSON string literal
+    of the text, so one `json.loads` reads it back; a span some other writer
+    left plain is read literally, and a value that loads to something other
+    than a string is not a span's text."""
+    try:
+        loaded = json.loads(content)
+    except json.JSONDecodeError:
+        return content
+    return loaded if isinstance(loaded, str) else content
+
+
+def _named_severity(tags: Sequence[str]) -> Severity | None:
+    """The severity a tags bracket names: its first tag, or the one after
+    the carried tag's own word (#702)."""
+    name = tags[1] if tags[0] == "carried" and len(tags) > 1 else tags[0]
+    try:
+        return Severity(name)
+    except ValueError:
+        return None
+
+
 def finding_class(line: str) -> tuple[Severity | None, str]:
-    """The (severity, lens) one controller-rendered finding line carries,
-    or ``(None, lens-or-"")`` when the line does not parse as one: the
-    severity is the tags bracket's first tag, or the tag after the
-    carried tag's own word (#702), and the lens is the parenthesis
-    between the location span and the finding text. The severity floor
+    """The severity one controller-rendered finding line carries and the
+    lenses it is attributed to, comma-separated as the line names them, or
+    ``(None, lenses-or-"")`` when the line does not parse as one: the
+    severity is the tags bracket's (`_named_severity`), and the lenses are
+    the parenthesis between the location span and the finding text, whose
+    names must all read as lens names (issue #1412). The severity floor
     keeps what this cannot classify -- dropping an unclassifiable
     finding would be the silent suppression the floor exists to bound --
     so the parse's miss is the safe direction, and the round-trip
@@ -1397,15 +1530,10 @@ def finding_class(line: str) -> tuple[Severity | None, str]:
     match = _FINDING_LINE.match(line)
     if match is None:
         return None, ""
-    lens = match.group("lens").strip("`")
-    tags = match.group("tags").split(", ")
-    if not tags:
-        return None, lens
-    name = tags[1] if tags[0] == "carried" else tags[0]
-    try:
-        return Severity(name), lens
-    except ValueError:
-        return None, lens
+    lenses = _span_text(match.group("lenses").strip("`"))
+    if not all(_LENS_NAME.fullmatch(name) for name in lenses.split(", ")):
+        return None, ""
+    return _named_severity(match.group("tags").split(", ")), lenses
 
 
 @dataclass(frozen=True)
@@ -1433,19 +1561,16 @@ class ParsedFinding:
     also_cited_at: str = ""
     suggestion: str = ""
     relocated: bool = False
-    """True when the line's tags carry a source tag beyond the four a
-    lens-cited finding has (severity, valence, route, attribution): the
-    quote check moved the location (a removed line, or a drift-corrected
-    window), so a replacement written for the lens's cited lines no longer
-    names the lines the location does (D1328)."""
+    """True when the line's tags carry a source tag: the quote check moved
+    the location (a removed line, or a drift-corrected window), so a
+    replacement written for the lens's cited lines no longer names the lines
+    the location does (D1328). Read from the tag itself, not from how many
+    there are: an optional lens's finding carries one more (issue #1412)."""
+    removed_side: bool = False
+    """True when the source tag says that the quote was found in the diff's
+    removed lines."""
 
 
-_DRAFT_FINDING = re.compile(
-    r"^(?:- )?\*\*(?P<id>[^*]+)\*\* "
-    r"\[(?P<tags>[^\]]*)\] "
-    r"`(?P<location>[^`]*)` "
-    r"\([^)]*\): "
-)
 _SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
     ("finding", None),
     ("fix", ". Fix: "),
@@ -1481,22 +1606,9 @@ def parsed_finding(line: str) -> ParsedFinding | None:
     for labels, and a span never carries a raw backtick. The span
     content is `quote_untrusted`'s JSON string literal, undone by one
     `json.loads`; a span another writer left plain is read literally."""
-    match = _DRAFT_FINDING.match(line)
+    match = _FINDING_LINE.match(line)
     if match is None:
         return None
-
-    def unescaped(content: str) -> str:
-        """The span content's text: `quote_untrusted` writes the JSON
-        string literal of the text, so one `json.loads` reads it back; a
-        span some other writer left plain is read literally, and a value
-        that loads to something other than a string is not a span's
-        text."""
-        try:
-            loaded = json.loads(content)
-        except json.JSONDecodeError:
-            return content
-        return content if not isinstance(loaded, str) else loaded
-
     rest = line[match.end() :]
     spans: dict[str, str] = {}
     position = 0
@@ -1512,30 +1624,24 @@ def parsed_finding(line: str) -> ParsedFinding | None:
         end = rest.find("`", position + 1)
         if end < 0:
             break
-        text = unescaped(rest[position + 1 : end])
+        text = _span_text(rest[position + 1 : end])
         spans[label] = text
         position = end + 1
     if "finding" not in spans:
         return None
-    location_text = unescaped(match.group("location"))
+    location_text = _span_text(match.group("location"))
     tags = match.group("tags").split(", ")
-    name = ""
-    if tags:
-        name = tags[1] if tags[0] == "carried" and len(tags) > 1 else tags[0]
-    try:
-        severity: Severity | None = Severity(name)
-    except ValueError:
-        severity = None
     return ParsedFinding(
         match.group("id"),
-        severity,
+        _named_severity(tags),
         location_text,
         spans["finding"],
         spans.get("fix", ""),
         spans.get("evidence", ""),
         spans.get("also_at", ""),
         spans.get("suggestion", ""),
-        len(tags) > 4 and tags[0] != "carried",
+        not _PLACE_FREE_TAGS.issuperset(tags),
+        QuoteSource.REMOVED.value in tags,
     )
 
 
@@ -1551,17 +1657,21 @@ def apply_severity_floor(
     named by the post's count, never silently: the floor suppresses the
     post's noise, not the record. A finding from one of the manifest's
     floor-tier lenses (`picker.FLOOR_TIER`, D69's 5:13 PM CT update) is
-    never held whatever its severity -- the tier rule carries over
-    unchanged (D81 Q3) -- and neither is a line the parse cannot
-    classify. The default floor (``None``, the repo raised nothing)
-    keeps every finding."""
+    never held whatever its severity, also when other lenses reported it
+    too -- the tier rule carries over unchanged (D81 Q3) -- and neither is
+    a line the parse cannot classify. The default floor (``None``, the repo
+    raised nothing) keeps every finding."""
     if floor is None:
         return findings, 0
     kept: list[str] = []
     held = 0
     for line in findings:
-        severity, lens = finding_class(line)
-        if severity is None or lens in FLOOR_TIER or severity.rank <= floor.rank:
+        severity, lenses = finding_class(line)
+        if (
+            severity is None
+            or severity.rank <= floor.rank
+            or not set(FLOOR_TIER).isdisjoint(lenses.split(", "))
+        ):
             kept.append(line)
         else:
             held += 1

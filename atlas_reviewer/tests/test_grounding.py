@@ -6,6 +6,8 @@ block's family routing and named gaps, and the draft's coverage lines.
 The pass's execution half is pinned in test_bridge_runs and
 test_lens_loop."""
 
+import json
+
 import pytest
 
 from atlas_reviewer.grounding import (
@@ -16,11 +18,13 @@ from atlas_reviewer.grounding import (
     GroundingPlan,
     GroundingResult,
     Scope,
+    ci_backed_results,
     grounding_coverage_lines,
     grounding_evidence,
     grounding_plan,
     scope_commands,
     scoped_results,
+    skip_own_environment,
 )
 
 WORKFLOW = {
@@ -208,6 +212,193 @@ def test_the_classifier_knows_the_documented_entry_points():
     assert _classify("go test ./...") == ("test", "go")
     assert _classify("cargo build --release") is None
     assert _classify("") is None
+
+
+def _plan_of(*lines, checkout="      - uses: actions/checkout@v4\n"):
+    steps = "".join(f"      - run: {json.dumps(line)}\n" for line in lines)
+    text = f"name: ci\njobs:\n  gate:\n    steps:\n{checkout}{steps}"
+    return grounding_plan({".github/workflows/ci.yml": text.encode()})
+
+
+@pytest.mark.parametrize(
+    ("line", "family", "tool", "own_environment"),
+    [
+        ("uv run pytest", "test", "pytest", True),
+        ("uv run --frozen pytest -q", "test", "pytest", True),
+        ("uv run --with pytest-cov --extra=dev pytest", "test", "pytest", True),
+        ("uv run -- ruff check .", "lint", "ruff", True),
+        ("uv run -m pytest", "test", "pytest", True),
+        ("uv run python -m pytest", "test", "pytest", True),
+        ("uv run coverage run -m pytest", "test", "pytest", True),
+        ("poetry run mypy src", "type", "mypy", True),
+        ("pipenv run flake8", "lint", "flake8", True),
+        ("hatch run pytest", "test", "pytest", True),
+        ("hatch run test:pytest -q", "test", "pytest", True),
+        ("bundle exec rubocop", "lint", "rubocop", True),
+        ("coverage run -m pytest", "test", "pytest", False),
+        ("coverage run --branch --source=src -m pytest", "test", "pytest", False),
+        ("PYTHONPATH=. pytest", "test", "pytest", False),
+        ("A=1 OPTS='-q -x' poetry run pytest", "test", "pytest", True),
+        ("python3.12 -m pytest", "test", "pytest", False),
+        ("npx eslint .", "lint", "eslint", False),
+        ("npx jest-cli", "test", "jest-cli", False),
+        ("npx markdownlint-cli2@0.13 README.md", "lint", "markdownlint-cli2@0.13", False),
+    ],
+)  # fmt: skip
+def test_a_check_behind_a_runner_or_an_assignment_is_recognised(
+    line, family, tool, own_environment
+):
+    """Issue #1533: only the first word was read. The command stays the
+    workflow's own text, which CI results and the round log are keyed by."""
+    plan = _plan_of(line)
+    [command] = plan.commands
+    assert (command.family, command.tool, command.command) == (family, tool, line)
+    assert command.own_environment is own_environment
+    assert plan.unrecognised == ()
+
+
+@pytest.mark.parametrize(
+    ("line", "names"),
+    [
+        # Not `ty`: a package is matched whole.
+        ("npx typedoc --out docs", ()),
+        ('echo "run pytest locally"', ()),
+        ("pip install pytest mypy", ()),
+        ("uv tool install ruff", ()),
+        ("uv run alembic upgrade head", ()),
+        ("coverage run manage.py test", ()),
+        # An unknown flag may take the next word as its value.
+        ("uv run --unknown pytest", (("test", "pytest"),)),
+        ("tools/with-env.sh pytest -q", (("test", "pytest"),)),
+        ("./node_modules/.bin/eslint .", (("lint", "eslint"),)),
+    ],
+)
+def test_an_unrecognised_line_is_not_run_and_is_named_when_it_names_a_tool(line, names):
+    plan = _plan_of(line)
+    assert plan.commands == () and plan.unrecognised == names
+    lines = " ".join(grounding_coverage_lines(GroundingOutcome(plan), {"a.py"}))
+    for family, tool in names:
+        said = f"{family} (a line that names {tool} was not recognised)"
+        assert said in lines and f"{family} (no configured command)" not in lines
+    assert ("types with no configured tool: .py" in lines) is (
+        ("test", "pytest") not in names
+    )
+
+
+@pytest.mark.parametrize(
+    "install",
+    [
+        "PIP_NO_CACHE_DIR=1 pip install requests",
+        "A=1 npm ci",
+        "uv run pip install requests",
+        "python3.12 -m pip install requests",
+    ],
+)
+def test_an_install_behind_a_prefix_still_makes_the_chain_unreproducible(install):
+    """The check behind it is recognised past its own prefix, so the install
+    has to be too: run here, its failure would be the check's exit."""
+    plan = _plan_of(f"{install} && PYTHONPATH=. pytest")
+    assert plan.commands == ()
+    assert [command.tool for command in plan.unreproducible] == ["pytest"]
+
+
+def test_a_line_that_only_looks_for_a_tool_names_no_check():
+    """A probe or a path runs nothing: the types stay named as uncovered."""
+    plan = _plan_of(
+        "command -v shellcheck",
+        "if ! command -v eslint; then echo none; fi",
+        "test -x tools/mypy || exit 1",
+        "[ -f node_modules/.bin/jest ]",
+        "mkdir -p reports/pytest",
+        "rm -rf build/ruff",
+        "which black",
+    )
+    assert plan.commands == () and plan.unrecognised == ()
+    lines = " ".join(grounding_coverage_lines(GroundingOutcome(plan), {"a.sh", "b.py"}))
+    assert "not recognised" not in lines
+    assert "types with no configured tool: .py, .sh" in lines
+    # `command` without a query flag runs the tool.
+    assert _plan_of("command shellcheck a.sh").unrecognised == (("lint", "shellcheck"),)
+
+
+@pytest.mark.parametrize(
+    ("line", "scoped_line"),
+    [
+        ("uv run ruff check .", "uv run ruff check --force-exclude -- a.py"),
+        ("uv run -- ruff check .", "uv run -- ruff check --force-exclude -- a.py"),
+        ("uv run -m ruff check .", "uv run -m ruff check --force-exclude -- a.py"),
+        ("hatch run lint:ruff check .", "hatch run lint:ruff check --force-exclude -- a.py"),
+        ("poetry run ruff format --check .", "poetry run ruff format --check --force-exclude -- a.py"),
+        ('X="$HOME/a b" ruff check .', 'X="$HOME/a b" ruff check --force-exclude -- a.py'),
+        ("python3.12 -m ruff check .", "python3.12 -m ruff check --force-exclude -- a.py"),
+        ("cd pkg && uv run ruff check .", "cd pkg && uv run ruff check --force-exclude -- b.py"),
+        # The tool runs in another directory than the changed paths are named from.
+        ("uv run --directory pkg ruff check .", None),
+        ("uv run --unknown ruff check . && mypy", None),
+    ],
+)  # fmt: skip
+def test_a_check_behind_a_prefix_is_scoped_to_the_changed_files(line, scoped_line):
+    [scoped] = scope_commands(_plan_of(line).commands, {"a.py", "pkg/b.py"})
+    if scoped_line is None:
+        assert (scoped.scope, scoped.command.command) == (Scope.TREE, line)
+        return
+    assert scoped.scope is Scope.CHANGED
+    expected = scoped_line.replace("-- a.py", "-- a.py pkg/b.py")
+    assert scoped.command.command == expected
+
+
+def test_a_command_with_its_own_environment_counts_only_through_ci():
+    """`uv run` would build an environment in a sandbox with no network, and
+    fail for a reason that has nothing to do with the change."""
+    plan = _plan_of("uv run pytest", "mypy")
+    head = {(".github/workflows/ci.yml", "ci / gate"): Conclusion.SUCCESS}
+    backed, remaining = ci_backed_results(plan.commands, head)
+    assert remaining == () and backed[plan.commands[0]].via == "ci / gate"
+    lines = grounding_coverage_lines(
+        GroundingOutcome(plan, tuple(backed.values())), set()
+    )
+    assert (
+        "test uv run pytest the CI job passed (ran over the tree; in CI: ci / gate)"
+        in lines[0]
+    )
+
+    named, remaining = skip_own_environment(plan.commands, repo_setup=False)
+    assert remaining == (plan.commands[1],)
+    note = "needs its own environment, not reproducible here"
+    assert [result.note for result in named.values()] == [note]
+    # A declared setup may have prepared it.
+    assert skip_own_environment(plan.commands, repo_setup=True) == ({}, plan.commands)
+
+
+def test_a_red_run_in_its_own_environment_says_that_it_may_not_be_the_check():
+    """A declared setup need not have prepared the environment `uv run`
+    builds. The exit and the output stay, so a real failure is not hidden."""
+    plan = _plan_of("uv run pytest", "mypy")
+    own, plain = plan.commands
+    doubt = "may be the environment"
+
+    def shown(*results):
+        outcome = GroundingOutcome(plan, results)
+        block = grounding_evidence(
+            outcome, lens="reviewing-test-quality", changed=set(), nonce="f00dfeed"
+        )
+        return block, " ".join(grounding_coverage_lines(outcome, set()))
+
+    red = "error: No solution found when resolving dependencies"
+    for text in shown(
+        GroundingResult(own, exit=1, stderr_tail=red), GroundingResult(plain, exit=1)
+    ):
+        assert text.count(doubt) == 1
+        assert "uv run pytest" in text.split(doubt)[0] and "exit 1" in text
+    block, _lines = shown(GroundingResult(own, exit=1, stderr_tail=red))
+    assert red in block
+    for result in (
+        GroundingResult(own, exit=0),
+        GroundingResult(own, exit=0, via="ci / gate"),
+        GroundingResult(own, note="timed out"),
+        GroundingResult(plain, exit=1),
+    ):
+        assert not any(doubt in text for text in shown(result))
 
 
 def test_the_evidence_block_routes_the_results_by_family():

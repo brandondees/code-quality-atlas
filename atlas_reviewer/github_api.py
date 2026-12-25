@@ -307,6 +307,8 @@ def _check(resp: HttpResponse, url: str, answered: str, accept: str) -> None:
 
 
 def _why(status: int, accept: str) -> str:
+    if status == 401:
+        return ": the token was refused; it has expired or was revoked"
     if status == 403:
         return ": refused, not a rate limit; is an App permission missing?"
     if status == 406 and accept == _DIFF:

@@ -97,7 +97,7 @@ from atlas_reviewer.lens_loop import (
     default_reasoning_tokens,
     resolve_per_call,
 )
-from atlas_reviewer.limit_stop import LimitRefused, hit
+from atlas_reviewer.limit_stop import LENGTH_STOP, LimitRefused, hit
 from atlas_reviewer.openrouter import (
     OpenRouterProvider,
     SelectedEndpoints,
@@ -837,7 +837,7 @@ def _turn(
         # reservation as spent, and the controller ladders reading the
         # same refusal stop releasing a served, billed call at $0.
         raise _priced(
-            LimitRefused(hit("max_output_tokens", output_cap, "finish_reason=length")),
+            LimitRefused(hit("max_output_tokens", output_cap, LENGTH_STOP)),
             cost,
         )
     message = choice.get("message")

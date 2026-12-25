@@ -5919,6 +5919,44 @@ def test_the_grounding_pass_skips_a_command_that_keeps_timing_out():
     assert [result.note for result in outcome.results] == ["skipped: slow"] * 2
 
 
+def test_a_command_with_its_own_environment_waits_for_a_declared_setup():
+    """Issue #1533: with no CI result, `uv run pytest` is named and not run,
+    unless the repo's setup ran and did not fail."""
+    from types import SimpleNamespace
+
+    from atlas_reviewer.grounding import (
+        OWN_ENVIRONMENT_NOTE,
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.lens_loop import grounding_pass
+
+    suite = GroundingCommand(
+        "test", "uv run pytest", "pytest", "ci.yml", own_environment=True
+    )
+
+    def outcome(repo_setup, setup_failed):
+        bridge = SimpleNamespace(
+            session_limits=SessionLimits(),
+            setup_failed=setup_failed,
+            grounding_plan=lambda: GroundingPlan((suite,)),
+            head_files=lambda: {"calc.py": b"x = 1\n"},
+            grounding=lambda commands, **_limits: tuple(
+                GroundingResult(command, exit=0) for command in commands
+            ),
+        )
+        [result] = grounding_pass(
+            bridge, DIFF, frozenset({"calc.py"}), FakeClock(), None, None, None,
+            repo_setup,
+        ).results  # fmt: skip
+        return result.exit, result.note
+
+    assert outcome(repo_setup=False, setup_failed=False) == (None, OWN_ENVIRONMENT_NOTE)
+    assert outcome(repo_setup=True, setup_failed=True) == (None, OWN_ENVIRONMENT_NOTE)
+    assert outcome(repo_setup=True, setup_failed=False) == (0, "")
+
+
 def test_an_edited_workflow_fails_the_ci_backing_closed():
     """The plan parses the merge-base tree's workflows, and the backing
     comes from the head's own runs: a pull request that edits its
@@ -7266,3 +7304,21 @@ def test_the_addendum_names_suggestion_as_a_permitted_key_with_a_usable_example(
     assert [f.suggestion for f in parsed.findings] == [
         "    return list(range(first, last + 1))"
     ]
+
+
+def test_a_retry_after_a_length_stop_tells_the_model_to_keep_its_reasoning_short():
+    from atlas_reviewer.limit_stop import hit
+
+    stopped = AttemptOutcome(
+        Attestation.UNACKNOWLEDGED,
+        frozenset({Cause.OUTPUT_CAP}),
+        limit_hit=hit("max_output_tokens", 16000, "finish_reason=length"),
+    )
+    other = AttemptOutcome(Attestation.UNACKNOWLEDGED, frozenset({Cause.UNPARSED}))
+    from atlas_reviewer.lens_loop import _retry_preamble
+
+    text = _retry_preamble(stopped)
+    assert "keep your reasoning short" in text
+    assert "does not fit the model" not in text
+    assert "a turn used its whole output allowance" in text
+    assert "keep your reasoning short" not in _retry_preamble(other)

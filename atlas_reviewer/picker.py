@@ -353,18 +353,19 @@ def _hygiene_choice(pr_text: str) -> tuple[LensChoice, ...]:
 # The decisions log this repo reviews itself with. The heuristics below
 # cover a decisions log or decision record under the known directory
 # names, and ADR/RFC basenames; a root-level log under another name (a
-# `DECISIONS.md` at the repo root, say) matches none of them, and a shape
-# they miss costs one sentence -- the picker still applies the guideline
-# it already carries.
+# `DECISIONS.md` at the repo root, say) matches none of them, and the
+# picker then applies the guideline it already carries.
 DECISIONS_LOG = "docs/open-questions.md"
-# The directory names a decision record lives under, and the basename
-# prefix git convention gives ADR and RFC files. Heuristics, stated as
-# facts rather than enforced: naming a shape the diff does not have costs
-# one sentence; missing one leaves the picker to apply the guideline it
-# already carries.
+# The directory names a decision record lives under, and the file names ADR
+# and RFC files go by. A match adds two lenses to the review
+# (`shape_auto_includes`), so a wrong one costs two lens runs and a false
+# sentence in the draft (issue #1512): only documentation counts, and `adr`
+# or `rfc` only as a word of its own or before the number.
 _DECISION_DIRS = frozenset(
     {"adr", "adrs", "decisions", "decision-records", "rfc", "rfcs"}
 )
+_DECISION_NAME = re.compile(r"(?:adr|rfc)(?:[-_. ]|\d|$)")
+_PROSE_SUFFIXES = frozenset({".md", ".mdx", ".markdown", ".rst", ".adoc"})
 # Git's own rename records, extended-header lines before a section's first
 # hunk. A content line never starts with `rename`, so a multiline scan of
 # the raw diff reads only real records; a rename a diff serves as
@@ -377,10 +378,13 @@ _SHAPE_PATHS_SHOWN = 3
 def _is_decision_record(path: str) -> bool:
     lowered = path.lower()
     pure = PurePosixPath(lowered)
-    return (
+    # The suffix is read first: the docs tier loses to the tests tier, which
+    # takes `test_strategy.md` by its name.
+    prose = pure.suffix in _PROSE_SUFFIXES or _is_docs(path)
+    return prose and (
         lowered == DECISIONS_LOG
         or any(part in _DECISION_DIRS for part in pure.parts[:-1])
-        or pure.name.startswith(("adr", "rfc"))
+        or _DECISION_NAME.match(pure.name) is not None
     )
 
 
