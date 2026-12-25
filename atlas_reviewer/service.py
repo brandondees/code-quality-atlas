@@ -2523,7 +2523,7 @@ class Worker:
         self._telemetry.record(
             "service",
             "runner named",
-            {**fields, "runner": event_runner_name(job.event)},
+            {**fields, "runner_prefix": event_runner_name(job.event)},
         )
         token: contextvars.Token[FundingChoice | None] | None = None
         choice: FundingChoice | None = None

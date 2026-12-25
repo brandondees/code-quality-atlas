@@ -13,6 +13,8 @@ shapes match the 2026-11-06 live validation:
   the server holds the request while it waits, so the create rides its own
   longer window, `CREATE_WINDOW_S`, instead of the general control
   window), `GET` and `DELETE /v1/sprites/{name}`
+- `GET /v1/sprites`, the organization's Sprites a page at a time, for a
+  sweep by event (`names`), which refuses an answer it cannot read whole
 - `POST|GET /v1/sprites/{name}/policy/network` `{"rules": [...]}`
 - `POST /v1/sprites/{name}/policy/resources` `{"memory": {"limit_mb"}}`
 - `PUT /v1/sprites/{name}/fs/write?path=...` (Write File, the OpenAPI
@@ -47,7 +49,8 @@ check could otherwise hold cleanup (and the lock the watchdog and the
 final destroy share) open indefinitely. Each call is bounded on its own,
 not by the review's remaining deadline; `runner.CLEANUP_BUDGET_S` bounds
 a runner's cleanup as a whole, so it ends within that budget plus one
-such window.
+such window, counted from the create's answer when the create outlives the
+review's deadline.
 
 The token is sent only to the control plane; no method here can pass an
 environment, a connector, or caller-controlled bytes anywhere but the
@@ -107,6 +110,13 @@ REQUEST_ID_HEADERS = ("fly-request-id", "x-request-id", "request-id")
 # a stderr line. Generous against any real request id, bounded against a
 # hostile one.
 REQUEST_ID_MAX_CHARS = 128
+
+
+# The most pages of the Sprites list one read follows, so a server that
+# repeats a page cannot hold a sweep open, and the most names the API gives
+# in one page (its default is 50).
+LIST_MAX_PAGES = 100
+LIST_PAGE_NAMES = 500
 
 
 @dataclass(frozen=True)
@@ -311,6 +321,36 @@ def _write_response_size(resp: HttpResponse) -> int | None:
     return size if type(size) is int and size >= 0 else None
 
 
+def _names_page(resp: HttpResponse) -> tuple[list[str], str | None]:
+    """One page of the Sprites list: its names and the next page's token,
+    None on the last page. Anything it cannot read whole is refused."""
+    try:
+        data = json.loads(resp.body)
+    except (
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
+        raise BoundaryError("the Sprites list is not JSON") from exc
+    listed = data.get("sprites") if isinstance(data, dict) else None
+    more = data.get("has_more") if isinstance(data, dict) else None
+    if not isinstance(listed, list) or not isinstance(more, bool):
+        raise BoundaryError("the Sprites list names no sprites and has_more")
+    names: list[str] = []
+    for entry in listed:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            raise BoundaryError("the Sprites list holds an entry with no name")
+        names.append(name)
+    if not more:
+        return names, None
+    following = data.get("next_continuation_token")
+    if not isinstance(following, str) or not following:
+        raise BoundaryError("the Sprites list has more pages and names no next one")
+    return names, following
+
+
 class SpritesClient:
     # The Sprites 1 image carries the Tasks socket the guest holds run
     # against; wakefulness here is the in-Sprite Tasks API (D1007).
@@ -505,6 +545,29 @@ class SpritesClient:
         except NotFoundError:
             return False
         return True
+
+    def names(self, prefix: str) -> tuple[str, ...]:
+        """The organization's Sprites whose name starts with `prefix`, read
+        off `GET /v1/sprites`: `sprites` lists a page of them, each with its
+        `name`; `has_more` says whether another page follows, and
+        `next_continuation_token` names it. An answer in any other shape
+        raises, as does a list that does not end: a page read as the whole
+        list would report a Sprite that is still running as absent. The
+        server filters by `prefix` too, so the list stays short; the filter
+        here is the check on it."""
+        found: list[str] = []
+        query = {"prefix": prefix, "max_results": str(LIST_PAGE_NAMES)}
+        for _ in range(LIST_MAX_PAGES):
+            listed, following = _names_page(
+                self._call("GET", f"/v1/sprites?{urlencode(query)}")
+            )
+            found += (name for name in listed if name.startswith(prefix))
+            if following is None:
+                return tuple(dict.fromkeys(found))
+            query["continuation_token"] = following
+        raise BoundaryError(
+            f"the Sprites list did not end within {LIST_MAX_PAGES} pages"
+        )
 
     @property
     def org_key(self) -> str:

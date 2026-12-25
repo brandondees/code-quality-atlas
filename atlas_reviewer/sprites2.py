@@ -89,7 +89,8 @@ _ERROR_TEXT_CHARS = 200
 BETA_HEADER = "Sprites-Api-Beta"
 BETA_VERSION = "2026-12-01"
 # The create answers once the Sprite is running, which the beta docs say
-# can take minutes; the caller's own deadline bounds the wait above this.
+# can take minutes. The caller's deadline does not cut this window short: a
+# create sent just before it ends this much later at most.
 DEFAULT_CREATE_TIMEOUT_S = 600.0
 # The memory cap the create's config carries, in GiB, mirroring the
 # Sprites 1 provisioning's 1024 MB at the granularity Sprites 2's

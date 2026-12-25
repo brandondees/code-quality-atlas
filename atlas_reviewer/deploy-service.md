@@ -804,14 +804,17 @@ own `state/` holds the record. The per-PR round log (D74) lives at
 `/data/rounds/<repo>-<pr>.jsonl`, outside the run directory, and stays
 when the job ends.
 
-A leftover Sprite is named the way the README states it:
+A leftover Sprite's name starts the way the README states it:
 `cqa-rev-pr<PR>-<first 12 of the head SHA>-<8 hex of a SHA-256 over repo,
-PR, and SHA>`. The same name is the `runner` field on the `runner named`
-line in `/data/service.jsonl`, which the ssh tail earlier in this runbook
-shows while the Machine is up. A name that is still running can also be
-read in the Sprites console by the `cqa-rev-` prefix. Sweep each leftover
-with `--runner` and that name, from a machine that holds the token of
-the organization the review ran on: `ATLAS_SPRITES_TOKEN` for the
+PR, and SHA>`, and goes on with parts only that runner has. The start is
+the `runner_prefix` field on the `runner named` line in
+`/data/service.jsonl`, which the ssh tail earlier in this runbook shows
+while the Machine is up. It is not a runner's name: a sweep of it finds
+nothing and still says `verified absent`. The full name is on a
+`runners left` line and, for a Sprite that is still running, in the
+Sprites console by that prefix. Sweep each leftover with `--runner` and
+its full name, from a machine that holds the token of the organization the
+review ran on: `ATLAS_SPRITES_TOKEN` for the
 default backend, or `ATLAS_SPRITES_BACKEND=sprites2` and
 `ATLAS_SPRITES2_TOKEN` for a beta review -- a sweep talks to one
 organization, and its 404 clears a ledger record only for runners that
@@ -835,5 +838,5 @@ python -m atlas_reviewer sweep --runner "$RUNNER" --force-live
 flyp apps destroy "$APP" --yes
 ```
 
-`$RUNNER` is the `cqa-rev-` name. The destroy deletes the app's volumes.
+`$RUNNER` is the full `cqa-rev-` name. The destroy deletes the app's volumes.
 It does not destroy the one-off app `atlas-reviewer`.

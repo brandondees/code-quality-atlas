@@ -634,6 +634,12 @@ class SpritesApi(Protocol):
 
     def exists(self, name: str) -> bool: ...
 
+    def names(self, prefix: str) -> tuple[str, ...]:
+        """Every Sprite of the organization whose name starts with
+        `prefix`. Raises when the list cannot be read to its end, so an
+        empty answer means there is none."""
+        ...
+
 
 class RunnerLedger(Protocol):
     """Durable record of runners that may still exist, written *before*

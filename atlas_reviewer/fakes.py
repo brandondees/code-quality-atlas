@@ -569,6 +569,10 @@ class FakeSprites:
             with self._lock:
                 self._sprites.pop(name, None)
 
+    def names(self, prefix: str) -> tuple[str, ...]:
+        self._record("names", prefix)
+        return tuple(name for name in self.live_names() if name.startswith(prefix))
+
     def exists(self, name: str) -> bool:
         self._record("exists", name)
         with self._lock:
