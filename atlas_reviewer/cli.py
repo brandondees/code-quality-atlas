@@ -365,6 +365,7 @@ from atlas_reviewer.runner import (
     run_disposable,
     run_session,
     runner_name,
+    runners_named,
     sweep,
 )
 from atlas_reviewer.snapshot import (
@@ -1086,7 +1087,9 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
             )
         else:
             runner = event_runner_name(event)
-            err.write(f"atlas_reviewer: runner Sprite for this review: {runner}\n")
+            err.write(
+                f"atlas_reviewer: runner Sprite for this review: {runner}-<random>\n"
+            )
             wiring = _live_wiring(
                 args, env, event, provider, telemetry, runner, run.credentials
             )
@@ -3019,6 +3022,7 @@ def _fleet_for(
 def _cmd_sweep(args: argparse.Namespace, run: _Run) -> int:
     env, out = run.env, run.out
     named = _named_runners(args)
+    event = load_event(Path(args.event)) if args.event else None
     api = args.sprites_factory(env)
     # The ledger lists a live review's runner too; sweeping during a review
     # would destroy it mid-run, so sweep waits its turn like review does.
@@ -3026,6 +3030,13 @@ def _cmd_sweep(args: argparse.Namespace, run: _Run) -> int:
         backend = _sprites_backend(env)
         ledger = FileLedger(_state_dir(args, env) / "runners.ledger", backend=backend)
         _require_force_live(args, ledger.pending())
+        if event is not None:
+            found = _event_runners(api, event)
+            named += found
+            out.write(
+                f"{event_runner_name(event)}: {len(found)} Sprite(s) of this "
+                "event in the organization\n"
+            )
         for name in named:
             ledger.record(name)
         results = sweep(api, ledger, backend=backend)
@@ -3053,21 +3064,37 @@ def _named_runners(args: argparse.Namespace) -> list[str]:
     """Runners to add to this machine's ledger before sweeping it: a review
     on another machine recorded them in a ledger this one cannot read."""
     names = list(args.runner)
-    if args.event:
-        names.append(event_runner_name(load_event(Path(args.event))))
     for name in names:
         if not _RUNNER_NAME.fullmatch(name):
             raise UsageError(
                 f"--runner must be a {RUNNER_PREFIX}* name of lowercase letters, "
                 f"digits and hyphens, got {name!r}"
             )
-    if names and not args.force_live:
+    if (names or args.event) and not args.force_live:
         raise UsageError(
             "no lock covers a runner recorded on another machine, so a review "
             "still running there would lose its runner mid-run. Check that no "
             "review of that commit is running, then add --force-live"
         )
     return names
+
+
+def _event_runners(api: SpritesApi, event: PrEvent) -> list[str]:
+    """The Sprites that reviews of `event` made. Each is named after the
+    event plus parts the event does not give (a digest of the lens, a random
+    ending), so they are read off the organization's list. The hyphen keeps
+    another pull request's or commit's Sprites out."""
+    base = event_runner_name(event)
+    try:
+        listed = runners_named(api, base)
+    except BoundaryError as exc:
+        raise BoundaryError(
+            f"cannot list the organization's Sprites ({exc}), so this sweep "
+            "cannot tell whether a runner of this event is left. Nothing was "
+            "destroyed. Sweep each by its full name with `sweep --runner NAME "
+            f"--force-live`; every one starts with {base}"
+        ) from exc
+    return [name for name in listed if name == base or name.startswith(f"{base}-")]
 
 
 def _require_force_live(args: argparse.Namespace, pending: Sequence[str]) -> None:
@@ -4014,7 +4041,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     swp.add_argument(
         "--event",
-        help="also destroy the runner a review of this event file is named",
+        help="also destroy every runner that reviews of this event file made",
     )
     swp.add_argument(
         "--force-live",

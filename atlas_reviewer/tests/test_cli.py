@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from atlas_reviewer.ports import (
     BoundaryError,
     KeyRefusedError,
     NotFoundError,
+    RateLimitedError,
     RefusedError,
     StreamTimeoutError,
 )
@@ -39,6 +41,7 @@ from atlas_reviewer.runner import (
     EGRESS_SETTLE_ATTEMPTS,
     EGRESS_TAG,
     event_runner_name,
+    lens_runner_name,
 )
 from atlas_reviewer.service_run import POSTABLE_EXITS
 from atlas_reviewer.sprites2 import Sprites2Client
@@ -1979,7 +1982,8 @@ def test_a_pending_stop_is_not_dropped_when_the_command_fails(tmp_path, kind):
 def test_a_live_review_prints_its_event_runner_name_before_creating_it(
     tmp_path, monkeypatch
 ):
-    """The printed name is the event's deterministic base; the Sprite the
+    """The printed name is the event's deterministic base, marked as only
+    the start of the name; the Sprite the
     runner actually creates carries the per-attempt nonce that makes the
     name this review's own, and the pre-create existence check is the
     base's."""
@@ -1990,7 +1994,7 @@ def test_a_live_review_prints_its_event_runner_name_before_creating_it(
     code, _, err = _offline_live_review(tmp_path, monkeypatch, api)
     assert code == cli.EXIT_INCOMPLETE, err
     assert err.startswith(
-        f"atlas_reviewer: runner Sprite for this review: {EVENT_RUNNER}\n"
+        f"atlas_reviewer: runner Sprite for this review: {EVENT_RUNNER}-<random>\n"
     )
     assert api.calls.index(("exists", EVENT_RUNNER)) < api.calls.index(
         ("create", sprite_name)
@@ -2099,6 +2103,85 @@ def test_sweep_destroys_a_runner_named_on_the_command_line(tmp_path):
     )
     assert api.live_names() == ()
     assert (tmp_path / "runners.ledger").read_text() == ""
+
+
+def _sweep_event(tmp_path, api):
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "sweep", "--event", EVENT, "--force-live"],
+        env={}, out=out, err=err, sprites_factory=lambda env: api,
+    )  # fmt: skip
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_sweep_by_event_destroys_every_runner_a_live_review_of_it_made(tmp_path):
+    """A live review's names go on past what the event gives (#1460). Those
+    of another commit, another repository or another pull request stay."""
+    event = cli.load_event(Path(EVENT))
+    left = (
+        f"{lens_runner_name(event, 'a-lens')}-0123456789",
+        f"{EVENT_RUNNER}-base-0123456789",
+        f"{EVENT_RUNNER}-0123456789",
+    )
+    others = (
+        event_runner_name(replace(event, head_sha="f" * 40)) + "-0123456789",
+        event_runner_name(replace(event, repo="other/repo")) + "-0123456789",
+        event_runner_name(replace(event, pr_number=event.pr_number + 1)),
+        f"{EVENT_RUNNER}0-0123456789",
+    )
+    api = FakeSprites()
+    for name in (*left, *others):
+        api.create(name)
+    code, out, _ = _sweep_event(tmp_path, api)
+    assert code == cli.EXIT_OK
+    assert f"{EVENT_RUNNER}: 3 Sprite(s) of this event in the organization" in out
+    for name in left:
+        assert f"{name}: destroyed (verified absent)" in out
+    assert sorted(api.live_names()) == sorted(others)
+
+
+def test_sweep_by_event_says_when_the_organization_has_no_runner_of_it(tmp_path):
+    code, out, _ = _sweep_event(tmp_path, FakeSprites())
+    assert code == cli.EXIT_OK
+    assert f"{EVENT_RUNNER}: 0 Sprite(s) of this event in the organization" in out
+    assert "verified absent" not in out
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [RateLimitedError("Sprites HTTP 429"), BoundaryError("Sprites HTTP 503")],
+    ids=["429", "503"],
+)
+def test_sweep_by_event_reads_the_list_again_after_a_brief_refusal(tmp_path, failure):
+    class Busy(FakeSprites):
+        refusals = 2
+
+        def names(self, prefix):
+            listed = super().names(prefix)
+            if self.refusals:
+                self.refusals -= 1
+                raise failure
+            return listed
+
+    api = Busy()
+    api.create(f"{EVENT_RUNNER}-0123456789")
+    code, out, _ = _sweep_event(tmp_path, api)
+    assert code == cli.EXIT_OK
+    assert f"{EVENT_RUNNER}: 1 Sprite(s) of this event in the organization" in out
+    assert [call[0] for call in api.calls].count("names") == 3
+    assert api.live_names() == ()
+
+
+def test_sweep_by_event_that_cannot_read_the_list_never_reports_absence(tmp_path):
+    api = FakeSprites(fail_on={"names": BoundaryError("the Sprites list is not JSON")})
+    api.create(f"{EVENT_RUNNER}-0123456789")
+    code, out, err = _sweep_event(tmp_path, api)
+    assert code == cli.EXIT_BOUNDARY
+    assert "absent" not in out
+    assert "cannot list the organization's Sprites" in err
+    assert "sweep --runner NAME --force-live" in err
+    assert api.live_names() == (f"{EVENT_RUNNER}-0123456789",)
+    assert "delete" not in [call[0] for call in api.calls]
 
 
 def test_sweep_derives_the_runner_name_from_an_event_file(tmp_path):

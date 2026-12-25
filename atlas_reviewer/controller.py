@@ -481,7 +481,7 @@ def _run_tools(
     # only shrinks what a tarball that was already going to be fetched
     # then has to upload.
     fetched_bytes = len(tarball)
-    tarball = strip_unreviewable_binaries(tarball)
+    tarball = strip_unreviewable_binaries(tarball, config.unpack)
     if len(tarball) != fetched_bytes:
         # Recorded so a later skip/failure on this tarball's size can be
         # traced back to what was dropped, rather than reading as an

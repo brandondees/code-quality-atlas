@@ -28,6 +28,7 @@ from atlas_reviewer.ports import (
     RefusedError,
     ResponseTooLargeError,
     StreamTimeoutError,
+    TransportTimeoutError,
 )
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import (
@@ -545,7 +546,8 @@ def test_a_sprite_landing_after_the_cleanup_is_not_deleted_at_the_final_destroy(
 def test_a_create_whose_cleanup_fails_stays_in_the_ledger_for_a_sweep():
     """When the delete or its verification itself fails, the name cannot
     be known absent, so no retry starts over it and the ledger entry
-    stands for `sweep --force-live`."""
+    stands for `sweep --force-live`. The delete itself is sent on the whole
+    verdict schedule first (#1457)."""
     api = _acting_create(_SUCCESS_STALL, 10**9)(rules=OK_RULES)
 
     def failing_delete(name):
@@ -556,7 +558,7 @@ def test_a_create_whose_cleanup_fails_stays_in_the_ledger_for_a_sweep():
     ledger = MemoryLedger()
     outcome = run(api, ledger)
     assert outcome.report.status is RunnerStatus.FAILED
-    assert ops(api) == ["create", "delete"]
+    assert ops(api) == ["create", *["delete"] * (1 + VERDICT_RETRIES)]
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
 
@@ -1789,6 +1791,9 @@ def test_watchdog_destroys_a_hung_exec_at_the_deadline():
 
 
 def test_watchdog_and_final_destroys_are_told_apart_and_a_404_is_not_an_error():
+    """The final destroy asks nothing again for a Sprite the watchdog
+    already saw gone (#1458); a sweep of a name that is already absent
+    still gets its 404, and that is not an error."""
     api = FakeSprites(rules=OK_RULES, hang_on="ruff check")
     _, events = run_traced(api, deadline_s=0.05)
     destroys = [e for e in events if e.phase in {"destroy", "verify"}]
@@ -1804,11 +1809,17 @@ def test_watchdog_and_final_destroys_are_told_apart_and_a_404_is_not_an_error():
             ("outcome", "ok", None),
         ],
         "final": [
-            ("delete attempt 1", "ok", "already absent"),
-            ("existence check", "ok", None),
+            ("already verified absent", "ok", None),
             ("outcome", "ok", None),
         ],
     }
+    telemetry = Telemetry(FakeClock())
+    destroy_runner(api, MemoryLedger(), NAME, telemetry)
+    assert [(e.step, e.status, e.fields.get("result")) for e in telemetry.events] == [
+        ("delete attempt 1", "ok", "already absent"),
+        ("existence check", "ok", None),
+        ("outcome", "ok", None),
+    ]
 
 
 def test_a_late_create_after_the_watchdog_is_never_reported_completed():
@@ -1930,7 +1941,9 @@ class _WatchdogDone:
             self.done.set()
 
 
-def _run_with_create_held_past_the_watchdog(on_created=None):
+def _run_with_create_held_past_the_watchdog(
+    on_created=None, clock=None, deadline_s=0.01
+):
     """The run's own deadline uses a clock that never moves, so only the
     wall-clock watchdog fires. `create` blocks until the watchdog's destroy
     has finished, then lands -- the late create the watchdog cannot see."""
@@ -1950,7 +1963,7 @@ def _run_with_create_held_past_the_watchdog(on_created=None):
     telemetry = Telemetry(SystemClock(), signal, scrub=_no_secrets)
     outcome = run_disposable(
         api, ledger, RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
-        deadline_s=0.01, clock=FakeClock(), telemetry=telemetry,
+        deadline_s=deadline_s, clock=clock or FakeClock(), telemetry=telemetry,
     )  # fmt: skip
     return api, ledger, outcome, seen, telemetry.events
 
@@ -2017,7 +2030,7 @@ def test_delete_error_is_retried_then_reported_unverified():
         MemoryLedger(),
     )
     outcome = run(api, ledger)
-    assert ops(api).count("delete") == 2
+    assert ops(api).count("delete") == 1 + VERDICT_RETRIES
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
 
@@ -3473,6 +3486,110 @@ def test_a_long_tool_run_is_launched_and_polled_not_held_in_band(monkeypatch):
         if c[0] == "exec"
         and ("atlas-detach-launch" in c[2] or "atlas-detach-poll" in c[2])
     )
+
+
+def _lost_polls(clock, failure, times):
+    """A fake whose first `times` polls of the `tests` command take their
+    whole window and then raise `failure`; the clock moves by the waits the
+    runner takes, too."""
+
+    class LostPolls(FakeSprites):
+        polls = 0
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if DETACHED_POLL_TAG in argv[-1]:
+                self.polls += 1
+                if self.polls <= times:
+                    clock.advance(timeout_s)
+                    raise failure
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    return LostPolls(rules=(ExecRule("run-the-tests", "3 passed", 0),))
+
+
+def _run_long_command(monkeypatch, clock, api):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
+    telemetry, seen = Telemetry(clock), []
+    report = run_session(
+        api, MemoryLedger(),
+        lambda s: seen.append(s.exec("tests", "run-the-tests", budget_s=600.0)) or "ran",
+        name=NAME, deadline_s=3600.0, clock=clock, telemetry=telemetry,
+    )  # fmt: skip
+    missed = [e for e in telemetry.events if e.step == "tests (poll unanswered)"]
+    return report, seen, missed
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        StreamTimeoutError("no output frame", first_byte=True),
+        StreamTimeoutError("cut", b"\x01" + START_MARKER.encode() + b"\n"),
+        TransportTimeoutError("The read operation timed out"),
+    ],
+    ids=["silent", "start-marker-only", "socket"],
+)
+def test_an_unanswered_poll_is_not_the_commands_failure(monkeypatch, failure):
+    """The command goes on while a poll goes unanswered, and may be what
+    starved it: the next poll reads the result (#1459)."""
+    clock = FakeClock()
+    api = _lost_polls(clock, failure, 2)
+    report, seen, missed = _run_long_command(monkeypatch, clock, api)
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert seen == [(0, "3 passed")]
+    assert api.polls == 3
+    assert [(e.status, e.fields["polls"]) for e in missed] == [(ERROR, 1), (ERROR, 2)]
+
+
+def test_polls_that_are_never_answered_end_with_the_commands_budget(monkeypatch):
+    clock = FakeClock()
+    silent = StreamTimeoutError("no output frame", first_byte=True)
+    api = _lost_polls(clock, silent, 10**9)
+    report, seen, _ = _run_long_command(monkeypatch, clock, api)
+    assert report.status is RunnerStatus.FAILED
+    assert seen == []
+    assert "never wrote its exit marker within its 600s budget" in report.note
+    assert 600.0 <= clock.monotonic() < 700.0
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RefusedError("Sprites HTTP 403 for POST"),
+        StreamTimeoutError("the body stalled", response_status=403),
+        StreamTimeoutError(
+            "cut", b"\x01" + f"{START_MARKER}\n{DETACHED_RC_TAG}0\nhalf an".encode()
+        ),
+    ],
+    ids=["4xx", "stalled-4xx", "stalled-in-the-result"],
+)
+def test_a_poll_that_was_answered_fails_the_command_at_once(monkeypatch, failure):
+    clock = FakeClock()
+    api = _lost_polls(clock, failure, 10**9)
+    report, seen, _ = _run_long_command(monkeypatch, clock, api)
+    assert report.status is RunnerStatus.FAILED
+    assert seen == []
+    assert api.polls == 1
+
+
+def test_a_long_poll_ends_by_the_clock_in_a_busy_guest(tmp_path):
+    """The generated script, in a guest where each turn of its loop costs
+    four times its sleep: a wait counted in turns would last 12 s, past the
+    poll's own window (#1459)."""
+    from atlas_reviewer.runner import _detached_poll_script
+
+    (tmp_path / "started").write_text("started\n")
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "sleep").write_text("#!/bin/sh\nexec /bin/sleep 0.4\n")
+    (stubs / "sleep").chmod(0o755)
+    began = time.monotonic()
+    done = subprocess.run(
+        ["/bin/sh", "-c", _detached_poll_script(str(tmp_path), wait_s=3.0)],
+        env={"PATH": f"{stubs}:/usr/bin:/bin"}, capture_output=True, text=True,
+        check=True, timeout=60,
+    )  # fmt: skip
+    assert done.stdout.strip() == DETACHED_WAIT_TAG
+    assert 1.5 < time.monotonic() - began < 6.0
 
 
 def test_a_detached_launch_that_ran_before_its_500_is_not_duplicated(monkeypatch):
@@ -5195,12 +5312,21 @@ def test_a_probe_start_failure_joins_the_started_sibling(monkeypatch):
 def test_destroy_attempts_and_verification_are_recorded_when_delete_fails():
     api = FakeSprites(rules=OK_RULES, fail_on={"delete": BoundaryError("HTTP 500")})
     _, events = run_traced(api)
-    tail = [(e.phase, e.step, e.status) for e in events[-3:]]
-    assert tail == [
-        ("destroy", "delete attempt 1", "error"),
-        ("destroy", "delete attempt 2", "error"),
+    steps = [(e.phase, e.step, e.status) for e in events if e.phase == "destroy"]
+    tries = range(1, 1 + VERDICT_RETRIES)
+    assert steps == [
+        *(
+            event
+            for n in tries
+            for event in (
+                ("destroy", f"delete attempt {n}", "error"),
+                ("destroy", "retried", "error"),
+            )
+        ),
+        ("destroy", f"delete attempt {1 + VERDICT_RETRIES}", "error"),
         ("destroy", "outcome", "ok"),
     ]
+    assert events[-1].step == "outcome"
     assert events[-1].fields == {
         "trigger": "final",
         "cleanup": (
@@ -5623,7 +5749,9 @@ def test_each_failed_delete_attempt_is_labelled_with_its_own_attempt():
     assert [e.error.split(" failed")[0] for e in deletes] == [
         f"destroy / {e.step}" for e in deletes
     ]
-    assert {e.step for e in deletes} == {"delete attempt 1", "delete attempt 2"}
+    assert [e.step for e in deletes] == [
+        f"delete attempt {n}" for n in range(1, 2 + VERDICT_RETRIES)
+    ]
 
 
 class _SlowDeletes(FakeSprites):
@@ -5665,6 +5793,117 @@ def test_no_cleanup_call_starts_after_the_cleanup_budget(fails):
     ]
 
 
+def _brownout(clock, op, failure, seconds):
+    """A fake whose first `seconds` of `op` calls, from the first one on,
+    are answered with `failure`, on the run's clock."""
+
+    class _Brownout(FakeSprites):
+        since = None
+
+        def _record(self, *call):
+            super()._record(*call)
+            if call[0] == op:
+                if self.since is None:
+                    self.since = clock.monotonic()
+                if clock.monotonic() - self.since < seconds:
+                    raise failure
+
+    return _Brownout
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        BoundaryError("Sprites HTTP 503"),
+        RateLimitedError("Sprites HTTP 429", retry_after=4.0),
+    ],
+    ids=["503", "429"],
+)
+@pytest.mark.parametrize("op", ["delete", "exists"])
+def test_cleanup_waits_out_a_brief_refusal(monkeypatch, op, failure):
+    """A 503 or 429 that lasts a few seconds costs cleanup a wait, not the
+    Sprite: the runner ends deleted, verified, with an empty ledger
+    (#1457)."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
+    monkeypatch.setattr("random.uniform", lambda low, high: high)
+    api, ledger = _brownout(clock, op, failure, 4.0)(rules=OK_RULES), MemoryLedger()
+    outcome = run(api, ledger, clock=clock, deadline_s=600.0)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ops(api).count(op) > 1
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+
+
+@pytest.mark.parametrize("op", ["delete", "exists"])
+def test_cleanup_does_not_start_a_wait_its_budget_cannot_hold(monkeypatch, op):
+    """A Retry-After past the cleanup budget ends the retries at once: a
+    wait that uses up the budget leaves no time for the call after it."""
+    slept = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    refusal = RateLimitedError("Sprites HTTP 429", retry_after=CLEANUP_BUDGET_S * 2)
+    api, ledger = FakeSprites(rules=OK_RULES, fail_on={op: refusal}), MemoryLedger()
+    outcome = run(api, ledger)
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ops(api).count(op) == 1
+    assert slept == []
+    assert ledger.pending() == (NAME,)
+
+
+@pytest.mark.parametrize("op", ["delete", "exists"])
+def test_a_cleanup_answer_that_says_not_retryable_is_final(op):
+    refusal = BoundaryError("Sprites HTTP 500")
+    refusal.retryable = False
+    api = FakeSprites(rules=OK_RULES, fail_on={op: refusal})
+    assert run(api).report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ops(api).count(op) == 1
+
+
+def test_a_lost_creates_cleanup_waits_out_the_delete_lag(monkeypatch):
+    """A backend that still lists a Sprite just after its delete does not
+    cost an owned run its second create: the cleanup re-checks as the final
+    destroy does (#1457)."""
+    _owned_run(monkeypatch, ["aaaa", "bbbb"])
+
+    class Lagging(_acting_create(_SUCCESS_STALL, 1)):
+        delete_settle_rechecks = 3
+        lagging = 1
+
+        def exists(self, name):
+            present = super().exists(name)
+            if self.lagging:
+                self.lagging -= 1
+                return True
+            return present
+
+    api, ledger = Lagging(rules=OK_RULES), MemoryLedger()
+    outcome = run(api, ledger, unique_names=True)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ops(api)[:5] == ["create", "delete", "exists", "exists", "create"]
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+
+
+def test_a_lost_creates_cleanup_retries_only_until_the_deadline(monkeypatch):
+    """The retries of a lost create's cleanup are bounded by the run's
+    deadline, not by the cleanup budget the final destroy has."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
+    monkeypatch.setattr("random.uniform", lambda low, high: high)
+    api = _acting_create(_SUCCESS_STALL, 1)(
+        rules=OK_RULES, fail_on={"delete": BoundaryError("Sprites HTTP 503")}
+    )
+    ledger = MemoryLedger()
+    outcome = run(api, ledger, clock=clock, deadline_s=5.0)
+    # Waits of 1 s and 2 s fit; the next, 4 s, does not.
+    assert ops(api) == ["create", "delete", "delete", "delete"]
+    assert clock.monotonic() < 5.0
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+
+
 def test_the_final_destroy_stops_waiting_for_a_hung_watchdog_destroy():
     """The watchdog's delete hangs past the cleanup budget while holding
     the destroy lock; the final destroy gives up instead of waiting it
@@ -5698,6 +5937,62 @@ def test_the_final_destroy_stops_waiting_for_a_hung_watchdog_destroy():
     assert ledger.pending() == (NAME,)
     assert sweep(api, ledger) == {NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, True)}
     assert api.live_names() == ()
+
+
+def test_a_base_disposed_long_after_its_watchdog_deleted_it_is_verified():
+    """The watchdog deleted the base and saw it gone; the review's own
+    dispose comes after the merge call, past the cleanup budget. It asks
+    nothing again and clears the ledger, instead of naming a Sprite that is
+    gone as left behind (#1458)."""
+    clock, signal = FakeClock(), _WatchdogDone()
+    api, ledger = FakeSprites(rules=OK_RULES), MemoryLedger()
+    prepared = prepare_sprite(
+        api, ledger, lambda session: "staged", name=NAME, deadline_s=1.0,
+        clock=clock, telemetry=Telemetry(SystemClock(), signal, scrub=_no_secrets),
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.COMPLETED, prepared.note
+    assert signal.done.wait(_SYNC_WAIT_S), "the watchdog never finished"
+    assert api.live_names() == ()
+    assert ledger.pending() == (prepared.name,)
+    clock.advance(CLEANUP_BUDGET_S + 1)
+    asked = len(api.calls)
+    assert prepared.dispose().cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert len(api.calls) == asked
+    assert ledger.pending() == ()
+
+
+def test_a_create_that_outlives_the_deadline_by_the_cleanup_budget_is_deleted():
+    """The watchdog had nothing to delete while the create was in flight,
+    so it spent none of the cleanup budget: the Sprite that lands more than
+    a budget later is still deleted and verified (#1458)."""
+    clock = FakeClock()
+    api, ledger, outcome, seen, _ = _run_with_create_held_past_the_watchdog(
+        on_created=lambda api: clock.advance(CLEANUP_BUDGET_S + 1),
+        clock=clock,
+        deadline_s=1.0,
+    )
+    assert seen["live"] == (NAME,)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+
+
+def test_a_retried_create_that_settles_gets_a_whole_cleanup_budget():
+    """A watchdog that fires between two create attempts checks the cleaned
+    name and starts the budget; the retry already on its way can still
+    settle, and its Sprite's cleanup starts from the whole budget (#1458)."""
+    clock, api, ledger = FakeClock(), FakeSprites(), MemoryLedger()
+    ledger.record(NAME)
+    create = _Create("cleaned")
+    destroyer = _Destroyer(api, ledger, NAME, Telemetry(clock), create, clock)
+    destroyer.destroy("watchdog")
+    clock.advance(CLEANUP_BUDGET_S + 1)
+    api.create(NAME)
+    create.outcome = "settled"
+    assert destroyer.destroy("final") is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
 
 
 def test_the_watchdog_timer_captures_the_runners_span_context(monkeypatch):

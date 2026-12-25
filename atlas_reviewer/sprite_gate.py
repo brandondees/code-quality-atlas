@@ -487,6 +487,9 @@ class ReviewGate:
     def exists(self, name: str) -> bool:
         return self._api.exists(name)
 
+    def names(self, prefix: str) -> tuple[str, ...]:
+        return self._api.names(prefix)
+
     # The fork-flow operations: the gate delegates them to the api it
     # wraps, so a gated review on a backend that carries them (the beta)
     # forks through the gate, and one that does not (Sprites 1) answers

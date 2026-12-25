@@ -4,9 +4,11 @@
 Lifecycle, in order, every step checked against the deadline before it
 starts and recorded as a telemetry event (`atlas_reviewer.telemetry`).
 Execs get the remaining deadline as their window; a control-plane call is
-bounded by the client's own window (`sprites_api`, 30s by default), and
-all of a runner's cleanup by `CLEANUP_BUDGET_S` from its first destroy, so
-cleanup ends at most that plus one call window after it starts:
+bounded by the client's own window (`sprites_api`, 30s by default; a
+create's is longer, and is not cut to the remaining deadline), and all of a
+runner's cleanup by `CLEANUP_BUDGET_S` from the first destroy that has a
+Sprite to end, so cleanup ends at most that plus one call window after it
+starts:
 
 0. refuse a source archive over the upload cap, or one that is
    unreadable or unpacks past its size or member cap (`source_archive`)
@@ -165,6 +167,7 @@ from atlas_reviewer.sprite_hold import (
     ExecTaskClient,
     create_hold,
     exec_task_name,
+    unanswered,
 )
 from atlas_reviewer.stops import held
 from atlas_reviewer.telemetry import (
@@ -343,9 +346,10 @@ STDIN_SEND_MIN_BYTES_S = 256 * 1024
 # the review wall still bounds the phase as a whole.
 SETUP_BOUND_S = 900
 SETUP_BUDGET_S = SETUP_BOUND_S + 30.0
-# From the first destroy of a runner, shared by the watchdog's and the
-# final one: no control-plane call starts after it, so cleanup ends
-# within this plus one call window (`SpritesClient` timeout_s, 30s).
+# From the first destroy of a runner that has a Sprite to end, shared by
+# the watchdog's and the final one: no control-plane call starts after it,
+# so cleanup ends within this plus one call window (`SpritesClient`
+# timeout_s, 30s).
 CLEANUP_BUDGET_S = 60.0
 # The read-after-delete lag some backends show: a delete the control
 # plane confirmed can still be followed by an existence check that
@@ -892,8 +896,10 @@ def runner_name(
 
 
 def event_runner_name(event: PrEvent) -> str:
-    """One name per PR commit, so a runner that outlived its controller can
-    be found and deleted from the event alone. The digest keeps two repos
+    """What the name of every runner of one PR commit starts with, so one
+    that outlived its controller can be found in the organization's list
+    from the event alone (`sweep --event`). A live review adds more to it: a
+    lens's digest or `base`, and a random ending. The digest keeps two repos
     with the same PR number and commit apart."""
     key = f"{event.repo}\n{event.pr_number}\n{event.head_sha}".encode()
     digest = hashlib.sha256(key).hexdigest()[:8]
@@ -1042,11 +1048,24 @@ class _Destroyer:
         self.deleted = False
         # Set once the runner's own thread is past its last destroy.
         self.ended = threading.Event()
+        # Set once the Sprite this run's settled create made was deleted
+        # and verified absent: nothing of this run's can appear after it.
+        self._verified_gone = False
         self._budget_start: float | None = None
+        self._budget_of: CreateOutcome = "not started"
 
     @property
     def gone(self) -> bool:
         return self._status is CleanupStatus.DESTROYED_VERIFIED
+
+    @property
+    def left_behind(self) -> str:
+        """The runner's name while nothing shows it gone or never made. A
+        destroy from outside can find no create just before one is sent, so
+        "never made" counts only once the runner's own thread has said it."""
+        if self._status is CleanupStatus.NOT_CREATED and self.ended.is_set():
+            return ""
+        return "" if self.gone else self._name
 
     def rename(self, name: str) -> None:
         """The create retry's fresh name: after a rotation, every delete
@@ -1055,8 +1074,19 @@ class _Destroyer:
             self._name = name
 
     def _budget_left(self) -> float:
-        if self._budget_start is None:
+        """Seconds in which cleanup may still start a call. The budget
+        starts with the first destroy that has a Sprite to end, so one that
+        ran while the create was in flight spends none of it, and it starts
+        again when a retried create settles after an earlier attempt's
+        `cleaned` name was checked."""
+        outcome = self._create.outcome
+        if outcome not in ("settled", "cleaned"):
+            return CLEANUP_BUDGET_S
+        if self._budget_start is None or (
+            outcome == "settled" and self._budget_of != "settled"
+        ):
             self._budget_start = self._clock.monotonic()
+            self._budget_of = outcome
         return CLEANUP_BUDGET_S - (self._clock.monotonic() - self._budget_start)
 
     def destroy(self, trigger: Trigger) -> CleanupStatus:
@@ -1064,8 +1094,10 @@ class _Destroyer:
         while `create` is still in flight. Any other trigger destroys
         again even after one of them did, because a create in flight then
         can settle after it; for the same reason neither clears the ledger
-        entry. No trigger deletes unless this process's create settled or
-        was cleaned: with the create refused or never started nothing was
+        entry. Once a settled create's Sprite was deleted and verified
+        absent, a later destroy sends nothing and only clears that entry.
+        No trigger deletes unless this process's create settled or was
+        cleaned: with the create refused or never started nothing was
         made here, so the result is NOT_CREATED; with its outcome unknown
         the Sprite may be another review's, so the entry stays for a
         `sweep --force-live` the operator runs and the result is
@@ -1073,10 +1105,11 @@ class _Destroyer:
         cleanup, so cleanup is redone untraced and
         the error re-raised, carrying the cleanup result as a note.
 
-        Cleanup has `CLEANUP_BUDGET_S` from the first destroy: a destroy
-        waits for another one only that long, and starts no call once it
-        is spent. Cut short, it reports DESTROY_UNVERIFIED and leaves the
-        ledger entry for `sweep --force-live`."""
+        Cleanup has `CLEANUP_BUDGET_S` from the first destroy that has a
+        Sprite to end (`_budget_left`): a destroy waits for another one
+        only that long, and starts no call once it is spent. Cut short, it
+        reports DESTROY_UNVERIFIED and leaves the ledger entry for
+        `sweep --force-live`."""
         if not self._lock.acquire(timeout=max(self._budget_left(), 0.0)):
             if trigger not in _OUTSIDE:
                 self.ended.set()
@@ -1111,6 +1144,9 @@ class _Destroyer:
     def _destroy(self, telemetry: Telemetry, trigger: Trigger) -> CleanupStatus:
         if trigger == "watchdog":
             telemetry.record("watchdog", "fired", {"runner": self._name})
+        if self._verified_gone:
+            telemetry.record("destroy", "already verified absent", {"trigger": trigger})
+            return self._outcome(telemetry, trigger, self._absent(trigger))
         outcome = self._create.outcome
         if outcome == "cleaned":
             # The success-stall create had already completed server-side
@@ -1128,18 +1164,17 @@ class _Destroyer:
             )
         if outcome != "settled":
             return self._without_delete(telemetry, trigger)
-        for n in (1, 2):
+        if self._budget_left() <= 0:
+            return self._budget_spent(telemetry, trigger, "before a delete")
+        if not self._delete(telemetry, trigger):
             if self._budget_left() <= 0:
-                return self._budget_spent(telemetry, trigger, "before a delete")
-            if self._attempt_delete(telemetry, trigger, n):
-                break
-        else:
+                return self._budget_spent(telemetry, trigger, "deleting")
             return self._outcome(telemetry, trigger, CleanupStatus.DESTROY_UNVERIFIED)
         if self._budget_left() <= 0:
             return self._budget_spent(telemetry, trigger, "before the existence check")
-        return self._outcome(
-            telemetry, trigger, self._verified_status(telemetry, trigger)
-        )
+        status = self._verified_status(telemetry, trigger)
+        self._verified_gone = status is CleanupStatus.DESTROYED_VERIFIED
+        return self._outcome(telemetry, trigger, status)
 
     def _outcome(
         self, telemetry: Telemetry, trigger: Trigger, status: CleanupStatus
@@ -1164,83 +1199,130 @@ class _Destroyer:
     def _verified_status(self, telemetry: Telemetry, trigger: Trigger) -> CleanupStatus:
         if not self._verified_absent(telemetry, trigger):
             return CleanupStatus.DESTROY_UNVERIFIED
+        return self._absent(trigger)
+
+    def _absent(self, trigger: Trigger) -> CleanupStatus:
         if trigger not in _OUTSIDE:
             self._ledger.clear(self._name)
         return CleanupStatus.DESTROYED_VERIFIED
 
-    def _attempt_delete(self, telemetry: Telemetry, trigger: Trigger, n: int) -> bool:
+    def _removal(self, telemetry: Telemetry, trigger: Trigger) -> _Removal:
+        return _Removal(
+            self._api, self._name, telemetry, self._budget_left, {"trigger": trigger}
+        )
+
+    def _delete(self, telemetry: Telemetry, trigger: Trigger) -> bool:
         try:
-            telemetry.span(
-                "destroy",
-                f"delete attempt {n}",
-                self._delete,
-                {"trigger": trigger},
-                lambda result: {"result": result},
+            result = self._removal(telemetry, trigger).delete(
+                "destroy", "delete attempt {}".format
             )
         except BoundaryError:
             return False
+        self.deleted = self.deleted or result == "deleted"
         return True
 
-    def _delete(self) -> str:
-        """A 404 is the outcome cleanup wants (the watchdog got there
-        first, or create never landed), so it is not an error."""
-        try:
-            self._api.delete(self._name)
-        except NotFoundError:
-            return "already absent"
-        self.deleted = True
-        return "deleted"
-
     def _verified_absent(self, telemetry: Telemetry, trigger: Trigger) -> bool:
-        """The existence check that decides verified, with the delete
-        settle re-checks a backend that names them earns: a delete the
-        control plane confirmed can still be followed by a check that
-        briefly reports the Sprite present (the read-after-delete lag the
-        2026-12-09 sweep measured on the beta), so the verdict waits that
-        lag out on a bounded schedule -- each attempt its own recorded
-        span -- before NOT verified is declared. A backend that names no
-        re-checks checks once, exactly as before. A Sprite still present
+        """The existence check that decides verified. A Sprite still present
         at the end is the verdict's answer either way: the ledger record
         stays for the sweep."""
-        rechecks = _delete_settle_rechecks(self._api)
-        attempt = 0
-        while True:
-            step = (
-                "existence check" if attempt == 0 else f"existence re-check {attempt}"
+        try:
+            return self._removal(telemetry, trigger).absent(
+                "verify",
+                lambda n: f"existence re-check {n}" if n else "existence check",
             )
-            try:
-                present = telemetry.span(
-                    "verify",
-                    step,
-                    lambda: self._api.exists(self._name),
-                    {"trigger": trigger},
-                    lambda found: {"present": found},
-                )
-            except BoundaryError:
-                return False
-            if not present:
+        except BoundaryError:
+            return False
+
+
+@dataclass(frozen=True)
+class _Removal:
+    """Deletes one Sprite name and proves it absent, for a runner's cleanup
+    and for a create whose answer was lost. Both calls are safe to repeat,
+    so a 429 or a lost answer is retried on `VERDICT_BACKOFF`, a wait the
+    server named honored. The first try of each call is always sent; `left`
+    is the time the retries and waits may still take, and a wait that does
+    not fit in it ends them. `fields` go on every event."""
+
+    api: SpritesApi
+    name: str
+    telemetry: Telemetry
+    left: Callable[[], float]
+    fields: Fields
+
+    def delete(self, stage: str, step: Callable[[int], str]) -> str:
+        """A 404 is the outcome a cleanup wants (another destroy got there
+        first, or the create never landed), so it is not an error. `step`
+        names the event of each try, counted from 1."""
+        tries = itertools.count(1)
+        return self._retried(
+            stage,
+            "delete",
+            lambda: self.telemetry.span(
+                stage,
+                step(next(tries)),
+                lambda: _delete_tolerating_absent(self.api, self.name),
+                self.fields,
+                lambda result: {"result": result},
+            ),
+        )
+
+    def absent(self, stage: str, step: Callable[[int], str]) -> bool:
+        """The existence check, with the delete settle re-checks a backend
+        that names them earns: a delete the control plane confirmed can
+        still be followed by a check that briefly reports the Sprite present
+        (the read-after-delete lag the 2026-12-09 sweep measured on the
+        beta), so that lag is waited out on a bounded schedule -- each check
+        its own recorded span, named by `step`, 0 the first -- before the
+        name counts as present. A backend that names no re-checks checks
+        once."""
+        rechecks = _delete_settle_rechecks(self.api)
+        check = 0
+
+        def listed() -> bool:
+            return self.telemetry.span(
+                stage,
+                step(check),
+                lambda: self.api.exists(self.name),
+                self.fields,
+                lambda found: {"present": found},
+            )
+
+        while True:
+            if not self._retried(stage, "existence check", listed):
                 return True
-            if attempt >= rechecks:
+            if check >= rechecks:
                 return False
             wait = min(
-                DELETE_SETTLE_BASE_S * 2**attempt,
+                DELETE_SETTLE_BASE_S * 2**check,
                 DELETE_SETTLE_MAX_S,
-                max(self._budget_left(), 0.0),
+                max(self.left(), 0.0),
             )
             if wait <= 0.0:
                 return False
-            attempt += 1
-            telemetry.record(
-                "verify",
+            check += 1
+            self.telemetry.record(
+                stage,
                 "delete settle wait",
                 {
-                    "trigger": trigger,
-                    "attempt": attempt,
+                    **self.fields,
+                    "attempt": check,
                     "wait_s": round(wait, 1),
                     "present": True,
                 },
             )
             _sleep(wait)
+
+    def _retried[T](self, stage: str, purpose: str, call: Callable[[], T]) -> T:
+        return _retrying(
+            self.telemetry, VERDICT_BACKOFF, call, stage=stage, purpose=purpose,
+            lost=_is_verdict_loss, pause=self._pause, fields=self.fields,
+        )  # fmt: skip
+
+    def _pause(self, delay: float) -> bool:
+        if delay >= self.left():
+            return False
+        _sleep(delay)
+        return self.left() > 0
 
 
 def _delete_settle_rechecks(api: SpritesApi) -> int:
@@ -1252,6 +1334,25 @@ def _delete_settle_rechecks(api: SpritesApi) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return 0
     return min(value, DELETE_SETTLE_RECHECK_CAP)
+
+
+def runners_named(api: SpritesApi, prefix: str) -> tuple[str, ...]:
+    """Every Sprite of the organization whose name starts with `prefix`. Like
+    a cleanup's calls, a 429 or a lost answer is retried on
+    `VERDICT_BACKOFF`, within `CLEANUP_BUDGET_S`."""
+    clock = SystemClock()
+    until = clock.monotonic() + CLEANUP_BUDGET_S
+
+    def pause(delay: float) -> bool:
+        if clock.monotonic() + delay >= until:
+            return False
+        _sleep(delay)
+        return True
+
+    return _retrying(
+        _quiet(), VERDICT_BACKOFF, lambda: api.names(prefix), stage="sweep",
+        purpose="Sprites list", lost=_is_verdict_loss, pause=pause,
+    )  # fmt: skip
 
 
 def destroy_runner(
@@ -1305,6 +1406,11 @@ class ReviewRunners:
         self._framed: list[tuple[Deadline, _Destroyer]] = []
         self._until = 0.0
         self.stopped = False
+
+    @property
+    def until(self) -> float | None:
+        """When the wait of a stop that was made ends, else None."""
+        return self._until if self.stopped else None
 
     def add(self, deadline: Deadline, destroyer: _Destroyer) -> None:
         with self._lock:
@@ -1376,6 +1482,54 @@ def review_stopped() -> bool:
     return runners is not None and runners.stopped
 
 
+class RunnerStop:
+    """Ends one runner from outside the thread it runs on, the way its own
+    deadline does: the deadline expires, so its next step is refused, and
+    the Sprite is destroyed, which ends an exec in flight. `covering` names
+    the runner: the next one started in its block. One started after the
+    stop is expired from the start and creates nothing."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._framed: tuple[Deadline, _Destroyer] | None = None
+        self.stopped = False
+
+    @contextmanager
+    def covering(self) -> Iterator[None]:
+        token = _runner_stop.set(self)
+        try:
+            yield
+        finally:
+            _runner_stop.reset(token)
+
+    def add(self, deadline: Deadline, destroyer: _Destroyer) -> None:
+        with self._lock:
+            self._framed = (deadline, destroyer)
+            if self.stopped:
+                deadline.expired.set()
+
+    def stop(self) -> None:
+        """Expire the runner, then delete it. With its create in flight
+        there is nothing to delete yet: its own thread deletes it once the
+        create settles."""
+        with self._lock:
+            self.stopped = True
+            framed = self._framed
+        if framed is not None:
+            _expire(*framed, "stop")
+
+    @property
+    def left_behind(self) -> str:
+        """The name of a runner that may still exist, or empty."""
+        framed = self._framed
+        return "" if framed is None else framed[1].left_behind
+
+
+_runner_stop: ContextVar[RunnerStop | None] = ContextVar(
+    "atlas_runner_stop", default=None
+)
+
+
 Body = Callable[[_Run], str]
 
 
@@ -1421,6 +1575,9 @@ def _frame(
     runners = _review_runners.get()
     if runners is not None:
         runners.add(deadline, destroyer)
+    stop = _runner_stop.get()
+    if stop is not None:
+        stop.add(deadline, destroyer)
     return run, destroyer
 
 
@@ -2238,6 +2395,33 @@ def _retry_losses[T](
     wait is deadline-checked on both sides, and exhaustion re-raises the
     last error -- the caller's own check after this returns is what stays
     fail-closed."""
+
+    def pause(delay: float) -> bool:
+        run.deadline.check(f"{purpose} retry")
+        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+        run.deadline.check(f"{purpose} retry")
+        return True
+
+    return _retrying(
+        run.telemetry, backoff, call, stage=stage, purpose=purpose, lost=lost,
+        pause=pause,
+    )  # fmt: skip
+
+
+def _retrying[T](
+    telemetry: Telemetry,
+    backoff: Backoff,
+    call: Callable[[], T],
+    *,
+    stage: str,
+    purpose: str,
+    lost: Callable[[BoundaryError], bool],
+    pause: Callable[[float], bool],
+    fields: Fields | None = None,
+) -> T:
+    """The loop behind `_retry_losses` and a cleanup's calls, which differ
+    in the time that bounds them: `pause` waits before the next try, and
+    False from it ends the retries with the last error."""
     attempt = 0
     while True:
         try:
@@ -2258,10 +2442,11 @@ def _retry_losses[T](
                 raise
             error = exc
             delay = backoff.wait(attempt)
-        run.telemetry.record(
+        telemetry.record(
             stage,
             "retried",
             {
+                **(fields or {}),
                 "purpose": purpose,
                 "attempt": attempt + 1,
                 "wait_s": round(delay, 1),
@@ -2269,9 +2454,8 @@ def _retry_losses[T](
             },
             status=ERROR, error=str(error),
         )  # fmt: skip
-        run.deadline.check(f"{purpose} retry")
-        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-        run.deadline.check(f"{purpose} retry")
+        if not pause(delay):
+            raise error
         attempt += 1
 
 
@@ -2364,6 +2548,8 @@ def _create_with_backoff(run: _Run) -> None:
                 {"waited_s": round(waited, 1)},
                 start_s=queued_s,
             )
+        # A runner ended while it queued creates nothing.
+        run.deadline.check("create")
         _create_attempts(run)
     finally:
         gate.release()
@@ -2593,26 +2779,24 @@ def _delete_unsettled_create(run: _Run) -> bool:
     nothing was made -- and the existence check after it is the verdict:
     True, and the create's outcome `cleaned`, only when the name is
     verified absent, so a retry starts from an empty name and a give-up
-    leaves nothing behind.
+    leaves nothing behind. Both calls are retried while the run's deadline
+    has time left (`_Removal`).
     False leaves the outcome `unknown`, and the caller stops: retrying a
     create over a name nothing verified can only end in the refusal that
     reads like another review's Sprite, and the ledger entry stays for the
     sweep."""
-    api, name, t = run.api, run.name, run.telemetry
+    t = run.telemetry
+    removal = _Removal(run.api, run.name, t, run.deadline.remaining, {})
     try:
-        t.span(
-            "create", "failed-create cleanup",
-            lambda: _delete_tolerating_absent(api, name),
-            after=lambda result: {"result": result},
-        )  # fmt: skip
-        present = t.span("create", "cleanup verify", lambda: api.exists(name))
+        removal.delete("create", lambda _: "failed-create cleanup")
+        absent = removal.absent("create", lambda _: "cleanup verify")
     except BoundaryError as cleanup_exc:
         t.record(
             "create", "failed-create cleanup failed",
             status=ERROR, error=str(cleanup_exc),
         )  # fmt: skip
         return False
-    if present:
+    if not absent:
         t.record(
             "create", "failed-create cleanup failed",
             status=ERROR, error="the name is still present after its delete",
@@ -3724,12 +3908,16 @@ def _detached_poll_script(directory: str, wait_s: float | None = None) -> str:
     shape, so the fake and the tests can tell it from the plain poll.
     The wait is the caller's clamp (`_long_poll_wait_s`), never this
     module's fixed cap: a tail poll's window is smaller than the cap,
-    and its request must end inside it."""
+    and its request must end inside it. The clock ends the wait, because
+    each turn costs more than its sleep in a guest the polled command
+    keeps busy; the count of turns ends it when that clock is set back."""
     wait = (
         (
             "n=0\n"
+            f"end=$(($(date +%s) + {max(int(wait_s), 1)}))\n"
             f'while [ "$n" -lt {round(wait_s * 10)} ]'
-            f" && [ ! -f {directory}/rc ]; do\n"
+            f" && [ ! -f {directory}/rc ]"
+            ' && [ "$(date +%s)" -lt "$end" ]; do\n'
             "  sleep 0.1\n"
             "  n=$((n+1))\n"
             "done\n"
@@ -3983,12 +4171,30 @@ def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
         hold.release()
 
 
+def _poll_unanswered(exc: BoundaryError) -> bool:
+    """Whether a poll timed out with nothing of its answer in: no byte, or
+    only the start marker, which comes before the poll looks at anything.
+    Any byte after that is the finished command's result, and one that does
+    not fit the window would stall there every time."""
+    if not unanswered(exc):
+        return False
+    if not isinstance(exc, StreamTimeoutError) or exc.first_byte:
+        return True
+    return decode_exec_output(exc.received).strip() == START_MARKER
+
+
 def _detached_wait(
     run: _Run, step: _Exec, directory: str, hold: _ExecHold
 ) -> tuple[int | None, str]:
     """The launch and the poll loop of one detached exec, under the hold
     its caller started. The hold is deleted by the caller's `finally`,
-    whatever happens here."""
+    whatever happens here.
+
+    A poll nothing answered in time says nothing about the command, which
+    may have starved the poll itself, and reading two files again is safe,
+    so it counts as still running: the command's budget and the run's
+    deadline end the wait. A refusal (a 4xx) is an answer, and final, and
+    so is a poll that stalled inside its answer (`_poll_unanswered`)."""
     launch = _Exec(
         step.stage,
         f"{step.purpose} (launch)",
@@ -4028,7 +4234,18 @@ def _detached_wait(
             idempotent=True,
             quiet=True,
         )
-        _code, text = _exec(run, poll)
+        try:
+            _code, text = _exec(run, poll)
+        except (StreamTimeoutError, TransportTimeoutError) as exc:
+            if not _poll_unanswered(exc):
+                raise
+            polls += 1
+            run.telemetry.record(
+                "exec", f"{step.purpose} (poll unanswered)", {"polls": polls},
+                status=ERROR, error=str(exc),
+            )  # fmt: skip
+            _sleep(DETACHED_LONG_POLL_GAP_S)
+            continue
         # The state decision is ordered against a forged marker: the rc
         # result (the poll's own first tag, before any of the command's
         # output) decides first, and only a poll that reported no rc at

@@ -378,10 +378,11 @@ root.
 The Machines API describes `name` as a "Unique name for the Machine"
 ([Machines](https://fly.io/docs/machines/api/machines-resource)), so
 `--name` names the review after its PR and commit. The runner Sprite is
-named after the event too: `cqa-rev-pr<PR>-<first 12 of SHA>-<8 hex>`.
-The controller prints `atlas_reviewer: runner Sprite for this review:
-<name>` before it creates that Sprite. If a Sprite already has the name,
-the review exits 3 before creating anything.
+named after the event too: `cqa-rev-pr<PR>-<first 12 of SHA>-<8 hex>` and
+a random ending. Before it creates that Sprite the controller prints
+`atlas_reviewer: runner Sprite for this review: <that start>-<random>`; the
+full name is in the draft and in `events.jsonl`. If a Sprite is named exactly
+that start, the review exits 3 before creating anything.
 
 Leave off `--provider openrouter --allow-live-inference` to use the
 offline provider. GitHub and Sprites still run. Do not pass `--dry-run`.
@@ -672,7 +673,7 @@ printed, and that Machine's logs then showed the success line and
 
 Read that Machine's logs only
 ([fly logs](https://fly.io/docs/flyctl/cmd/fly_logs) filters with
-`--machine`). Poll until its own success line appears, or until one
+`--machine`). Poll until its own exit line appears, or until one
 hour passes, the same bound as the review poll. Do not take one
 `--no-tail` fetch right after flyctl returns.
 
@@ -682,9 +683,7 @@ start=$(( $(date +%s) ))
 while [ -z "$found" ] && [ "$(date +%s)" -lt "$(( start + 3600 ))" ]; do
   sleep 30
   found=$(flyp logs --app atlas-reviewer --machine "$MACHINE_ID" --no-tail |
-    grep -F -e 'destroyed (verified absent)' \
-      -e 'already absent, nothing deleted (verified absent)' \
-      -e 'Main child exited normally with code:' || true)
+    grep -F -e 'Main child exited normally with code:' || true)
 done
 printf '%s\n' "$found"
 ```
@@ -697,13 +696,13 @@ read reaches was not measured on the 2026-11-11 runs.
 App-wide `--no-tail` keeps only the last 100 lines and can return
 another Machine's `Main child exited normally with code: N`. A
 timeout can also stop a slow but healthy run before this Machine has
-written that line; then the outcome is unknown. The poll stops on a
-success line or on that exit line. Do not keep polling for the hour
-once the exit line is present. For the sweep, the success signal is
-that Machine's own `<name>: destroyed (verified absent)` or
-`<name>: already absent, nothing deleted (verified absent)` line.
-If `$found` is only the exit line, the runner was not verified gone.
-Run the sweep again now. Exit 3 means the same.
+written that line; then the outcome is unknown. For the sweep, the
+success signal is that Machine's own
+`Main child exited normally with code: 0` line: every Sprite the sweep
+found is verified gone, or it found none. One Sprite's
+`<name>: destroyed (verified absent)` line is not enough, because
+`--event` can find several. With any other code, read that Machine's
+full log for the Sprite that is left, then run the sweep again now.
 
 If `$found` is empty after the hour, this Machine may still be
 running. `--rm` destroys it when it stops, not when the poll stops.
@@ -750,9 +749,12 @@ out, poll as that section says.
 )
 ```
 
-`sweep --event` derives the runner name from the event. `sweep --runner
-<name>` takes the name from the logs line instead. Either one records the
-name in that Machine's ledger and destroys it. The same command works
+`sweep --event` reads the organization's Sprites and takes every one whose
+name starts as that event's do. If it cannot read that list it says so,
+destroys nothing and exits 3. `sweep --runner <name>` takes one full name,
+from the draft, `events.jsonl` or the Sprites console: the logs line has
+only the name's start, and a sweep of that alone finds nothing. Either one
+records the names in that Machine's ledger and destroys them. The same command works
 from a checkout with `ATLAS_SPRITES_TOKEN` set:
 `python -m atlas_reviewer sweep --event event.json --force-live`.
 

@@ -2332,16 +2332,18 @@ python -m atlas_reviewer probe-runner --sequence setup-timing
                                                      # the repo's declared setup, timed on one fresh runner, no model
 python -m atlas_reviewer sweep --force-live          # destroy runners a crashed review left behind
 python -m atlas_reviewer sweep --event event.json --force-live
-                                                     # also destroy that event's runner, by name
+                                                     # also destroy every runner made for that event
 python -m atlas_reviewer sweep --runner NAME --force-live
                                                      # also destroy this runner, by name
 ```
 
-A live review names its runner Sprite after the event:
-`cqa-rev-pr<PR>-<first 12 of the head SHA>-<8 hex of a SHA-256 over repo,
-PR, and SHA>`. It prints `atlas_reviewer: runner Sprite for this review:
-<name>` to stderr before creating it, and exits 3 without creating
-anything when a Sprite already has that name. That check is only a hint:
+A live review names its runner Sprites after the event. Each name starts
+with `cqa-rev-pr<PR>-<first 12 of the head SHA>-<8 hex of a SHA-256 over
+repo, PR, and SHA>` and ends in ten random hex digits; a lens's has 12 more
+hex digits between the two, and a prepared base's the word `base`. `review`
+prints `atlas_reviewer: runner Sprite for this review: <start>-<random>` to
+stderr before creating it, and exits 3 without creating anything when a
+Sprite is named exactly that start. That check is only a hint:
 the create is the claim. When two reviews of one commit race, Sprites
 refuses the second create and that review exits 3. A review deletes only
 a runner its own create made, so the loser never touches the winner's
@@ -2356,7 +2358,10 @@ create is retried. An unknown name may now be the runner of a review of the
 same commit on another machine. `sweep --event` and `sweep --runner`
 record those names in this state directory's ledger and then sweep it, so
 a runner recorded only on another machine's disk can still be destroyed
-by name. Any sweep that would delete something, by name or from a
+by name. `--runner` takes a full name. `--event` reads the organization's
+Sprite list, takes every name that starts as that event's do, and says how
+many it found; when the list cannot be read to its end it destroys nothing
+and exits 3. Any sweep that would delete something, by name or from a
 non-empty ledger, refuses to run (exit 2) without `--force-live`, which
 says you checked that no review that could be using the runner is still
 running. `--runner`
@@ -2454,7 +2459,10 @@ here from deleting a name another machine's review now owns; that is why
 a sweep with anything to delete needs `--force-live`. `sweep` prints one
 line per runner, `already absent, nothing deleted (verified absent)` for
 one that was gone before the sweep, and exits 3 when any runner's cleanup
-could not be verified (its name stays in the ledger for another sweep).
+could not be verified (its name stays in the ledger for another sweep). A
+delete or an existence check that Sprites answers with a 429 or a 5xx, or
+not at all, is sent again within the runner's 60-second cleanup budget
+before that verdict.
 
 `python -m atlas_reviewer` turns the first SIGINT or SIGTERM into
 `KeyboardInterrupt`, even when it was started with SIGINT ignored, so the
@@ -3282,7 +3290,11 @@ background with its output and exit status in files — and short polls read
 the exit marker and then the output. The launcher is guarded by a
 started-marker, so a re-sent launch cannot start a second copy, and the
 exec lock is free between polls, so the keepalive keeps refreshing while
-the command runs.
+the command runs. A poll nothing answered in time counts as "still
+running", since a command that keeps its Sprite busy can starve the poll:
+the next one asks again, until the command's budget or the review's
+deadline ends the wait. A poll Sprites refuses with a 4xx fails the command
+at once, except a 429, which is retried first.
 
 A detached exec also holds its Sprite awake for its own sake: the polls
 are quiet execs, and a Sprite pauses after about 30 seconds without
@@ -3640,7 +3652,10 @@ D41 records the 2026-11-12 probe that did.
   the gated create -- its 429s are waited out the same way -- but takes
   no slot from the lens cap, because it is not a lens Sprite; the
   headroom is what keeps a sweep alongside its review inside the org's
-  limits. A fork-flow review's base Sprite is a running Sprite for the
+  limits. A sweep or a background grounding pass that is still running when
+  the lenses are done is ended with them: its runner is deleted before the
+  draft is written, and one whose delete was not verified is named there
+  like a lens's. A fork-flow review's base Sprite is a running Sprite for the
   whole fan-out, so it takes one slot, held from before its create to its
   dispose and released once on every path, a prepare that raises
   included. The slot is taken in `start()` on the caller's thread, before
@@ -4292,8 +4307,8 @@ D41 records the 2026-11-12 probe that did.
   whose outcome is unknown leaves the name for `sweep --force-live`. The
   runner name is written to the ledger before create, so `sweep --force-live`
   can clean up after a crashed controller. A live runner's name
-  comes from the event, so `sweep --event` can find it from another
-  machine.
+  starts with what the event gives, so `sweep --event` can find it in the
+  organization's list from another machine.
 
 ## What a live run still needs
 

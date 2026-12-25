@@ -1930,7 +1930,9 @@ def test_a_publisher_that_ignores_the_recheck_is_not_called_once_superseded(tmp_
     assert board.states() == ((SHA_A, JobState.SUPERSEDED),)
 
 
-def test_a_review_logs_the_runner_name(tmp_path):
+def test_a_review_logs_the_prefix_of_its_runners_names(tmp_path):
+    """A runner's name goes on past what the event gives, so the log does not
+    call this the runner: `sweep --runner` with it finds nothing (#1460)."""
     board = Board(tmp_path / "queue.json")
     worker = _worker(
         board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
@@ -1941,7 +1943,10 @@ def test_a_review_logs_the_runner_name(tmp_path):
     assert job is not None
     worker._execute(job)
     named = [item for item in worker._telemetry.events if item.step == "runner named"]
-    assert [item.fields["runner"] for item in named] == [event_runner_name(event)]
+    assert [item.fields["runner_prefix"] for item in named] == [
+        event_runner_name(event)
+    ]
+    assert "runner" not in named[0].fields
 
 
 def test_a_supersede_during_finish_is_what_the_log_says(tmp_path):
