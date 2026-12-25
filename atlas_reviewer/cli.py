@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -514,17 +515,34 @@ EXIT_OFF_ROUTE = 6
 # outranks the review's own code: the file a caller would read is not there,
 # so 0, 4 or 5 would send it to an empty or an older draft (issue #1379).
 EXIT_DRAFT_NOT_WRITTEN = 7
+# An error no command maps: a fault of the reviewer, or of the machine under
+# it. Never 1, which `eval --gate` and `eval-parity` use for a failed gate.
+EXIT_CRASHED = 8
 
 
 class UsageError(Exception):
     pass
 
 
-def load_event(path: Path) -> PrEvent:
+def _read_operator_text(path: Path, failed: str) -> str:
+    """The text of a file the operator named. A file that is missing,
+    unreadable or not UTF-8 is a usage error that opens with `failed`."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise UsageError(f"cannot read event file {path}: {exc}") from exc
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{failed}: {exc}") from exc
+
+
+def _read_operator_json(path: Path, failed: str) -> Any:
+    """`_read_operator_text`, for a file that must hold JSON."""
+    try:
+        return json.loads(_read_operator_text(path, failed))
+    except (ValueError, RecursionError) as exc:
+        raise UsageError(f"{failed}: {exc}") from exc
+
+
+def load_event(path: Path) -> PrEvent:
+    data = _read_operator_json(path, f"cannot read event file {path}")
     if not isinstance(data, dict):
         raise UsageError("event file must hold a JSON object")
     try:
@@ -1460,6 +1478,20 @@ def _history_note(telemetry: Telemetry) -> Callable[[str], None]:
     return note
 
 
+def _refuse_mixed_modes(args: argparse.Namespace) -> None:
+    """A dry run's fixtures on a live review, or live options on a dry run."""
+    if not args.dry_run and args.lens_script:
+        raise UsageError(
+            "--lens-script is a dry-run fixture; live mode calls the real model"
+        )
+    if args.dry_run and (args.allow_live_inference or args.provider != "offline"):
+        raise UsageError(
+            "a dry run is offline: drop --dry-run for a live run, which needs "
+            "--allow-live-inference and --provider openrouter or --provider "
+            "tenant together, or drop those two"
+        )
+
+
 def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
     """Every selected lens, concurrently up to the pool, then one draft.
 
@@ -1467,10 +1499,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
     fixture directory and an in-memory runner and does not read credentials.
     """
     env, out, err = run.env, run.out, run.err
-    if not args.dry_run and args.lens_script:
-        raise UsageError(
-            "--lens-script is a dry-run fixture; live mode calls the real model"
-        )
+    _refuse_mixed_modes(args)
     tool_log_sink = _tool_log_sink(args)
     limits = _agentic_limits(args, env)
     ceiling_max = _ceiling_max(env)
@@ -2902,19 +2931,25 @@ def review_exit(verdict: Verdict) -> int:
     return EXIT_OK
 
 
-def _check_out_path(out_path: str | None) -> None:
-    """Refuse an unwritable `--out` before the review spends anything."""
+def _check_out_path(
+    out_path: str | None, flag: str = "--out", *, makes_parents: bool = False
+) -> None:
+    """Refuse an unwritable output file before the review spends anything.
+    `makes_parents` is for a file whose missing parent folders the command
+    creates: the nearest one that exists is then the one checked."""
     if out_path is None:
         return
     path = Path(out_path)
     parent = path.parent
+    while makes_parents and not os.path.lexists(parent):
+        parent = parent.parent
     if path.is_symlink() and not path.exists():
-        raise UsageError(f"--out {out_path}: a symlink to a missing target")
+        raise UsageError(f"{flag} {out_path}: a symlink to a missing target")
     if path.is_dir() or not parent.is_dir():
-        raise UsageError(f"--out {out_path}: not a file in an existing directory")
+        raise UsageError(f"{flag} {out_path}: not a file in an existing directory")
     target = path if path.exists() else parent
     if not os.access(target, os.W_OK):
-        raise UsageError(f"--out {out_path}: not writable")
+        raise UsageError(f"{flag} {out_path}: not writable")
 
 
 def _emit(draft: str, out_path: str | None, out: TextIO, err: TextIO) -> bool:
@@ -4184,7 +4219,14 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--out", required=True, help="the draft's path")
     probe.add_argument("--run-file", required=True, help="the review's run file")
     probe.add_argument("--report", required=True, help="the probe's report JSON")
-    probe.add_argument("--state-dir", help="pass-through to the review run")
+    probe.add_argument(
+        "--state-dir",
+        # Unset, the top-level --state-dir stands: a default here would
+        # replace it.
+        default=argparse.SUPPRESS,
+        help="pass-through to the review run (default: `state` beside the run "
+        f"file, unless the top-level --state-dir or ${ENV_STATE_DIR} is set)",
+    )
     probe.add_argument("--lenses", help="pass-through: the review's lens selection")
     probe.add_argument("--depth", help="pass-through: the review's depth mode")
     probe.add_argument(
@@ -4689,11 +4731,15 @@ def _cmd_eval_parity(args: argparse.Namespace, run: _Run) -> int:
 def _run_file_model(
     args: argparse.Namespace, env: Mapping[str, str], tier_model: str | None = None
 ) -> str:
-    """The model a run file records: the one asked for, else the model a
+    """The model a run file records: "recorded-fixture" for an offline
+    run, whatever model was named, since no model produced it (#1437); then
+    the one asked for, else the model a
     tier switch moved the live review to, else the environment's, else
     OpenRouter's default when the run went live there (a live run once
     recorded "recorded-fixture", which mislabels it), and
-    "recorded-fixture" for a scripted or tenant run."""
+    "recorded-fixture" for a tenant run."""
+    if getattr(args, "dry_run", False):
+        return "recorded-fixture"
     if args.model:
         return str(args.model)
     if tier_model:
@@ -4847,6 +4893,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         # probe's front pass, so the probe resolves the default the
         # operator's live run means and forwards it.
         args.provider = "openrouter"
+    # Both files are written after the paid calls, so a path that cannot
+    # be written is refused before the first one.
+    _check_out_path(args.run_file, "--run-file", makes_parents=True)
+    _check_out_path(args.report, "--report", makes_parents=True)
     try:
         rows = bench_load_rows(Path(args.rows), aacr_parse_row)
         # The rows' revision is read here, at the front pass, not where
@@ -4996,7 +5046,9 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         "benchmarks": benchmarks,
         "verification": verification,
     }
-    Path(args.report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    report_path = Path(args.report)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     run.out.write(f"probe report written to {args.report}\n")
     return code
 
@@ -5077,11 +5129,17 @@ def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
     """The probe's review, as the product's own `eval-run` runs it: the
     same command, the same flags, so the probe's review is not a
     parallel review path."""
+    # The state directory the operator named, by either flag or by the
+    # variable; the probe's own default is beside the run file.
+    named = args.state_dir or run.env.get(ENV_STATE_DIR)
+    state_dir = (
+        _state_dir(args, run.env) if named else Path(args.run_file).parent / "state"
+    )
     argv = [
         # --state-dir is a top-level option: it goes before the
         # subcommand's name, as the usage line reads.
         "--state-dir",
-        args.state_dir or str(Path(args.run_file).parent / "state"),
+        str(state_dir),
         "eval-run",
         "--fixture",
         str(fixture),
@@ -5101,7 +5159,7 @@ def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
         ("--key-ceiling-usd", args.key_ceiling_usd),
         ("--provider", args.provider),
     ):
-        if value:
+        if value is not None:
             argv.extend((flag, value))
     if args.allow_live_inference:
         argv.append("--allow-live-inference")
@@ -5128,10 +5186,9 @@ def _probe_leak_guard(fixture: Path) -> None:
             f"the fixture carries no snapshot manifest: {fixture}; build it "
             "with snapshot-build --cut-before-first-remark"
         )
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise UsageError(f"{manifest_path} is not readable JSON: {exc}") from exc
+    manifest = _read_operator_json(
+        manifest_path, f"{manifest_path} is not readable JSON"
+    )
     if (
         not isinstance(manifest, dict)
         or manifest.get("cut_before_first_remark") is not True
@@ -5211,10 +5268,7 @@ def _script_mapping(path_text: str) -> dict[str, tuple[int, ...]]:
     generated comment's text to the reference numbers it covers. A file
     that is not JSON, or not that object, is a usage error naming the
     file, not a raw parser error."""
-    try:
-        script = json.loads(Path(path_text).read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise UsageError(f"{path_text} is not readable JSON: {exc}") from exc
+    script = _read_operator_json(Path(path_text), f"{path_text} is not readable JSON")
     if not isinstance(script, dict) or any(
         not isinstance(value, list) for value in script.values()
     ):
@@ -5383,10 +5437,7 @@ def _verify_drops(path_text: str) -> dict[str, str]:
     """The scripted verify's drops file: a JSON object `{"drop":
     {row_id: reason}}`. A file that is not JSON, or not that shape, is a
     usage error naming the file."""
-    try:
-        script = json.loads(Path(path_text).read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise UsageError(f"{path_text} is not readable JSON: {exc}") from exc
+    script = _read_operator_json(Path(path_text), f"{path_text} is not readable JSON")
     drops = script.get("drop", {}) if isinstance(script, dict) else None
     if not isinstance(drops, dict) or any(
         not isinstance(key, str) or not isinstance(value, str)
@@ -5937,7 +5988,13 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
     a fixture that silently lacks its PR, listings or trees would review
     as something it is not."""
     repo_root = Path(args.repo_root)
-    body = Path(args.body_file).read_text(encoding="utf-8") if args.body_file else None
+    body = (
+        _read_operator_text(
+            Path(args.body_file), f"--body-file {args.body_file} could not be read"
+        )
+        if args.body_file
+        else None
+    )
     reader = GhApiReader()
     try:
         for sha in (args.head_sha, args.base_sha):
@@ -6048,10 +6105,7 @@ def _cmd_bake_toolchain(args: argparse.Namespace, run: _Run) -> int:
     unusable spec, a declared file missing from `--file`, or an extra one
     is a usage error: a half-specified bake would produce an archive whose
     identity matches no review."""
-    try:
-        text = Path(args.review_md).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise UsageError(f"--review-md could not be read: {exc}") from None
+    text = _read_operator_text(Path(args.review_md), "--review-md could not be read")
     read = parse_setup_commands(text)
     if read.notes:
         raise UsageError(" ".join(read.notes))
@@ -6152,6 +6206,16 @@ _ERRORS: tuple[tuple[type[Exception], int], ...] = (
 DEFAULT_EVAL_OTEL_ENDPOINT = "https://atlas-phoenix-bd.fly.dev"
 
 
+def _crash_line(exc: Exception) -> str:
+    """An unmapped error in one line, with where it was raised: the
+    traceback it replaces is what a crash was found by."""
+    where = traceback.extract_tb(exc.__traceback__)[-1:]
+    at = "".join(f" ({Path(f.filename).name}:{f.lineno} in {f.name})" for f in where)
+    said = "\n".join([str(exc), *getattr(exc, "__notes__", [])])
+    text = " ".join(f"{type(exc).__name__}: {said}".split())
+    return f"internal error: {text}{at}"
+
+
 def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
@@ -6231,10 +6295,14 @@ def main(
         if run.telemetry is not None:
             run.err.write(_telemetry_line(run, run.telemetry))
         code = next(mapped for kind, mapped in _ERRORS if isinstance(exc, kind))
+    except Exception as exc:  # noqa: BLE001 -- one scrubbed line, never a raw traceback
+        run.err.write(f"atlas_reviewer: {run.credentials.scrub(_crash_line(exc))}\n")
+        if run.telemetry is not None:
+            run.err.write(_telemetry_line(run, run.telemetry))
+        code = EXIT_CRASHED
     finally:
         # The review raises a held stop right after its runner phase.
-        # One still pending here is a command that ended in an error,
-        # including an exception this handler does not map.
+        # One still pending here is a command that ended in an error.
         shutdown_shared()
         undo_default()
         raise_if_stopped()
@@ -6355,6 +6423,9 @@ def _plan_lenses(
     command named one, the picker otherwise."""
     fixed = _eval_lenses(args, event)
     if fixed is not None:
+        unknown = [name for name in fixed if library.body(name) is None]
+        if unknown:
+            raise UsageError(f"--lenses names no known lens: {', '.join(unknown)}")
         return _fixed_lens_plan(library, fixed)
     return select_agentic_lenses(
         depth,
@@ -6391,14 +6462,16 @@ def _fixed_lens_plan(
 
 
 def _eval_lenses(args: argparse.Namespace, event: PrEvent) -> tuple[str, ...] | None:
-    """`eval-run --lenses`'s fixed set, or None for the picker: `owners`
+    """`eval-run --lenses`'s fixed set, or None for `picker`: `owners`
     reads the parity key's lenses for the fixture's pull request (the
     union of its findings' owner lenses, in first-seen order), a
     comma-separated value is that list. A lens name the library has no
-    body for is dropped by the plan itself."""
+    body for is refused by `_plan_lenses`."""
     if getattr(args, "lenses", None) is None:
         return None
     raw = args.lenses.strip()
+    if raw == "picker":
+        return None
     if raw == "owners":
         seen: list[str] = []
         for finding in load_key(KEY_DIR):
@@ -6414,7 +6487,10 @@ def _eval_lenses(args: argparse.Namespace, event: PrEvent) -> tuple[str, ...] | 
                 "run; name the lenses, or use the picker"
             )
         return tuple(seen)
-    return tuple(name.strip() for name in raw.split(",") if name.strip())
+    names = tuple(name.strip() for name in raw.split(",") if name.strip())
+    if not names:
+        raise UsageError("--lenses names no lens")
+    return names
 
 
 @dataclass
@@ -6597,6 +6673,12 @@ def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
         raise UsageError(f"fixture directory {fixture} does not exist")
     if not (fixture / "event.json").is_file():
         raise UsageError(f"the fixture carries no event.json: {fixture}")
+    for flag, output in (
+        ("--run-file", args.run_file),
+        ("--tool-log", args.tool_log),
+        ("--usage-log", args.usage_log),
+    ):
+        _check_out_path(output, flag, makes_parents=True)
     args.event = str(fixture / "event.json")
     args.fixtures = str(fixture)
     # Prior rounds at parity (the scope addendum): the fixture's own

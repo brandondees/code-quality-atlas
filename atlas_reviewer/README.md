@@ -1592,7 +1592,7 @@ Nov 25 analysis found missing.
 `--lenses picker` (the default) selects as a production review does;
 `--lenses owners` runs exactly the parity key's owner lenses for the
 fixture's pull request, no picker call; a comma-separated list fixes the
-set by name.
+set by name, and a name the suite does not have is refused.
 
 Every run starts from nothing but the fixture. Its round log and its
 attestation ledger are its own, in `<state dir>/eval-runs/run-*/`, so a
@@ -3203,7 +3203,8 @@ this rule: it is about files only.
   | 3 | boundary error (GitHub, Sprites or OpenRouter refused or failed) |
   | 7 | the review finished, but its draft could not be written to `--out` |
 
-  No other exit is a review result. An uncaught crash exits 1, a
+  No other exit is a review result. An error no command expected exits 8
+  with one scrubbed line on stderr that names where it was raised, a
   malformed command line exits 2 from `argparse` itself, the same code as
   the usage errors above, and a stop ends the process on SIGINT (130 in a
   shell).

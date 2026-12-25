@@ -1591,6 +1591,80 @@ def test_probe_live_review_carries_the_provider_the_live_branch_needs(
     ]
 
 
+def _stubbed_probe(tmp_path, monkeypatch, before=(), extra=(), env=None):
+    """An offline probe whose review is stubbed: its exit code, its stderr
+    and the state directory each review ran in."""
+    rows, judge_script, _verify, fixture = _live_probe_harness(tmp_path)
+    states: list[str] = []
+
+    def review(args, run):
+        states.append(args.state_dir)
+        Path(args.run_file).write_text(json.dumps(_RUN_FILE_BODY), encoding="utf-8")
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_cmd_agentic_review", review)
+    err = io.StringIO()
+    code = cli.main(
+        [*before, "bench-probe", "--rows", str(rows), "--pr", "42",
+         "--fixture", str(fixture), "--out", str(tmp_path / "draft.md"),
+         "--run-file", str(tmp_path / "probe" / "run.json"),
+         "--report", str(tmp_path / "reports" / "new" / "report.json"),
+         "--judge-script", str(judge_script), *extra],
+        env=env or {}, out=io.StringIO(), err=err,
+    )  # fmt: skip
+    return code, err.getvalue(), states
+
+
+@pytest.mark.parametrize("named_by", ["global", "own", "variable", "nothing"])
+def test_probe_uses_the_state_directory_it_is_given(named_by, tmp_path, monkeypatch):
+    """The subcommand's own unset `--state-dir` replaced the top-level one,
+    and the variable was never read (#1437), so a crashed probe's runners
+    were in a ledger that `sweep --state-dir` never opened. The report's
+    missing parent folders are created, as the run file's are."""
+    mine = str(tmp_path / "mine")
+    code, err, states = _stubbed_probe(
+        tmp_path,
+        monkeypatch,
+        before=("--state-dir", mine) if named_by == "global" else (),
+        extra=("--state-dir", mine) if named_by == "own" else (),
+        env={"ATLAS_REVIEWER_STATE_DIR": mine} if named_by == "variable" else {},
+    )
+    assert code == cli.EXIT_OK, err
+    default = str(tmp_path / "probe" / "state")
+    assert states == [default if named_by == "nothing" else mine]
+    assert (tmp_path / "reports" / "new" / "report.json").is_file()
+
+
+@pytest.mark.parametrize("flag", ["--run-file", "--report"])
+def test_probe_refuses_an_unwritable_output_before_the_review(
+    flag, tmp_path, monkeypatch
+):
+    code, err, states = _stubbed_probe(
+        tmp_path, monkeypatch, extra=(flag, str(tmp_path))
+    )
+    assert (code, states) == (cli.EXIT_USAGE, [])
+    assert f"{flag} {tmp_path}: not a file in an existing directory" in err
+
+
+def test_probe_passes_an_empty_lens_list_on_to_be_refused(tmp_path, monkeypatch):
+    """An empty list was dropped on the way to the review, which then ran
+    the picker; `eval-run` refuses it."""
+    seen = []
+    rows, judge_script, _verify, fixture = _live_probe_harness(tmp_path)
+    monkeypatch.setattr(
+        cli, "_cmd_eval_run", lambda args, run: seen.append(args.lenses) or 2
+    )
+    code = cli.main(
+        ["bench-probe", "--rows", str(rows), "--pr", "42", "--fixture", str(fixture),
+         "--out", str(tmp_path / "draft.md"),
+         "--run-file", str(tmp_path / "run.json"),
+         "--report", str(tmp_path / "report.json"),
+         "--judge-script", str(judge_script), "--lenses", ""],
+        env={}, out=io.StringIO(), err=io.StringIO(),
+    )  # fmt: skip
+    assert (code, seen) == (2, [""])
+
+
 def test_probe_refuses_a_lens_script_on_a_live_probe(tmp_path):
     """--lens-script is a dry-run fixture: eval-run refuses the pair
     ('--lens-script is a dry-run fixture; live mode calls the real

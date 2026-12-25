@@ -1624,7 +1624,7 @@ def test_a_concurrent_setup_timing_returns_only_after_every_runner_joins(tmp_pat
     neither returned nor raised -- a wrapper that joined only the first
     thread, or raised a sibling failure before joining the rest, is back
     with runners still live. Once the blocked siblings finish, the
-    wrapper raises the crashed sibling's error and every Sprite is
+    command names the crashed sibling's error and every Sprite is
     gone."""
     review_md = setup_spec_dir(tmp_path)
 
@@ -1696,8 +1696,8 @@ def test_a_concurrent_setup_timing_returns_only_after_every_runner_joins(tmp_pat
     worker.join(_SETUP_SYNC_WAIT_S)
     assert len(result) == 1
     outcome = result[0]
-    assert isinstance(outcome, RuntimeError)
-    assert "crashed mid-setup" in str(outcome)
+    assert outcome == cli.EXIT_CRASHED
+    assert "RuntimeError: crashed mid-setup" in err.getvalue()
     assert "runner:" not in out.getvalue()
     assert api.live_names() == ()
 
@@ -1786,8 +1786,8 @@ def test_a_setup_timing_start_failure_joins_the_started_sibling(tmp_path, monkey
     worker.join(_SETUP_SYNC_WAIT_S)
     assert len(result) == 1
     outcome = result[0]
-    assert isinstance(outcome, RuntimeError)
-    assert "can't start new thread" in str(outcome)
+    assert outcome == cli.EXIT_CRASHED
+    assert "RuntimeError: can't start new thread" in err.getvalue()
     assert api.live_names() == ()
 
 
@@ -6497,6 +6497,142 @@ def test_eval_run_refuses_a_repetition_below_one(tmp_path):
     assert "--repetition must be a positive integer" in err.getvalue()
 
 
+def _bad_eval_run(tmp_path, monkeypatch, *extra):
+    """An `eval-run` that must be refused before the review's first model
+    turn: exit 2, one line on stderr and no run file."""
+
+    def no_model(*_args, **_kwargs):
+        raise AssertionError("the review started")
+
+    monkeypatch.setattr(cli, "review_lenses", no_model)
+    monkeypatch.setattr(cli, "_traced_pick", no_model)
+    err = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path / "state"), "eval-run",
+         "--fixture", str(FIXTURE), "--depth", "triage", *extra],
+        env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+        out=io.StringIO(),
+        err=err,
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    return err.getvalue()
+
+
+@pytest.mark.parametrize("flag", ["--run-file", "--tool-log", "--usage-log"])
+def test_eval_run_checks_its_output_files_before_the_review(
+    flag, tmp_path, monkeypatch
+):
+    """The run file was written after the paid review, so a bad path lost
+    the run's cost and findings (#1437). A missing parent folder is still
+    created, so only a path that cannot be a file is refused."""
+    (tmp_path / "plain").write_text("a file", encoding="utf-8")
+    for bad in (tmp_path, tmp_path / "plain" / "below" / "run.json"):
+        err = _bad_eval_run(tmp_path, monkeypatch, flag, str(bad))
+        assert f"{flag} {bad}: not a file in an existing directory" in err
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("tracing-correctness-and-invariant", "tracing-correctness-and-invariant"),
+        ("tracing-correctness-and-invariants, nope", "no known lens: nope\n"),
+        ("picker,sweeping-for-security", "no known lens: picker\n"),
+        ("", "--lenses names no lens"),
+        (" , ", "--lenses names no lens"),
+    ],
+)
+def test_eval_run_refuses_lenses_it_does_not_know(
+    value, message, tmp_path, monkeypatch
+):
+    """A misspelt lens was dropped, so a paid run went without it."""
+    assert message in _bad_eval_run(tmp_path, monkeypatch, "--lenses", value)
+
+
+def test_eval_run_lenses_picker_is_the_default_selection():
+    """The help and the README name `picker` as the default, and it was
+    looked up as a lens."""
+    event = cli.load_event(Path(EVENT))
+    for value in (None, "picker"):
+        assert cli._eval_lenses(argparse.Namespace(lenses=value), event) is None
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        ("--dry-run", "--allow-live-inference", "--provider", "openrouter"),
+        ("--dry-run", "--allow-live-inference"),
+        ("--provider", "openrouter"),
+    ],
+)
+def test_an_offline_eval_run_refuses_live_options(live, tmp_path, monkeypatch):
+    """The mix ran offline and recorded the live model's name."""
+    err = _bad_eval_run(tmp_path, monkeypatch, *live, "--model", "vendor/x")
+    assert "a dry run is offline" in err
+
+
+def test_agentic_review_refuses_a_dry_run_with_live_options(tmp_path):
+    code, out, err = run_cli(
+        "--state-dir", str(tmp_path), "agentic-review", "--event", EVENT, "--dry-run",
+        "--allow-live-inference", "--provider", "openrouter",
+    )  # fmt: skip
+    assert (code, out) == (cli.EXIT_USAGE, "")
+    assert "a dry run is offline" in err
+
+
+def test_an_offline_eval_run_never_records_a_real_models_name(tmp_path):
+    run_file = tmp_path / "new" / "folder" / "run.json"
+    code, _out, err = run_cli(
+        "--state-dir", str(tmp_path / "state"), "eval-run", "--fixture", str(FIXTURE),
+        "--lenses", "tracing-correctness-and-invariants", "--depth", "triage",
+        "--pool-size", "1", "--model", "vendor/x", "--run-file", str(run_file),
+        "--out", str(tmp_path / "draft.md"),
+    )  # fmt: skip
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+    assert json.loads(run_file.read_text("utf-8"))["model"] == "recorded-fixture"
+
+
+def test_an_unreadable_operator_file_is_a_usage_error(tmp_path):
+    """A file that is not UTF-8 left as a traceback with exit 1."""
+    bad = tmp_path / "bad"
+    bad.write_bytes(b"\xff\xfe{\xff")
+    head = ("--state-dir", str(tmp_path))
+    for argv in (
+        (*head, "agentic-review", "--dry-run", "--event", str(bad)),
+        (*head, "agentic-review", "--dry-run", "--event", EVENT,
+         "--lens-script", str(bad)),
+        ("bake-toolchain", "--review-md", str(bad), "--workspace", str(tmp_path),
+         "--out", str(tmp_path / "baked")),
+        ("snapshot-build", "--repo", "o/r", "--pr", "1", "--head-sha", "a" * 40,
+         "--base-sha", "b" * 40, "--branch", "x", "--out", str(tmp_path / "snap"),
+         "--body-file", str(tmp_path / "missing.md")),
+    ):  # fmt: skip
+        code, _out, err = run_cli(*argv)
+        assert code == cli.EXIT_USAGE, (argv, err)
+        assert "internal error" not in err
+
+
+def test_an_unexpected_error_is_one_scrubbed_line_with_its_own_exit(
+    tmp_path, monkeypatch
+):
+    """A raw traceback skipped the credential scrub and exited 1, the code
+    `eval --gate` and `eval-parity` use for a failed gate."""
+    secret = "sk-or-v1-" + "0123456789abcdef" * 4
+
+    def crash(_path):
+        raise OSError(f"no space left\nwhile sending {secret}")
+
+    monkeypatch.setattr(cli, "load_event", crash)
+    code, _out, err = run_cli(
+        "--state-dir", str(tmp_path), "agentic-review", "--dry-run", "--event", EVENT,
+        env={cli.ENV_OPENROUTER_KEY: secret},
+    )  # fmt: skip
+    assert code == cli.EXIT_CRASHED
+    (line,) = err.splitlines()
+    assert line.startswith("atlas_reviewer: internal error: OSError: no space left")
+    assert "(test_cli.py:" in line and " in crash)" in line
+    assert secret not in line
+
+
 def test_the_tool_log_appends_parseable_jsonl_lines(tmp_path):
     """One tool result per physical line: two appended entries are two
     lines `json.loads` can each take -- the round-6 review of #848: the
@@ -6633,7 +6769,8 @@ def test_the_reviews_own_call_hands_the_fleet_the_runners_ledger(tmp_path, monke
         def complete(self, prompt):
             return '{"lenses": ["reviewing-test-quality"]}'
 
-    class Reached(Exception):
+    # Not an `Exception`, which `main` would end as a crash of the command.
+    class Reached(BaseException):
         pass
 
     captured = {}
