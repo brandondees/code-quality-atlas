@@ -83,6 +83,7 @@ from atlas_reviewer.head_change import (
     decide,
     head_change_policy,
     last_run_progress,
+    mark_run_start,
     read_progress,
 )
 from atlas_reviewer.http import usable_key
@@ -2614,6 +2615,8 @@ class Worker:
         fields = _fields(job.event)
         if self._budget_stops(job, fields):
             return
+        # The dead attempt's bill is booked: its progress is not this run's.
+        mark_run_start(_progress_paths(self._state_root, job.event)[-1])
         self._telemetry.record(
             "service",
             "runner named",

@@ -2,6 +2,7 @@
 """What a restart does with the reviews the dead process left, and what a
 worker does first."""
 
+import json
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -11,8 +12,9 @@ import pytest
 from atlas_reviewer import budget
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.head_change import PushClass, PushKind
 from atlas_reviewer.ledger import FileLedger
-from atlas_reviewer.service import Worker, _admit_to_queue
+from atlas_reviewer.service import Worker, _admit_to_queue, _head_change_decision
 from atlas_reviewer.service_admit import Admitted
 from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState
 from atlas_reviewer.service_run import ReviewRun, run_dir
@@ -361,3 +363,45 @@ def test_due_posts_go_out_before_the_next_review_starts(tmp_path):
     finally:
         worker.stop()
     assert done == ["post 1", "post 2", "review 7"]
+
+
+@pytest.mark.parametrize("died_mid_line", [False, True])
+def test_a_retry_that_has_recorded_nothing_yet_is_early(tmp_path, died_mid_line):
+    """The dead attempt was at nine of ten lenses. Until its retry writes a
+    line of its own, that is not how far the retry is (#1478)."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+    assert board.claim() is not None
+    events = _left_run(tmp_path, MINE) / "events.jsonl"
+    record = json.loads(_progress_record("2.20", 7))
+    record |= {"seq": 3, "lenses_done": 9, "lenses_total": 10}
+    with events.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n" + '{"seq": 4, "ph' * died_mid_line)
+    board = Board(tmp_path / "queue.json")
+    decided = []
+
+    def runner(event, cancel):
+        (job,) = board._jobs
+        decided.append(
+            _head_change_decision(
+                job,
+                NEXT,
+                _config(tmp_path),
+                lambda running, new: PushClass(PushKind.CODE, ("src/x.py",)),
+                None,
+            )
+        )
+        return ReviewRun(False, error="no")
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        state_root=tmp_path,
+        spend=_spend(tmp_path),
+    )
+    assert worker.run_one()
+    assert decided[0].cancel is True
+    assert decided[0].lens_fraction == 0.0
+    # What the dead attempt spent was booked before that.
+    assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")

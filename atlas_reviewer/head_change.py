@@ -50,6 +50,7 @@ when the kept review settles can be read against it.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -347,6 +348,20 @@ def _is_run_start(line: str) -> bool:
     return isinstance(seq, int) and not isinstance(seq, bool) and seq == 1
 
 
+def mark_run_start(events: Path) -> None:
+    """End the span of an earlier attempt in a head's events file, when it
+    has one, before the next attempt starts. The attempt's own first line
+    can be minutes away, and until then the dead one's progress would read
+    as its own (#1478). A line that cannot be written leaves just that, so
+    it costs the review nothing."""
+    line = json.dumps({"seq": 1, "phase": "service", "step": "attempt started"})
+    with contextlib.suppress(OSError):
+        if events.is_file():
+            with events.open("a", encoding="utf-8") as handle:
+                # The dead attempt may have stopped inside a line.
+                handle.write(f"\n{line}\n")
+
+
 def last_run_progress(
     *paths: Path, max_bytes: int = PROGRESS_MAX_BYTES
 ) -> tuple[Progress, str] | None:
@@ -534,6 +549,7 @@ def decide(
             spend_fraction,
         )
     reading = progress.reading if progress else frozenset()
+    cut = progress is not None and progress.reading_truncated
     if push.kind is PushKind.MERGE_ONLY:
         return Decision(
             False, f"the push was a {push.kind.value}", lens_fraction, spend_fraction
@@ -542,12 +558,12 @@ def decide(
         return Decision(
             False, f"the push was {push.kind.value}", lens_fraction, spend_fraction
         )
-    if reading and not (set(push.paths) & reading):
+    if (reading or cut) and not (set(push.paths) & reading):
         return Decision(
             False,
             "it is not known whether the push touched a file the review was "
             "still reading: the recorded list of them is cut"
-            if progress is not None and progress.reading_truncated
+            if cut
             else "the push touched no file the review was still reading",
             lens_fraction,
             spend_fraction,

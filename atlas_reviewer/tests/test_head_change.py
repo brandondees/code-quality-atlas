@@ -481,6 +481,21 @@ def test_a_cut_reading_list_still_matches_the_paths_it_kept(tmp_path):
     assert "touched no file" in decide(_code(reading[-1]), progress, 0.5).reason
 
 
+def test_a_reading_list_cut_to_nothing_keeps_the_review(tmp_path):
+    """One path can be longer than the whole cap once it is JSON."""
+    text, cut = cap_reading(["/".join(["\u00e9" * 100] * 7 + ["x.py"])])
+    assert (text, cut) == ("[]", True)
+    record = _event(lenses_total=10, reading=text, reading_truncated=1)
+    progress = read_progress(_write(tmp_path / "events.jsonl", record))
+    verdict = decide(_code(), progress, 0.5)
+    assert verdict.cancel is False
+    assert "not known" in verdict.reason
+    # Nothing left to read, and no record at all, are not a cut list.
+    done = read_progress(_write(tmp_path / "events.jsonl", _event(reading="[]")))
+    assert decide(_code(), done, 0.5).cancel is True
+    assert decide(_code(), None, 0.5).cancel is True
+
+
 def test_a_dead_attempts_progress_is_not_the_running_ones(tmp_path):
     """#1478: the events file is append-only across a head's attempts."""
     path = _write(

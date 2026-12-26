@@ -586,7 +586,8 @@ reservation, and the paths still being read):
   tests, or touches no file a lens without a clean run is still
   reading, keeps the review however late it lands. A rename touches both
   its names. The recorded list of those files is cut at 4,096 characters
-  and says so; a push that touches none of the listed ones then keeps the
+  and says so; a push that touches none of the listed ones, or that meets
+  a list with no path left in it, then keeps the
   review for want of evidence, and the reason says that;
 - a push that changes code under review cancels a review that is still
   early — early meaning under `ATLAS_HEAD_CHANGE_CANCEL_FRACTION` (a
