@@ -2875,7 +2875,9 @@ def _continuation_rounds(
     """The continuation rounds (D44): each round hands every lens with
     unread files its own continuation, for up to `MAX_CONTINUATIONS`
     rounds while a call and the review clock remain; a round that does
-    not shrink the gap ends it earlier. A continuation is handed where the
+    not shrink the gap ends it earlier, unless it left a lens out for want
+    of room: that lens has not had its turn, and a call settles far below
+    the worst case the room was judged by. A continuation is handed where the
     lens's earlier entries stopped in each file (D1130), so it reads on
     from there; a round that finishes no file but moves a file's chain
     forward has shrunk the gap.
@@ -2925,6 +2927,7 @@ def _continuation_rounds(
             if _continuation_blocked(runs, lens, fleet, telemetry):
                 continue
             batch.append((lens, paths, at))
+        ready = len(batch)
         batch = _within_reservation(batch, spend, telemetry, names)
         if not batch:
             break
@@ -2943,7 +2946,8 @@ def _continuation_rounds(
             for lens, paths in _pending_by_lens(ended, changed).items()
             if library.body(lens) is not None
         }
-        if not before - _pending_pairs(after, _resume_by_lens(ended)):
+        moved = before - _pending_pairs(after, _resume_by_lens(ended))
+        if not moved and len(batch) == ready:
             break
     return runs
 
@@ -2954,8 +2958,8 @@ def _within_reservation(
     telemetry: Telemetry | None,
     names: Sequence[str] = (),
 ) -> list[tuple[str, frozenset[str], tuple[tuple[str, int], ...]]]:
-    """The round's continuations the reservation's room can still start,
-    the highest-ranked first: a trimmed round keeps the lenses in the
+    """The round's continuations the reservation's room and the review's
+    call cap can still start, the highest-ranked first: a trimmed round keeps the lenses in the
     first wave's order (`names`, the review's ranking), not the hand-off
     order, which is alphabetical (`_pending_by_lens`) and would cut the
     same alphabetical tail D1215 found the wall cutting. Each continuation's
@@ -2966,7 +2970,9 @@ def _within_reservation(
     the reservation less what has settled. The worst case is a floor, not
     a bound: a hand-off adds input, and a round's continuations run side
     by side on the same room, so a first call can still be refused
-    mid-round -- this keeps the rounds the room cannot start at all.
+    mid-round -- this keeps the rounds the room cannot start at all. A
+    continuation needs one call at least, so the round starts no more than
+    the calls left either, priced or not.
 
     Before this, #1093's 2026-12-12 run started 16 continuations late in
     its $25 reservation: 5 of them got a fresh Sprite and the setup
@@ -2975,10 +2981,10 @@ def _within_reservation(
     left out here keeps its files unread on the entry that did run, which
     the draft already reports, and the skip is its own event."""
     worst = spend.first_worst
-    if worst is None or worst <= 0 or not batch:
-        return batch
     room = spend.left()
-    fits = max(0, int(room // worst))
+    calls = max(0, spend.limits.max_calls - spend.counted_calls)
+    affordable = max(0, int(room // worst)) if worst and worst > 0 else len(batch)
+    fits = min(affordable, calls)
     if fits >= len(batch):
         return batch
     rank = {lens: at for at, lens in enumerate(names)}
@@ -2986,9 +2992,13 @@ def _within_reservation(
     if telemetry is not None:
         telemetry.record(
             "continuation",
-            "skipped: the reservation's room is spent",
+            "skipped: the review's calls are spent"
+            if calls < affordable
+            else "skipped: the reservation's room is spent",
             {
                 "lenses": ",".join(lens for lens, _, _ in batch[fits:]),
+                "limit": "max_calls" if calls < affordable else "reservation_usd",
+                "left_calls": calls,
                 "left_usd": str(room),
                 "first_call_worst_usd": str(worst),
             },

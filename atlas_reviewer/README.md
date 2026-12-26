@@ -3901,11 +3901,13 @@ D41 records the 2026-11-12 probe that did.
   replace that. A changed file left unread makes the lens partial and
   names the file in the draft. After the first pass the coordinator hands
   the files a lens has not read in full back to that same lens as a
-  continuation, for at most 4 rounds (`coordinator.MAX_CONTINUATIONS`).
+  continuation, for at most 12 rounds (`coordinator.MAX_CONTINUATIONS`).
   A round starts only while the review is not halted, a model call
-  remains under the call cap and the review clock has not passed, and
-  the rounds end early after one that neither finishes a file nor reads
-  further into one. A continuation is its own lens entry in the draft,
+  remains under the call cap and the review clock has not passed. It
+  starts as many continuations as the reservation's room and the calls
+  left can, and
+  the rounds end early after one that left no lens out and neither
+  finishes a file nor reads further into one. A continuation is its own lens entry in the draft,
   and partial coverage still cannot approve. On the shared-prefix path
   the unread list never occurs — coverage is attested from what the
   prefix held — so the unread-list nudge and the `diff_file` page
