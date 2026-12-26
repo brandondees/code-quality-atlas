@@ -70,8 +70,8 @@ usage() {
 Usage: tooling/vendor-skills.sh <target-repo-dir> [--collapsed] [--prune] [--force] [--dry-run] [--uninstall] [--with-lens-coverage-hook]
 
 Copies skills/<name>/{SKILL.md, reference/, examples.md} (no evals/) into
-<target-repo-dir>/.claude/skills/<name>/. Run the script from inside the
-code-quality-atlas clone; pass the OTHER repo as the argument.
+<target-repo-dir>/.claude/skills/<name>/. Run the clone's script from any
+directory; pass the OTHER repo as the argument ("." for the current directory).
 
 Arguments:
   target-repo-dir   Repo to vendor the suite into (its .claude/skills/ is written)
@@ -169,6 +169,10 @@ parse_args() {
     printf 'Error: target is not a directory: %s\n' "$TARGET" >&2
     exit 1
   fi
+  # Made absolute here, before main() changes directory to the suite's root: a
+  # relative target means a folder under the caller's directory (#1553).
+  # Physical, so a symlink to the suite's own clone still compares equal to it.
+  TARGET=$(CDPATH='' cd -- "$TARGET" && pwd -P)
 }
 
 # repo_root and collect_skill_names come from lib/skills-common.sh (sourced
@@ -753,11 +757,11 @@ do_uninstall() {
 # duration of that call) -- read each one as script-scope unless the
 # function you're in declares it `local` itself.
 
-# Step 1: resolve $TARGET into absolute paths and (unless --dry-run or
-# --uninstall) create the destination directory. Sets abs_target, dest_root,
-# marker.
+# Step 1: derive the destination paths from $TARGET (absolute since
+# parse_args) and (unless --dry-run or --uninstall) create the destination
+# directory. Sets abs_target, dest_root, marker.
 resolve_target_paths() {
-  abs_target=$(cd "$TARGET" && pwd)
+  abs_target=$TARGET
   dest_root="$abs_target/$SUBDIR"
   marker="$dest_root/$MARKER_NAME"
   check_target_git_state "$abs_target" "$SUBDIR"

@@ -4,8 +4,11 @@
 #112), --with-lens-coverage-hook (issue #357/Q23, #398), and marker-line
 trust boundary, --dry-run, and provenance/UX gaps (issue #377)."""
 
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tooling" / "vendor-skills.sh"
@@ -1302,3 +1305,78 @@ def test_collect_skill_names_sorts_under_the_c_locale(tmp_path):
         "reviewing-agentic-safety",
     ]
     assert record.read_text() == "C"
+
+
+# --- #1553: whose directory a relative path belongs to. These run a copy of
+# the suite: before the fix each one changed the clone the script lives in.
+
+
+@pytest.fixture
+def suite(tmp_path):
+    clone = tmp_path / "atlas"
+    for part in ("tooling", "skills", "hooks", "docs"):
+        shutil.copytree(ROOT / part, clone / part)
+    shutil.copy(ROOT / "LICENSE-CC-BY-4.0", clone)
+    _init_git_repo(clone)
+    subprocess.run(["git", "add", "-A"], cwd=clone, check=True)
+    subprocess.run(["git", "commit", "-qm", "suite"], cwd=clone, check=True)
+    return clone
+
+
+def _run_copy(clone, cwd, *args):
+    result = subprocess.run(
+        [str(clone / "tooling" / SCRIPT.name), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+def _changed_paths(clone):
+    return subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=clone,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def test_a_dot_target_is_the_callers_repo_for_vendoring_and_uninstall(suite, tmp_path):
+    repo = tmp_path / "my repo"
+    repo.mkdir()
+    _run_copy(suite, repo, ".")
+    assert len(marker_names(repo)) == N_SKILLS
+    _run_copy(suite, repo, ".", "--uninstall")
+    assert not (repo / ".claude" / "skills").exists()
+    assert _changed_paths(suite) == ""
+
+
+def test_a_relative_target_name_is_resolved_from_the_callers_directory(suite, tmp_path):
+    """`docs` also exists inside the clone, which is where the run used to go."""
+    (tmp_path / "docs").mkdir()
+    _run_copy(suite, tmp_path, "docs")
+    assert len(marker_names(tmp_path / "docs")) == N_SKILLS
+    assert _changed_paths(suite) == ""
+
+
+def test_a_callers_own_skills_folder_is_not_taken_for_the_suite(suite, tmp_path):
+    repo = tmp_path / "with-skills"
+    (repo / "skills" / "their-own").mkdir(parents=True)
+    (repo / "skills" / "their-own" / "SKILL.md").write_text("mine\n")
+    _init_git_repo(repo)
+    _run_copy(suite, repo, str(repo))
+    assert len(marker_names(repo)) == N_SKILLS
+    assert "their-own" not in marker_names(repo)
+
+
+def test_a_symlink_to_the_clone_still_counts_as_the_clone(suite, tmp_path):
+    link = tmp_path / "link"
+    link.symlink_to(suite, target_is_directory=True)
+    _run_copy(suite, tmp_path, "link")
+    marker = suite / ".claude" / "skills" / ".atlas-vendored"
+    assert "@<self>" in marker.read_text()

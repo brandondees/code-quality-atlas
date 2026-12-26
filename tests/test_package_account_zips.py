@@ -5,6 +5,7 @@
 equivalent of vendor-skills.sh's NOTICE.md)."""
 
 import os
+import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -180,9 +181,9 @@ def test_unresolvable_sha_warns_on_stderr(tmp_path):
     into every NOTICE.md's pinned license URL as a dead link. The script
     should warn on stderr so a packager notices before distributing —
     silently is not good enough for a change whose whole point is license
-    compliance. repo_root() has its own git-unavailable fallback (walking up
-    from the script's location), so packaging still succeeds; only the SHA
-    resolution should degrade."""
+    compliance. repo_root() works from the script's location and needs no
+    git, so packaging still succeeds; only the SHA resolution should
+    degrade."""
     out_dir = tmp_path / "zips"
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
@@ -208,6 +209,28 @@ def test_unresolvable_sha_warns_on_stderr(tmp_path):
         out_dir / "reviewing-a-change.zip", "reviewing-a-change/NOTICE.md"
     )
     assert "blob/unknown/LICENSE-CC-BY-4.0" in notice
+
+
+def test_a_relative_out_directory_is_under_the_callers_directory(tmp_path):
+    """Before the fix (#1553) `--out ./zips` was resolved after the script had
+    changed to the suite's root, so the archives landed in the clone. Runs a
+    copy of the suite, so a regression writes nothing into this checkout."""
+    suite = tmp_path / "atlas"
+    for part in ("tooling", "skills", "collapsed"):
+        shutil.copytree(ROOT / part, suite / part)
+    shutil.copy(ROOT / "LICENSE-CC-BY-4.0", suite)
+    caller = tmp_path / "my work"
+    caller.mkdir()
+    subprocess.run(
+        [str(suite / "tooling" / SCRIPT.name), "--collapsed", "--out", "./zips"],
+        cwd=caller,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert len(list((caller / "zips").glob("*.zip"))) == 4
+    assert not (suite / "zips").exists()
 
 
 @pytest.mark.parametrize("flag", ["--bundle", "--bundle-only"])

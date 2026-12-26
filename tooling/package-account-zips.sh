@@ -48,12 +48,12 @@ Usage: tooling/package-account-zips.sh [--collapsed] [--out DIR]
 
 Packages skills/<name>/ into upload-ready ZIPs for the claude.ai Skills GUI.
 Each per-skill ZIP holds <name>/SKILL.md plus reference/ and examples.md;
-evals/ is excluded. Run from anywhere inside the repo.
+evals/ is excluded. Run from any directory.
 
 Options:
   --collapsed    Package the 4 collapsed entrypoints (collapsed/skills/) instead
                  of the 49 standalone skills (skills/)
-  --out DIR      Output directory (default: dist/account-skills)
+  --out DIR      Output directory (default: dist/account-skills in the clone)
   -h, --help     Show this help
 
 External tools:
@@ -77,6 +77,11 @@ parse_args() {
           usage >&2
           exit 1
         fi
+        # Relative to the caller, not to the suite's root main() moves to (#1553).
+        case "$OUT_DIR" in
+          /*) ;;
+          *) OUT_DIR="$PWD/$OUT_DIR" ;;
+        esac
         ;;
       -h | --help)
         usage

@@ -229,7 +229,7 @@ Ship `SKILL.md` and the files a lens loads at runtime — `reference/` and
 code-quality-atlas clone:
 
 ```bash
-# from inside the code-quality-atlas clone; pass the OTHER repo
+# the clone's script, from any directory; pass the OTHER repo
 tooling/vendor-skills.sh ~/code/my-service              # 49 standalone skills
 tooling/vendor-skills.sh ~/code/my-service --collapsed  # OR the 4 collapsed entrypoints
 ( cd ~/code/my-service && git add .claude/skills && git commit -m "vendor code-quality-atlas review suite" )
