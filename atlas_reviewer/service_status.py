@@ -15,9 +15,9 @@ Two mechanisms, in preference order:
 **A check run** at the head SHA -- ``in_progress`` at the acknowledgement,
 then one completed run with the conclusion the outcome maps to (``success``
 when the COMMENT review is posted, ``neutral`` for a refusal or a
-superseded head, ``failure`` for a deadline, a comment that never
-landed, or an internal error) and a short summary naming the reason
-class. The run is found by name and App at the head before it is
+superseded head, ``failure`` for a review worker that stopped, a
+deadline, a comment that never landed, or an internal error) and a short
+summary naming the reason class. The run is found by name and App at the head before it is
 created, so a retry or a redelivered webhook updates the same run
 instead of creating a second one. Creating or updating one needs the
 App's ``checks: write`` permission, which the deployed App's
@@ -296,8 +296,8 @@ def conclusion_for(phase: str) -> str:
     judged -- a refusal phase (the review never ran), a superseded head,
     or an ``incomplete`` review that posted with lenses left unrun, so
     the pull request was only partially judged; ``failure`` means the
-    service's own failure -- a deadline, a comment that never landed, an
-    internal error, or a ``no-lens`` review whose every lens failed to
+    service's own failure -- a review worker that stopped, a deadline, a
+    comment that never landed, an internal error, or a ``no-lens`` review whose every lens failed to
     run -- never a judgment of the pull request, which the summary says
     in the same breath. ``success`` is a completed review that ran and
     covered the pull request. A repository that marks this check
