@@ -3845,7 +3845,10 @@ D41 records the 2026-11-12 probe that did.
   settled spend and the review wall are the review's, so near either
   every lens working at that moment is held to the finalize and
   reported partial, including one whose next reply would have been its
-  natural last. The reserve does
+  natural last. The clock is read between turns, so inside a turn a
+  further test run, mutant, probe or `bash` call goes out only when its own
+  time limit and one request still fit before the lens's deadline; it is
+  answered with a note otherwise (#1510). The reserve does
   not preempt a follow-up turn already owed (the unread list, a repair, a
   stall nudge awaiting its answer) and does not fire before the attempt
   has verified anything -- a tool call that succeeded. A final reply from

@@ -3306,6 +3306,18 @@ class Bridge:
         """Every secret value found so far, for `Redactor.sources`."""
         return tuple(self._flagged)
 
+    def call_time_s(self, tool: str) -> float:
+        """The longest one call of `tool` can hold the lens up: the clock of
+        the command it runs, and for `mutate` those of two test processes
+        and the edit between them. Zero for a read, which answers in
+        moments and whose limit is a guard, and for a name no tool has."""
+        limits = self.limits.get(tool)
+        if limits is None or tool not in RUN_TOOLS | {"bash"}:
+            return 0.0
+        if tool == "mutate":
+            return 2 * limits.timeout_s + MUTATE_EDIT_TIMEOUT_S
+        return limits.timeout_s
+
     def call(self, tool: Any, args: Any) -> BridgeResult:
         spent = self._spent()
         if spent is not None:
