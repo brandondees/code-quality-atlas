@@ -117,9 +117,10 @@ class FakeDispatch:
 
     def cancel_token(self, token):
         self._maybe_fail("cancel_token")
-        for run_id, row in list(self.rows.items()):
-            if row["token"] == token:
-                self.cancel(run_id)
+        mine = [run_id for run_id, row in self.rows.items() if row["token"] == token]
+        for run_id in mine:
+            self.cancel(run_id)
+        return all(self.rows[run_id]["state"] == sd.ABANDONED for run_id in mine)
 
     def abandon(self, run_id):
         with self.lock:
@@ -1529,10 +1530,15 @@ def test_sql_claim_renew_finish():
 
 
 def test_sql_cancel_abandon_forget():
-    store, conn = _scripted(None, None, (1,), None, [(1,), (2,)], None)
+    store, conn = _scripted(
+        None, [], [(sd.ABANDONED,)], [(sd.CLAIMED,)], (1,), None, [(1,), (2,)], None
+    )
     store.cancel(3)
-    store.cancel_token("tok")
+    # No such run, one no worker had claimed, and one a worker holds.
+    assert store.cancel_token("tok") is True
     assert conn.queries[-1][1][-1] == "tok"
+    assert store.cancel_token("tok") is True
+    assert store.cancel_token("tok") is False
     assert store.abandon(3) is True
     assert store.abandon(3) is False
     assert store.abandon_open() == 1
@@ -1785,19 +1791,27 @@ def test_submits_wait_for_the_boot_recovery_to_succeed(tmp_path):
     assert len(calls) == 2
 
 
-def test_a_submit_whose_reply_was_lost_is_cancelled_by_its_token(tmp_path):
+@pytest.mark.parametrize("claimed", [False, True])
+def test_a_submit_whose_reply_was_lost_is_cancelled_by_its_token(tmp_path, claimed):
     store = FakeDispatch()
     real = store.submit
 
     def submit(event, round_log, token):
         real(event, round_log, token)
+        if claimed:
+            assert store.claim("w0") is not None
         raise sd.DispatchError("could not submit a review run")
 
     store.submit = submit
     runner = sd.RemoteRunner(store, tmp_path, deadline_s=60)
-    assert runner(EVENT, threading.Event()).error.startswith("could not dispatch")
-    assert store.rows[1]["state"] == sd.ABANDONED
+    run = runner(EVENT, threading.Event())
+    assert run.error.startswith("could not dispatch")
+    assert store.rows[1]["cancel"]
     assert store.claim("w1") is None
+    # "No review ran" is said only when none can have.
+    assert run.reason == (
+        service_status.INTERNAL_ERROR if claimed else service_status.NO_WORKER
+    )
 
 
 def test_a_lost_token_cancel_is_logged(tmp_path):
@@ -1805,8 +1819,9 @@ def test_a_lost_token_cancel_is_logged(tmp_path):
     store.fail = ["submit", "cancel_token"]
     lines: list[str] = []
     runner = sd.RemoteRunner(store, tmp_path, deadline_s=60, log=lines.append)
-    runner(EVENT, threading.Event())
+    run = runner(EVENT, threading.Event())
     assert "the cancel of a review run did not land" in lines[0]
+    assert run.reason == service_status.INTERNAL_ERROR
 
 
 def test_a_mirror_that_cannot_write_stops_the_worker(tmp_path, monkeypatch):

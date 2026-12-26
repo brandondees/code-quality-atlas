@@ -390,15 +390,17 @@ class PgDispatch:
                 (QUEUED, ABANDONED, run_id),
             )
 
-    def cancel_token(self, token: str) -> None:
-        """`cancel` for a run known only by its submit token."""
+    def cancel_token(self, token: str) -> bool:
+        """`cancel` for a run known only by its submit token. True when no
+        worker had claimed it, or there is no such run."""
         with self._session("cancel a review run") as cur:
             cur.execute(
                 "UPDATE atlas_runs SET cancel = true, updated_at = now(),"
                 " state = CASE WHEN state = %s THEN %s ELSE state END"
-                " WHERE token = %s",
+                " WHERE token = %s RETURNING state",
                 (QUEUED, ABANDONED, token),
             )
+            return all(state == ABANDONED for (state,) in cur.fetchall())
 
     def demand(self) -> int:
         """How many runs need a worker now: queued and not cancelled, or
@@ -819,20 +821,24 @@ class RemoteRunner:
         round_log: bytes,
         token: str,
     ) -> ReviewRun:
+        submitted = False
         try:
             if not self._recovered:
                 self.recover()
+            submitted = True
             run_id = self._store.submit(event, round_log, token)
             if self._wake is not None:
                 self._wake()
         except DispatchError as exc:
             # The insert may have committed with its reply lost: cancel it
             # by its token, so no worker runs a review nobody waits for.
-            self._stop_worker(token=token)
+            # A worker may have claimed it already, and only `NO_WORKER`
+            # tells the pull request that no review ran.
+            never_ran = not submitted or self._stop_worker(token=token)
             return ReviewRun(
                 False,
                 error=f"could not dispatch the review: {exc}",
-                reason=service_status.NO_WORKER,
+                reason=service_status.NO_WORKER if never_ran else INTERNAL_ERROR,
             )
         try:
             return self._wait(run_id, mirror, cancel)
@@ -854,22 +860,23 @@ class RemoteRunner:
                 reason=service_status.WORKER_LOST,
             )
 
-    def _stop_worker(self, run_id: int | None = None, *, token: str = "") -> None:
+    def _stop_worker(self, run_id: int | None = None, *, token: str = "") -> bool:
         """Ask a run's worker to stop, once more, after this thread gave
         the run up. A cancel that does not land is logged: that worker
         runs to the end of its review, and its row is purged by the first
-        submit made a day or more after its last renewal."""
+        submit made a day or more after its last renewal. True only when a
+        cancel by token found that no worker had the run."""
         try:
             if run_id is None:
-                self._store.cancel_token(token)
-            else:
-                self._store.cancel(run_id)
+                return self._store.cancel_token(token)
+            self._store.cancel(run_id)
         except DispatchError as exc:
             name = f"review run {run_id}" if run_id is not None else "a review run"
             self._log(
                 f"atlas-reviewer: the cancel of {name} did not"
                 f" land ({exc}); its worker may run the review to the end"
             )
+        return False
 
     def _wait(
         self, run_id: int, mirror: RunMirror, cancel: threading.Event
