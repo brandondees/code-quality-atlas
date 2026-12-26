@@ -194,6 +194,7 @@ from atlas_reviewer.head_change import (
     FIELD_LENSES_DONE,
     FIELD_LENSES_TOTAL,
     FIELD_READING,
+    FIELD_READING_CUT,
     FIELD_RESERVATION_USD,
     FIELD_SETTLED_USD,
     FIELD_SOURCE,
@@ -3432,8 +3433,8 @@ def _record_progress(
     record is cumulative -- the newest one is the state -- and the
     fields are the decision's own inputs, so a mutant that drops any of
     them is visible to the decision's tests. The reading list is capped
-    (`head_change.READING_CHARS`): a truncated list reads as a shorter
-    one, which keeps a push rather than cancels, the safe direction."""
+    (`head_change.READING_CHARS`), and a record whose list was cut says
+    so, because a path missing from it proves nothing then."""
     if telemetry is None:
         return
     if step == LENS_SETTLED_STEP:
@@ -3453,7 +3454,7 @@ def _record_progress(
             )
     else:
         reading = set(_still_unread([ran.result for ran in runs], changed))
-    text = cap_reading(sorted(reading))
+    text, cut = cap_reading(sorted(reading))
     done = {ran.result.lens for ran in runs if ran.result.outcome is not None}
     # One sample. `hold` writes settled and then held; reading them
     # separately can book the hold as a bill in a crash backfill
@@ -3470,6 +3471,8 @@ def _record_progress(
         FIELD_RESERVATION_USD: str(spend.limits.reservation_usd),
         FIELD_READING: text,
     }
+    if cut:
+        fields[FIELD_READING_CUT] = 1
     if funding_source:
         fields[FIELD_SOURCE] = funding_source
     telemetry.record(PROGRESS_PHASE, step, fields)

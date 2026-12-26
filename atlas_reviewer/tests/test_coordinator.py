@@ -6059,6 +6059,23 @@ def test_a_lens_that_settles_after_a_fatal_error_is_still_collected(tmp_path):
     assert settled[0].fields[FIELD_LENSES_TOTAL] == 2
 
 
+@pytest.mark.parametrize(("files", "cut"), [(3, False), (300, True)])
+def test_a_progress_record_says_when_its_reading_list_is_cut(files, cut):
+    """#1478: the decision on a push reads the list back."""
+    from atlas_reviewer.coordinator import _record_progress
+    from atlas_reviewer.lens_loop import Spend
+    from atlas_reviewer.telemetry import Telemetry
+
+    changed = frozenset(f"src/module_{n:03}/file.py" for n in range(files))
+    telemetry = Telemetry(FakeClock())
+    _record_progress(telemetry, (LENS,), [], Spend(LIMITS.resolve()), changed)
+    (record,) = telemetry.events
+    listed = json.loads(record.fields["reading"])
+    assert set(listed) <= changed
+    assert (len(listed) < files) is cut
+    assert ("reading_truncated" in record.fields) is cut
+
+
 def test_a_second_lens_error_is_named_on_the_one_that_is_raised(tmp_path):
     """Two lenses raise in one pool (#668): the barrier holds each
     model call until both lenses are in theirs, so neither is stopped

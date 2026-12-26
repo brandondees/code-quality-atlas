@@ -80,6 +80,7 @@ from typing import Any
 
 from atlas_reviewer.attestation import CheckedFinding
 from atlas_reviewer.domain import Omission, PrEvent
+from atlas_reviewer.head_change import COMPARE_FILES_CAP, diverged, range_paths
 from atlas_reviewer.lens_contract import (
     BODY_LOCATION,
     MAX_FINDINGS,
@@ -457,7 +458,7 @@ def delta_scope(
     reused (D83) -- and no resolution is accepted."""
     try:
         compare = github.get_compare(event.repo, event.delta_from, event.head_sha)
-        names, complete = _range_paths(compare)
+        names, complete = range_paths(compare)
     except BoundaryError as exc:
         return DeltaScope(
             event.delta_from,
@@ -467,7 +468,7 @@ def delta_scope(
             "resolution is accepted",
             "the delta range could not be established",
         )
-    if _diverged(compare, event.delta_from):
+    if diverged(compare, event.delta_from):
         # A wrong-base list cannot prove what the range touched, so it
         # bounds nothing: the review runs on the whole pull request and
         # no lens is reused on evidence it cannot back (round-5 review
@@ -486,7 +487,7 @@ def delta_scope(
         else None
     )
     if not complete and own is not None:
-        _names, complete = _range_paths(compare, cut_is_complete=True)
+        _names, complete = range_paths(compare, cut_is_complete=True)
     if not complete:
         # Same rule as the diverged case: a cut or malformed list cannot
         # prove what the range touched, so nothing narrows to it -- the
@@ -785,9 +786,9 @@ def unchanged_diff_scope(
             return None
         if new_base != recorded_base:
             moved = github.get_compare(event.repo, recorded_base, new_base)
-            if _diverged(moved, recorded_base):
+            if diverged(moved, recorded_base):
                 return None
-            names, complete = _range_paths(moved)
+            names, complete = range_paths(moved)
             if not complete:
                 return None
             pr_paths = {entry[0] for entry in old_print} | {
@@ -825,7 +826,7 @@ def _diff_fingerprint(
     entry is provable only by its blob SHA, and one with neither is not
     provable."""
     files = compare.get("files")
-    if not isinstance(files, list) or len(files) >= _COMPARE_FILES_CAP:
+    if not isinstance(files, list) or len(files) >= COMPARE_FILES_CAP:
         return None
     entries: list[tuple[str, str, str, str, str]] = []
     for item in files:
@@ -852,54 +853,6 @@ def _diff_fingerprint(
             )
         )
     return tuple(sorted(entries))
-
-
-_COMPARE_FILES_CAP = 300
-"""GitHub's comparison response caps its `files` array; a list at the cap
-may be cut, and a cut list cannot prove what the range touched."""
-
-
-def _range_paths(
-    compare: Json, *, cut_is_complete: bool = False
-) -> tuple[tuple[str, ...], bool]:
-    """The comparison's changed paths, and whether the list is complete.
-
-    A missing or non-array `files` raises: a comparison reply without one
-    is not a comparison reply this reader can trust. Entries that are not
-    objects, or that name no path, make the list incomplete -- what they
-    would have named is unknown -- and a list at the comparison cap may
-    be cut, which is incomplete the same way unless the caller has proved
-    that a cut loses nothing it needs (`cut_is_complete`)."""
-    files = compare.get("files")
-    if not isinstance(files, list):
-        raise BoundaryError("the comparison has no files array")
-    paths: list[str] = []
-    complete = cut_is_complete or len(files) < _COMPARE_FILES_CAP
-    for item in files:
-        name = item.get("filename") if isinstance(item, dict) else None
-        if isinstance(name, str) and name:
-            paths.append(name)
-            # A rename touches both its names: the prior findings cite
-            # the old path, the lens scope and the rendered diff use the
-            # new one, and the resolution gate must accept the path the
-            # finding actually cites (round-5 review of #748).
-            previous = item.get("previous_filename")
-            if isinstance(previous, str) and previous:
-                paths.append(previous)
-        else:
-            complete = False
-    return tuple(paths), complete
-
-
-def _diverged(compare: Json, delta_from: str) -> bool:
-    """True unless the comparison proves its own base: a merge base that
-    is missing, malformed, or not `delta_from` all read as diverged --
-    the one malformed shape the fail-closed rework missed read as
-    trusted, and benign kinds are claimed on evidence, never by default
-    (round-2 review of #748, a1)."""
-    base = compare.get("merge_base_commit")
-    sha = base.get("sha") if isinstance(base, dict) else None
-    return not (isinstance(sha, str) and sha == delta_from)
 
 
 DESCRIPTION_CHARS = 16_384
