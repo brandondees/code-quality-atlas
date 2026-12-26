@@ -1034,6 +1034,17 @@ class UserText:
     text: str
 
 
+def opens_with(messages: tuple[object, ...], prefix: str) -> bool:
+    """Whether a conversation's first message is user text starting with
+    `prefix`. The scripted models recognise the controller's one-message
+    turns this way: no PR-written text can be that first line."""
+    return bool(
+        messages
+        and isinstance(messages[0], UserText)
+        and messages[0].text.startswith(prefix)
+    )
+
+
 # The model's own reasoning for one tool-call turn, as the response
 # carried it (OpenRouter's `message.reasoning_details`). The entries are
 # opaque -- they may be encrypted or signed -- and the value is kept in

@@ -27,7 +27,7 @@ from typing import Any
 from atlas_reviewer.bridge_staging import COLLECT_TAG
 from atlas_reviewer.delta import DECISION_TARGET_PREFIX
 from atlas_reviewer.interpreter import PYENV_VERSIONS, PYTHON_TAG
-from atlas_reviewer.lens_loop import FinalReply, ModelTurn, TurnRequest, UserText
+from atlas_reviewer.lens_loop import FinalReply, ModelTurn, TurnRequest, opens_with
 from atlas_reviewer.ports import BoundaryError, Json, NotFoundError, RefusedError
 from atlas_reviewer.runner import (
     DENY_ALL,
@@ -681,12 +681,12 @@ class ScriptedLensModel:
 
     def turn(self, request: TurnRequest) -> ModelTurn:
         self.requests.append(request)
-        if _is_decision_turn(request.messages):
+        if opens_with(request.messages, DECISION_TARGET_PREFIX):
             return FinalReply(
                 json.dumps({"decisions": [dict(entry) for entry in self.decisions]}),
                 self.worst_usd,
             )
-        if _is_merge_turn(request.messages):
+        if opens_with(request.messages, MERGE_TARGET_PREFIX):
             reply = dict(self.merge) if self.merge is not None else {}
             return FinalReply(json.dumps(reply), self.worst_usd)
         if not self.script:
@@ -695,29 +695,6 @@ class ScriptedLensModel:
         if isinstance(step, BoundaryError):
             raise step
         return step(request) if callable(step) else step
-
-
-def _is_merge_turn(messages: tuple[object, ...]) -> bool:
-    """Whether the turn to answer is the merge/verify call's turn (the
-    plan's step 7): its first message opens with the controller's own
-    merge subject, which no PR-written text can be the first line of."""
-    return bool(
-        messages
-        and isinstance(messages[0], UserText)
-        and messages[0].text.startswith(MERGE_TARGET_PREFIX)
-    )
-
-
-def _is_decision_turn(messages: tuple[object, ...]) -> bool:
-    """Whether the turn to answer is the delta review's coordinator
-    decision turn (D83): its first message opens with the controller's
-    own decision subject, which no PR-written text can be the first line
-    of."""
-    return bool(
-        messages
-        and isinstance(messages[0], UserText)
-        and messages[0].text.startswith(DECISION_TARGET_PREFIX)
-    )
 
 
 def _fed(script: str, stdin: bytes) -> bytes:
