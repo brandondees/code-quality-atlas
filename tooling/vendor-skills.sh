@@ -452,15 +452,27 @@ EOF
 # vendored, and dedupe is keyed on the pair (not command alone) precisely so
 # the same script can still be wired under two different matchers, as
 # track-lens-reads.sh is (see the jq filter's own comment below for the
-# concrete bug that shipped from deduping on command alone). Reads the
+# concrete bug that shipped from deduping on command alone). An entry an
+# earlier version of this script wrote, with a path relative to the working
+# directory, is rewritten in place to $command rather than joined by a second
+# one (#1552). Reads the
 # current settings JSON on stdin, writes the updated JSON to stdout; the
 # caller is responsible for atomically replacing the file
 # (vendor_lens_coverage_hook does, via a temp-file-then-mv write).
 merge_settings_hook() {
-  local event=$1 matcher=$2 command=$3
-  jq --arg event "$event" --arg matcher "$matcher" --arg command "$command" '
+  local event=$1 matcher=$2 script=$3
+  local relative="$HOOK_SUBDIR/$script"
+  # Literal: Claude Code sets the variable when it runs the hook.
+  # shellcheck disable=SC2016
+  local command='"$CLAUDE_PROJECT_DIR"/'"$relative"
+  jq --arg event "$event" --arg matcher "$matcher" --arg command "$command" --arg relative "$relative" '
     .hooks = (.hooks // {}) |
     .hooks[$event] = (.hooks[$event] // []) |
+    .hooks[$event] |= map(
+      if (.hooks | type) == "array"
+      then .hooks |= map(if .command == $relative then .command = $command else . end)
+      else . end
+    ) |
     # Dedupe on the (matcher, command) PAIR, not command alone -- the same
     # script legitimately gets wired under two different matchers (e.g.
     # track-lens-reads.sh under both "Read" and "Skill"), and deduping by
@@ -490,14 +502,10 @@ merge_settings_hook() {
 # settings.json (rather than only the plugin's hooks.json, which never loads
 # in cloud at all per distribution.md) worth doing.
 #
-# The command paths written into settings.json are relative to the target
-# repo root (".claude/hooks/lens-coverage/<script>.sh"), matching how
-# gate-lens-coverage.sh and track-lens-reads.sh already reference their own
-# state file (.claude/.atlas-lens-coverage/) the same way -- this assumes
-# Claude Code invokes hook commands with the project root as the working
-# directory, not that any particular env var is set (unlike the plugin path,
-# which uses ${CLAUDE_PLUGIN_ROOT} -- not applicable here since there's no
-# plugin runtime involved).
+# The commands written into settings.json start with "$CLAUDE_PROJECT_DIR",
+# which Claude Code sets for every hook. A path relative to the working
+# directory stops resolving once a session runs `cd src`: the shell then exits
+# 127, which does not block a tool call, so the gate turned itself off (#1552).
 #
 # No --prune equivalent: unlike the skill marker above, there's no record of
 # "hook entries this tool previously added" to safely reverse. Turning
@@ -518,6 +526,17 @@ vendor_lens_coverage_hook() {
     printf 'Error: failed to install the lens-coverage hook scripts into %s; %s left untouched.\n' "$hook_dest" "$settings_file" >&2
     return 1
   fi
+
+  # Write to the file a symlinked settings.json points at, so the link stays.
+  # The -e also ends the walk at a dangling or circular link.
+  local link
+  while [ -L "$settings_file" ] && [ -e "$settings_file" ]; do
+    link=$(readlink "$settings_file")
+    case "$link" in
+      /*) settings_file=$link ;;
+      *) settings_file="$(dirname -- "$settings_file")/$link" ;;
+    esac
+  done
 
   local current='{}'
   if [ -f "$settings_file" ]; then
@@ -549,9 +568,9 @@ vendor_lens_coverage_hook() {
   # they give a clear, specific error message instead of a bare abort.
   local updated
   if ! updated="$(printf '%s' "$current" \
-      | merge_settings_hook "PostToolUse" "Read" "$HOOK_SUBDIR/track-lens-reads.sh" \
-      | merge_settings_hook "PostToolUse" "Skill" "$HOOK_SUBDIR/track-lens-reads.sh" \
-      | merge_settings_hook "PreToolUse" "mcp__github__pull_request_review_write|mcp__github__add_comment_to_pending_review" "$HOOK_SUBDIR/gate-lens-coverage.sh")" \
+      | merge_settings_hook "PostToolUse" "Read" "track-lens-reads.sh" \
+      | merge_settings_hook "PostToolUse" "Skill" "track-lens-reads.sh" \
+      | merge_settings_hook "PreToolUse" "mcp__github__pull_request_review_write|mcp__github__add_comment_to_pending_review" "gate-lens-coverage.sh")" \
      || ! printf '%s' "$updated" | jq -e . >/dev/null 2>&1; then
     printf 'Error: failed to merge the lens-coverage hook wiring into %s -- an existing .hooks entry may have an unexpected shape (expected an array under .hooks.<Event>). Left untouched; merge it in by hand -- see hooks/lens-coverage/ in code-quality-atlas.\n' "$settings_file" >&2
     return 1
@@ -566,7 +585,10 @@ vendor_lens_coverage_hook() {
     printf 'Error: could not create a temp file to stage %s\n' "$settings_file" >&2
     return 1
   }
-  if ! printf '%s\n' "$updated" | jq . > "$tmp_settings"; then
+  # mktemp makes the file private. Keep the mode of the one it replaces, or
+  # give a new one the usual mode (`=rw` without a "who" follows the umask).
+  if ! { if [ -f "$settings_file" ]; then cp -p "$settings_file" "$tmp_settings"; else chmod =rw "$tmp_settings"; fi; } \
+    || ! printf '%s\n' "$updated" | jq . > "$tmp_settings"; then
     rm -f "$tmp_settings"
     printf 'Error: failed writing the merged settings JSON; %s left untouched.\n' "$settings_file" >&2
     return 1
@@ -1003,7 +1025,13 @@ write_marker_and_summary() {
 
   printf 'Source: code-quality-atlas@%s' "$marker_sha"
   [ "$pruned" -gt 0 ] && printf ' (pruned %s)' "$pruned"
-  printf '\nNext: review and commit %s in the target repo.\n' "$SUBDIR"
+  if [ "$WITH_LENS_COVERAGE_HOOK" -eq 1 ]; then
+    printf '\nNext: review and commit %s, %s, .claude/settings.json and .gitignore in the target repo.\n' \
+      "$SUBDIR" "$HOOK_SUBDIR"
+    printf 'The lens-coverage gate stays off until .code-quality-atlas/preferences.md there has the line: lens-coverage-gate: on\n'
+  else
+    printf '\nNext: review and commit %s in the target repo.\n' "$SUBDIR"
+  fi
 }
 
 main() {

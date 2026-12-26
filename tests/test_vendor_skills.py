@@ -4,7 +4,10 @@
 #112), --with-lens-coverage-hook (issue #357/Q23, #398), and marker-line
 trust boundary, --dry-run, and provenance/UX gaps (issue #377)."""
 
+import json
+import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -1067,6 +1070,83 @@ def test_with_lens_coverage_hook_ships_the_files_the_gate_needs(tmp_path):
     assert (vendored / "lenses.txt").read_text() == (
         ROOT / "hooks" / "lens-coverage" / "lenses.txt"
     ).read_text()
+
+
+def _hook_commands(target):
+    settings = json.loads((target / ".claude" / "settings.json").read_text())
+    return [
+        (event, entry["matcher"], hook["command"])
+        for event, entries in settings["hooks"].items()
+        for entry in entries
+        for hook in entry["hooks"]
+    ]
+
+
+def test_vendored_gate_still_blocks_from_a_subfolder(tmp_path):
+    """#1552: the stored command was relative to the working directory, so
+    after `cd src` the shell exited 127, and only exit 2 blocks a post."""
+    target = tmp_path / "target repo"
+    (target / "src").mkdir(parents=True)
+    result = run_vendor(target, "--with-lens-coverage-hook")
+    assert ".claude/settings.json and .gitignore" in result.stdout
+    assert "lens-coverage-gate: on" in result.stdout
+    prefs = target / ".code-quality-atlas" / "preferences.md"
+    prefs.parent.mkdir()
+    prefs.write_text("lens-coverage-gate: on\n")
+    state = target / ".claude" / ".atlas-lens-coverage" / "s1.txt"
+    state.parent.mkdir()
+    state.write_text("checking-restraint\n")
+    (gate,) = [c for event, _, c in _hook_commands(target) if event == "PreToolUse"]
+    post = {"session_id": "s1", "tool_input": {"body": "x (hunting-silent-failures)"}}
+    result = subprocess.run(
+        ["sh", "-c", gate],
+        cwd=target / "src",
+        env={**os.environ, "CLAUDE_PROJECT_DIR": str(target)},
+        input=json.dumps(post),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+
+
+def test_rerun_rewrites_the_old_relative_hook_commands(tmp_path):
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target, "--with-lens-coverage-hook")
+    fresh = _hook_commands(target)
+    assert len(fresh) == 3
+    settings = target / ".claude" / "settings.json"
+    old = settings.read_text().replace('\\"$CLAUDE_PROJECT_DIR\\"/', "")
+    assert '"command": ".claude/hooks/lens-coverage/' in old
+    settings.write_text(old)
+    run_vendor(target, "--with-lens-coverage-hook")
+    assert _hook_commands(target) == fresh
+
+
+def test_settings_json_keeps_its_mode_and_stays_a_symlink(tmp_path):
+    target = tmp_path / "target-repo"
+    (target / ".claude").mkdir(parents=True)
+    shared = target / "shared" / "settings.json"
+    shared.parent.mkdir()
+    shared.write_text('{"model": "opus"}\n')
+    shared.chmod(0o664)
+    settings = target / ".claude" / "settings.json"
+    settings.symlink_to("../shared/settings.json")
+    run_vendor(target, "--with-lens-coverage-hook")
+    assert settings.is_symlink()
+    assert json.loads(shared.read_text())["model"] == "opus"
+    assert len(_hook_commands(target)) == 3
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o664
+
+
+def test_a_new_settings_json_is_not_private_to_its_owner(tmp_path):
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target, "--with-lens-coverage-hook")
+    mode = stat.S_IMODE((target / ".claude" / "settings.json").stat().st_mode)
+    assert mode == stat.S_IMODE((target / ".gitignore").stat().st_mode)
 
 
 def test_with_lens_coverage_hook_leaves_no_settings_json_when_script_install_fails(
