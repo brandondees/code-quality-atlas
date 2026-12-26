@@ -303,6 +303,13 @@ tier floor, set on the settings page, still holds over a low-risk change.
 When the operator has set no model for the tier asked for, the review
 runs on the standard model and its draft says so.
 
+A path pattern in this file is matched against the whole path from the
+repo root. Write a directory as `src/payments/**`: `src/payments`,
+`src/payments/` and `/src/payments/**` match no file. Only `*` and `?` are
+wildcards, so `app/[slug]/**` names that folder as it is written. The
+review's draft names, by its position in the line, an entry that can match
+no file.
+
 A line starting `review_mode:` followed by `quick` or `deep` sets how
 deep this repo's reviews go. `deep` runs the review on the strong tier at
 least, and a line starting `review_deep_paths:` followed by

@@ -575,6 +575,16 @@ def test_an_unusable_risk_line_makes_the_sensitivity_check_unknown():
     assert mv.SENSITIVE in out.merge_verdict.status_field()["failed"]
 
 
+def test_one_bad_risk_entry_still_makes_the_sensitivity_check_unknown():
+    """#1448: the good entries of the line apply, and the owner's rules were
+    still not all read."""
+    for entry in ("app/{id}/**", "/src/payments/**"):
+        out, _ = _wired(
+            f"review_merge_verdict: on\nreview_risk_paths: infra/**, {entry}\n"
+        )
+        assert mv.SENSITIVE in out.merge_verdict.status_field()["failed"], entry
+
+
 def test_a_merge_line_typo_leaves_the_sensitivity_check_alone():
     out, _ = _wired("review_merge_verdict: on\nreview_merge_verdict_max_lines: 0\n")
     assert mv.SENSITIVE not in out.merge_verdict.status_field()["failed"]

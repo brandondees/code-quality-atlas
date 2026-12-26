@@ -800,7 +800,7 @@ def test_the_reviewed_repos_review_md_ranks_paths():
         {
             "REVIEW.md": (
                 b"# policy\n\nreview_path_include: src/**, auth/*\n"
-                b"review_path_exclude: dist/, *.min.js  # build output\n"
+                b"review_path_exclude: dist/**, *.min.js  # build output\n"
                 b"review_generated_files: deprioritize\n"
             )
         }
@@ -808,7 +808,7 @@ def test_the_reviewed_repos_review_md_ranks_paths():
     read = review_md_path_ranks(tarball)
     assert read.ranks == PathRanks(
         include=("src/**", "auth/*"),
-        exclude=("dist/", "*.min.js"),
+        exclude=("dist/**", "*.min.js"),
         generated=True,
     )
     assert read.note == ""
@@ -862,7 +862,7 @@ def test_an_unusable_ranking_line_is_ignored_not_refused():
 def test_an_unusable_ranking_note_names_each_offending_key_and_its_condition():
     """Two keys fail in one file: the note names each with its own
     condition, and the rejected values stay out of it."""
-    files = b"review_path_include: src/[a]\nreview_generated_files: sometimes\n"
+    files = b"review_path_include: src/[a-z]\nreview_generated_files: sometimes\n"
     read = review_md_path_ranks(_tarball({"REVIEW.md": files}))
     assert read.ranks is None
     assert "review_path_include:" in read.note
@@ -949,6 +949,75 @@ def test_repeated_patterns_deduplicate_in_file_order():
         _tarball({"REVIEW.md": b"review_path_include: src/**, src/**, docs/\n"})
     )
     assert read.ranks == PathRanks(include=("src/**", "docs/"))
+
+
+# ------------------------------------------------ path patterns (#1448)
+
+_DEPTH_KEYS = ("review_strong_paths", "review_deep_paths", "review_risk_paths")
+
+
+def _pattern_read(key: str, value: str) -> tuple[tuple[str, ...], str]:
+    """One path-list key's usable patterns and its note, read against a tree
+    that holds `src/payments/x.py`."""
+    files = {"REVIEW.md": f"{key}: {value}\n".encode(), "src/payments/x.py": b""}
+    config = read_repo_config(_tarball(files))
+    if key == "review_risk_paths":
+        return config.risk.paths, config.risk.note
+    if key == "review_path_include":
+        ranks = config.ranks.ranks
+        return (ranks.include if ranks else ()), config.ranks.note
+    return getattr(config.model_tier, key.removeprefix("review_")), (
+        config.model_tier.note
+    )
+
+
+def test_a_pattern_that_can_match_no_file_is_named_by_key_and_position():
+    """The shapes a CODEOWNERS or .gitignore file uses were accepted and
+    matched nothing, so changes to the payment code were treated like any
+    other. The matching rule stays D85's; the note is new."""
+    for key in (*_DEPTH_KEYS, "review_fast_paths", "review_path_include"):
+        for shape in (
+            "/src/payments/**",
+            "./src/payments/**",
+            "src/payments/",
+            "src/payments",
+            "SRC/Payments",
+        ):
+            paths, note = _pattern_read(key, f"docs/**, {shape}")
+            assert paths == ("docs/**", shape), (key, shape)
+            assert f"entry 2 of its {key}: line" in note, (key, shape)
+            assert "can match no file" in note and shape not in note
+        for shape in ("src/payments/**", "src/payments/x.py", "Makefile"):
+            assert _pattern_read(key, shape) == ((shape,), ""), (key, shape)
+
+
+def test_framework_path_characters_stand_for_themselves():
+    from atlas_reviewer.model_tier import matching_paths
+
+    for shape, path in (
+        ("app/[slug]/**", "app/[slug]/page.tsx"),
+        ("app/[[...slug]]/*", "app/[[...slug]]/page.tsx"),
+        ("app/(auth)/**", "app/(auth)/login.tsx"),
+        ("packages/@acme/**", "packages/@acme/a.ts"),
+        ("src/+page.svelte", "src/+page.svelte"),
+    ):
+        patterns, note = _pattern_read("review_risk_paths", shape)
+        assert note == "", shape
+        assert matching_paths([path], patterns) == 1, shape
+        assert matching_paths(["app/s/page.tsx"], patterns) == 0, shape
+
+
+def test_a_bad_entry_keeps_the_good_ones_only_where_a_match_adds_depth():
+    for key in _DEPTH_KEYS:
+        paths, note = _pattern_read(key, "src/payments/**, app/{id}/**, src/[a-z]*")
+        assert paths == ("src/payments/**",), key
+        assert f"entries 2, 3 of its {key}: line are each not a path pattern" in note
+        assert "{id}" not in note and "a-z" not in note
+    # A low-risk or ranking line lowers something, so it still fails whole.
+    for key in ("review_fast_paths", "review_path_include"):
+        paths, note = _pattern_read(key, "docs/**, app/{id}/**")
+        assert paths == (), key
+        assert "ignored" in note and f"entry 2 of its {key}: line" in note, key
 
 
 # ------------------------------------------------------------- wall (D1165)

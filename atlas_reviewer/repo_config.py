@@ -228,6 +228,7 @@ import tarfile
 from collections.abc import Collection
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from functools import cached_property
 
 from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.bridge_args import MAX_COMMAND_CHARS, path_problem
@@ -1284,21 +1285,41 @@ class ModelTierRead:
 
 
 class _PathList:
-    """One path-list key's read: at most one usable line."""
+    """One path-list key's read: at most one usable line. An entry outside
+    the pattern grammar makes the line unusable, unless the key can only
+    raise the review's depth (`keep_good`): then the other entries still
+    apply, since dropping them would review a sensitive path like any other
+    (#1448)."""
 
-    def __init__(self) -> None:
-        self.paths: tuple[str, ...] = ()
+    def __init__(self, key: str, *, keep_good: bool = False) -> None:
+        self.key = key
+        self.keep_good = keep_good
         self.bad = False
-        self._seen = False
+        self._read: _Patterns | None = None
 
     def read(self, raw: str | None) -> None:
         parsed = _path_patterns(raw)
-        if self._seen or parsed is None:
+        if self._read is not None or parsed is None or not parsed.usable:
             self.bad = True
-            self.paths = ()
-        else:
-            self.paths = tuple(parsed)
-        self._seen = True
+        self._read = parsed or _Patterns()
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        refused = self._read is not None and self._read.refused
+        if self._read is None or self.bad or (refused and not self.keep_good):
+            return ()
+        return self._read.usable
+
+    def note(self, unusable: str, tree: _BaseTree) -> str:
+        """The key's notes: `unusable` when no entry applies, and the
+        entries, by position, that are outside the grammar or can match no
+        file. Empty when every entry of the line can apply."""
+        if self._read is None:
+            return ""
+        notes = [_entry_notes(self.key, self._read, tree)]
+        if self.bad or (self._read.refused and not self.keep_good):
+            notes.insert(0, unusable)
+        return " ".join(note for note in notes if note)
 
 
 class _Choice:
@@ -1331,7 +1352,7 @@ class _Choice:
 _ON_OFF = ("on", "off")
 
 
-def _model_tier(text: str) -> ModelTierRead:
+def _model_tier(text: str, tree: _BaseTree) -> ModelTierRead:
     """The `review_model_tier:`, `review_strong_paths:` and
     `review_fast_paths:` lines' values (D1172, D1175). One line per key.
     Each key is read on its own: an unusable tier line does not drop a
@@ -1342,9 +1363,9 @@ def _model_tier(text: str) -> ModelTierRead:
     advisories = _Choice(_ON_OFF)
     suggestions = _Choice(_ON_OFF)
     issues = _Choice(ISSUE_REQUIREMENTS)
-    strong = _PathList()
-    fast = _PathList()
-    deep = _PathList()
+    strong = _PathList("review_strong_paths", keep_good=True)
+    fast = _PathList("review_fast_paths")
+    deep = _PathList("review_deep_paths", keep_good=True)
     readers: tuple[tuple[re.Pattern[str], _Choice | _PathList], ...] = (
         (SUGGESTIONS_LINE, suggestions),
         (ISSUE_REQUIREMENTS_LINE, issues),
@@ -1363,13 +1384,15 @@ def _model_tier(text: str) -> ModelTierRead:
                 reader.read(match.group(1))
                 break
     notes = [
+        strong.note(_UNUSABLE_STRONG_PATHS_NOTE, tree),
+        fast.note(_UNUSABLE_FAST_PATHS_NOTE, tree),
+        deep.note(_UNUSABLE_DEEP_PATHS_NOTE, tree),
+    ]
+    notes += [
         note
         for bad, note in (
             (tier.bad, _UNUSABLE_TIER_NOTE),
-            (strong.bad, _UNUSABLE_STRONG_PATHS_NOTE),
-            (fast.bad, _UNUSABLE_FAST_PATHS_NOTE),
             (mode.bad, _UNUSABLE_MODE_NOTE),
-            (deep.bad, _UNUSABLE_DEEP_PATHS_NOTE),
             (sibling.bad, _UNUSABLE_SIBLING_NOTE),
             (advisories.bad, _UNUSABLE_ADVISORIES_NOTE),
             (suggestions.bad, _UNUSABLE_SUGGESTIONS_NOTE),
@@ -1387,7 +1410,7 @@ def _model_tier(text: str) -> ModelTierRead:
         dependency_advisories=advisories.on,
         suggestions=suggestions.on,
         issue_requirements=issues.value,
-        note=" ".join(notes),
+        note=" ".join(note for note in notes if note),
     )
 
 
@@ -1437,11 +1460,12 @@ class RiskRead:
     rules (the CI-bypass opt-in) or marks the sensitivity check unread."""
 
 
-def _risk(text: str) -> RiskRead:
+def _risk(text: str, tree: _BaseTree | None = None) -> RiskRead:
     """The `review_risk_paths:` and `review_ci_bypass:` lines (D1301).
-    One line per key; an unusable line is ignored with a note. Both keys
-    fail toward the safer side: no extra path, no bypass."""
-    paths = _PathList()
+    One line per key; an unusable line is ignored with a note. A risk line
+    with one bad entry keeps the others, and its note still marks the
+    owner's rules as not all read (`cli._with_merge_verdict`)."""
+    paths = _PathList("review_risk_paths", keep_good=True)
     bypass: str | None = None
     bypass_bad = False
     verdict: bool | None = None
@@ -1486,12 +1510,8 @@ def _risk(text: str) -> RiskRead:
             else:
                 bypass = raw
     notes = [
-        note
-        for bad, note in (
-            (paths.bad, _UNUSABLE_RISK_PATHS_NOTE),
-            (bypass_bad, _UNUSABLE_CI_BYPASS_NOTE),
-        )
-        if bad
+        paths.note(_UNUSABLE_RISK_PATHS_NOTE, tree or _BaseTree(b"")),
+        _UNUSABLE_CI_BYPASS_NOTE if bypass_bad else "",
     ]
     merge_notes = [
         note
@@ -1504,7 +1524,7 @@ def _risk(text: str) -> RiskRead:
     return RiskRead(
         paths=paths.paths,
         ci_bypass=bypass,
-        note=" ".join(notes),
+        note=" ".join(note for note in notes if note),
         merge_note=" ".join(merge_notes),
         merge_verdict=verdict,
         merge_max_lines=cap,
@@ -1563,41 +1583,128 @@ def _lens_names(raw: str | None) -> list[str] | None:
 
 
 # The shape of one path pattern (S5): glob-lite, the characters a repo
-# path plausibly holds plus fnmatch's `*` and `?`. Bracket classes are
-# outside the grammar -- fnmatch would honor them, but their content is
-# the one place a pattern could carry markup or a `[!...]` surprise, and
-# `*` and `?` cover the shapes repos actually write (`src/**`,
-# `*.min.js`, `dist/**` -- a pattern with no wildcard must match the
-# whole path exactly, so a bare directory prefix matches nothing). A
-# pattern never reaches a model: only its effect
-# on the order does, so this bound is the whole trust boundary the
-# pattern carries.
-_PATH_PATTERN = re.compile(r"[A-Za-z0-9/_.\- *?]{1,200}")
+# path plausibly holds plus fnmatch's `*` and `?`. The framework paths
+# `app/[slug]/page.tsx`, `app/(auth)/**` and `packages/@acme/**` are
+# such paths, so `@ + ( ) [ ]` stand for themselves (#1448). Bracket
+# classes stay outside the grammar: fnmatch would honor them, so a `[`
+# is escaped, and an entry that can only mean a class (`[a-z]`) is
+# refused with a note. `*` and `?` cover the shapes repos actually
+# write (`src/**`, `*.min.js`, `dist/**` -- a pattern with no wildcard
+# must match the whole path exactly, so a bare directory prefix matches
+# nothing, and a note says so). A pattern never reaches a model or a
+# note: only its effect on the order does, so this bound is the whole
+# trust boundary the pattern carries.
+_PATH_PATTERN = re.compile(r"[A-Za-z0-9/_.\- *?@+()\[\]]{1,200}")
+_BRACKET_CLASS = re.compile(r"\[(?:[A-Za-z0-9]-[A-Za-z0-9])+\]")
 # How many distinct patterns one line may carry; a longer list is
 # unusable, fail-open, rather than silently truncated.
 _MAX_PATH_PATTERNS = 32
 
 
-def _path_patterns(raw: str | None) -> list[str] | None:
-    """A comma-separated list of path patterns, deduplicated in file
-    order, or None when the value is empty, any pattern is outside the
-    grammar above, or there are more than `_MAX_PATH_PATTERNS`. Whitespace
-    around a pattern is the list's separator at work, not part of one."""
+@dataclass(frozen=True)
+class _Patterns:
+    """One path-list line's entries. `usable` is ready for fnmatch,
+    deduplicated in file order. The positions count from 1 in the line:
+    `refused` are outside the grammar, `anchored` start or end with a slash
+    or start with `./`, which no repo path does, and `plain` are the ones
+    with no wildcard, lowercased, for the directory check."""
+
+    usable: tuple[str, ...] = ()
+    refused: tuple[int, ...] = ()
+    anchored: tuple[int, ...] = ()
+    plain: tuple[tuple[int, str], ...] = ()
+
+
+def _path_patterns(raw: str | None) -> _Patterns | None:
+    """A comma-separated list of path patterns, or None when the value is
+    empty or there are more than `_MAX_PATH_PATTERNS`. Whitespace around a
+    pattern is the list's separator at work, not part of one."""
     if raw is None or not raw.strip():
         return None
-    patterns: list[str] = []
-    for piece in raw.split(","):
+    usable: dict[str, None] = {}
+    refused: list[int] = []
+    anchored: list[int] = []
+    plain: list[tuple[int, str]] = []
+    for position, piece in enumerate(raw.split(","), start=1):
         pattern = piece.strip()
-        if not _PATH_PATTERN.fullmatch(pattern):
-            return None
-        if pattern not in patterns:
-            patterns.append(pattern)
-    if len(patterns) > _MAX_PATH_PATTERNS:
+        if not _PATH_PATTERN.fullmatch(pattern) or _BRACKET_CLASS.search(pattern):
+            refused.append(position)
+            continue
+        if pattern.startswith(("/", "./")) or pattern.endswith("/"):
+            anchored.append(position)
+        elif not {"*", "?"} & set(pattern):
+            plain.append((position, pattern.lower()))
+        usable[pattern.replace("[", "[[]")] = None
+    if len(usable) > _MAX_PATH_PATTERNS:
         return None
-    return patterns
+    return _Patterns(tuple(usable), tuple(refused), tuple(anchored), tuple(plain))
 
 
-def _path_ranks(text: str) -> PathRanksRead:
+class _BaseTree:
+    """The merge-base tree's directories, read from the tarball only when a
+    pattern with no wildcard asks for them. The archive check has passed by
+    the time there is a pattern to ask about."""
+
+    def __init__(self, tarball: bytes) -> None:
+        self._tarball = tarball
+
+    @cached_property
+    def directories(self) -> frozenset[str]:
+        found: set[str] = set()
+        try:
+            with tarfile.open(
+                fileobj=io.BytesIO(self._tarball), mode="r:gz"
+            ) as archive:
+                for member in archive:
+                    path = member.name.partition("/")[2].rstrip("/").lower()
+                    if not member.isdir():
+                        path = path.rpartition("/")[0]
+                    while path and path not in found:
+                        found.add(path)
+                        path = path.rpartition("/")[0]
+        except (tarfile.TarError, OSError, EOFError):
+            return frozenset()
+        return frozenset(found)
+
+
+def _entry_notes(key: str, read: _Patterns, tree: _BaseTree) -> str:
+    """The note that names, by position, the entries of one path-list line
+    that do nothing (#1448): never the entry's own text."""
+    dead = sorted(
+        {
+            *read.anchored,
+            *(at for at, path in read.plain if path in tree.directories),
+        }
+    )
+    notes = []
+    for positions, says in (
+        (
+            read.refused,
+            (
+                "not a path pattern (letters, digits, spaces and / _ . - @ + "
+                "( ) [ ], with * and ? as the wildcards, and no bracket class)"
+            ),
+        ),
+        (
+            dead,
+            (
+                "a pattern that can match no file: a directory is written "
+                "dir/**, with no leading / or ./ and no trailing /"
+            ),
+        ),
+    ):
+        if positions:
+            one = len(positions) == 1
+            listed = ", ".join(map(str, positions))
+            notes.append(
+                f"the reviewed repo's merge-base {REVIEW_MD}: "
+                f"{'entry' if one else 'entries'} {listed} of its {key}: line "
+                f"{'is' if one else 'are each'} {says}"
+            )
+    return "; ".join(notes)
+
+
+def _path_ranks(text: str, tree: _BaseTree) -> PathRanksRead:
     """The `review_path_include:`, `review_path_exclude:` and
     `review_generated_files:` lines' values (S5, D81 Q6). One line per
     key; no line for a key reads as absent. Any line that is present but
@@ -1608,7 +1715,8 @@ def _path_ranks(text: str) -> PathRanksRead:
     this is the known keys' line-based parser, so a fenced known key is
     still live config, exactly as the ceiling's and the lens lines' own
     parsers read."""
-    patterns: dict[str, list[str]] = {}
+    patterns: dict[str, tuple[str, ...]] = {}
+    entry_notes: list[str] = []
     generated: bool | None = None
     bad: list[tuple[str, str]] = []
     for regex, key in (
@@ -1623,10 +1731,12 @@ def _path_ranks(text: str) -> PathRanksRead:
                 bad.append((key, _PATH_PATTERN_CONDITION))
                 continue
             parsed = _path_patterns(match.group(1))
-            if parsed is None:
+            if parsed is not None:
+                entry_notes.append(_entry_notes(key, parsed, tree))
+            if parsed is None or parsed.refused:
                 bad.append((key, _PATH_PATTERN_CONDITION))
                 continue
-            patterns[key] = parsed
+            patterns[key] = parsed.usable
     for line in setting_lines(text):
         match = GENERATED_FILES_LINE.match(line)
         if match is None:
@@ -1642,8 +1752,10 @@ def _path_ranks(text: str) -> PathRanksRead:
             generated = False
         else:
             bad.append(("review_generated_files", _GENERATED_VALUE_CONDITION))
+    entries = "; ".join(note for note in entry_notes if note)
     if bad:
-        return PathRanksRead(None, _unusable_ranks_note(bad))
+        note = _unusable_ranks_note(bad)
+        return PathRanksRead(None, f"{note}; {entries}" if entries else note)
     if not patterns and generated is None:
         return PathRanksRead(None, "")
     return PathRanksRead(
@@ -1652,7 +1764,7 @@ def _path_ranks(text: str) -> PathRanksRead:
             exclude=tuple(patterns.get("review_path_exclude", ())),
             generated=bool(generated),
         ),
-        "",
+        entries,
     )
 
 
@@ -1855,9 +1967,10 @@ class PathRanksRead:
     """What the reviewed repo's merge-base `REVIEW.md` said about path
     ranking (config slice S5, D81 Q6): `ranks` is the ordering-only
     override, None when there is none; `note` is controller text,
-    non-empty only when a ranking line was seen and ignored, so "lines
-    present but unusable" can be told apart from "no lines". The value
-    the note never carries is the rejected one: the risk order stands."""
+    non-empty only when a ranking line was seen and ignored, or an entry of
+    a usable one can match no file, so "lines present but unusable" can be
+    told apart from "no lines". The value the note never carries is the
+    rejected one: the risk order stands."""
 
     ranks: PathRanks | None
     note: str
@@ -1940,15 +2053,16 @@ def read_repo_config(
             LensPreferencesRead(None, ""),
             PathRanksRead(None, ""),
         )
+    tree = _BaseTree(base_tarball)
     return RepoConfig(
         _ceiling_value(text),
         _lens_preferences(text),
-        _path_ranks(text),
+        _path_ranks(text, tree),
         _unsupported_notes(text),
         _wall_value(text),
-        _model_tier(text),
+        _model_tier(text, tree),
         _grounding_budget_value(text),
-        _risk(text),
+        _risk(text, tree),
     )
 
 

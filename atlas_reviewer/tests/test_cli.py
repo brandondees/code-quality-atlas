@@ -4927,7 +4927,7 @@ def test_a_dry_run_records_an_unusable_path_ranking_line(tmp_path, monkeypatch):
     recorded (D69) -- the key named, the value never echoed."""
     fixtures = _fixture_copy(tmp_path)
     (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
-        "review_path_exclude: [not a pattern]\n",
+        "review_path_exclude: {not a pattern}\n",
         encoding="utf-8",
     )
 
@@ -4947,7 +4947,7 @@ def test_a_dry_run_records_an_unusable_path_ranking_line(tmp_path, monkeypatch):
     assert code == cli.EXIT_OK, err
     assert "review_path_exclude:" in out
     assert "the risk order stands" in out
-    assert "[not a pattern]" not in out
+    assert "{not a pattern}" not in out
     assert _status(out)["lenses"]["clean"] == 7  # with the linked-issue check
 
 

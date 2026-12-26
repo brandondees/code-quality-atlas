@@ -2996,11 +2996,17 @@ lockfiles, and common generated-code suffixes such as `*.min.js`,
 `*.map`, `*.pb.go`, `*_pb2.py`, `*.generated.*`, `*.snap`); a repo's own
 include and exclude patterns override it (an include match wins over the
 heuristic, an exclude match wins over an include). Patterns are
-glob-lite: `*` and `?` over letters, digits, `/`, `_`, `.`, `-` and
-space, matched case-insensitively like the risk tiers, with `*` crossing
+glob-lite: `*` and `?` over letters, digits, spaces and
+`/ _ . - @ + ( ) [ ]`, matched case-insensitively like the risk tiers, with `*` crossing
 `/` (fnmatch's semantics, so `src/**` and `src/*` name the same set);
 bracket classes are outside the grammar, and a pattern with no wildcard
-must match the whole path exactly -- write `dist/**`, not `dist/`. A
+must match the whole path exactly -- write `dist/**`, not `dist/`. An
+entry that can match no file (a leading `/` or `./`, a trailing `/`, or a
+directory of the merge base without `/**`) is named by its position
+(#1448). The same grammar and notes hold for `review_strong_paths:`,
+`review_deep_paths:`, `review_risk_paths:` and `review_fast_paths:`; the
+first three can only raise a review's depth, so one bad entry there leaves
+the others in force. A
 pattern itself never reaches
 a model -- only the order it produces does -- and a note in the draft
 records the re-ranking, naming what each setting deprioritized (the
