@@ -544,8 +544,11 @@ answers 200 again by itself. Every review in the queue goes on.
 
 Webhooks that arrived during the outage may be lost. A full `/data` refuses
 them with a 500 (`inbox unavailable`). The hourly redelivery pass asks
-GitHub for them again, twice at most, so free the space within the first two
-hours; a restart runs a pass at once. While the database is
+GitHub for them again once it can save its counts on `/data`, so free the
+space within six hours, the age at which it stops asking; a restart runs a
+pass at once. In an outage where the counts can be saved but webhooks are
+still refused (a proxy error, a full inbox), a webhook is asked for twice at
+most, so its two chances can be gone after two hours. While the database is
 down they wait in the inbox for about 32 minutes. After that they are dropped
 (`intake gave up on`), and a restart doesn't bring them back, because GitHub
 got a 202. Comment `/atlas review` on those pull requests.
