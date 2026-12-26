@@ -821,13 +821,14 @@ def _shown_endpoint(url: str) -> str:
     """The endpoint as a refused form may show it again. The page never
     returns a credential, and `user:password@host` holds one, as a query or
     a fragment may (`?api_key=…`): all three are dropped. A URL the parser
-    cannot read, or userinfo with no `https://` to read it by, is not
-    echoed at all; the refusal's phrase names the problem anyway."""
+    cannot read, or an `@` outside the host part (no `https://` to read it
+    by, or a `/` in the password), is not echoed at all; the refusal's
+    phrase names the problem anyway."""
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
         return ""
-    if not parts.netloc and "@" in url:
+    if "@" in url and "@" not in parts.netloc:
         return ""
     host = parts.netloc.rpartition("@")[2]
     return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))

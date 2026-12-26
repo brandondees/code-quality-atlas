@@ -131,6 +131,8 @@ def test_a_field_the_admin_cleared_stays_cleared(tmp_path: Path) -> None:
         ("https://u:SECRETQ@h.example/v1?", "https://h.example/v1"),
         ("https://h.example/v1?", "https://h.example/v1"),
         ("user:SECRETQ@h.example/v1", ""),
+        ("https://user:SEC/RETQ@h.example/v1", ""),
+        ("https://user:SEC?RETQ@h.example", ""),
         ("https://h.example/a b", "https://h.example/a b"),
         ("https://h.example/a\u00e9", "https://h.example/a\u00e9"),
         ("https://h.example/" + "a" * 2048, "https://h.example/" + "a" * 2048),

@@ -273,6 +273,8 @@ def test_a_non_https_or_hostless_url_is_refused_at_the_url_level(url):
         "https://h.example:port/x",
         "https://[::1/x",
         "https://h\0.example/x",
+        "https://localhost\0.example/x",
+        "https://h .example/x",
     ],
 )
 def test_a_malformed_url_is_a_named_refusal_that_sends_nothing(url):
@@ -286,6 +288,7 @@ def test_a_malformed_url_is_a_named_refusal_that_sends_nothing(url):
         TenantEndpointTransport(1024, connect=connect).request(
             "POST", url, {}, b"{}", 30.0
         )
+    assert type(exc.value) is EgressRefused, "refused before any lookup"
     assert not any(part in str(exc.value) for part in ("example", "99999", "port/"))
 
 

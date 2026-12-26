@@ -186,6 +186,11 @@ def check_url(url: str) -> SplitResult:
         raise EgressRefused(
             "egress refused: the tenant endpoint must not carry userinfo"
         )
+    # The C resolver would cut the name at a NUL and look up what is left.
+    if any(c.isspace() or not c.isprintable() for c in parts.hostname):
+        raise EgressRefused(
+            "egress refused: the endpoint's host holds a space or a control character"
+        )
     if any(
         not 0 < len(label) <= _MAX_DNS_LABEL_CHARS
         for label in parts.hostname.split(".")
