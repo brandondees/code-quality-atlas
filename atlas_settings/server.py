@@ -12,6 +12,7 @@ response or a log."""
 from __future__ import annotations
 
 import io
+import ipaddress
 import socket
 import threading
 import time
@@ -253,7 +254,7 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
     def _dispatch(self, method: str) -> Response:
         path, _, query = self.path.partition("?")
         cookie = self._cookie()
-        addr = remote_address(self.client_address)
+        addr = self._client()
         if method == "GET":
             return self.app.get(path, query, cookie, addr)
         if method == "HEAD":
@@ -263,6 +264,29 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
             return error
         form = parse_form(self._body)
         return self.app.post(path, form, cookie, addr)
+
+    def _client(self) -> str:
+        """The address the rate limits count this request under: the
+        connection's own, or the one the operator's proxy names in the
+        header configured for it (issue #1342). Any client can send that
+        header, so it counts only when it came once and holds one address,
+        on a connection from inside the operator's network: a visitor who
+        reaches the page past the proxy comes from a public address, and is
+        counted under that one."""
+        peer = remote_address(self.client_address)
+        header = self.app.config.client_ip_header
+        if not header:
+            return peer
+        try:
+            (named,) = self.headers.get_all(header, [])
+            client = str(ipaddress.ip_address(named.strip()))
+            trusted = not _unmapped(peer).is_global
+        except ValueError:
+            trusted = False
+        if trusted:
+            return client
+        self.log_sink("the client IP header was not usable; counted the connection")
+        return peer
 
     def _cookie(self) -> str:
         header = self.headers.get("Cookie", "")
@@ -384,6 +408,11 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
         command = getattr(self, "command", "") or "-"
         path = getattr(self, "path", "").partition("?")[0]
         self.log_sink(f"{command} {path} error")
+
+
+def _unmapped(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    parsed = ipaddress.ip_address(address)
+    return getattr(parsed, "ipv4_mapped", None) or parsed
 
 
 def serve(

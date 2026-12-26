@@ -27,6 +27,9 @@ D1178: the page also reads the service's two tier-model variables
 have a model, so it can tell an admin when a tier floor would not be
 served. They are optional; a set value that is not a model id stops the
 page, as it stops the service.
+
+`ATLAS_SETTINGS_CLIENT_IP_HEADER` is optional too: the header in which
+the operator's proxy names the visitor (issue #1342).
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ ENV_CLIENT_ID = "ATLAS_SETTINGS_GITHUB_CLIENT_ID"
 ENV_CLIENT_SECRET = "ATLAS_SETTINGS_GITHUB_CLIENT_SECRET"
 ENV_SESSION_KEY = "ATLAS_SETTINGS_SESSION_KEY"
 ENV_BASE_URL = "ATLAS_SETTINGS_BASE_URL"
+ENV_CLIENT_IP_HEADER = "ATLAS_SETTINGS_CLIENT_IP_HEADER"
 ENV_APP_ID = "ATLAS_GITHUB_APP_ID"  # == atlas_reviewer.cli.ENV_APP_ID; pinned by test
 ENV_APP_KEY = (
     "ATLAS_GITHUB_APP_PRIVATE_KEY"  # == atlas_reviewer.cli.ENV_APP_KEY; pinned by test
@@ -70,6 +74,8 @@ MAX_CAP_USD = Decimal(10000)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ASCII_DIGITS = re.compile(r"[0-9]+")
 _MAX_ID_DIGITS = 64
+# An HTTP header's name (RFC 9110's token).
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 _MIN_SESSION_KEY_CHARS = 32
 # The cap literal's shape: at most 7 integer digits (a length prefilter
 # only — `MAX_CAP_USD` is the actual limit) and at most 2 cent places.
@@ -116,6 +122,9 @@ class SettingsConfig:
     # The tiers the operator named a model for in this page's own
     # environment (D1178): tier names only, never a model id.
     served_tiers: frozenset[str] = frozenset()
+    # The header the operator's proxy names the visitor's address in
+    # (issue #1342). Empty: no header is read.
+    client_ip_header: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -196,6 +205,11 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
         raise SettingsConfigError(
             f"{ENV_SESSION_KEY} must be at least {_MIN_SESSION_KEY_CHARS} characters"
         )
+    client_ip_header = environ.get(ENV_CLIENT_IP_HEADER, "").strip()
+    if client_ip_header and _HEADER_NAME.fullmatch(client_ip_header) is None:
+        raise SettingsConfigError(
+            f"{ENV_CLIENT_IP_HEADER} must be one HTTP header's name"
+        )
     try:
         served_tiers = frozenset(tier_models(environ))
     except ValueError as exc:
@@ -211,6 +225,7 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
         app_private_key=environ[ENV_APP_KEY],
         allowlist=_allowlist(environ),
         served_tiers=served_tiers,
+        client_ip_header=client_ip_header,
     )
 
 

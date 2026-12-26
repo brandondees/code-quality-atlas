@@ -6,6 +6,7 @@ line, the request timeout, the concurrency cap with its 503 overflow,
 and one full flow served over a real loopback socket."""
 
 import http.client
+import io
 import socket
 import threading
 import time
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from atlas_settings.app import Response
+from atlas_settings.app import LOGIN_LIMIT, Response
 from atlas_settings.server import SettingsHandler, SettingsServer, serve
 
 from .harness import build_world
@@ -803,6 +804,80 @@ def test_a_successful_socket_post_changes_state(tmp_path: Path) -> None:
         record = world.app.store.load("42")
         assert record is not None
         assert record.consent_acknowledged_at is not None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _handler(world, *lines: str, peer: str = "127.0.0.1") -> SettingsHandler:
+    handler = SettingsHandler.__new__(SettingsHandler)
+    handler.app = world.app
+    handler.log_sink = world.logs.append
+    handler.client_address = (peer, 4321)
+    handler.headers = http.client.parse_headers(
+        io.BytesIO("".join(f"{line}\r\n" for line in (*lines, "")).encode())
+    )
+    return handler
+
+
+@pytest.mark.parametrize(
+    ("lines", "peer", "client"),
+    [
+        (["Fly-Client-IP: 203.0.113.7"], "127.0.0.1", "203.0.113.7"),
+        (["fly-client-ip:  2001:db8::7 "], "fdaa:0:1::3", "2001:db8::7"),
+        (["Fly-Client-IP: 203.0.113.7"], "::ffff:172.16.0.2", "203.0.113.7"),
+        # Sent past the proxy, straight from the internet.
+        (["Fly-Client-IP: 203.0.113.7"], "8.8.8.8", "8.8.8.8"),
+        (["Fly-Client-IP: 203.0.113.7"], "::ffff:8.8.8.8", "::ffff:8.8.8.8"),
+        # The visitor's own beside the proxy's, in two lines or in one.
+        (
+            ["Fly-Client-IP: 203.0.113.7", "Fly-Client-IP: 192.0.2.1"],
+            "10.0.0.1",
+            "10.0.0.1",
+        ),
+        (["Fly-Client-IP: 203.0.113.7, 192.0.2.1"], "10.0.0.1", "10.0.0.1"),
+        (["Fly-Client-IP: nobody"], "10.0.0.1", "10.0.0.1"),
+        (["X-Forwarded-For: 203.0.113.7"], "10.0.0.1", "10.0.0.1"),
+        ([], "10.0.0.1", "10.0.0.1"),
+    ],
+)
+def test_the_address_a_request_is_counted_under(
+    tmp_path: Path, lines: list[str], peer: str, client: str
+) -> None:
+    env = {"ATLAS_SETTINGS_CLIENT_IP_HEADER": "Fly-Client-IP"}
+    world = build_world(tmp_path, env_extra=env)
+    assert _handler(world, *lines, peer=peer)._client() == client
+    # The operator can see that the header is not doing its work.
+    assert bool(world.logs) == (client == peer)
+
+
+def test_a_forwarding_header_nobody_configured_is_not_read(tmp_path: Path) -> None:
+    world = build_world(tmp_path)
+    for header in ("Fly-Client-IP", "X-Forwarded-For", "X-Real-IP"):
+        handler = _handler(world, f"{header}: 203.0.113.7", peer="10.0.0.1")
+        assert handler._client() == "10.0.0.1"
+
+
+def test_visitors_behind_one_proxy_have_an_allowance_each(tmp_path: Path) -> None:
+    """Issue #1342: every visitor has the proxy's address, so ten visits
+    of anybody's refused the admin's sign-in."""
+    env = {"ATLAS_SETTINGS_CLIENT_IP_HEADER": "Fly-Client-IP"}
+    world = build_world(tmp_path, env_extra=env)
+    server, thread = _serve(world, tmp_path)
+
+    def sign_in_from(address: str) -> int:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.request("GET", "/login", headers={"Fly-Client-IP": address})
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    try:
+        answers = [sign_in_from("203.0.113.7") for _ in range(LOGIN_LIMIT + 1)]
+        assert answers == [302] * LOGIN_LIMIT + [429]
+        assert sign_in_from("192.0.2.1") == 302
     finally:
         server.shutdown()
         server.server_close()

@@ -476,3 +476,14 @@ def test_config_reads_which_tiers_have_a_model_and_refuses_a_bad_one() -> None:
     assert "vendor/large-1" not in repr(config)
     with pytest.raises(SettingsConfigError, match="ATLAS_MODEL_FAST"):
         settings_config({**BASE_ENV, "ATLAS_MODEL_FAST": "small"})
+
+
+def test_the_client_ip_header_is_optional_and_one_header_name() -> None:
+    assert settings_config(dict(BASE_ENV)).client_ip_header == ""
+    name = "ATLAS_SETTINGS_CLIENT_IP_HEADER"
+    assert settings_config({**BASE_ENV, name: " X-Real-IP "}).client_ip_header == (
+        "X-Real-IP"
+    )
+    for value in ("X-Real-IP, Forwarded", "X-Real-IP:", "X-Réal"):
+        with pytest.raises(SettingsConfigError, match=name):
+            settings_config({**BASE_ENV, name: value})

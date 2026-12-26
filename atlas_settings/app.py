@@ -81,7 +81,9 @@ from atlas_settings.sessions import (
     cookie_header,
 )
 
-# Rate limits (D90): sign-in per IP, writes per session and per IP.
+# Rate limits (D90): sign-in per IP, writes per session and per IP. The two
+# halves of a sign-in count apart (issue #1342), or starting ten would
+# refuse the tenth its end.
 LOGIN_LIMIT = 10
 LOGIN_WINDOW_S = 300.0
 WRITE_SESSION_LIMIT = 30
@@ -590,7 +592,7 @@ class SettingsApp:
 
     def _callback(self, query: str, cookie: str, remote_addr: str) -> Response:
         if not self.limiter.allow(
-            f"login-ip:{remote_addr}", LOGIN_LIMIT, LOGIN_WINDOW_S
+            f"callback-ip:{remote_addr}", LOGIN_LIMIT, LOGIN_WINDOW_S
         ):
             return self._rate_limited(LOGIN_WINDOW_S)
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
