@@ -20,6 +20,7 @@ from tooling.generate_common import (
     build_reference,
     mechanizing_and_process_notes,
     reviewer_discipline_intro,
+    write_generated_md,
 )
 from tooling.manifest import Artifact, Skill
 from tooling.sections import (
@@ -104,9 +105,24 @@ def _all_heuristics_bullets(skill: Skill, docs_root: str = ".") -> list[str]:
     return bullets
 
 
+def _heuristics_beyond_bullets(skill: Skill, docs_root: str = ".") -> bool:
+    """True when a heuristics section says something outside its heading and
+    bullets, such as a closing sub-section. `## Top checks` inlines bullets
+    only, so that text would ship nowhere (#1546)."""
+    for src in skill.built_from:
+        text = Path(docs_root, src.path).read_text(encoding="utf-8")
+        section = extract_subsection(extract_section(text, src.section), "heuristics")
+        _heading, _, rest = section.strip().partition("\n")
+        rest = rest.strip().removesuffix("---")
+        bullets = " ".join(f"- {b}" for b in extract_bullets(section))
+        if rest.split() != bullets.split():
+            return True
+    return False
+
+
 def heuristics_is_duplicate(skill: Skill, docs_root: str = ".") -> bool:
     """True when a lens's full heuristics checklist already fits the inline
-    `## Top checks` budget, making reference/heuristics.md a verbatim duplicate
+    `## Top checks` budget and its section holds nothing else, making reference/heuristics.md a verbatim duplicate
     rather than a deeper disclosure level (#391 problem 3). Shared by
     build_skill_md and generate_skill so both derive the same answer from one
     place instead of two independent re-derivations (PR #417 review).
@@ -117,9 +133,9 @@ def heuristics_is_duplicate(skill: Skill, docs_root: str = ".") -> bool:
     preserves source-file order — so the identical bullet set can come back in
     a different order when a priority marker sits out of position, which would
     make an ordered comparison wrongly report `False` (PR #417 review)."""
-    return sorted(top_checks(skill, docs_root)) == sorted(
-        _all_heuristics_bullets(skill, docs_root)
-    )
+    return not _heuristics_beyond_bullets(skill, docs_root) and sorted(
+        top_checks(skill, docs_root)
+    ) == sorted(_all_heuristics_bullets(skill, docs_root))
 
 
 def build_skill_md(
@@ -273,48 +289,23 @@ def generate_skill(
     (out / "SKILL.md").write_text(
         build_skill_md(skill, taxonomy_version, docs_root, owners), encoding="utf-8"
     )
-    # reference/ holds only generator-managed files (no hand-authored content
-    # lives there), so anything not in this run's expected set is an orphan —
-    # e.g. a rubric left behind by a renamed/removed artifact slug, invisible
-    # to `drift` (which only reads SKILL.md provenance) and linked from
-    # nothing once its old name stops appearing in the manifest (#382).
-    # Populated as each branch below decides what it's writing this run;
-    # pruned against the actual directory contents at the end.
-    expected_reference_files = {"tool-rules.md", "sources.md"}
+    references: dict[str, str] = {}
     # An artifact lens replaces the single concatenated heuristics.md with one
     # bundled rubric file per artifact (loaded on a presence hit); the combined
     # tool-rules.md / sources.md still back the Mechanizing and Going-deeper links.
     if skill.shape == "artifact":
         for a in skill.artifacts:
-            (out / "reference" / f"{a.slug}.md").write_text(
-                _gen_header(skill) + build_artifact_rubric(skill, a, docs_root),
-                encoding="utf-8",
-            )
-            expected_reference_files.add(f"{a.slug}.md")
-    else:
-        # Skip (and prune a stale copy of) reference/heuristics.md when it would be
-        # a verbatim duplicate of `## Top checks` — see build_skill_md (#391).
-        heuristics_path = out / "reference" / "heuristics.md"
-        if heuristics_is_duplicate(skill, docs_root):
-            if heuristics_path.exists():
-                heuristics_path.unlink()
-        else:
-            heuristics_path.write_text(
-                _gen_header(skill) + build_reference(skill, "heuristics", docs_root),
-                encoding="utf-8",
-            )
-            expected_reference_files.add("heuristics.md")
-    (out / "reference" / "tool-rules.md").write_text(
-        _gen_header(skill) + build_reference(skill, "tooling", docs_root),
-        encoding="utf-8",
+            references[f"{a.slug}.md"] = build_artifact_rubric(skill, a, docs_root)
+    # No reference/heuristics.md when it would be a verbatim duplicate of
+    # `## Top checks` — see build_skill_md (#391).
+    elif not heuristics_is_duplicate(skill, docs_root):
+        references["heuristics.md"] = build_reference(skill, "heuristics", docs_root)
+    references["tool-rules.md"] = build_reference(skill, "tooling", docs_root)
+    references["sources.md"] = build_reference(skill, "references", docs_root)
+    header = _gen_header(skill)
+    write_generated_md(
+        out / "reference", {name: header + text for name, text in references.items()}
     )
-    (out / "reference" / "sources.md").write_text(
-        _gen_header(skill) + build_reference(skill, "references", docs_root),
-        encoding="utf-8",
-    )
-    for stale in (out / "reference").glob("*.md"):
-        if stale.name not in expected_reference_files:
-            stale.unlink()
     if not (out / "examples.md").exists():
         (out / "examples.md").write_text(
             f"# Examples — {skill.name}\n\n"

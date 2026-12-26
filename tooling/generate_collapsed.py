@@ -26,6 +26,7 @@ from tooling.generate_common import (
     modes_section,
     primary_owners,
     reviewer_discipline_intro,
+    write_generated_md,
 )
 from tooling.generate_prepass import build_collapsed_prepass
 from tooling.generate_router import entrypoint_how_to_pick
@@ -289,27 +290,18 @@ def generate_lens_bundle(
     (<slug>.md, loaded on a presence hit — see _artifacts_block), mirroring how
     generate_skill replaces the standalone tree's heuristics.md the same way."""
     dest = Path(lenses_dir, skill.name)
-    dest.mkdir(parents=True, exist_ok=True)
+    header = _gen_header(skill)
     # Only body.md inlines examples.md; tool-rules.md / sources.md draw from docs/research only.
-    (dest / "body.md").write_text(
-        _gen_header(skill, with_examples=True)
-        + lens_bundle_body(skill, docs_root, skills_root, owners=owners),
-        encoding="utf-8",
-    )
+    files = {
+        "body.md": _gen_header(skill, with_examples=True)
+        + lens_bundle_body(skill, docs_root, skills_root, owners=owners)
+    }
     if skill.shape == "artifact":
         for a in skill.artifacts:
-            (dest / f"{a.slug}.md").write_text(
-                _gen_header(skill) + build_artifact_rubric(skill, a, docs_root),
-                encoding="utf-8",
-            )
-    (dest / "tool-rules.md").write_text(
-        _gen_header(skill) + build_reference(skill, "tooling", docs_root),
-        encoding="utf-8",
-    )
-    (dest / "sources.md").write_text(
-        _gen_header(skill) + build_reference(skill, "references", docs_root),
-        encoding="utf-8",
-    )
+            files[f"{a.slug}.md"] = header + build_artifact_rubric(skill, a, docs_root)
+    files["tool-rules.md"] = header + build_reference(skill, "tooling", docs_root)
+    files["sources.md"] = header + build_reference(skill, "references", docs_root)
+    write_generated_md(dest, files)
     return dest
 
 
@@ -475,7 +467,7 @@ def build_collapsed_synthesis(manifest: Manifest) -> str:
     already links the lenses, and this file is loaded directly, not navigated
     from."""
     body = _strip_leading_frontmatter_and_going_deeper(
-        build_synthesizer_md(manifest), "build_synthesizer_md"
+        build_synthesizer_md(manifest, collapsed=True), "build_synthesizer_md"
     )
     # The Fan-out-model prose cross-refs the now-removed section; drop the dangling
     # "under *Going deeper*" pointer so the bundle is self-consistent (no-op if the
