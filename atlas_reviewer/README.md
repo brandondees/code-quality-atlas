@@ -626,6 +626,9 @@ A kept head does not hold a queue slot while it waits: the queue records
 it as the pull request's pending follow-up, and queues it when the
 running review settles — as a delta review building on the settled head
 when that review succeeded, as an ordinary review when it failed. A
+running review that a restart or a stop cuts off has nothing left worth
+finishing, so the pending head is reviewed in its place, in full; a
+review that only waits to be posted is still posted first. A
 pending head can be stranded — the process dying between the review's
 settle and the materialization, a failed materializing save, a full
 queue at materialize time — and a redelivery of a stranded head is

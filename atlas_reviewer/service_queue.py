@@ -9,7 +9,8 @@ commit -- is its head again (#1469). The file is the dedupe set:
 it is rewritten with ``os.replace`` and an fsync, mode 0600, so a crash
 does not drop a commit that was already accepted. A job left ``running``
 when the process stopped is loaded back as ``queued`` so that one review
-is tried again. A job left ``posting`` is loaded as ``post_pending``.
+is tried again, unless a newer head waits for it: that one is queued in
+its place. A job left ``posting`` is loaded as ``post_pending``.
 """
 
 from __future__ import annotations
@@ -185,6 +186,9 @@ class Board:
             self._jobs, seen, self._heads, self._pending, self._reruns = loaded
             for key in seen:
                 self._remember(key)
+            for job in list(self._jobs):
+                if job.state is JobState.QUEUED:
+                    self._give_way(job)
 
     def enqueue(
         self,
@@ -733,6 +737,24 @@ class Board:
         self._jobs.append(Job(event, JobState.QUEUED))
         return _TakePlan(event, pending)
 
+    def _give_way(self, job: Job) -> _TakePlan | None:
+        """A review that has to start over gives way to the head a push
+        left waiting (#1468): it was held back only so that the running
+        review could finish, and running the old commit from the start
+        pays for a review nobody needs. The old job is superseded and the
+        waiting head queued as a full review, in memory -- the lock is
+        held and the caller saves. None when no current head waits, and
+        the job is as it was."""
+        state = job.state
+        job.state = JobState.SUPERSEDED
+        plan = self._take_plan(job.key()[:2], job.event, False)
+        if plan is None:
+            job.state = state
+        else:
+            job.superseded = True
+            job.cancel.set()
+        return plan
+
     def attach_requested_reviewer(
         self, event: PrEvent, requested_reviewer: str
     ) -> tuple[str, str]:
@@ -1157,25 +1179,31 @@ class Board:
         Put it back to ``queued`` so a later pass can claim it. Returns
         the state stored, or None when this job was not running. A
         superseded job is stored as superseded, and the caller removes
-        its run directory."""
+        its run directory. So is one that would start over while a newer
+        head waits: that head is queued in its place (`_give_way`)."""
         with self._cv:
             if job.state is not JobState.RUNNING:
                 return None
             # A newer head already replaced this one. Putting it back to
             # queued would leave a job claim() never takes, and it would
             # hold an active slot until the process is wiped.
+            was_set = job.cancel.is_set()
+            plan = None if job.superseded else self._give_way(job)
             target = JobState.SUPERSEDED if job.superseded else JobState.QUEUED
             job.state = target
-            was_set = job.cancel.is_set()
             if target is JobState.QUEUED:
                 job.cancel.clear()
             try:
                 self._save()
             except Exception:
                 job.state = JobState.RUNNING
+                if plan is not None:
+                    self._jobs.pop()
+                    self._pending[job.key()[:2]] = plan.backup
+                    job.superseded = False
                 if was_set:
                     job.cancel.set()
-                elif target is JobState.QUEUED:
+                else:
                     job.cancel.clear()
                 raise
             return target

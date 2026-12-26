@@ -4345,14 +4345,12 @@ def test_the_pending_head_survives_a_restart(tmp_path):
             == b"kept\n"
         )
     finally:
-        # A stop cancels the running review without settling it: it
-        # returns to queued, and the pending head stays recorded.
+        # A stop cancels the running review without settling it. What it
+        # had done is gone, so the pending head takes its place (#1468).
         worker.stop()
         release.set()
     reloaded = Board(path)
-    assert (REPO, 7, SHA_B) in reloaded.pending_heads()
-    # The reloaded review runs to completion, and the pending head
-    # materializes with its delta base from the reloaded board.
+    assert (SHA_B, JobState.QUEUED) in reloaded.states()
     seen: list[tuple[str, str]] = []
 
     def rerun(event, cancel):
@@ -4361,9 +4359,8 @@ def test_the_pending_head_survives_a_restart(tmp_path):
 
     worker2 = _worker(reloaded, rerun, root=tmp_path)
     assert worker2.run_one() is True
-    assert worker2.run_one() is True
     assert worker2.run_one() is False
-    assert seen == [(SHA_A, ""), (SHA_B, SHA_A)]
+    assert seen == [(SHA_B, "")]
 
 
 def test_the_cancel_policy_restores_the_blanket_supersede(tmp_path):

@@ -12,7 +12,7 @@ from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.ledger import FileLedger
 from atlas_reviewer.service import Worker, _admit_to_queue
 from atlas_reviewer.service_admit import Admitted
-from atlas_reviewer.service_queue import Board, JobState
+from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState
 from atlas_reviewer.service_run import ReviewRun, run_dir
 from atlas_reviewer.telemetry import Telemetry
 
@@ -164,3 +164,100 @@ def test_a_review_a_push_replaced_after_the_crash_is_booked_too(tmp_path):
     )
     assert not left.exists()
     assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")
+
+
+def _kept(path: Path) -> tuple[Board, Job]:
+    """`MINE` under review, and a newer push held back until it ends."""
+    board = Board(path)
+    board.enqueue(MINE, at=at(1))
+    job = board.claim()
+    assert job is not None
+    assert board.keep_head(NEXT, at=at(2)) is Enqueue.KEPT
+    return board, job
+
+
+@pytest.mark.parametrize("how", ["crash", "stop"])
+def test_a_review_that_must_start_over_gives_way_to_the_waiting_head(tmp_path, how):
+    """#1468: the held push waited for a review worth finishing. Once that
+    progress is gone, a full review of the old commit is only money."""
+    board, job = _kept(tmp_path / "queue.json")
+    if how == "stop":
+        assert board.release_claim(job) is JobState.SUPERSEDED
+    for boot in (board, Board(tmp_path / "queue.json")):
+        if boot is board and how == "crash":
+            continue
+        assert boot.states() == (
+            (MINE.head_sha, JobState.SUPERSEDED),
+            (NEXT.head_sha, JobState.QUEUED),
+        )
+        assert boot.pending_heads() == ()
+    boot = Board(tmp_path / "queue.json")
+    claimed = boot.claim()
+    assert claimed is not None and claimed.event == NEXT
+    assert claimed.event.delta_from == ""
+    boot.settle(claimed, JobState.DONE)
+    assert boot.claim() is None
+
+
+def test_a_failed_save_of_the_exchange_keeps_the_running_review(tmp_path, monkeypatch):
+    board, job = _kept(tmp_path / "queue.json")
+
+    def full(doc):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(board._store, "write", full)
+        with pytest.raises(OSError, match="disk full"):
+            board.release_claim(job)
+    assert board.states() == ((MINE.head_sha, JobState.RUNNING),)
+    assert board.pending_heads() == (("o/a", 7, NEXT.head_sha),)
+    assert board.marks(job) == (False, False)
+    assert board.still_current(job)
+
+
+def test_a_finished_review_still_posts_before_the_waiting_head(tmp_path):
+    board, job = _kept(tmp_path / "queue.json")
+    assert board.begin_post(job)
+    again = Board(tmp_path / "queue.json")
+    assert again.states() == ((MINE.head_sha, JobState.POST_PENDING),)
+    assert again.claim() is None
+    posting = again.claim_post(0.0)
+    assert posting is not None and posting.event == MINE
+    again.settle(posting, JobState.DONE)
+    follow_up = again.claim()
+    assert follow_up is not None
+    assert follow_up.event.head_sha == NEXT.head_sha
+    assert follow_up.event.delta_from == MINE.head_sha
+
+
+@pytest.mark.parametrize("how", ["crash", "stop"])
+def test_what_the_old_run_spent_is_booked_once_when_it_gives_way(tmp_path, how):
+    board, _job = _kept(tmp_path / "queue.json")
+    if how == "crash":
+        left = _left_run(tmp_path, MINE)
+    else:
+        board = Board(tmp_path / "other.json")
+        board.enqueue(MINE, at=at(1))
+        left = run_dir(tmp_path, MINE)
+
+        def runner(event, cancel):
+            _left_run(tmp_path, event)
+            assert board.keep_head(NEXT, at=at(2)) is Enqueue.KEPT
+            cancel.set()
+            return ReviewRun(False, error="stopped")
+
+        worker = Worker(
+            board,
+            runner,
+            Telemetry(SystemClock()),
+            state_root=tmp_path,
+            spend=_spend(tmp_path),
+        )
+        worker.run_one()
+    ran: list[str] = []
+    name = "queue.json" if how == "crash" else "other.json"
+    _booted(tmp_path, Board(tmp_path / name), ran)
+    assert ran == [NEXT.head_sha]
+    assert not left.exists()
+    assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")
+    assert "cqa-rev-pr7-left" in FileLedger(tmp_path / "runners.ledger").backends()
