@@ -142,7 +142,8 @@ def test_status_payload_maps_states_and_rejects_foreign_values():
     assert ok == {
         "state": "success",
         "context": "atlas/verdict",
-        "description": "clean: every rule-based check passed and the review raised nothing",
+        "description": "clean: every rule-based check passed and the review raised "
+        "nothing that sets a verdict",
     }
     waiting = mv.status_payload(
         {"state": "needs_review", "failed": [mv.CI, mv.SIZE], "vetoed": True}
@@ -573,6 +574,16 @@ def test_an_unusable_risk_line_makes_the_sensitivity_check_unknown():
         "review_merge_verdict: on\nreview_risk_paths: ,,,\nreview_risk_paths: x\n"
     )
     assert mv.SENSITIVE in out.merge_verdict.status_field()["failed"]
+
+
+def test_one_bad_risk_entry_still_makes_the_sensitivity_check_unknown():
+    """#1448: the good entries of the line apply, and the owner's rules were
+    still not all read."""
+    for entry in ("app/{id}/**", "/src/payments/**"):
+        out, _ = _wired(
+            f"review_merge_verdict: on\nreview_risk_paths: infra/**, {entry}\n"
+        )
+        assert mv.SENSITIVE in out.merge_verdict.status_field()["failed"], entry
 
 
 def test_a_merge_line_typo_leaves_the_sensitivity_check_alone():

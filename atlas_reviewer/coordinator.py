@@ -3424,10 +3424,11 @@ def _record_progress(
     directory while the review is still running: the fraction of planned
     lenses with a settled attempt, the spend so far against the derived
     reservation, and the paths the review is still reading. A record
-    made while lenses are in flight counts every planned lens without a
-    clean run as still reading -- its scope when it has one, the whole
-    changed set when it is still running or not yet started, because a
-    lens's first pass is submitted over every changed file. The closing
+    made while lenses are in flight counts every planned lens as still
+    reading what its settled passes left unread -- a first pass can cover
+    part of a large diff (D1284, D1302), so a clean one is not the end of
+    the lens (#1477) -- and the whole changed set when no pass has
+    settled. The closing
     record reads the gate's own unread list instead: the lens loop has
     ended, so what is still unread is exactly what no lens read. The
     record is cumulative -- the newest one is the state -- and the
@@ -3437,25 +3438,23 @@ def _record_progress(
     so, because a path missing from it proves nothing then."""
     if telemetry is None:
         return
+    results = [ran.result for ran in runs]
+    done = {result.lens for result in results if result.outcome is not None}
     if step == LENS_SETTLED_STEP:
-        clean = {ran.result.lens for ran in runs if ran.result.state is LensState.CLEAN}
-        latest: dict[str, LensResult] = {}
-        for ran in runs:
-            latest[ran.result.lens] = ran.result
+        pending = _pending_by_lens(results, changed)
+        # A lens whose passes name no scope is covered by a clean one only.
+        settled_whole = _clean_runs(results).keys() | {
+            result.lens for result in results if result.scope is not None
+        }
         reading: set[str] = set()
         for name in names:
-            if name in clean:
-                continue
-            result = latest.get(name)
-            reading.update(
-                result.scope
-                if result is not None and result.scope is not None
-                else changed
-            )
+            reading |= pending.get(name, frozenset())
+            if name not in settled_whole:
+                reading |= changed
+        done -= pending.keys()
     else:
-        reading = set(_still_unread([ran.result for ran in runs], changed))
+        reading = set(_still_unread(results, changed))
     text, cut = cap_reading(sorted(reading))
-    done = {ran.result.lens for ran in runs if ran.result.outcome is not None}
     # One sample. `hold` writes settled and then held; reading them
     # separately can book the hold as a bill in a crash backfill
     # (round-1 review of #799).

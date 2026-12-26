@@ -12,7 +12,12 @@ import pytest
 from atlas_reviewer.archive import ArchiveLimits
 from atlas_reviewer.classify import REASON_ONLY_OTHER_SHAS, classify, tally
 from atlas_reviewer.domain import Missing, Outcome, PrEvent, SourceKind, outcome
-from atlas_reviewer.gather import Collected, IngestConfig, gather_ci
+from atlas_reviewer.gather import (
+    COMMIT_STATUSES_NOTE,
+    Collected,
+    IngestConfig,
+    gather_ci,
+)
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.ports import (
     BoundaryError,
@@ -123,6 +128,17 @@ def test_job_logs_are_fetched_whatever_commit_they_ran_at_and_artifacts_stay_hea
     # The stale job's own log is absent from the fixture, so the download
     # is a named UNKNOWN failure, never a silent skip.
     assert any("7999" in f.reason for f in out.failures)
+
+
+def test_the_evidence_says_that_commit_statuses_were_not_read():
+    """#1481: a red status from Jenkins or another commit-status service left
+    no trace, so the CI evidence read as complete. It is a note: as an
+    omission it would hold every review at COMMENT."""
+    out = gather(FixtureGitHub(FIXTURE))
+    assert [n for n in out.notes if "Commit statuses were not read" in n] == [
+        COMMIT_STATUSES_NOTE
+    ]
+    assert not [o for o in out.omissions if "status" in f"{o.source} {o.detail}"]
 
 
 def test_job_log_cap_reads_failing_jobs_first_and_notes_the_rest():

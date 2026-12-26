@@ -222,7 +222,7 @@ _CHILD_SECRETS = frozenset(
         ENV_FUNDING_BYOK,
         # The headers value carries the trace collector's credential, which
         # is why it is registered with the parent's scrubber
-        # (`_child_secrets`) and never logged.
+        # (`credentials.secret_values`) and never logged.
         OTEL_HEADERS_ENV,
     }
 )
@@ -441,7 +441,7 @@ class RunSecrets:
     depend on that completeness -- an unhandled traceback, or a future
     child write path that forgets the scrub -- and the tenant key is not
     in the parent's environment (the store resolved it at run time), so
-    `_child_secrets` cannot see it. A run that resolved tenant
+    `credentials.secret_values` cannot see it. A run that resolved tenant
     credentials registers the key here **before the child starts**, and
     the service log's and the poster's redactors read it on every scrub
     from then on. Registered values are never cleared: a key stays a
@@ -455,7 +455,7 @@ class RunSecrets:
 
     def register(self, *values: str) -> None:
         """Add the run's resolved credentials. A value under eight
-        characters is ignored, the way `_child_secrets` filters: a short
+        characters is ignored, the way `credentials.secret_values` filters: a short
         string is more likely a test fixture than a key, and redacting a
         short common string would scrub the log's own words."""
         with self._lock:

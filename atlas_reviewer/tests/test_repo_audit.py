@@ -215,6 +215,56 @@ def test_coverage_lenses_and_excludes_are_operator_settings():
         AuditSettings.from_env({"ATLAS_AUDIT_EXCLUDE": "("})
 
 
+def test_files_left_out_by_a_pattern_are_counted_and_named():
+    """#1531: the default pattern also matches first-party folders, and the
+    plan said "complete" while leaving them out."""
+    files = [
+        FileEntry("src/a.py", 10),
+        FileEntry("src/build/deploy_auth.py", 10),
+        FileEntry("build/x.py", 10),
+    ]
+    plan = plan_audit(files, AuditSettings(), tier=DEEP)
+    assert plan.excluded == ("build/x.py", "src/build/deploy_auth.py")
+    text = render_plan(plan)
+    assert "complete, except 2 excluded file(s)" in text and "(complete)" not in text
+    assert "exclude src/build/deploy_auth.py" in text
+    many = [FileEntry("src/a.py", 10)]
+    many += [FileEntry(f"build/{i:02}.py", 10) for i in range(25)]
+    plan = plan_audit(many, AuditSettings(), tier=DEEP)
+    assert render_plan(plan).count("  exclude ") == 20
+    assert "and 5 more excluded" in render_plan(plan)
+    assert render_plan(plan, full=True).count("  exclude ") == 25
+    refused = plan_audit(files, AuditSettings(), hours_since_last=1)
+    assert "excluded by pattern: 2 file(s)" in render_plan(refused)
+    assert "(complete)" in render_plan(plan_audit(files[:1], AuditSettings()))
+
+
+def test_only_oversized_files_are_refused_for_their_size_not_the_budget():
+    plan = plan_audit([FileEntry("src/huge.py", 500_000)], AuditSettings())
+    assert not plan.start
+    assert "larger than one shard" in plan.notes[0]
+    assert "budget" not in plan.notes[0]
+    assert [(s.shard, s.reason) for s in plan.skipped] == [("src/huge.py", "too-large")]
+
+
+def test_a_count_setting_refuses_a_fraction():
+    for name in ("MIN_INTERVAL_HOURS", "LENSES_DEEP", "SHARD_TOKENS"):
+        value = "1000.5" if name == "SHARD_TOKENS" else "2.5"
+        with pytest.raises(ValueError, match=f"{name} must be a whole number"):
+            AuditSettings.from_env({f"ATLAS_AUDIT_{name}": value})
+    read = AuditSettings.from_env({"ATLAS_AUDIT_MIN_INTERVAL_HOURS": "2.0"})
+    assert read.min_interval_hours == 2
+
+
+def test_an_exclude_pattern_keeps_the_comma_in_its_quantifier():
+    raw = r"^gen/v\d{1,3}/, ^out/"
+    read = AuditSettings.from_env({"ATLAS_AUDIT_EXCLUDE": raw})
+    assert read.exclude[-2:] == (r"^gen/v\d{1,3}/", "^out/")
+    # A brace that never closes is a literal to `re`, and holds no comma.
+    read = AuditSettings.from_env({"ATLAS_AUDIT_EXCLUDE": r"a{,^b/,gen{1,3}/,^c/"})
+    assert read.exclude[-4:] == ("a{", "^b/", "gen{1,3}/", "^c/")
+
+
 def test_render_all_skipped_lists_every_shard():
     plan = plan_audit(_repo(60), AuditSettings())
     assert "--all-skipped" in render_plan(plan)

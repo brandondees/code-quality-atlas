@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from atlas_reviewer import touch_map
 from atlas_reviewer.prompt import RepoText
 from atlas_reviewer.source_archive import DEFAULT_UNPACK
@@ -123,6 +125,64 @@ def test_other_languages_name_what_their_added_lines_define():
     )
     names = changed_symbols("x.txt", text, frozenset({1, 2, 4, 5, 6}))
     assert names == ("loadCart", "SaveOrder", "parse_line", "MAX_ITEMS")
+
+
+def test_definitions_behind_modifiers_and_without_a_keyword_are_read():
+    """#1532: Java, Kotlin and C# names, and `const enum`, were missed."""
+    for path, line, name in (
+        ("A.java", "public class Widget {", "Widget"),
+        ("A.java", "    public int computeTotal() {", "computeTotal"),
+        (
+            "A.java",
+            "  protected static Map<String, List<Row>> rowsOf(Id i) {",
+            "rowsOf",
+        ),
+        ("A.java", "  public <T extends Row> T firstOf(List<T> all) {", "firstOf"),
+        ("A.java", "public final record Widget(int x) {}", "Widget"),
+        ("A.java", "    int computeTotal() {", "computeTotal"),
+        ("A.java", "    <T> List<T> rowsOf(Id i);", "rowsOf"),
+        ("A.cs", "    public object LoadItem(int id)", "LoadItem"),
+        ("A.cs", "    public override async Task<int> LoadAsync(int id)", "LoadAsync"),
+        ("A.cs", "    internal string[] Names<T>(int id)", "Names"),
+        ("a.kt", "fun computeTotal() {", "computeTotal"),
+        ("a.kt", "    override suspend fun loadAll(): Int {", "loadAll"),
+        ("a.kt", "data class Widget(x: Int)", "Widget"),
+        ("a.kt", "private fun <T> List<T>.secondOf(): T {", "secondOf"),
+        ("a.kt", "fun interface Handler {", "Handler"),
+        ("a.kt", "enum class Colour {", "Colour"),
+        ("a.kt", "object Registry {", "Registry"),
+        ("a.kt", "fun <T : Comparable<T>> largestOf(): T {", "largestOf"),
+        ("a.kt", "fun MutableList<Pair<Int, Int>>.flattenAll() {", "flattenAll"),
+        ("a.kt", "fun <K, V : Map<K, List<K>>> V.keysOf() {", "keysOf"),
+        ("A.cs", "public record struct Point(int X);", "Point"),
+        ("A.cs", "public sealed record class Person(string N);", "Person"),
+        ("A.cs", "public readonly struct Vec2D {", "Vec2D"),
+        ("A.cs", "public readonly ref struct Window {", "Window"),
+        ("A.java", "  public <T extends Comparable<T>> T maxOf(T a) {", "maxOf"),
+        ("a.ts", "export abstract class Widget {", "Widget"),
+        ("a.ts", "export const enum Colour {", "Colour"),
+        ("a.ts", "export const loadCart = async () => {", "loadCart"),
+        ("a.go", "func (r *Repo) FindAll() error {", "FindAll"),
+        ("a.rs", "pub(crate) const fn parse_line(input: &str) {", "parse_line"),
+    ):
+        assert changed_symbols(path, line, frozenset({1})) == (name,), line
+        assert removed_symbols(path, (line,)) == (name,), line
+    for path, line in (
+        ("A.java", "        return computeTotal(a, b);"),
+        ("A.java", "    private int total = computeTotal(a);"),
+        ("A.java", "    public Widget(int x) {"),
+        ("A.java", "    private static Widget(int x) {"),
+        ("A.java", "        new Widget(a);"),
+        ("A.java", "        else computeTotal(a);"),
+        ("A.java", "        throw makeError(a);"),
+        ("A.cs", "        await LoadItem(a);"),
+        ("A.cs", "        select LoadItem(a);"),
+        ("a.ts", "    public int computeTotal() {"),
+        ("a.kt", "    companion object {"),
+        ("m.py", "    object holding the rows"),
+        ("a.go", "fun facts about the parser"),
+    ):
+        assert changed_symbols(path, line, frozenset({1})) == (), line
 
 
 def test_lines_past_the_end_of_the_file_are_ignored():
@@ -360,31 +420,109 @@ def test_binary_and_oversized_files_are_not_searched(monkeypatch):
         "big.py": "line_total\n" + "x" * 100,
     }
     diff = _diff("pricing.py", "@@ -1 +1 @@\n-RATE = 2\n+RATE = 3\n")
-    files, problem, cut = touch_map.head_texts(_tarball(tree))
-    assert (problem, cut) == (None, False)
-    assert set(files) == {"pricing.py"}
+    head = touch_map.head_texts(_tarball(tree))
+    assert (head.problem, head.cut) == (None, False)
+    assert set(head.files) == {"pricing.py"}
     assert touch_map_block(diff, _tarball(tree), None) == (None, ())
 
 
 def test_the_scan_stops_at_the_file_count_cap_and_names_the_cut(monkeypatch):
     monkeypatch.setattr(touch_map, "MAX_SCANNED_FILES", 1)
-    files, _, cut = touch_map.head_texts(_tarball(_files()))
-    assert (len(files), cut) == (1, True)
+    head = touch_map.head_texts(_tarball(_files()))
+    assert (len(head.files), head.cut) == (1, True)
     _block, omissions = touch_map_block(PRICING_DIFF, _tarball(_files()), None)
     assert [o.limit for o in omissions] == ["1-file scan bound"]
 
 
 def test_a_scan_that_fits_the_bound_names_no_cut(monkeypatch):
     monkeypatch.setattr(touch_map, "MAX_SCANNED_FILES", 2)
-    assert touch_map.head_texts(_tarball(_files()))[2] is False
+    assert touch_map.head_texts(_tarball(_files())).cut is False
     assert touch_map_block(PRICING_DIFF, _tarball(_files()), None)[1] == ()
 
 
 def test_data_files_do_not_spend_the_file_count_bound(monkeypatch):
     monkeypatch.setattr(touch_map, "MAX_SCANNED_FILES", 2)
     tree = {"a.json": "{}", "fixtures/x.py": "", **_files()}
-    files, _, cut = touch_map.head_texts(_tarball(tree))
-    assert (set(files), cut) == ({"pricing.py", "cart.py"}, False)
+    head = touch_map.head_texts(_tarball(tree))
+    assert (set(head.files), head.cut) == ({"pricing.py", "cart.py"}, False)
+
+
+_SIGNATURE_DIFF = _diff(
+    "src/big.py",
+    "@@ -1,2 +1,2 @@\n-def compute_total(a):\n+def compute_total(a, b):\n"
+    "     return a\n",
+)
+
+
+def test_a_changed_file_that_was_not_read_has_no_removed_names():
+    """#1532: a function whose signature changed in a file over the size cap
+    was listed first in the block as removed, and nothing said that the file
+    was not read."""
+    big = "def compute_total(a, b):\n    return a\n" + "# pad\n" * 95_000
+    assert len(big) > touch_map.MAX_SCANNED_FILE_BYTES
+    use = "from big import compute_total\n"
+    for source in (big, b"def compute_total(a, b):\n\0"):
+        tree = {"src/big.py": source, "src/use.py": use}
+        block, omissions = touch_map_block(_SIGNATURE_DIFF, _tarball(tree), None)
+        assert block is None
+        assert len(omissions) == 1
+        assert "not read" in omissions[0].detail and "src/big.py" in omissions[0].detail
+
+
+def test_no_name_is_called_removed_while_a_changed_file_was_not_read():
+    """The name may have moved into the file that was not read."""
+    diff = _diff("A.java", "@@ -1 +0,0 @@\n-  public int computeTotal() {\n") + _diff(
+        "B.java", "@@ -0,0 +1 @@\n+  public int computeTotal() {\n"
+    )
+    moved = "  public int computeTotal() {\n" + "// pad\n" * 80_000
+    tree = {"A.java": "class A {}\n", "B.java": moved, "C.java": "b.computeTotal();\n"}
+    block, omissions = touch_map_block(diff, _tarball(tree), None)
+    assert block is None
+    assert "B.java" in omissions[0].detail and "removed" in omissions[0].detail
+    # With every changed file read, a name that is gone is still reported.
+    tree["B.java"] = "class B {}\n"
+    block, omissions = touch_map_block(diff, _tarball(tree), None)
+    assert omissions == ()
+    assert "C.java still names `computeTotal`" in block.content.text
+
+
+@pytest.mark.parametrize(
+    "path", ["schema.sql", "api.proto", "build.ps1", "bin/deploy", "a.newlang"]
+)
+def test_an_unread_file_of_a_kind_no_list_knows_is_named(path):
+    _, omissions = touch_map_block(
+        _diff(path, "@@ -0,0 +1 @@\n+x\n"), _tarball({path: "word\n" * 110_000}), None
+    )
+    assert path in omissions[0].detail
+
+
+@pytest.mark.parametrize("path", ["logo.png", "font.WOFF2", "CHANGELOG.md", "a.bin"])
+def test_a_changed_file_with_no_code_is_no_gap_in_the_map(path):
+    """Any context omission keeps a review from approving, so an added image
+    or a long changelog blocked every one."""
+    diff = _diff(path, "@@ -0,0 +1 @@\n+x\n")
+    for source in (b"\x89PNG\0", "word\n" * 110_000):
+        head = touch_map.head_texts(_tarball({path: source}), {path})
+        assert head.unread == (path,)
+        assert touch_map_block(diff, _tarball({path: source}), None) == (None, ())
+
+
+def test_a_deleted_file_s_names_are_still_removed_ones():
+    block, omissions = touch_map_block(
+        _SIGNATURE_DIFF.replace("+def compute_total(a, b):\n", ""),
+        _tarball({"src/use.py": "from big import compute_total\n"}),
+        None,
+    )
+    assert omissions == ()
+    assert "still names `compute_total`, removed from src/big.py" in block.content.text
+
+
+def test_the_file_count_bound_does_not_skip_a_changed_file(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_SCANNED_FILES", 1)
+    tree = {"a.py": "x = 1\n", "b.py": "y = 1\n", "src/big.py": "compute_total\n"}
+    head = touch_map.head_texts(_tarball(tree), {"src/big.py"})
+    assert set(head.files) == {"a.py", "src/big.py"} and head.cut
+    assert head.unread == ()
 
 
 def test_a_refused_tree_is_a_named_omission():

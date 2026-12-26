@@ -249,6 +249,11 @@ reviewing session doesn't have it, the reviewer says so and falls back to
 
 ## Per-review ceiling
 
+Every setting line that the reviewer service reads from this file is listed,
+with its values, its default and when a change takes effect, in
+<https://github.com/brandondees/code-quality-atlas/blob/main/docs/review-md-settings.md>.
+The sections below explain the ones most repos need.
+
 Beside the prose policy, this file carries one machine setting the reviewer
 service parses: a `review_ceiling_usd:` line sets the repo's per-review
 dollar ceiling for the agentic review, overriding the deployment's `$10`
@@ -302,6 +307,15 @@ request cannot change these lines for its own review. An installation's
 tier floor, set on the settings page, still holds over a low-risk change.
 When the operator has set no model for the tier asked for, the review
 runs on the standard model and its draft says so.
+
+A path pattern in a `review_*` line of this file is matched against the
+whole path from the repo root. Write a directory as `src/payments/**`: `src/payments`,
+`src/payments/` and `/src/payments/**` match no file. Only `*` and `?` are
+wildcards, so `app/[slug]/**` names that folder as it is written, and
+`*.[ch]` is not a pattern for two endings. The review's draft names, by its
+position in the line, an entry that can match no file. The audit's
+`audit_paths_exclude:` line is different: it takes Python regular
+expressions, such as `^src/generated/`.
 
 A line starting `review_mode:` followed by `quick` or `deep` sets how
 deep this repo's reviews go. `deep` runs the review on the strong tier at
@@ -425,8 +439,19 @@ before anything of the review runs. The line is read from the repo's
 could carry its own setup commands would name installs into its own
 review's runner while the network is open), and it is the same
 fail-open-with-a-named-note read the other keys use. Without a line the
-runner stays deny-all from the start, exactly as before. A
-`review_setup_files:` line names the **default-branch files the setup
+runner stays deny-all from the start, exactly as before.
+
+The line holds at most 4 commands of at most 8 tokens each. Besides the two
+placeholders above, a token holds only letters, digits and `_ . + / -`, is
+not a bare `.` or `..`, and is not an absolute path, so `pytest==8.1`,
+`.[dev]`, `--flag=value` and `npm run build:ci` are refused. Put version
+pins in a file, name it in `review_setup_files:`, and install it with `-r`.
+`-e .` could not work anyway: setup runs in a directory that holds only the
+declared files. When a command or token breaks these limits, the review's
+note says which one and why. A second `review_setup_commands:` line makes
+both unusable, and the note then gives the number of lines.
+
+A `review_setup_files:` line names the **default-branch files the setup
 commands read** — a comma-separated list of repo-root-relative paths,
 each fetched from the same default branch (never the PR head) and
 uploaded into the runner's setup directory under its own name before

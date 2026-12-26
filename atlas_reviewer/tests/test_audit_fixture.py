@@ -101,7 +101,9 @@ def _git(tmp_path):
 def test_audit_plan_honours_the_repo_exclude_key(tmp_path):
     code, out, _ = _run("audit-plan", "--root", str(_git(tmp_path)), "--all-skipped")
     assert code == cli.EXIT_OK
-    assert "review pkg" in out and "mirror" not in out
+    assert "review pkg" in out and "review mirror" not in out
+    # What a pattern leaves out is named (#1531).
+    assert "exclude mirror/" in out
 
 
 def test_audit_fixture_writes_the_top_shard_and_prints_the_estimate(tmp_path):
@@ -215,6 +217,8 @@ def test_root_guideline_files_that_link_outside_are_not_copied(tmp_path):
         ("audit_paths_exclude:  # e.g. collapsed/, .claude/\n", ()),
         ("audit_paths_exclude: ^a[{]/, ^b/\n", ("^a[{]/", "^b/")),
         ("audit_paths_exclude: ^a\\{/, ^b/\n", ("^a\\{/", "^b/")),
+        ("audit_paths_exclude: ^a[],]/, ^b/\n", ("^a[],]/", "^b/")),
+        ("audit_paths_exclude: ^a[^],]/, ^b/\n", ("^a[^],]/", "^b/")),
     ],
 )
 def test_exclude_line_comment_and_class_edges(line, expected):

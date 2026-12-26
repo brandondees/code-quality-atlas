@@ -249,6 +249,11 @@ def test_the_cli_fails_a_broken_verify_command_and_shows_its_tail(tmp_path, caps
     ("review_md", "files", "expected"),
     [
         ("review_verify_commands: a;b\n", {}, "review_verify_commands:"),
+        (
+            "review_setup_commands: {python} -m pip install pytest==8.1\n",
+            {},
+            "command 1, token 5: a character outside",
+        ),
         ("review_setup_commands: make\nreview_setup_files: gone.txt\n", {}, "gone.txt"),
     ],
 )

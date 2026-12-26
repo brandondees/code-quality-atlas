@@ -421,14 +421,14 @@ on one delivery — the admission read and, when a review is running, the
 classification — share one overall read budget, so however many run they
 cannot together hold the handler past GitHub's response window.
 
-Only these three keys are read at admission. The repo's two post settings
+Six keys are read at admission: these three and the three requester
+settings (`review_requesters:`, `review_request_actions:`,
+`review_request_teams:`). The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
-are read from the same default branch, at post time. The file's
-review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
-`review_grounding_budget_seconds:`, `review_model_tier:`,
-`review_strong_paths:`, `review_fast_paths:`, `review_mode:`, `review_deep_paths:`, `review_sibling_search:`, `review_lens_include:`,
-`review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
-`review_generated_files:`) are the review child's, read from the
+are read from the same default branch, at post time.
+[`docs/review-md-settings.md`](../docs/review-md-settings.md) lists every
+key with its values, its default and the branch it is read from. The file's
+review-side settings are the review child's, read from the
 merge-base
 tree it already fetches through the shared parse module
 (`repo_config.py`, config slice S1); an unknown key — including a
@@ -507,8 +507,7 @@ limit.
 
 **An unusable line fails open to its key's default and is named.** A
 `review_severity_floor:` line that is not one of the four severity names
-(lowercase — the enum's own spelling, not the protocol prose's
-capitalization), a `review_post_verbosity:` line that is not `brief` or
+(in any case), a `review_post_verbosity:` line that is not `brief` or
 `full`, or a key that appears twice is ignored — the keys independent,
 each with its own default — with a note on a `post config` telemetry
 event that names the key, the condition and the default that stands and
@@ -2651,7 +2650,10 @@ are sent once, because it answers GitHub within seconds. The error that is left 
 a permission, or not serving a diff that large; a mint lost this way shows on
 the pull request as "GitHub did not answer", not as refused credentials.
 
-**CI evidence ingestion** (`gather.py`, `archive.py`). Every GitHub list
+**CI evidence ingestion** (`gather.py`, `archive.py`). Check runs and GitHub
+Actions are read; commit statuses, the older API that Jenkins and some other
+CI services report through, are not, and the evidence block says so in a note
+(#1481). Every GitHub list
 (check runs, workflow runs, the PR's commits, jobs, artifacts) follows
 `Link: rel="next"` up to 10 pages. Workflow runs listed by branch name are
 kept only at the PR's own commits (GitHub lists at most 250), so a
@@ -2957,7 +2959,12 @@ admission-class keys by name (`review_base_include:`,
 from the default branch), so a repo that narrows its admission draws no
 false note, and it skips fenced code blocks, so a policy file's
 documented example of a future key is not read as an attempt to
-configure it. The
+configure it. A known key in a form no parser reads (a leading space, a
+list bullet, a hyphen in the key, a space before the colon) is named the
+same way, and its value is not applied (#1447). The scan reads the merge
+base's copy only: it knows the default-branch keys too, but a line that is
+wrong on the default branch alone is not named, and one that was corrected
+there is still named until the branch holds the correction. The
 override is recorded in the Lens selection
 note whenever it is present, "nothing needed changing" when the picks
 already satisfy it, so an operator can tell applied-and-satisfied from
@@ -2994,11 +3001,18 @@ lockfiles, and common generated-code suffixes such as `*.min.js`,
 `*.map`, `*.pb.go`, `*_pb2.py`, `*.generated.*`, `*.snap`); a repo's own
 include and exclude patterns override it (an include match wins over the
 heuristic, an exclude match wins over an include). Patterns are
-glob-lite: `*` and `?` over letters, digits, `/`, `_`, `.`, `-` and
-space, matched case-insensitively like the risk tiers, with `*` crossing
+glob-lite: `*` and `?` over letters, digits, spaces and
+`/ _ . - @ + ( ) [ ]`, matched case-insensitively like the risk tiers, with `*` crossing
 `/` (fnmatch's semantics, so `src/**` and `src/*` name the same set);
 bracket classes are outside the grammar, and a pattern with no wildcard
-must match the whole path exactly -- write `dist/**`, not `dist/`. A
+must match the whole path exactly -- write `dist/**`, not `dist/`. An
+entry that can match no file (a leading `/` or `./`, a trailing `/`, a
+directory of the merge base without `/**`, or brackets that name nothing in
+the merge base, as in `src/*.[ch]`) is named by its position
+(#1448). The same grammar and notes hold for `review_strong_paths:`,
+`review_deep_paths:`, `review_risk_paths:` and `review_fast_paths:`; the
+first three can only raise a review's depth, so one bad entry there leaves
+the others in force. A
 pattern itself never reaches
 a model -- only the order it produces does -- and a note in the draft
 records the re-ranking, naming what each setting deprioritized (the
@@ -4268,6 +4282,7 @@ D41 records the 2026-11-12 probe that did.
 | `ports.py` | the adapter interfaces (`GitHubReader`, `SpritesApi`, `ModelProvider`, `ReviewHarness`, `RunnerLedger`, `Clock`); the agentic `LensModel` port is in `lens_loop.py` | no |
 | `runner.py` | disposable-runner lifecycle (create → deny-all → verify → tool check → resolve interpreter → upload → unpack → tools → destroy), `probe_runner`, `run_session` (a `Session` on the same lifecycle), the one exec wrapper (`exec_argv`, minimal `env -i` environment) | via `SpritesApi` |
 | `interpreter.py` | the resolve script, `choose_python` (accepts only the pyenv-versions and `/usr/bin/python3` path shapes), `{python}` substitution, the probe-only diagnostic scripts and output summary | no |
+| `credentials.py` | the one list of environment variables that hold a credential, and `secret_values`, which the command line's, the service log's and the poster's scrubbers all read (#1389) | no |
 | `gather.py` | CI evidence labelled by SHA: check runs at the head and other PR commits, workflow runs, job logs for every ingested run's jobs, artifact contents at the head, omissions | via `GitHubReader` |
 | `ci_citations.py` | the `ci-evidence` block's citations section (issue #972, D113): the run ids and commit SHAs the PR body and the lineage commits' subjects cite that the gathered evidence does not back, extracted, judged and rendered pure; data for a lens, never a finding | no |
 | `snapshot.py` | the read-only PR snapshot builder behind the parity anchors' eval fixtures (`snapshot-build`): the anchor's lineage commits, the remarks posted before the anchor push, the CI at the retained commits with the jobs' logs, the trees as the exact tarball bytes GitHub serves, the diff, and the self-contained `history.bundle` with its `history-base.txt`; the build step's GitHub reads go through `gh api`, the fixture is committed and offline afterward | via `gh api` subprocesses and the local git |

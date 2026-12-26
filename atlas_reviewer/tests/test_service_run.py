@@ -215,7 +215,7 @@ def test_the_export_headers_value_is_a_scrubbed_secret():
     registering only the whole line, which misses a leak that quotes one
     pair or a token with its scheme split off (round-1 review of #955,
     M1)."""
-    from atlas_reviewer.service import _child_secrets
+    from atlas_reviewer.credentials import secret_values
 
     env = {
         "ATLAS_OTEL_HEADERS": (
@@ -223,7 +223,7 @@ def test_the_export_headers_value_is_a_scrubbed_secret():
         ),
         "ATLAS_OTEL_ENDPOINT": "https://phoenix.example.invalid/v1/traces",
     }
-    held = _child_secrets(env)
+    held = secret_values(env)
     # The whole line, as a leak that quotes it verbatim.
     assert (
         "authorization=Bearer otel-secret-value,x-api-key=sk-1234567890,other=y" in held
@@ -243,12 +243,12 @@ def test_the_export_headers_basic_scheme_token_is_a_scrubbed_secret():
     """The same extractor a `Basic` value rides: the pair's whole value
     and the scheme-stripped credential are both held. Kills a scrubber
     that only knows the `Bearer` shape."""
-    from atlas_reviewer.service import _child_secrets
+    from atlas_reviewer.credentials import secret_values
 
     env = {
         "ATLAS_OTEL_HEADERS": "Authorization=Basic dXNlcjpwYXNzd29yZDEyMw==",
     }
-    held = _child_secrets(env)
+    held = secret_values(env)
     assert "Basic dXNlcjpwYXNzd29yZDEyMw==" in held
     assert "dXNlcjpwYXNzd29yZDEyMw==" in held
 
@@ -2528,7 +2528,7 @@ def test_a_run_registers_the_tenant_key_for_the_parents_scrubber(tmp_path):
     Major 1): a run that resolved tenant credentials registers the key
     with the holder the service log's and the poster's redactors read,
     before the child starts -- the key is not in the parent env, so
-    `_child_secrets` cannot see it."""
+    `credentials.secret_values` cannot see it."""
     from atlas_reviewer.service_run import RunSecrets
 
     holder = RunSecrets()

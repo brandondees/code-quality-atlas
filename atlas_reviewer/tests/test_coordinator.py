@@ -6078,6 +6078,64 @@ def test_a_progress_record_says_when_its_reading_list_is_cut(files, cut):
     assert ("reading_truncated" in record.fields) is cut
 
 
+def _progress_after(tmp_path, *results, names=(LENS,)):
+    """What the service reads back after `results` settled, on a change of
+    two files."""
+    from atlas_reviewer.coordinator import _LensRun, _record_progress
+    from atlas_reviewer.head_change import read_progress
+    from atlas_reviewer.lens_loop import Spend
+    from atlas_reviewer.telemetry import JsonlSink, Telemetry
+
+    spend = Spend(LIMITS.resolve())
+    with JsonlSink(tmp_path / "events.jsonl") as sink:
+        _record_progress(
+            Telemetry(FakeClock(), sink=sink, scrub=str),
+            names,
+            [_LensRun(result, [], None, spend, ()) for result in results],
+            spend,
+            frozenset({"calc.py", "config/keys.py"}),
+        )
+    return read_progress(tmp_path / "events.jsonl")
+
+
+def _pass(paths, *, lens=LENS, unread=()):
+    outcome = AttemptOutcome(
+        Attestation.ATTESTED,
+        changed_files=len(paths) - len(unread),
+        unread=tuple(unread),
+    )
+    return LensResult(lens, 1, DIGEST, outcome, attempts=1, scope=frozenset(paths))
+
+
+def test_a_clean_first_pass_leaves_the_rest_of_the_diff_as_still_read(tmp_path):
+    """#1477: the record said that a lens had nothing left to read while its
+    next pass over a split diff was still to come, so a push that rewrites
+    that pass's file was classed as harmless."""
+    from atlas_reviewer.head_change import PushClass, PushKind, decide
+
+    first = _pass(["calc.py"])
+    assert first.state is LensState.CLEAN
+    progress = _progress_after(tmp_path, first)
+    assert progress.reading == {"config/keys.py"}
+    assert (progress.lenses_done, progress.lenses_total) == (0, 1)
+    push = PushClass(PushKind.CODE, ("config/keys.py",))
+    assert decide(push, progress, threshold=0.5).cancel
+
+
+def test_progress_names_what_each_lens_has_left(tmp_path):
+    both = ["calc.py", "config/keys.py"]
+    whole = _progress_after(tmp_path / "a", _pass(both))
+    assert (whole.reading, whole.lenses_done) == (frozenset(), 1)
+    split = _progress_after(tmp_path / "b", _pass(both[:1]), _pass(both[1:]))
+    assert (split.reading, split.lenses_done) == (frozenset(), 1)
+    partial = _progress_after(tmp_path / "c", _pass(both, unread=both[:1]))
+    assert (partial.reading, partial.lenses_done) == ({"calc.py"}, 0)
+    waiting = _progress_after(tmp_path / "d", _pass(both), names=(LENS, OTHER))
+    assert (waiting.reading, waiting.lenses_done) == (frozenset(both), 1)
+    unscoped = LensResult(LENS, 1, None, None, reason="not run")
+    assert _progress_after(tmp_path / "e", unscoped).reading == frozenset(both)
+
+
 def test_a_second_lens_error_is_named_on_the_one_that_is_raised(tmp_path):
     """Two lenses raise in one pool (#668): the barrier holds each
     model call until both lenses are in theirs, so neither is stopped

@@ -35,6 +35,7 @@ from atlas_reviewer.snapshot import (
     SnapshotFetchError,
     SnapshotSpec,
     SnapshotTimeoutError,
+    _declared_setup_files,
     _default_branch_file,
     _logs,
     _reconstructed_body,
@@ -952,6 +953,13 @@ def test_a_timed_out_setup_file_read_fails_the_build_instead_of_thinning_it():
             return super().raw(path, accept=accept)
 
     assert fetch_snapshot(spec, _Unserved(routes)).setup_files == {}
+
+
+def test_a_byte_order_mark_does_not_hide_the_declared_setup_files():
+    """#1447: the builder reads the line the way the review's setup read
+    does, or the replayed setup lacks files the live one had."""
+    marked = "\ufeffreview_setup_files: requirements-dev.txt\n".encode()
+    assert _declared_setup_files(marked) == ("requirements-dev.txt",)
 
 
 def test_a_directory_named_like_a_guidance_file_is_refused():

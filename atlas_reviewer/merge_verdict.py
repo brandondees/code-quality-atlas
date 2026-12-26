@@ -11,7 +11,7 @@ the change touches sensitive files, and how large it is. Each fact is a
 never a pass.
 
 The model can only veto. `decide` starts from the checks; a review whose
-own event is not APPROVE (a verified Blocker, Major or Minor), whose
+own event is not APPROVE (a verified Blocker, Major or Minor)
 or whose coverage is incomplete turns a clean result into `needs_review`
 (or `changes_requested` for REQUEST_CHANGES). `decide` also vetoes a review
 that stopped on a refused key, but the poster publishes no status for an
@@ -189,7 +189,11 @@ def status_payload(field: object) -> dict[str, str] | None:
     ):
         return None
     if state == CLEAN:
-        text = "clean: every rule-based check passed and the review raised nothing"
+        # A clean review can still list Nits and optional findings.
+        text = (
+            "clean: every rule-based check passed and the review raised nothing "
+            "that sets a verdict"
+        )
     else:
         reasons = list(dict.fromkeys(failed))
         if field.get("vetoed") is True:

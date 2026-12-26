@@ -728,6 +728,14 @@ def _entries(key: str, raw: str | None) -> tuple[str, ...] | None:
     if raw is None or not raw.strip():
         return None
     entries = tuple(entry.strip() for entry in raw.split(","))
+    if key in ("review_skip_events", "review_request_actions", "review_requesters"):
+        # Words from a fixed set, read without regard to case (#1447). A
+        # requester entry's login, org or slug is compared that way too. ASCII
+        # only: `lower()` turns the Kelvin sign into a plain `k`, which would
+        # let in a login that the line does not name.
+        if not raw.isascii():
+            return None
+        entries = tuple(entry.lower() for entry in entries)
     if not all(entries) or len(entries) > _MAX_ENTRIES:
         return None
     if not all(_entry_ok(key, entry) for entry in entries):
