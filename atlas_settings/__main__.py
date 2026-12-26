@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.http import UrllibTransport
@@ -28,7 +28,15 @@ from atlas_settings.server import serve
 from atlas_settings.sessions import SessionStore
 
 
-def build(config: SettingsConfig, env: Mapping[str, str]) -> SettingsApp:
+def _print_line(line: str) -> None:
+    print(line, flush=True)
+
+
+def build(
+    config: SettingsConfig,
+    env: Mapping[str, str],
+    log: Callable[[str], None] = _print_line,
+) -> SettingsApp:
     """The page's composition root: part A's store (opened exactly the
     way the service opens it), the GitHub boundary, the session store,
     the rate limiter, and the audit log."""
@@ -55,6 +63,7 @@ def build(config: SettingsConfig, env: Mapping[str, str]) -> SettingsApp:
         sessions=SessionStore(config.session_key),
         limiter=RateLimiter(),
         audit=AuditLog(config.state_dir / AUDIT_FILE_NAME),
+        log=log,
     )
 
 
@@ -79,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"atlas_settings: {exc}", file=sys.stderr)
         return 2
     try:
-        server = serve(app, args.host, args.port, lambda line: print(line, flush=True))
+        server = serve(app, args.host, args.port, _print_line)
     except OSError as exc:
         # The port already in use is the operator's most common startup
         # error: it folds into the same clean exit-2 shape as a

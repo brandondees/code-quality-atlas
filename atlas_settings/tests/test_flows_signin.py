@@ -9,6 +9,7 @@ surface's own flows (rotate, revoke, cap, delete, and the audit of
 every write) are this suite's second file; this one carries the CSRF
 refusals too."""
 
+import re
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -17,7 +18,7 @@ import pytest
 
 from atlas_reviewer.installation_store import InstallationStore, InstallationStoreError
 from atlas_reviewer.tenant_provider import PricingUnknownError
-from atlas_settings.app import LOGIN_LIMIT, WRITE_SESSION_LIMIT
+from atlas_settings.app import LOGIN_LIMIT, WRITE_SESSION_LIMIT, Response
 from atlas_settings.audit import AUDIT_FILE_NAME, AuditLog
 from atlas_settings.phrases import (
     ADMIN_REFUSED,
@@ -49,6 +50,7 @@ from .harness import (
     OTHER_REPO,
     UNKNOWN_MODEL,
     ZERO_MODEL,
+    World,
     build_world,
     default_resolve,
     form_on,
@@ -90,6 +92,46 @@ def test_the_binding_cookie_is_lax_and_the_session_cookie_strict(
     assert callback.status == 303
     assert "SameSite=Strict" in (callback.set_cookie or "")
     assert "SameSite=Lax" not in (callback.set_cookie or "")
+
+
+def _sign_in_with_a_click_on_github(world: World) -> tuple[Response, list[str]]:
+    """The sign-in as a browser runs it when GitHub shows its consent page:
+    the click there starts a navigation from another site, which its
+    redirects belong to, and a browser sends no Strict cookie on one."""
+    jar = {"value": "", "samesite": ""}
+    path, query, from_elsewhere = "/settings", "", False
+    visited: list[str] = []
+    for _ in range(12):
+        visited.append(path)
+        withheld = from_elsewhere and jar["samesite"] == "Strict"
+        cookie = "" if withheld else jar["value"]
+        response = world.app.get(path, query, cookie, "1.2.3.4")
+        if response.set_cookie:
+            jar["value"] = world.cookie_from(response)
+            jar["samesite"] = response.set_cookie.split("SameSite=")[1].split(";")[0]
+        page = response.body.decode()
+        opens = re.search(r'http-equiv="refresh" content="0; url=([^"]+)"', page)
+        if (response.location or "").startswith("https://github.com/"):
+            path, query = "/callback", f"code=c&state={world.state_from(response)}"
+            from_elsewhere = True
+        elif response.location:
+            path, query = response.location, ""
+        elif opens:
+            path, query, from_elsewhere = opens.group(1), "", False
+        else:
+            break
+    return response, visited
+
+
+def test_a_sign_in_through_githubs_consent_page_reaches_the_settings(
+    tmp_path: Path,
+) -> None:
+    """Issue #1339: the callback redirected to `/settings`, which saw no
+    session and began again, until the rate limit answered."""
+    response, visited = _sign_in_with_a_click_on_github(build_world(tmp_path))
+    assert (response.status, visited.count("/login")) == (200, 1), visited
+    assert visited[-1] == "/settings"
+    assert "octo-admin" in response.body.decode()
 
 
 def test_the_login_page_asks_for_github_sign_in(tmp_path: Path) -> None:

@@ -456,14 +456,16 @@ def test_an_unusable_review_limit_refuses_both_with_the_fixed_phrase(
 ) -> None:
     from atlas_reviewer.installation_store import MAX_REVIEW_WALL_S
     from atlas_settings.config import LimitsRejectedError, parse_review_limits
-    from atlas_settings.phrases import LIMITS_REFUSED
+    from atlas_settings.phrases import CEILING_REFUSED, WALL_REFUSED
 
     with pytest.raises(LimitsRejectedError) as excinfo:
         parse_review_limits(ceiling, wall)
-    assert str(excinfo.value) == LIMITS_REFUSED
+    assert excinfo.value.fields == (
+        {"wall_s": WALL_REFUSED} if wall else {"ceiling_usd": CEILING_REFUSED}
+    )
     # The phrase names the bounds the parser and the store enforce.
-    assert f"${MAX_CAP_USD}" in LIMITS_REFUSED
-    assert str(MAX_REVIEW_WALL_S) in LIMITS_REFUSED
+    assert f"${MAX_CAP_USD}" in CEILING_REFUSED
+    assert str(MAX_REVIEW_WALL_S) in WALL_REFUSED
 
 
 def test_config_reads_which_tiers_have_a_model_and_refuses_a_bad_one() -> None:
@@ -476,3 +478,14 @@ def test_config_reads_which_tiers_have_a_model_and_refuses_a_bad_one() -> None:
     assert "vendor/large-1" not in repr(config)
     with pytest.raises(SettingsConfigError, match="ATLAS_MODEL_FAST"):
         settings_config({**BASE_ENV, "ATLAS_MODEL_FAST": "small"})
+
+
+def test_the_client_ip_header_is_optional_and_one_header_name() -> None:
+    assert settings_config(dict(BASE_ENV)).client_ip_header == ""
+    name = "ATLAS_SETTINGS_CLIENT_IP_HEADER"
+    assert settings_config({**BASE_ENV, name: " X-Real-IP "}).client_ip_header == (
+        "X-Real-IP"
+    )
+    for value in ("X-Real-IP, Forwarded", "X-Real-IP:", "X-Réal"):
+        with pytest.raises(SettingsConfigError, match=name):
+            settings_config({**BASE_ENV, name: value})

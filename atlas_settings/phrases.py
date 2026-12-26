@@ -130,7 +130,7 @@ CAP_REFUSED = (
 )
 
 # The review-limit defaults (D1169): what the two values do, and the
-# refusal `config.parse_review_limits` raises with. The bounds it names
+# refusals `config.parse_review_limits` raises with. The bounds they name
 # are `config.MAX_CAP_USD` and the store's `MAX_REVIEW_WALL_S`; the test
 # pins them together so they cannot drift.
 LIMITS_STATEMENT = (
@@ -141,11 +141,13 @@ LIMITS_STATEMENT = (
     "review says so. A ceiling set here is used as given and does not "
     "grow with the size of the change. Leave a field empty for no default."
 )
-LIMITS_REFUSED = (
+CEILING_REFUSED = (
     "the per-review ceiling must be a dollar amount between $0.01 and "
-    "$10000 with at most two decimal places, and the review time limit "
-    "a whole number of seconds between 1 and 999999; leave either empty "
-    "for no default. Nothing was changed"
+    "$10000 with at most two decimal places, or empty for no default"
+)
+WALL_REFUSED = (
+    "the review time limit must be a whole number of seconds between 1 and "
+    "999999, or empty for no default"
 )
 
 # The model-tier floor (D1173): what it does, and the refusal for a
@@ -185,6 +187,18 @@ TIER_FLOOR_REFUSED = (
     "Nothing was changed"
 )
 
+# What a change that was made is confirmed with, once (issue #1401). Never
+# the key, and of the values only the cap.
+CONSENT_SAVED = "Consent recorded"
+CREDENTIALS_SAVED = "Key, endpoint and model saved"
+CREDENTIALS_REVOKED = "Key revoked, and the endpoint and the model removed"
+CAP_SAVED_PREFIX = "Daily cap set to $"
+CAP_CLEARED = "Daily cap cleared"
+LIMITS_SAVED = "Review limits saved"
+TIER_FLOOR_SAVED = "Model tier floor saved"
+MODE_CAP_SAVED = "Review mode cap saved"
+DELETED = "Everything stored for this installation was deleted, and you were signed out"
+
 # The fixed texts whose words a tenant key must not collide with (D89's
 # r2 record, n-c: refusing colliding keys is part B's intake check). The
 # service's fixed refusals are the log text that is guaranteed to
@@ -209,12 +223,22 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     CAP_STATEMENT,
     CAP_REFUSED,
     LIMITS_STATEMENT,
-    LIMITS_REFUSED,
+    CEILING_REFUSED,
+    WALL_REFUSED,
     TIER_FLOOR_STATEMENT,
     TIER_FLOOR_UNSERVED,
     TIER_FLOOR_REFUSED,
     MODE_CAP_STATEMENT,
     MODE_CAP_REFUSED,
+    CONSENT_SAVED,
+    CREDENTIALS_SAVED,
+    CREDENTIALS_REVOKED,
+    CAP_SAVED_PREFIX,
+    CAP_CLEARED,
+    LIMITS_SAVED,
+    TIER_FLOOR_SAVED,
+    MODE_CAP_SAVED,
+    DELETED,
     STORE_REFUSED_PREFIX,
     STORE_UNREAD_PREFIX,
     ENDPOINT_REFUSED_PREFIX,
