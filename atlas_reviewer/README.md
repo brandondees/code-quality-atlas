@@ -3522,7 +3522,7 @@ a `Bridge` to the caller.
   quotes verify against controller-held head content, so a forged diff
   cannot mint a verified finding. The argv is built by the bridge and
   never by the model: `<trusted
-  interpreter> -I -B -m pytest -q --color=no -p no:cacheprovider
+  interpreter> -I -B -m pytest --verbosity=-1 --color=no -p no:cacheprovider
   <selector>` -- isolated (`-I`: no `PYTHON*` variables, no user site,
   cwd off `sys.path`, so a PR `pytest.py` cannot shadow the runner
   machinery; `-B` because isolated mode ignores
@@ -4193,6 +4193,7 @@ D41 records the 2026-11-12 probe that did.
 | `bridge_args.py` | the closed tool set and its argument rules (`validate`, `arg_names`, `required_args`), the mutant operator set and the MUTANT revision | no |
 | `source_archive.py` | the unpacked-size and member caps a source tarball must pass before upload (`measure`) | no |
 | `guest_unpack.py` | the same caps held again in the runner: its tar measures bytes, members and implied directories before extracting, then `ulimit -f` while extracting, every tar run under `timeout` | no |
+| `sweep_imports.py` | which test files import a module the mutant sweep mutates: the import roots a module can have (flat, `src`, a nested service, a pytest `pythonpath`) and each test file's imports, read once | no |
 | `bridge_staging.py` | Option B staging: trusted git, the hardened git options, tarballs committed into a bare repository, `fetch_sources`; the pytest-capable interpreter probe and the execution tools' staged-copy and mutant-commit pieces (D80) | via `SpritesApi`, `GitHubReader` |
 | `lens_contract.py` | a lens's final reply under the finding contract, parsed strictly into typed findings (`parse_reply`); a finding whose severity is unknown is dropped and named with its raw severity, cut to 80 characters (the draft quotes and scrubs it, and the review cannot approve); any other problem refuses the whole reply, and a refusal never echoes model text | no |
 | `quotes.py` | check each finding's quoted evidence against the head file at the cited lines (the span is the quote's line count, with the ±`quote_tolerance`-line window D64 adds), or the diff's removed lines (`check_quote`) | no |
