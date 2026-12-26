@@ -1569,10 +1569,12 @@ setup spec installs its linters resolves them the way CI's environment
 does. Each runs in the directory and with the `env` CI gives it: the
 step's, its job's and its workflow's, and what earlier lines of the same
 step changed with a plain `cd DIR` (or `cd DIR || exit 1`) or
-`export NAME=VALUE` on a line of its own. After any other change (`cd "$DIR"`,
-`pushd`, `unset`, `cd a && make`, a `cd` inside a subshell, function or
-heredoc of several lines) the step's later checks are named as not
-reproducible, not run.
+`export NAME=VALUE` on a line of its own. After any other `cd` or `export`
+(`cd "$DIR"`, `cd a && make`, one inside a subshell, function or heredoc of
+several lines), a `pushd`, `popd` or `unset`, or a new value for a variable
+the step exported, the step's later checks are named as not reproducible,
+not run. Nothing else is seen: after `source env.sh`, `PATH=$HOME/bin:$PATH`
+or `builtin cd a`, a check runs as written, without that change.
 
 Each command is scoped to what is under review where the tool's own CLI
 takes the file list: a command whose whole-tree form ends in the tree
