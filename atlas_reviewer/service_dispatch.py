@@ -1199,7 +1199,11 @@ def _finish(
                 break
             refused = True
             result = run_to_json(
-                ReviewRun(False, error=f"the review's result was refused: {exc}")
+                ReviewRun(
+                    False,
+                    error=f"the review's result was refused: {exc}",
+                    reason=INTERNAL_ERROR,
+                )
             )
             for tail in tails:
                 tail.rewind()
