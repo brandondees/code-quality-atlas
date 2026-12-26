@@ -70,6 +70,25 @@ def _decimal(
     return value
 
 
+def _whole(
+    env: Mapping[str, str], name: str, default: int, *, lo: int, hi: int | None = None
+) -> int:
+    """A setting that counts something. A fraction is refused: `int()` made
+    half an hour's interval 0, which turned the check off (#1531)."""
+    value = _decimal(
+        env,
+        name,
+        Decimal(default),
+        lo=Decimal(lo),
+        hi=None if hi is None else Decimal(hi),
+    )
+    if value != value.to_integral_value():
+        raise ValueError(
+            f"{ENV_PREFIX}{name} must be a whole number, not {env[ENV_PREFIX + name]!r}"
+        )
+    return int(value)
+
+
 @dataclass(frozen=True)
 class AuditSettings:
     """Every tunable of a repo audit. Defaults are Brandon's starting
@@ -115,8 +134,8 @@ class AuditSettings:
             raise ValueError(
                 f"{ENV_PREFIX}ALLOW_STRONG must be true or false, not {allow!r}"
             )
-        shard = _decimal(env, "SHARD_TOKENS", Decimal(40_000), lo=Decimal(1000))
-        interval = _decimal(env, "MIN_INTERVAL_HOURS", Decimal(24), lo=Decimal(0))
+        shard = _whole(env, "SHARD_TOKENS", 40_000, lo=1000)
+        interval = _whole(env, "MIN_INTERVAL_HOURS", 24, lo=0)
         coverage = {
             t: _decimal(
                 env,
@@ -128,22 +147,15 @@ class AuditSettings:
             for t in TIERS
         }
         lenses = {
-            t: int(
-                _decimal(
-                    env,
-                    f"LENSES_{t.upper()}",
-                    Decimal(_DEFAULT_LENSES[t]),
-                    lo=Decimal(1),
-                    hi=Decimal(60),
-                )
-            )
+            t: _whole(env, f"LENSES_{t.upper()}", _DEFAULT_LENSES[t], lo=1, hi=60)
             for t in TIERS
         }
         # Extra path regexes to leave out (mirrors, generated copies, vendored
-        # code), comma-separated; added to the built-in exclusions.
+        # code), comma-separated outside `{}` and `[]`, as the REVIEW.md line
+        # is; added to the built-in exclusions.
         extra = tuple(
             p.strip()
-            for p in (env.get(ENV_PREFIX + "EXCLUDE") or "").split(",")
+            for p in _split_patterns(env.get(ENV_PREFIX + "EXCLUDE") or "")
             if p.strip()
         )
         for pattern in extra:
@@ -175,8 +187,8 @@ class AuditSettings:
                 env, "STRONG_MULTIPLIER", Decimal(20), lo=Decimal(1)
             ),
             allow_strong=allow in ("1", "true"),
-            shard_tokens=int(shard),
-            min_interval_hours=int(interval),
+            shard_tokens=shard,
+            min_interval_hours=interval,
             coverage=coverage,
             lenses=lenses,
             exclude=defaults.exclude + extra,
@@ -266,7 +278,9 @@ class Shard:
 @dataclass(frozen=True)
 class Skipped:
     shard: str
-    reason: str  # "budget" or "tier-coverage"
+    # "budget", "tier-coverage", "too-large", "unreadable" or, in a refused
+    # plan, "not-started".
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -281,10 +295,15 @@ class AuditPlan:
     lenses_per_shard: int
     strong_model: bool
     notes: tuple[str, ...]
+    excluded: tuple[str, ...] = ()
+    """The files the exclude patterns left out, in path order. The default
+    patterns also match first-party folders such as `src/build/`, so the
+    plan counts and names them (#1531)."""
 
     @property
     def complete(self) -> bool:
-        """True only for a run that starts and leaves nothing unreviewed."""
+        """True only for a run that starts and leaves nothing unreviewed but
+        the `excluded` files."""
         return self.start and not self.skipped
 
 
@@ -366,14 +385,17 @@ def _tokens(size: int) -> int:
     return max(1, int(size / BYTES_PER_TOKEN))
 
 
+def _excluded(path: str, settings: AuditSettings) -> bool:
+    return any(re.search(p, path) for p in settings.exclude)
+
+
 def build_shards(files: Iterable[FileEntry], settings: AuditSettings) -> list[Shard]:
     """Group files by directory, splitting a directory that would exceed
     `shard_tokens`, and rank the shards by risk (highest first), then by
     size, then name, so the result is deterministic."""
-    exclude = [re.compile(p) for p in settings.exclude]
     groups: dict[str, list[FileEntry]] = {}
     for entry in sorted(files, key=lambda e: e.path):
-        if any(rx.search(entry.path) for rx in exclude):
+        if _excluded(entry.path, settings):
             continue
         parts = entry.path.split("/")
         key = "/".join(parts[:2]) if len(parts) > 2 else "/".join(parts[:-1]) or "."
@@ -505,7 +527,9 @@ def plan_audit(
     requested = tier or settings.tier
     if requested not in TIERS:
         raise ValueError(f"unknown audit tier {requested!r}; expected one of {TIERS}")
+    files = list(files)
     ranked = build_shards(files, settings)
+    excluded = tuple(sorted(f.path for f in files if _excluded(f.path, settings)))
     notes: list[str] = []
 
     def refuse(why: str) -> AuditPlan:
@@ -514,17 +538,27 @@ def plan_audit(
             requested,
             False,
             (),
-            tuple(Skipped(s.name, "not-started") for s in ranked)
+            tuple(
+                Skipped(s.name, "too-large" if s.oversize else "not-started")
+                for s in ranked
+            )
             + tuple(Skipped(path, "unreadable") for path in unreadable),
             Decimal(0),
             Decimal(0),
             0,
             False,
             (why, *notes),
+            excluded,
         )
 
     if not ranked:
         return refuse("no reviewable files after exclusions")
+    plannable = [sh for sh in ranked if not sh.oversize]
+    if not plannable:
+        return refuse(
+            f"every file is larger than one shard ({ENV_PREFIX}SHARD_TOKENS is "
+            f"{settings.shard_tokens})"
+        )
     if hours_since_last is not None and hours_since_last < settings.min_interval_hours:
         return refuse(
             f"last audit was {hours_since_last:.1f}h ago; minimum interval is {settings.min_interval_hours}h"
@@ -559,7 +593,6 @@ def plan_audit(
         if tier_name == DEEP and strong_ok:
             candidates.append((DEEP, True))
         candidates.append((tier_name, False))
-    plannable = [sh for sh in ranked if not sh.oversize]
     chosen, selection, strong = SMOKE, _select(plannable, SMOKE, settings), False
     for candidate, use_strong in candidates:
         picks = _select(plannable, candidate, settings)
@@ -610,7 +643,16 @@ def plan_audit(
         lenses,
         strong,
         tuple(notes),
+        excluded,
     )
+
+
+def _coverage_word(plan: AuditPlan) -> str:
+    if not plan.complete:
+        return ""
+    if not plan.excluded:
+        return " (complete)"
+    return f" (complete, except {len(plan.excluded)} excluded file(s))"
 
 
 def render_plan(plan: AuditPlan, *, full: bool = False) -> str:
@@ -627,7 +669,7 @@ def render_plan(plan: AuditPlan, *, full: bool = False) -> str:
         f"estimate: ${plan.estimate_usd:.4f} of ${plan.budget_usd:.2f} budget",
         f"lenses per shard: {plan.lenses_per_shard}; strong model: {'yes' if plan.strong_model else 'no'}",
         f"shards reviewed: {len(plan.shards)}; not reviewed: {len(plan.skipped)}"
-        + (" (complete)" if plan.complete else ""),
+        + _coverage_word(plan),
     ]
     lines += [f"note: {n}" for n in plan.notes]
     lines += [
@@ -639,4 +681,12 @@ def render_plan(plan: AuditPlan, *, full: bool = False) -> str:
         lines.append(
             f"  ... and {len(plan.skipped) - len(shown)} more skipped (--all-skipped lists them)"
         )
+    if plan.excluded:
+        paths = plan.excluded if full else plan.excluded[:20]
+        lines.append(f"excluded by pattern: {len(plan.excluded)} file(s)")
+        lines += [f"  exclude {path}" for path in paths]
+        if len(paths) < len(plan.excluded):
+            lines.append(
+                f"  ... and {len(plan.excluded) - len(paths)} more excluded (--all-skipped lists them)"
+            )
     return "\n".join(lines) + "\n"
