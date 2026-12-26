@@ -215,6 +215,7 @@ from atlas_reviewer.pricing import (
     optional_rate,
     parse_key_status,
     parse_model_terms,
+    positive_count,
     tiers,
 )
 from atlas_reviewer.prompt import Prompt
@@ -695,12 +696,6 @@ def _per_million(rate: Decimal, what: str) -> float:
     return value
 
 
-def _positive_count(value: Any, what: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise PricingUnknownError(f"{what} is missing or not a positive integer")
-    return value
-
-
 def _refuse_marked_safety_retention(data: Json, route: ModelRoute) -> None:
     """A ZDR-list tag marked Safety Retention stays opt-in.
 
@@ -810,7 +805,7 @@ def terms_from_endpoints(
         contexts.append(
             (
                 label,
-                _positive_count(
+                positive_count(
                     row.get("context_length"),
                     f"endpoint row {index} context_length",
                 ),
@@ -819,7 +814,7 @@ def terms_from_endpoints(
         outputs.append(
             (
                 label,
-                _positive_count(
+                positive_count(
                     row.get("max_completion_tokens"),
                     f"endpoint row {index} max_completion_tokens",
                 ),
@@ -832,7 +827,7 @@ def terms_from_endpoints(
             prompt_caps.append(
                 (
                     label,
-                    _positive_count(
+                    positive_count(
                         prompt_cap,
                         f"endpoint row {index} max_prompt_tokens",
                     ),

@@ -92,7 +92,7 @@ def money(value: Any, what: str) -> Decimal:
     return parsed
 
 
-def _count(value: Any, what: str) -> int:
+def positive_count(value: Any, what: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise PricingUnknownError(f"{what} is missing or not a positive integer")
     return value
@@ -158,8 +158,8 @@ def parse_model_terms(data: Json, expected_id: str) -> ModelTerms:
         completion_rate=completion,
         reasoning_rate=max_rate(priced, "internal_reasoning", required=False),
         request_fee=max_rate(priced, "request", required=False),
-        context_length=_count(model.get("context_length"), "context_length"),
-        max_completion_tokens=_count(
+        context_length=positive_count(model.get("context_length"), "context_length"),
+        max_completion_tokens=positive_count(
             top.get("max_completion_tokens") if isinstance(top, Mapping) else None,
             "top_provider.max_completion_tokens",
         ),

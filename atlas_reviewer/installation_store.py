@@ -46,7 +46,7 @@ import contextlib
 import fcntl
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -981,8 +981,8 @@ def _decode(ident: str, payload: object) -> InstallationRecord:
         updated,
         _decode_cap(payload.get("review_ceiling_usd")),
         _decode_wall(payload.get("review_wall_s")),
-        _decode_tier(payload.get("model_tier_floor")),
-        _decode_mode(payload.get("review_mode_cap")),
+        _decode_choice(payload.get("model_tier_floor"), TIERS),
+        _decode_choice(payload.get("review_mode_cap"), MODES),
     )
 
 
@@ -1006,20 +1006,10 @@ def _decode_cap(raw: object) -> Decimal | None:
     return cap
 
 
-def _decode_tier(raw: object) -> str | None:
+def _decode_choice(raw: object, allowed: Container[str]) -> str | None:
     if raw is None:
         return None
-    if not isinstance(raw, str) or raw not in TIERS:
-        raise InstallationStoreError(
-            "the installation record is corrupt: not a document this store wrote"
-        )
-    return raw
-
-
-def _decode_mode(raw: object) -> str | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, str) or raw not in MODES:
+    if not isinstance(raw, str) or raw not in allowed:
         raise InstallationStoreError(
             "the installation record is corrupt: not a document this store wrote"
         )
