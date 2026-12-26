@@ -137,8 +137,9 @@ CLAIM_WAIT_S = 600.0
 # worker holds the run and goes on with it.
 RETRY_ATTEMPTS = 5
 # How often a worker tries to hand in a finished review. The waits between
-# (2, 4, 8, 16, 30 and 30 seconds) add up to LEASE_S.
-FINISH_ATTEMPTS = 7
+# (2, 4 and then RENEW_RETRY_S each) cover LEASE_S, and none is long
+# enough for the lease to lapse with the store back.
+FINISH_ATTEMPTS = 20
 # The most of one file a single renewal carries; the rest goes with the
 # next one, so a large events file cannot make one row huge.
 CHUNK_BYTES = 512 * 1024
@@ -1155,7 +1156,7 @@ def _finish(
             for tail in tails:
                 tail.rewind()
             if attempt < FINISH_ATTEMPTS - 1:
-                sleeper(min(30.0, 2.0 * (2**attempt)))
+                sleeper(min(RENEW_RETRY_S, 2.0 * (2**attempt)))
     log(f"atlas-reviewer worker: could not finish run {claim.run_id}")
 
 

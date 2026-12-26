@@ -1031,7 +1031,8 @@ def test_a_finished_review_is_handed_in_after_its_lease_lapsed(tmp_path, monkeyp
         sleeper=sleeper,
         log=lambda line: None,
     )
-    assert sum(slept) == sd.LEASE_S
+    assert sd.LEASE_S <= sum(slept) < sd.LEASE_S + sd.RENEW_RETRY_S
+    assert max(slept) == sd.RENEW_RETRY_S
     assert store.rows[claim.run_id]["lease_until"] is not None
     assert store.rows[claim.run_id]["state"] == sd.DONE
     assert b"".join(c.data for _, _, c in store.chunks) == b"0123456789"
