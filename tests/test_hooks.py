@@ -941,13 +941,80 @@ def test_route_hook_json_stays_valid_when_plugin_root_is_not_a_git_checkout(tmp_
         capture_output=True,
         text=True,
         timeout=10,
-        env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(tmp_path)},
+        env={
+            **os.environ,
+            "CLAUDE_PLUGIN_ROOT": str(tmp_path),
+            "HOME": str(tmp_path),
+        },
         check=False,
     )
     assert result.returncode == 0
     payload = json.loads(result.stdout)
     context = payload["hookSpecificOutput"]["additionalContext"]
-    assert "code-quality-atlas build " not in context
+    assert "(code-quality-atlas build unknown)" in context
+
+
+# --- #1547: a real install is a copy without .git, under the home folder.
+
+_RECORDED_SHA = "42a2f89cabca" + "0" * 28
+
+
+def _installed_copy(home, folder, *, recorded):
+    """A home folder that is a git repository of its own, holding a cached
+    copy of the plugin. Returns the copy and the outer repository's commit."""
+    copy = home / ".claude" / "plugins" / "cache" / "m" / "code-quality-atlas" / folder
+    shutil.copytree(ROOT / "hooks", copy / "hooks")
+    git = ["git", "-C", str(home), "-c", "user.name=t", "-c", "user.email=t@e.x"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    outer = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    if recorded:
+        entries = [
+            {"scope": "user", "installPath": "/elsewhere", "gitCommitSha": "f" * 40},
+            {
+                "scope": "project",
+                "installPath": str(copy),
+                "gitCommitSha": _RECORDED_SHA,
+            },
+        ]
+        (home / ".claude" / "plugins" / "installed_plugins.json").write_text(
+            json.dumps({"version": 2, "plugins": {"code-quality-atlas@m": entries}})
+        )
+    return copy, outer
+
+
+def _build_note(copy, home):
+    result = _run(
+        copy / "hooks" / "route.sh", home, "", {"CLAUDE_PLUGIN_ROOT": str(copy)}
+    )
+    context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    return context.partition("(code-quality-atlas build ")[2].partition(")")[0]
+
+
+def test_route_hook_never_names_the_commit_of_an_unrelated_outer_repo(tmp_path):
+    copy, outer = _installed_copy(tmp_path, "0.1.0", recorded=False)
+    note = _build_note(copy, tmp_path)
+    assert note == "unknown"
+    assert outer[:7] not in note
+
+
+def test_installed_copy_reports_the_commit_claude_code_recorded(tmp_path):
+    copy, _ = _installed_copy(tmp_path, "0.1.0", recorded=True)
+    assert _build_note(copy, tmp_path) == _RECORDED_SHA[:12]
+    env = {
+        "CODE_QUALITY_ATLAS_FEEDBACK_TIER": "local",
+        "CLAUDE_PLUGIN_ROOT": str(copy),
+    }
+    _run(copy / "hooks" / LOG_HOOK.name, tmp_path, _SKILL_INPUT, env_extra=env)
+    log = _learnings_dir(tmp_path) / "invocations.jsonl"
+    assert json.loads(log.read_text())["plugin_sha"] == _RECORDED_SHA
+
+
+def test_installed_copy_falls_back_to_a_commit_named_cache_folder(tmp_path):
+    copy, _ = _installed_copy(tmp_path, "32ad2fdbbb47", recorded=False)
+    assert _build_note(copy, tmp_path) == "32ad2fdbbb47"
 
 
 def test_collapsed_route_hook_includes_build_note_when_plugin_root_is_a_git_checkout():

@@ -28,10 +28,13 @@
 #
 # bash 3.2 compatible (macOS default), matching tooling/keep-plugin-current.sh.
 
-# A missing sibling (a partial install) leaves the function undefined, so the
-# tier below resolves to "off".
-# shellcheck source=preference.sh
-[ ! -f "$(dirname "${BASH_SOURCE[0]}")/preference.sh" ] || source "$(dirname "${BASH_SOURCE[0]}")/preference.sh"
+# A missing sibling (a partial install) leaves its function undefined, so the
+# tier below resolves to "off", or the build stays unknown.
+for _lib_file in preference.sh build-id.sh; do
+  _lib_file="$(dirname "${BASH_SOURCE[0]}")/$_lib_file"
+  # shellcheck source=/dev/null
+  [ ! -f "$_lib_file" ] || source "$_lib_file"
+done
 
 _CODE_QUALITY_ATLAS_FEEDBACK_TIERS="off local draft auto"
 
@@ -151,7 +154,7 @@ _code_quality_atlas_hook_prologue() {
   # check doesn't trace a use that far across the source boundary.
   # shellcheck disable=SC2034
   if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
-    PLUGIN_SHA="$(git -C "$CLAUDE_PLUGIN_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    PLUGIN_SHA="$(_code_quality_atlas_build_id "$CLAUDE_PLUGIN_ROOT" 2>/dev/null || true)"
   fi
 }
 
