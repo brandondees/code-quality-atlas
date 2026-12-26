@@ -768,7 +768,7 @@ class StatusPublisher:
                 if newest is None or check_id > newest.id:
                     newest = _CheckRun(check_id, run.get("status") == "completed")
             pages += 1
-            page_url = _next_page(self._api_url, page_url, response)
+            page_url = _next_page(self._api_url, response)
         if page_url is not None:
             raise BoundaryError(
                 "the check-run list was cut off before the search finished"
@@ -883,7 +883,7 @@ class StatusPublisher:
                 if found is not None:
                     return found
             pages += 1
-            page_url = _next_page(self._api_url, page_url, response)
+            page_url = _next_page(self._api_url, response)
         if page_url is not None:
             raise BoundaryError(
                 "the status review list was cut off before the search finished"
@@ -983,7 +983,7 @@ def _bot_review(
     return review_id
 
 
-def _next_page(api_url: str, url: str, response: HttpResponse) -> str | None:
+def _next_page(api_url: str, response: HttpResponse) -> str | None:
     """The ``Link: rel="next"`` URL when it stays on this API host's path
     space, else None. A link pointing anywhere else is a boundary error,
     the list walkers' rule: the token must never follow one off the API."""
