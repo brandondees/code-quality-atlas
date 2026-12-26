@@ -4145,6 +4145,14 @@ def _remote_runner(
             " (ATLAS_WORKER_APP is unset): worker Machines must be started"
             " some other way"
         )
+    else:
+        # On its own thread: the Machines API must not hold up the boot.
+        threading.Thread(
+            target=scaler.compare,
+            args=(config.concurrency,),
+            name="atlas-pool-size",
+            daemon=True,
+        ).start()
     try:
         left = runner.recover()
     except DispatchError as exc:

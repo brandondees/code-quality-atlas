@@ -187,7 +187,10 @@ that reads a run directory today reads the same files.
 A claim is a lease the worker renews every 15 seconds and that lapses 90
 seconds after the last renewal. A lapsed lease fails the review (it is
 not handed to a second worker, which would create a second set of
-Sprites), a run no worker claims within 10 minutes fails too, and a
+Sprites), and a run no worker claims within 10 minutes fails too. Those
+minutes, and the review's own time, count only while no worker is busy with
+another run, up to six hours in all; the boot log names an
+`ATLAS_REVIEW_CONCURRENCY` above the number of worker Machines. A
 cancel (a newer head, a stop) reaches the worker at its next renewal. A
 service that starts tells every run an earlier process left open to stop,
 because its queue re-runs those jobs; that assumes one service Machine,

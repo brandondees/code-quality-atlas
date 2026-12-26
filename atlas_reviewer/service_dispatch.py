@@ -137,9 +137,13 @@ LEDGER_CHECK_S = 1.0
 # How long after a failed renewal the next one goes. Waiting RENEW_S again
 # could let the lease lapse after the store is back.
 RENEW_RETRY_S = 5.0
-# How long a queued run may wait for a worker before the coordinator
-# gives it up, on top of the review's own deadline.
+# How long a queued run may wait for a worker, with no worker busy, before
+# the coordinator gives it up, on top of the review's own deadline.
 CLAIM_WAIT_S = 600.0
+# How long a queued run may wait in all, while the workers are busy with
+# other runs. Without it a run could hold one of the service's review
+# threads for as long as reviews keep coming.
+QUEUE_WAIT_S = 6 * 3600.0
 # The fewest times the coordinator tries a store call before it gives its
 # run up. Outside a cancel it also keeps trying for LEASE_S: until then the
 # worker holds the run and goes on with it.
@@ -412,6 +416,16 @@ class PgDispatch:
                 (QUEUED, CLAIMED),
             )
             return int(cur.fetchone()[0])
+
+    def busy(self) -> bool:
+        """Whether a worker holds any run now, under a live lease."""
+        with self._session("look for a busy worker") as cur:
+            cur.execute(
+                "SELECT 1 FROM atlas_runs WHERE state = %s"
+                " AND lease_until >= now() LIMIT 1",
+                (CLAIMED,),
+            )
+            return cur.fetchone() is not None
 
     def held(self, token: str) -> bool:
         """Whether the run with this submit token is claimed now, under a
@@ -722,6 +736,7 @@ class RemoteRunner:
         *,
         deadline_s: float,
         claim_wait_s: float = CLAIM_WAIT_S,
+        queue_wait_s: float = QUEUE_WAIT_S,
         poll_s: float = POLL_S,
         outage_s: float = LEASE_S,
         clock: Callable[[], float] = time.monotonic,
@@ -748,6 +763,7 @@ class RemoteRunner:
         self._log = log
         self._wait_s = deadline_s + claim_wait_s
         self._claim_wait_s = claim_wait_s
+        self._queue_wait_s = queue_wait_s
         self._poll_s = poll_s
         self._outage_s = outage_s
         self._clock = clock
@@ -881,7 +897,7 @@ class RemoteRunner:
     def _wait(
         self, run_id: int, mirror: RunMirror, cancel: threading.Event
     ) -> ReviewRun:
-        started = self._clock()
+        submitted = started = self._clock()
         until = started + self._wait_s
         seq = 0
         cancelled = False
@@ -897,13 +913,7 @@ class RemoteRunner:
             if len(state.chunks) == POLL_CHUNKS:
                 continue
             if state.state == DONE:
-                run = run_from_json(state.result)
-                try:
-                    self._store.forget(run_id)
-                except DispatchError as exc:
-                    # The result is already read; the row is left for the
-                    # day-old purge rather than costing the review its post.
-                    self._log(f"atlas-reviewer: review run {run_id} not dropped: {exc}")
+                run = self._collect(run_id, state)
                 if cancelled and not run.ok:
                     return ReviewRun(
                         False,
@@ -918,7 +928,14 @@ class RemoteRunner:
                     error="superseded" if cancelled else WORKER_LOST,
                     reason=SUPERSEDED if cancelled else service_status.WORKER_LOST,
                 )
-            waited = self._clock() - started
+            now = self._clock()
+            may_wait = state.state == QUEUED and now - submitted < self._queue_wait_s
+            if may_wait and self._retrying(self._store.busy, until, cancel):
+                # The workers are alive and on other reviews (#1522): neither
+                # the wait for one nor the review's own time has begun.
+                started = now
+                until = started + self._wait_s
+            waited = now - started
             if state.state == CLAIMED and state.lapsed:
                 if self._store.abandon(run_id):
                     return ReviewRun(
@@ -940,6 +957,17 @@ class RemoteRunner:
                 return ReviewRun(False, error="review deadline", reason=DEADLINE)
             # The last poll falls at the deadline, never after it.
             self._sleep(min(self._poll_s, max(0.0, until - self._clock())))
+
+    def _collect(self, run_id: int, state: RunState) -> ReviewRun:
+        """A finished run's result; its row is dropped."""
+        run = run_from_json(state.result)
+        try:
+            self._store.forget(run_id)
+        except DispatchError as exc:
+            # The result is already read; the row is left for the
+            # day-old purge rather than costing the review its post.
+            self._log(f"atlas-reviewer: review run {run_id} not dropped: {exc}")
+        return run
 
     def _retrying(
         self, call: Callable[[], Any], until: float, cancel: threading.Event

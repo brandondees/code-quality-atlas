@@ -108,6 +108,14 @@ class FakeDispatch:
             )[: sd.POLL_CHUNKS]
             return sd.RunState(row["state"], lapsed, row["result"], chunks)
 
+    def busy(self):
+        with self.lock:
+            self._maybe_fail("busy")
+            return any(
+                row["state"] == sd.CLAIMED and row["lease_until"] >= self.now
+                for row in self.rows.values()
+            )
+
     def cancel(self, run_id):
         with self.lock:
             row = self.rows[run_id]
@@ -576,6 +584,101 @@ def test_a_run_no_worker_claims_is_given_up(tmp_path):
         False, error=sd.NO_WORKER, reason=service_status.NO_WORKER
     )
     assert store.rows[1]["state"] == sd.ABANDONED
+
+
+class _BusyPool:
+    """One worker on another pull request's run until ``free_at``, and a run
+    that waits behind it, on a fake clock."""
+
+    def __init__(self, root: Path, *, free_at: float, takes_s: float = 0, **kwargs):
+        self.store = store = FakeDispatch()
+        self.free_at, self.takes_s = free_at, takes_s
+        self.cancel = threading.Event()
+        store.submit(_event(1), b"", _token())
+        self.first = store.claim("w1")
+        self.runner = sd.RemoteRunner(
+            store,
+            root,
+            deadline_s=3600,
+            clock=lambda: store.now,
+            sleeper=self._sleep,
+            **kwargs,
+        )
+        # The coordinator's boot, which would cancel the run in hand.
+        self.runner._recovered = True
+
+    def _sleep(self, seconds: float) -> None:
+        store = self.store
+        store.now += seconds
+        assert seconds > 0 and store.now < 20_000, "the run waits for ever"
+        if store.now < self.free_at:
+            store.renew(self.first, [])
+            return
+        if store.rows[1]["state"] == sd.CLAIMED:
+            store.finish(self.first, {}, [])
+            self.second = store.claim("w1", lease_s=10**9)
+        elif self.takes_s and store.now >= self.free_at + self.takes_s:
+            store.finish(self.second, sd.run_to_json(ReviewRun(True, _report())), [])
+
+    def run(self) -> ReviewRun:
+        return self.runner(EVENT, self.cancel)
+
+
+@pytest.mark.parametrize("busy_s", [1200, 5000])
+def test_a_run_behind_a_busy_worker_waits_and_keeps_its_own_time(tmp_path, busy_s):
+    """#1522: the overflow of a burst failed after ten minutes with "no
+    worker". The wait does not come off the review's own hour either."""
+    assert _BusyPool(tmp_path, free_at=busy_s, takes_s=3500).run().ok
+
+
+def test_the_wait_for_a_worker_counts_from_when_none_is_left(tmp_path):
+    pool = _BusyPool(tmp_path, free_at=1000)
+    claim = pool.store.claim
+    pool.store.claim = lambda *a, **k: None  # the worker exits after its run
+    run = pool.run()
+    assert run.reason == service_status.NO_WORKER
+    assert 1000 + sd.CLAIM_WAIT_S <= pool.store.now + 2 * sd.POLL_S
+    assert pool.store.now <= 1000 + sd.CLAIM_WAIT_S + 2 * sd.POLL_S
+    assert claim("w1") is None
+
+
+def test_the_wait_behind_busy_workers_has_an_end(tmp_path):
+    pool = _BusyPool(tmp_path, free_at=10**9, queue_wait_s=2000, claim_wait_s=100)
+    assert pool.run().reason == service_status.NO_WORKER
+    assert 2000 <= pool.store.now <= 2100
+
+
+def test_a_cancel_ends_the_wait_behind_a_busy_worker_at_once(tmp_path):
+    pool = _BusyPool(tmp_path, free_at=10**9)
+    sleep = pool.runner._sleep
+
+    def sleeper(seconds):
+        sleep(seconds)
+        if pool.store.now >= 900:
+            pool.cancel.set()
+
+    pool.runner._sleep = sleeper
+    assert pool.run().reason == service_status.SUPERSEDED
+    assert pool.store.now <= 900 + sd.POLL_S
+
+
+def test_a_failed_look_for_a_busy_worker_does_not_lose_the_run(tmp_path):
+    pool = _BusyPool(tmp_path, free_at=1200, takes_s=60)
+    pool.store.fail = ["busy", "busy"]
+    assert pool.run().ok
+
+
+def test_a_worker_is_busy_only_under_a_live_lease(store):
+    assert not store.busy()
+    store.submit(EVENT, b"", _token())
+    assert not store.busy()
+    claim = store.claim("w1")
+    assert store.busy()
+    store.finish(claim, {}, [])
+    assert not store.busy()
+    store.submit(_event(2), b"", _token())
+    store.claim("w1", lease_s=-1)
+    assert not store.busy()
 
 
 def test_a_lapsed_lease_fails_the_review(tmp_path):
@@ -1235,6 +1338,8 @@ class _Store:
 
 
 class _Config:
+    concurrency = 2
+
     def __init__(self, tmp_path: Path) -> None:
         self.state_dir = tmp_path
 
@@ -1266,6 +1371,7 @@ def _no_token(env, event, retry=True):
 def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
     from atlas_reviewer import service, service_jobinputs
     from atlas_reviewer.review_wide import InstallationLimits
+    from atlas_reviewer.service_pool import MachinesApi
 
     started = []
     monkeypatch.setattr(sd.RemoteRunner, "recover", lambda self: 0)
@@ -1295,7 +1401,17 @@ def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
     assert "worker pool scaler is off" in lines[1]
     assert runner._wake is None
     pooled = {**env, "ATLAS_WORKER_APP": "w", "ATLAS_WORKER_FLY_TOKEN": "t"}
-    runner = _remote(service, tmp_path, pooled)
+    monkeypatch.setattr(MachinesApi, "machines", lambda self: [("m0", "stopped")])
+    sized = threading.Event()
+    lines.clear()
+
+    def log(line: str) -> None:
+        lines.append(line)
+        if "ATLAS_REVIEW_CONCURRENCY is 2" in line and "has 1 Machine" in line:
+            sized.set()
+
+    runner = _remote(service, tmp_path, pooled, log)
+    assert sized.wait(5), lines
     assert runner._wake is not None and runner._wake.__self__.__class__.__name__ == (
         "PoolScaler"
     )
