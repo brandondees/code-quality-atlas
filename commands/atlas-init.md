@@ -102,13 +102,11 @@ Never duplicate the block. Match on the marker, not on the heading text.
 
 ## 4. Ignore per-session lens-coverage state
 
-The plugin install path registers `track-lens-reads.sh` via `hooks/hooks.json`,
-which writes one per-session state file to
-`.claude/.atlas-lens-coverage/<session_id>.txt` in the **consumer** repo on
-every session that loads a lens — regardless of whether `lens-coverage-gate`
-is turned on. Nothing in the plugin path previously told the consumer repo to
-ignore this, so each review session left a new untracked file in the working
-tree (issue #551).
+The plugin's optional lens-coverage gate (`lens-coverage-gate: on` in
+`.code-quality-atlas/preferences.md`, off by default) keeps one state file per
+session in `.claude/.atlas-lens-coverage/`. Nothing is written while it is off.
+Add the ignore line anyway, so turning the gate on later leaves no untracked
+file per session (issue #551).
 
 For the target repo's `.gitignore`:
 

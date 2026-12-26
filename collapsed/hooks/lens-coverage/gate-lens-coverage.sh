@@ -62,36 +62,23 @@ input="$(cat)"
 # it) is unaffected.
 project_dir="${CLAUDE_PROJECT_DIR:-.}"
 
-# Known follow-up, not a blocker: this duplicates ../lib/feedback-tier.sh's
-# HTML-comment-stripping + `key: value` extraction instead of sharing it
-# (checking-idioms-and-consistency would flag the duplication). Correctness
-# is not at stake -- the pipeline below is kept an EXACT copy of
-# feedback-tier.sh's own logic on purpose (an un-stripped raw grep here
-# previously matched a `lens-coverage-gate: on` line sitting inside the
-# preferences template's commented-out example block, silently turning the
-# gate on -- round-1 review finding, now covered by both scripts' own
-# regression tests) -- only maintainability is at stake. Factoring a generic
-# "read one key from preferences.md" helper into lib/ is real work on its
-# own, though: gate-lens-coverage.sh is vendored standalone into consumer
-# repos (tooling/vendor-skills.sh --with-lens-coverage-hook), so a shared
-# lib/ helper would need vendoring too, plus CLAUDE_PLUGIN_ROOT-aware
-# sourcing this script doesn't currently have at all -- scoped out of this
-# change rather than bolted on as a side effect of a comment-wording fix.
-gate_prefs="$project_dir/.code-quality-atlas/preferences.md"
-gate_on=""
-if [ -f "$gate_prefs" ]; then
-  gate_on="$(awk '
-    /<!--.*-->/ { next }
-    /<!--/      { incomment=1; next }
-    /-->/       { incomment=0; next }
-    !incomment  { print }
-  ' "$gate_prefs" 2>/dev/null \
-    | sed -E 's/[[:space:]]*#.*$//' \
-    | grep -m1 -E '^[[:space:]]*lens-coverage-gate:[[:space:]]*on[[:space:]]*$')"
+hook_dir="$(dirname -- "$0")"
+# Beside this script in a vendored copy, in ../lib in the plugin.
+for lib in "$hook_dir/preference.sh" "$hook_dir/../lib/preference.sh"; do
+  if [ -f "$lib" ]; then
+    # shellcheck source=../lib/preference.sh
+    source "$lib"
+    break
+  fi
+done
+if ! command -v _code_quality_atlas_preference >/dev/null; then
+  printf 'atlas-lens-coverage: %s/preference.sh is missing; this post was not checked.\n' "$hook_dir" >&2
+  exit 0
 fi
-[ -n "$gate_on" ] || exit 0   # opt-in, default off -- see this header
+# opt-in, default off -- see this header
+[ "$(_code_quality_atlas_preference "$project_dir/.code-quality-atlas/preferences.md" lens-coverage-gate "on off")" = on ] || exit 0
 
-lens_list="$(dirname -- "$0")/lenses.txt"
+lens_list="$hook_dir/lenses.txt"
 if ! command -v jq >/dev/null 2>&1; then
   printf 'atlas-lens-coverage: the gate is on, but jq is not on PATH; this post was not checked.\n' >&2
   exit 0

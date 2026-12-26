@@ -108,7 +108,7 @@ Neither form keeps itself current: see "How updates reach you" below.
 
 > **Pinning (issue #388).** The snippet above names no `ref`, so the marketplace
 > follows `main`: an install takes whatever commit is there at that moment,
-> including the three `SessionStart`/`PostToolUse`/`SessionEnd` hooks that then
+> including its `SessionStart`/`PostToolUse`/`PreToolUse`/`SessionEnd` hooks that then
 > run unattended in every session. Claude Code's **marketplace**-source schema (what
 > `extraKnownMarketplaces` uses) accepts a `ref` — but only a **branch or
 > tag, not a commit SHA**: exact-commit pinning exists only one level down,
@@ -269,7 +269,7 @@ For Claude Code, the plugin ships a `SessionStart` hook
 so the suite is used as designed without you having to name a skill first. On each
 session it injects one line of routing guidance into context.
 
-**Both plugin forms carry this hook (and the two below).** The collapsed plugin
+**Both plugin forms carry this hook (and the four below).** The collapsed plugin
 has its own copy at [`../collapsed/hooks/`](../collapsed/hooks/), auto-discovered
 the same way under its own plugin root — the only difference is `route.sh`'s
 message text, which names this form's 4 entrypoint skills (`reviewing-a-change`,
@@ -317,7 +317,7 @@ The two pair together.
 
 ## Self-improvement telemetry (PostToolUse / SessionEnd hooks) — opt-in, off by default
 
-The plugin also ships two more hooks, unrelated to routing: a `PostToolUse` hook
+The plugin also ships two telemetry hooks, unrelated to routing: a `PostToolUse` hook
 scoped to the `Skill` tool ([`../hooks/log-skill-invocation.sh`](../hooks/log-skill-invocation.sh))
 and a `SessionEnd` hook ([`../hooks/queue-session-retro.sh`](../hooks/queue-session-retro.sh)).
 Both are stage 1 of the self-improvement loop
@@ -341,6 +341,30 @@ is an absolute local path). Nothing here is transmitted anywhere
 by itself; at tier `local` it stays a file in your own repo for your own team's use
 (design doc §5's "D17 note"). Both hooks degrade to a clean no-op (never blocking or
 crashing the session) if `jq` is missing or a hook receives malformed input.
+
+## Lens-coverage gate (opt-in, off by default)
+
+Two more hooks check that a posted review used the lenses it names.
+[`gate-lens-coverage.sh`](../hooks/lens-coverage/gate-lens-coverage.sh) (`PreToolUse`,
+ahead of the GitHub review-posting tools) blocks a review post that credits a finding
+to a lens the session never loaded, and says which.
+[`track-lens-reads.sh`](../hooks/lens-coverage/track-lens-reads.sh) (`PostToolUse` on
+`Skill` and `Read`) keeps the record the gate checks. Both do nothing until the repo's
+own `.code-quality-atlas/preferences.md` has the line
+
+```text
+lens-coverage-gate: on
+```
+
+While it is on, the tracker writes one file per session,
+`.claude/.atlas-lens-coverage/<session id>.txt`, holding the names of the atlas skills
+loaded so far and nothing else. Keep that folder out of Git: `/atlas-init` adds the
+ignore line. A session that loaded no atlas skill at all is not blocked. Neither is any
+session on a machine without `jq` (the gate then says on stderr that it did not check)
+or in a project whose `.claude` is a symlink (the tracker says it did not write).
+
+Cloud sessions don't load the plugin. There, `tooling/vendor-skills.sh <target-repo-dir>
+--with-lens-coverage-hook` commits the same two hooks into the repo.
 
 ## Uninstalling
 

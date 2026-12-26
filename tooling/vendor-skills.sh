@@ -522,6 +522,7 @@ vendor_lens_coverage_hook() {
     || ! cp "$hook_src/track-lens-reads.sh" "$hook_dest/track-lens-reads.sh" \
     || ! cp "$hook_src/gate-lens-coverage.sh" "$hook_dest/gate-lens-coverage.sh" \
     || ! cp "$hook_src/lenses.txt" "$hook_dest/lenses.txt" \
+    || ! cp "hooks/lib/preference.sh" "$hook_dest/preference.sh" \
     || ! chmod +x "$hook_dest/track-lens-reads.sh" "$hook_dest/gate-lens-coverage.sh"; then
     printf 'Error: failed to install the lens-coverage hook scripts into %s; %s left untouched.\n' "$hook_dest" "$settings_file" >&2
     return 1

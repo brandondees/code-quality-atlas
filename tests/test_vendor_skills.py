@@ -1061,15 +1061,16 @@ def test_with_lens_coverage_hook_never_corrupts_a_settings_json_it_cannot_merge_
 
 
 def test_with_lens_coverage_hook_ships_the_files_the_gate_needs(tmp_path):
-    """The gate reads its lens names from a list beside it (#1549), so a
-    vendored copy without that list would check nothing."""
+    """The gate reads its lens names from a list beside it (#1549), and its
+    setting through the parser beside it (#1548), so a vendored copy without
+    either would check nothing."""
     target = tmp_path / "target-repo"
     target.mkdir()
     run_vendor(target, "--with-lens-coverage-hook")
     vendored = target / ".claude" / "hooks" / "lens-coverage"
-    assert (vendored / "lenses.txt").read_text() == (
-        ROOT / "hooks" / "lens-coverage" / "lenses.txt"
-    ).read_text()
+    for source in ("lens-coverage/lenses.txt", "lib/preference.sh"):
+        shipped = ROOT / "hooks" / source
+        assert (vendored / shipped.name).read_text() == shipped.read_text()
 
 
 def _hook_commands(target):
