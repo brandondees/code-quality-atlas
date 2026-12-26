@@ -7,12 +7,15 @@ operator inputs, the named failures (auth, quota, endpoint down, egress,
 unknown price), and the never-echoed key. Offline: fake transports and
 catalogs only."""
 
+import contextlib
 import json
 from decimal import Decimal
 
 import pytest
 
+from atlas_reviewer.attestation import body_markers
 from atlas_reviewer.budget import CallLimits
+from atlas_reviewer.cache_stats import CacheTurn
 from atlas_reviewer.egress import EgressRefused, RequestNotSent
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.installation_store import TenantCredentials
@@ -1403,3 +1406,51 @@ def test_the_loop_waits_as_long_as_a_refused_call_asked(
         spend=Spend(replace(LIMITS, reservation_usd=Decimal(5)).resolve()),
     )
     assert waits == [wait]
+
+
+# ------------------------------------------ what is remembered between turns
+
+
+def _marked(lens):
+    """A request whose system prompt carries `lens`'s body marker."""
+    marker = body_markers(lens, "0" * 64)[0]
+    return TurnRequest(f"review.\n{marker}", (UserText("Review the change."),), ())
+
+
+def test_the_adapters_cache_sessions_follow_the_system_prompt():
+    counts = {"cached_tokens": 40, "cache_write_tokens": 60}
+    provider, _transport = _provider([(200, _completion_body(cache=counts))])
+    provider.preflight()
+    model = TenantLensModel(provider, per_call=_resolved())
+    first = _marked("hunting-silent-failures")
+    model.turn(first)
+    model.turn(first)
+    model.turn(_marked("reviewing-test-quality"))
+    one, two = model.cache_sessions()
+    assert (one.label, len(one.turns)) == ("hunting-silent-failures", 2)
+    assert (two.label, len(two.turns)) == ("reviewing-test-quality", 1)
+    assert one.turns[0] == CacheTurn(100, 40, 60)
+
+
+@pytest.mark.parametrize("details", [None, "unreadable", {"cached_tokens": -1}])
+def test_the_adapter_records_unreadable_cache_counts_as_unreported(details):
+    provider, _transport = _provider([(200, _completion_body(cache=details))])
+    provider.preflight()
+    model = TenantLensModel(provider, per_call=_resolved())
+    with contextlib.suppress(BoundaryError):
+        model.turn(_marked("reviewing-test-quality"))
+    (session,) = model.cache_sessions()
+    assert session.turns == (CacheTurn(100, None, None),)
+
+
+def test_the_adapters_meter_resets_on_a_changed_system_prompt():
+    provider, _transport = _provider([(200, _completion_body(prompt_tokens=1000))])
+    provider.preflight()
+    model = TenantLensModel(provider, per_call=_resolved())
+    first = _marked("hunting-silent-failures")
+    model.worst_case_usd(first)
+    model.turn(first)
+    model.worst_case_usd(first)
+    assert "no reported usage yet" not in model.bound_note
+    model.worst_case_usd(_marked("reviewing-test-quality"))
+    assert "no reported usage yet" in model.bound_note

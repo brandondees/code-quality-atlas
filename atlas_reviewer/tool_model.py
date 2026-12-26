@@ -141,6 +141,46 @@ def _observed(exc: TokenBoundError, note: str) -> str:
     return f"{exc.observed} (bound from {note})"
 
 
+class _UsageTracker:
+    """What a model adapter carries between turns from the reported usage:
+    the input meter's baseline and the cache diagnostics (issue #695).
+    Both adapters, this module's and the tenant endpoint's, hold one."""
+
+    def __init__(self) -> None:
+        self.meter = InputTokenMeter()
+        self.cache = CacheLedger()
+        # The system prompt of the last observed request.
+        self._system: str | None = None
+
+    def reset_if_new(self, system: str) -> None:
+        """Called before a request is bounded. A different system prompt
+        is a different conversation (a retry attempt names the previous
+        refusal; a continuation a new scope), so the last reported
+        baseline prices content that is no longer there: reset to the
+        byte bound."""
+        if system != self._system:
+            self.meter.reset()
+
+    def observe(self, usage: Mapping[str, Any], request: TurnRequest) -> None:
+        """One response's reported usage: the meter's next baseline and
+        the cache diagnostic. A changed system prompt is a new
+        conversation, so the cache session closes there; a retried or
+        nudged turn keeps its session."""
+        prompt_tokens = _tokens(usage, "prompt_tokens")
+        self.meter.observe(prompt_tokens, len(request.messages))
+        if request.system != self._system:
+            self.cache.start_session(_session_label(request.system))
+            self._system = request.system
+        details = usage.get("prompt_tokens_details")
+        if not isinstance(details, dict):
+            details = {}
+        self.cache.observe(
+            prompt_tokens,
+            _tokens(details, "cached_tokens"),
+            _tokens(details, "cache_write_tokens"),
+        )
+
+
 class OpenRouterLensModel:
     """The phase-3 `LensModel` port, backed by the one-shot OpenRouter client."""
 
@@ -154,11 +194,8 @@ class OpenRouterLensModel:
         # object when `per_call` is not the limits that review resolved.
         self.per_call = AgenticLimits().resolve() if per_call is None else per_call
         self._ready_for_turn: tuple[ModelTerms, bool, SelectedEndpoints] | None = None
-        self._meter = InputTokenMeter()
+        self._usage = _UsageTracker()
         self._bound_note = ""
-        self._last_system: str | None = None
-        self._cache = CacheLedger()
-        self._session_system: str | None = None
 
     @property
     def name(self) -> str:
@@ -176,7 +213,7 @@ class OpenRouterLensModel:
         """Every prompt-cache session this adapter served, in order (issue
         #695). The run summary renders them; a dry run's scripted model
         records none."""
-        return self._cache.sessions()
+        return self._usage.cache.sessions()
 
     @property
     def bound_note(self) -> str:
@@ -231,9 +268,9 @@ class OpenRouterLensModel:
         priced. `_payload` is deterministic, so the difference is exactly
         the new messages' bytes."""
         prefix = replace(
-            request, messages=request.messages[: self._meter.sent_messages]
+            request, messages=request.messages[: self._usage.meter.sent_messages]
         )
-        return self._meter.bound(
+        return self._usage.meter.bound(
             len(json.dumps(payload)),
             len(
                 json.dumps(
@@ -284,12 +321,7 @@ class OpenRouterLensModel:
             selected,
             self._reasoning(bounds, selected),
         )
-        if request.system != self._last_system:
-            # A different system prompt is a different conversation (a
-            # retry attempt names the previous refusal; a continuation a
-            # new scope), so the last reported baseline prices content
-            # that is no longer there: reset to the byte bound.
-            self._meter.reset()
+        self._usage.reset_if_new(request.system)
         bound, self._bound_note = self._input_bound(
             request, payload, terms, bounds, selected
         )
@@ -483,28 +515,9 @@ class OpenRouterLensModel:
             raise
         usage = data.get("usage")
         usage_obj = usage if isinstance(usage, dict) else {}
-        # The reported prompt tokens are the meter's next baseline, taken
-        # before any later check raises, so a refused turn still leaves the
-        # data behind for the retry attempt. The system prompt of that
-        # request is what the baseline priced.
-        self._meter.observe(_tokens(usage_obj, "prompt_tokens"), len(request.messages))
-        self._last_system = request.system
-        # The cache diagnostic rides the same usage (issue #695). A changed
-        # system prompt is a new conversation, so the session closes there;
-        # a retried or nudged turn keeps its session.
-        if request.system != self._session_system:
-            self._cache.start_session(_session_label(request.system))
-            self._session_system = request.system
-        prompt_details = usage_obj.get("prompt_tokens_details")
-        self._cache.observe(
-            _tokens(usage_obj, "prompt_tokens"),
-            _tokens(prompt_details, "cached_tokens")
-            if isinstance(prompt_details, dict)
-            else None,
-            _tokens(prompt_details, "cache_write_tokens")
-            if isinstance(prompt_details, dict)
-            else None,
-        )
+        # Taken before any later check raises, so a refused turn still
+        # leaves the data behind for the retry attempt.
+        self._usage.observe(usage_obj, request)
         return _turn(
             data,
             terms,
