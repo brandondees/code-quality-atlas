@@ -83,7 +83,10 @@ from atlas_reviewer.head_change import (
     decide,
     head_change_policy,
     last_run_progress,
+    mark_run_start,
     read_progress,
+    set_aside_unbooked,
+    unbooked_attempts,
 )
 from atlas_reviewer.http import usable_key
 from atlas_reviewer.installation_store import (
@@ -122,6 +125,7 @@ from atlas_reviewer.repo_config import (
     PostConfigRead,
     parse_post_config,
 )
+from atlas_reviewer.retry import may_pass
 from atlas_reviewer.review_mode import operator_mode_cap
 from atlas_reviewer.review_wide import (
     InstallationLimits,
@@ -558,6 +562,15 @@ class CommentHead:
 
 # The fixed reason a comment trigger's head resolution failed under.
 HEAD_READ_REASON = "head"
+# A request refused only because a read behind the decision failed in a
+# way that may pass (#1383): who the requester is on the repository, and
+# the repository's own policy. Both stay refusals once the retries end.
+PERMISSION_READ_REASON = "permission-read"
+ADMISSION_READ_REASON = "admission-read"
+_READ_REASONS = frozenset(
+    f"ignored:{reason}"
+    for reason in (HEAD_READ_REASON, PERMISSION_READ_REASON, ADMISSION_READ_REASON)
+)
 STATUS_ROUTE = "/status"
 
 
@@ -644,9 +657,10 @@ def accept_delivery(
 
 def retryable(result: HttpResult) -> bool:
     """True when an admission outcome may change on a later attempt: a
-    full queue or a store it could not use (5xx), or a pull request
-    head that could not be read. Every other outcome is final."""
-    return result.status >= 500 or result.detail == f"ignored:{HEAD_READ_REASON}"
+    full queue or a store it could not use (5xx), a pull request head
+    that could not be read, or a requester refused because a read behind
+    that decision failed. Every other outcome is final."""
+    return result.status >= 500 or result.detail in _READ_REASONS
 
 
 def admit_entry(
@@ -1197,7 +1211,8 @@ def _native_request(
             blocked_logins=_bot_logins(config),
         )
         if isinstance(second, Ignored):
-            return HttpResult(202, b"ignored\n", f"ignored:{second.reason}")
+            reason = ADMISSION_READ_REASON if admission.unread else second.reason
+            return HttpResult(202, b"ignored\n", f"ignored:{reason}")
         return _queue_native(
             second,
             payload,
@@ -1348,24 +1363,25 @@ def _repo_admission(
     if reader is None:
         return NO_NARROWING
     started = telemetry.elapsed() if telemetry is not None else 0.0
-    raw, gap, timed_out = _call_bounded(
+    read = _bounded_read(
         reader,
         repo,
         branch,
         budget_s=_read_budget(),
         what="admission read",
     )
-    if raw is None:
-        if gap:
+    if read.result is None:
+        if read.gap:
             _record(
                 telemetry,
                 "repo admission",
                 fields,
                 start_s=started,
-                error=gap,
-                timed_out=timed_out,
+                error=read.gap,
+                timed_out=read.timed_out,
             )
-        return NO_NARROWING
+        return replace(NO_NARROWING, unread=read.may_pass)
+    raw = read.result
     admission = parse_repo_admission(raw.decode("utf-8", errors="replace"))
     if admission.notes:
         _record(
@@ -1432,7 +1448,9 @@ def _requester_gate(
     and only after the payload's own facts have not already admitted
     the requester; a lookup that fails, times out or is refused counts
     as "doesn't match". A denial is the fixed ``commenter`` reason, with
-    the gap that caused it recorded and nothing posted to GitHub."""
+    the gap that caused it recorded and nothing posted to GitHub. One that
+    rests on a read that failed for now has that read's own reason, which
+    the intake tries again (`retryable`)."""
     started = telemetry.elapsed() if telemetry is not None else 0.0
     policy = requester_policy(admission, config.review_command_login)
     facts = _requester_facts(payload)
@@ -1442,8 +1460,10 @@ def _requester_gate(
         # -- so no lookup runs: the gate costs no read for a requester
         # the policy decides without one.
         return None
+    # A policy that could not be read may name the requester.
+    denied = Ignored(ADMISSION_READ_REASON if admission.unread else "commenter")
     if not policy.permissions:
-        return Ignored("commenter")
+        return denied
     if permission_reader is None:
         gap = (
             "no collaborator-permission reader is configured; the App"
@@ -1458,24 +1478,26 @@ def _requester_gate(
             error=gap,
         )
         return Ignored("commenter")
-    permission, gap, timed_out = _call_bounded(
+    read = _bounded_read(
         permission_reader,
         repo,
         requester,
         budget_s=_budget_left(read_started),
         what="collaborator permission read",
     )
-    if gap:
+    if read.gap:
+        if read.may_pass:
+            denied = Ignored(PERMISSION_READ_REASON)
         _record(
             telemetry,
             "review skipped",
-            {**fields, "reason": "commenter"},
+            {**fields, "reason": denied.reason},
             start_s=started,
-            error=gap,
-            timed_out=timed_out,
+            error=read.gap,
+            timed_out=read.timed_out,
         )
-        return Ignored("commenter")
-    facts = replace(facts, permission=permission)
+        return denied
+    facts = replace(facts, permission=read.result)
     if not requester_allowed(policy, requester, facts):
         return Ignored("commenter")
     return None
@@ -1837,9 +1859,42 @@ def _backfill_crashed_spend(
     state_root: Path,
     event: PrEvent,
     telemetry: Telemetry | None,
-) -> None:
-    """Backfill one crashed attempt's committed spend onto the day's
-    ledger (r1 review of #773, M1).
+    *,
+    maybe_booked: bool = False,
+) -> bool:
+    """Backfill a head's crashed attempts onto the day's ledger: the last
+    one, and before it each one whose bill the ledger did not take when the
+    next was claimed (`set_aside_unbooked`). ``maybe_booked`` says the last
+    attempt may have settled in the ordinary way, so a record that is
+    already there, or no figure, is no news. False when a figure is there
+    and the ledger did not take it.
+
+    No run directory at all is the ordinary first run of a head -- or a
+    pending head that was re-queued without ever having run -- and is
+    silent."""
+    if spend is None or not run_dir(state_root, event).is_dir():
+        return True
+    paths = _progress_paths(state_root, event)
+    booked = [
+        _backfill_attempt(spend, kept, event, telemetry, maybe_booked=True)
+        for kept in unbooked_attempts(paths[-1])
+    ]
+    booked.append(
+        _backfill_attempt(spend, paths, event, telemetry, maybe_booked=maybe_booked)
+    )
+    return all(booked)
+
+
+def _backfill_attempt(
+    spend: DailySpend,
+    paths: tuple[Path, ...],
+    event: PrEvent,
+    telemetry: Telemetry | None,
+    *,
+    maybe_booked: bool,
+) -> bool:
+    """Backfill the last attempt in one pair of events files (r1 review of
+    #773, M1), with `_backfill_crashed_spend`'s ``maybe_booked`` and answer.
 
     A review whose process died before the worker could settle it never
     reached the settle-time spend recording, so its committed spend --
@@ -1853,9 +1908,7 @@ def _backfill_crashed_spend(
     record has no figure of its own, and the previous attempt's stale
     tail is not re-counted (r2 review of #773, M-R2-1).
 
-    No run directory at all is the ordinary first run of a head -- or a
-    pending head that was re-queued without ever having run -- and is
-    silent. A directory left behind with no figure of the crashed
+    A directory left behind with no figure of the crashed
     attempt's own records nothing, and the gap is named on the
     telemetry, where the unrecorded possibility stays visible -- the
     overshoot bound carries it the way it carries the race. An
@@ -1863,14 +1916,11 @@ def _backfill_crashed_spend(
     refuse earlier, never later. A recovery that crosses the UTC
     boundary backfills into the recovery day's ledger -- the day the
     retry is admitted under -- which is the same safe direction."""
-    if spend is None:
-        return
-    paths = _progress_paths(state_root, event)
-    if not run_dir(state_root, event).is_dir():
-        return
     evidence = last_run_progress(*paths)
     fields: dict[str, str | int] = dict(_fields(event))
     if evidence is None:
+        if maybe_booked:
+            return True
         _record(
             telemetry,
             "crashed spend",
@@ -1881,7 +1931,7 @@ def _backfill_crashed_spend(
                 "(the overshoot bound carries it)"
             ),
         )
-        return
+        return True
     progress, key = evidence
     fields.update(
         {
@@ -1915,7 +1965,7 @@ def _backfill_crashed_spend(
                 fields,
                 error=f"{type(exc).__name__}: {exc}",
             )
-            return
+            return False
         note = (
             f"funding source {source_name!r} is not a source name; "
             "the bill was recorded without it"
@@ -1927,14 +1977,17 @@ def _backfill_crashed_spend(
             fields,
             error=f"{type(exc).__name__}: {exc}",
         )
-        return
+        return False
     if gap:
         fields["measured"] = "unknown"
         _record(telemetry, "crashed spend", fields, error=gap)
-        return
+        return False
     if not appended:
+        if maybe_booked:
+            return True
         fields["measured"] = "already recorded"
     _record(telemetry, "crashed spend", fields, error=note)
+    return True
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:
@@ -2088,10 +2141,37 @@ class Worker:
         )
 
     def start(self) -> None:
+        superseded = self._clear_left_runs()
         for index in range(self._concurrency):
-            thread = threading.Thread(target=self._loop, name=f"atlas-review-{index}")
+            thread = threading.Thread(
+                target=self._loop,
+                args=(superseded if index == 0 else (),),
+                name=f"atlas-review-{index}",
+            )
             thread.start()
             self._threads.append(thread)
+
+    def _clear_left_runs(self) -> tuple[Job, ...]:
+        """Clear the run directories of ended jobs that a dead process left
+        behind (#1467), before any worker can use one again: a review that
+        was superseded and had not stopped yet, or one that died between
+        its settle and the removal. No worker sees such a job again, and
+        its directory holds the only record of what it spent and of a
+        runner it could not delete.
+
+        A service that posts nothing keeps a finished review's directory
+        on purpose (`_publish`). Returns the superseded jobs, whose pull
+        requests still have to be told."""
+        superseded = []
+        for job in self._board.ended():
+            if job.state is JobState.DONE and self._publisher is None:
+                continue
+            if not run_dir(self._state_root, job.event).is_dir():
+                continue
+            self._drop_run_dir(job)
+            if job.state is JobState.SUPERSEDED:
+                superseded.append(job)
+        return tuple(superseded)
 
     def stop(self, timeout: float = CLEANUP_WAIT_S) -> None:
         """Cancel an in-flight review so its child can delete the Sprite,
@@ -2181,7 +2261,11 @@ class Worker:
         )
         self._status_update(job.event, service_status.FAILED, service_status.CRASH_LOOP)
 
-    def _loop(self) -> None:
+    def _loop(self, superseded: Sequence[Job] = ()) -> None:
+        for job in superseded:
+            # A log that can't be written must not end the worker.
+            with contextlib.suppress(Exception):
+                self._note(job, JobState.SUPERSEDED, _fields(job.event))
         while not self._stop.is_set():
             if self._draining.is_set():
                 # Nothing is claimed while draining, so the wait below
@@ -2197,10 +2281,13 @@ class Worker:
                 )
                 if self._stop.is_set():
                     return
-                self.run_one()
+                # The due posts first (#1471): each delivers a review that
+                # is already paid for, and a review takes tens of minutes.
+                while self._retry_post():
+                    pass
                 if self._stop.is_set():
                     return
-                self._retry_post()
+                self.run_one()
                 self._board.retry_save()
             except Exception as exc:  # noqa: BLE001 -- the thread has to outlive one failure
                 event = getattr(exc, "event", None)
@@ -2215,20 +2302,23 @@ class Worker:
                 except Exception:  # noqa: BLE001, S110 -- the log itself failed
                     pass
 
-    def _retry_post(self) -> None:
+    def _retry_post(self) -> bool:
+        """Try one due post. False when none is due; one that fails again
+        is due later."""
         if self._publisher is None:
-            return
+            return False
         if self._stop.is_set() or self._draining.is_set():
-            return
+            return False
         job = self._board.claim_post(self._now(), stop=self._stop)
         if job is None:
-            return
+            return False
         try:
             self._publish_saved(job)
         except _StoppedUnsaved as exc:
             self._left_unsaved(job, exc)
         except Exception as exc:  # noqa: BLE001 -- a post retry must not kill the worker
             self._fail_closed(job, exc)
+        return True
 
     def _recover(self) -> None:
         """Queue a pending head whose pull request has no active job
@@ -2385,7 +2475,14 @@ class Worker:
         try:
             tenant = self._tenant_active()
         except InstallationStoreError as exc:
-            return ReviewRun(False, error=f"the tenant path refused: {exc}"), None
+            return (
+                ReviewRun(
+                    False,
+                    error=f"the tenant path refused: {exc}",
+                    reason=service_status.TENANT_REFUSED,
+                ),
+                None,
+            )
         if tenant:
             return None, None
         selection = self._funding.choose()
@@ -2407,6 +2504,7 @@ class Worker:
             ReviewRun(
                 False,
                 error=selection.error or "no funding source is available",
+                reason=service_status.FUNDING_UNAVAILABLE,
             ),
             None,
         )
@@ -2467,9 +2565,10 @@ class Worker:
         recorded for this head. Another head's cause is not posted."""
         if self._spend is None:
             return False
-        _backfill_crashed_spend(
+        if not _backfill_crashed_spend(
             self._spend, self._state_root, job.event, self._telemetry
-        )
+        ):
+            set_aside_unbooked(_progress_paths(self._state_root, job.event)[-1])
         refusal, gap = self._spend.refusal(job.event.repo, self._installation)
         if not refusal:
             return False
@@ -2540,6 +2639,9 @@ class Worker:
         fields = _fields(job.event)
         if self._budget_stops(job, fields):
             return
+        # The dead attempt's bill is booked, or its records are set aside:
+        # its progress is not this run's.
+        mark_run_start(_progress_paths(self._state_root, job.event)[-1])
         self._telemetry.record(
             "service",
             "runner named",
@@ -2563,7 +2665,11 @@ class Worker:
             else:
                 run = skipped
         except Exception as exc:  # noqa: BLE001 -- a review bug must not post
-            run = ReviewRun(False, error=f"{type(exc).__name__}: {exc}")
+            run = ReviewRun(
+                False,
+                error=f"{type(exc).__name__}: {exc}",
+                reason=service_status.INTERNAL_ERROR,
+            )
         finally:
             if token is not None:
                 active_choice.reset(token)
@@ -2620,7 +2726,9 @@ class Worker:
             # The pull request learns what stopped the review, as one
             # reason class from the fixed mapping -- never the child's
             # stderr text (issue #910).
-            phase, reason = service_status.phase_for_error(run.error or "review failed")
+            phase, reason = service_status.phase_for_error(
+                run.error or "review failed", run.reason
+            )
             self._status_update(job.event, phase, reason)
             return
         if self._advance_on_refusal(job, run.report, choice):
@@ -3392,8 +3500,21 @@ class Worker:
         self._note(job, stored, _fields(job.event))
 
     def _drop_run_dir(self, job: Job) -> None:
+        """Remove the run directory of an ended job. It is the only record
+        of a bill the ledger does not hold yet -- the job may have ended
+        without `_cost_event`, or that append may have failed -- so the
+        spend is booked first, once, and a directory whose bill cannot be
+        booked is kept for the next claim or boot to try again."""
         path = run_dir(self._state_root, job.event)
         if not path.is_dir():
+            return
+        if not _backfill_crashed_spend(
+            self._spend,
+            self._state_root,
+            job.event,
+            self._telemetry,
+            maybe_booked=True,
+        ):
             return
         try:
             left = carry_runner_ledger(
@@ -4786,12 +4907,33 @@ def _read_budget() -> float:
     return _READ_BUDGET_S if override is None else override
 
 
+@dataclass(frozen=True)
+class _Read:
+    result: Any = None
+    gap: str = ""
+    timed_out: bool = False
+    # Whether the same read may work later; only ever set beside a gap.
+    may_pass: bool = False
+
+
 def _call_bounded(
     call: Callable[..., Any],
     *args: Any,
     budget_s: float,
     what: str = "read",
 ) -> tuple[Any, str, bool]:
+    """`_bounded_read` for a caller that treats every failure alike, as
+    ``(result, gap, timed_out)``."""
+    read = _bounded_read(call, *args, budget_s=budget_s, what=what)
+    return read.result, read.gap, read.timed_out
+
+
+def _bounded_read(
+    call: Callable[..., Any],
+    *args: Any,
+    budget_s: float,
+    what: str = "read",
+) -> _Read:
     """One parent-side GitHub read under an overall deadline (round-2
     review of #747, R2-F8): the call runs in a helper thread and the
     caller waits at most ``budget_s``; past it the read has no result,
@@ -4802,8 +4944,8 @@ def _call_bounded(
     text stays what it was before the helper was generalized (round-1
     review of #756, Nit 6).
 
-    Returns ``(result, gap, timed_out)``. ``result`` is None on a gap or
-    a timeout; a None with an empty gap is the call's own None -- the
+    ``result`` is None on a gap or a timeout; a None with an empty gap is
+    the call's own None -- the
     shared budget cannot tell those apart, so a caller whose None is a
     legitimate answer distinguishes them by the gap. A budget of zero
     or less is the timeout outcome without a worker started: the read
@@ -4811,10 +4953,10 @@ def _call_bounded(
     the worker before a zero-length join would let a fast reader land
     its result inside the wait it was refused."""
     if budget_s <= 0:
-        return (
-            None,
-            f"the {what} exceeded its {budget_s:.0f}-second budget",
-            True,
+        return _Read(
+            gap=f"the {what} exceeded its {budget_s:.0f}-second budget",
+            timed_out=True,
+            may_pass=True,
         )
     outcome: dict[str, object] = {}
 
@@ -4828,19 +4970,19 @@ def _call_bounded(
     worker.start()
     worker.join(budget_s)
     if worker.is_alive():
-        return (
-            None,
-            f"the {what} exceeded its {budget_s:.0f}-second budget",
-            True,
+        return _Read(
+            gap=f"the {what} exceeded its {budget_s:.0f}-second budget",
+            timed_out=True,
+            may_pass=True,
         )
     error = outcome.get("error")
-    if error is not None:
-        return (
-            None,
-            f"{type(error).__name__}: {error}",
-            isinstance(error, TransportTimeoutError),
+    if isinstance(error, Exception):
+        return _Read(
+            gap=f"{type(error).__name__}: {error}",
+            timed_out=isinstance(error, TransportTimeoutError),
+            may_pass=may_pass(error),
         )
-    return outcome.get("result"), "", False
+    return _Read(outcome.get("result"))
 
 
 def _read_client(

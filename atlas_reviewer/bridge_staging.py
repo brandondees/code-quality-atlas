@@ -44,7 +44,14 @@ from atlas_reviewer.interpreter import (
     bounded,
     trusted_path,
 )
-from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
+from atlas_reviewer.ports import (
+    BoundaryError,
+    GitHubReader,
+    Json,
+    ResponseTooLargeError,
+    SourceRefusedError,
+    SourceTooLargeError,
+)
 from atlas_reviewer.quotes import SourceReader, SourceText
 from atlas_reviewer.runner import (
     GUEST_TAIL_CHARS,
@@ -290,10 +297,14 @@ def fetch_sources(
     Raises `BoundaryError` for a malformed compare reply or an oversized
     tarball; no default-branch tree is fetched here."""
     base_sha = parse_merge_base(github.get_compare(repo, base_ref, head_sha))
-    base, head = (
-        github.get_tarball(repo, sha, unpack.max_archive_bytes)
-        for sha in (base_sha, head_sha)
-    )
+    try:
+        base, head = (
+            github.get_tarball(repo, sha, unpack.max_archive_bytes)
+            for sha in (base_sha, head_sha)
+        )
+    except ResponseTooLargeError as exc:
+        # The live download stops at the cap `check_sizes` holds.
+        raise SourceTooLargeError(f"source tree refused: {exc}") from exc
     trees = SourceTrees(base, head, base_sha, head_sha)
     check_sizes(trees, unpack)
     return trees
@@ -319,7 +330,11 @@ def check_sizes(trees: SourceTrees, unpack: UnpackLimits = DEFAULT_UNPACK) -> No
         if (reason := _refusal(data, unpack)) is not None
     ]
     if refused:
-        raise BoundaryError(f"source tree refused: {'; '.join(refused)}")
+        over_cap = any(
+            len(data) > unpack.max_archive_bytes for _rev, data in trees.staged()
+        )
+        error = SourceTooLargeError if over_cap else SourceRefusedError
+        raise error(f"source tree refused: {'; '.join(refused)}")
 
 
 def _refusal(data: bytes, unpack: UnpackLimits) -> str | None:

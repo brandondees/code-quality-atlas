@@ -785,9 +785,9 @@ class DailySpend:
 
         The key is the caller's identity for one attempt's spend -- for
         the crash backfill, the progress evidence's content hash. A key
-        already present in the day's file is not appended again, so a
-        recovery that runs twice against the same crashed attempt adds
-        nothing, while a different attempt's evidence hashes differently
+        already present in the day's file, or in an earlier day's, is not
+        appended again, so a recovery that runs twice against the same
+        crashed attempt adds nothing, on either side of midnight, while a different attempt's evidence hashes differently
         and is recorded on its own; the dedupe lives in the ledger
         itself, so no crash between an append and a bookkeeping step can
         double-count. An unreadable ledger is not appended to -- its
@@ -825,21 +825,27 @@ class DailySpend:
         return {"installation": self.installation} if self.installation else {}
 
     def _has_key(self, repo: str, key: str) -> bool:
-        """True when some record in the day's file already carries
-        `key`. Lines that do not parse are skipped, not fatal: they are
-        the unreadable-record case `committed` refuses on, and a
-        half-written line cannot hide a key this module wrote whole."""
-        try:
-            text = self.file(repo).read_text(encoding="utf-8")
-        except OSError:
-            return False
-        for line in text.splitlines():
+        """True when some record in one of the repository's files, any
+        day's, already carries `key`. Lines that do not parse are skipped,
+        not fatal: they are the unreadable-record case `committed` refuses
+        on, and a half-written line cannot hide a key this module wrote
+        whole."""
+        # One reading of the date: midnight can fall between two.
+        day = self.today()
+        today = spend_file(self.state_root, repo, day)
+        stem = today.name.removesuffix(f"{day.isoformat()}.jsonl")
+        for path in today.parent.glob(f"{stem}????-??-??.jsonl"):
             try:
-                data = json.loads(line)
-            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
                 continue
-            if isinstance(data, dict) and data.get("key") == key:
-                return True
+            for line in text.splitlines():
+                try:
+                    data = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                    continue
+                if isinstance(data, dict) and data.get("key") == key:
+                    return True
         return False
 
     def _append(self, repo: str, record: dict[str, str | int]) -> None:

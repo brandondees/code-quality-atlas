@@ -4,6 +4,7 @@ child runs, the refusal and failure notices with their reason class, the
 completion tied to the posted review, and a status failure that is never
 a review failure."""
 
+import ast
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -42,7 +43,9 @@ from atlas_reviewer.service_status import (
     KEY_REFUSED,
     KILLED,
     LEDGER_UNREADABLE,
+    LIMITS_UNREADABLE,
     NO_LENS,
+    NO_WORKER,
     POST_FAILED,
     POST_REFUSED,
     REFUSED,
@@ -51,6 +54,7 @@ from atlas_reviewer.service_status import (
     STARTED,
     STATUS_TIMEOUT_S,
     SUPERSEDED,
+    WORKER_LOST,
     StatusPublisher,
     check_summary,
     conclusion_for,
@@ -414,6 +418,54 @@ def test_phase_for_error_sorts_refusals_from_failures():
         phase, classified = phase_for_error(error)
         assert (phase, classified) == (FAILED, reason)
         assert not is_refusal(classified)
+
+
+@pytest.mark.parametrize(
+    ("reason", "phase", "says"),
+    [
+        (LIMITS_UNREADABLE, REFUSED, "review limits could not be read"),
+        (NO_WORKER, REFUSED, "no review worker was available"),
+        (WORKER_LOST, FAILED, "the worker that ran it stopped"),
+        (STAGING_REFUSED, REFUSED, "within the service's archive limits"),
+        (SIZE_CAP, REFUSED, "larger than the service's upload cap"),
+        (SUPERSEDED, SUPERSEDED, "a newer push on this pull request took over"),
+    ],
+)
+def test_a_runs_own_reason_decides_and_its_error_is_never_shown(reason, phase, says):
+    """#1382. The error text here would be read as another cause."""
+    error = "review exited 3: source tree refused: SECRET is 9 bytes"
+    published, shown = phase_for_error(error, reason)
+    assert (published, shown) == (phase, "" if reason == SUPERSEDED else reason)
+    assert conclusion_for(published) == ("failure" if phase == FAILED else "neutral")
+    body = status_body(EVENT, published, shown)
+    assert says in " ".join(body.replace("\n> ", " ").split())
+    assert "SECRET" not in body
+    assert "internal error" not in body
+
+
+def test_a_run_without_a_known_reason_is_read_by_its_error():
+    """A worker of an older or a newer release than the service."""
+    for reason in ("", "a class from another release"):
+        assert phase_for_error("review deadline", reason) == (FAILED, "deadline")
+
+
+def test_every_failed_run_is_built_with_its_reason():
+    """Kills a new failure that reaches the pull request as "internal
+    error" because nobody named it."""
+    unnamed = []
+    for path in sorted(Path(service_status.__file__).parent.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", getattr(node.func, "attr", ""))
+                == "ReviewRun"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value is False
+                and all(keyword.arg != "reason" for keyword in node.keywords)
+            ):
+                unnamed.append(f"{path.name}:{node.lineno}")
+    assert unnamed == []
 
 
 def test_a_kill_from_outside_the_service_is_its_own_class():

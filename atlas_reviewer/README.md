@@ -85,7 +85,11 @@ this section and the ones below. Its GitHub reads get
 `INTAKE_READ_BUDGET_S` (30 seconds) instead of the handler's 8, since no
 delivery is held open. An entry whose pull request head could not be
 read, or that met a full queue or an unusable store, is retried after
-30 s, 2 min, 10 min and 20 min, then dropped with the drop logged. Any
+30 s, 2 min, 10 min and 20 min, then dropped with the drop logged. So is
+an `/atlas review` comment or a review request that was refused only
+because the requester's permission (`ignored:permission-read`) or the
+repository's `REVIEW.md` (`ignored:admission-read`) could not be read for
+now: no answer, a 5xx or a rate limit. Any
 other outcome is final and deletes the entry. Entries a stop left behind
 are admitted at the next boot; the queue's own dedupe makes a replayed
 entry a duplicate. An entry the volume would not hand over for a moment
@@ -580,7 +584,11 @@ reservation, and the paths still being read):
 
 - a push that only merges the base branch, or only touches docs or
   tests, or touches no file a lens without a clean run is still
-  reading, keeps the review however late it lands;
+  reading, keeps the review however late it lands. A rename touches both
+  its names. The recorded list of those files is cut at 4,096 characters
+  and says so; a push that touches none of the listed ones, or that meets
+  a list with no path left in it, then keeps the
+  review for want of evidence, and the reason says that;
 - a push that changes code under review cancels a review that is still
   early — early meaning under `ATLAS_HEAD_CHANGE_CANCEL_FRACTION` (a
   fraction, default `0.5`) on **both** the lenses settled and the budget
@@ -633,6 +641,11 @@ A kept head does not hold a queue slot while it waits: the queue records
 it as the pull request's pending follow-up, and queues it when the
 running review settles — as a delta review building on the settled head
 when that review succeeded, as an ordinary review when it failed. A
+running review that has to start over has nothing left worth finishing:
+a restart or a stop cut it off, or its funding source refused the key and
+the next source would run it from the start. The pending head is then
+reviewed in its place, in full, and takes over its slot and its review
+request; a review that only waits to be posted is still posted first. A
 pending head can be stranded — the process dying between the review's
 settle and the materialization, a failed materializing save, a full
 queue at materialize time — and a redelivery of a stranded head is
@@ -1101,6 +1114,17 @@ that crosses the UTC boundary backfills into the recovery day's ledger,
 the day the retry is admitted under — the same safe direction. A crash
 whose run directory holds no readable progress figure records nothing,
 and the gap is named on the recovery's telemetry.
+
+A review that a newer push had superseded when the process died, or one
+that died between its settle and the removal of its run directory, is not
+run again. At boot its spend is booked, once, whatever day it is, its
+runner records go to the ledger `sweep` reads, and the directory goes.
+Every removal of a run directory books the spend first, and a directory
+whose spend the ledger did not take is kept, so that the next claim of the
+head or the next boot books it. When a claim cannot book a dead attempt's
+spend, it moves that attempt's events files aside in the directory
+(`unbooked-<n>.jsonl`), so the retry's own events do not hide them. A
+service that posts nothing keeps the directory of a finished review.
 
 **Where the total lives.** One append-only
 `<state dir>/spend/<owner>-<repo>-<UTC date>.jsonl` file per repo per
@@ -2561,7 +2585,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_MAX_ARCHIVE_BYTES` | every entry | The compressed source archive's cap in bytes (D1111; default 128 MiB, 1 MiB to 1 GiB). The cap the pre-runner check, the runner's own check, the quote checker, the repo-config read, the bridge staging and the tarball fetch's read bound all hold. Unset keeps the default; a value that is not a plain integer in those bounds is refused with the variable named |
 | `ATLAS_MAX_UNPACKED_BYTES` | every entry | The unpacked source tree's cap in bytes (default 1 GiB, 1 MiB to 4 GiB), the same limits object's field; the unpack time budget scales from it at the measured rate |
 | `ATLAS_MAX_MEMBERS` | every entry | The source tree's member cap (default 200,000, 1,000 to 2,000,000). A value above the default scales the archive-wide metadata total with the count (384 bytes a member) and the path-segment total with it (20 segments a member), so the ceiling can bind; a value at or below the default keeps both default totals |
-| `ATLAS_MIN_OUTPUT_TOKENS` | agentic lens entry | Smallest output cap a call is fitted to when the reservation cannot cover its full cap. Unset is 16,000 |
+| `ATLAS_MIN_OUTPUT_TOKENS` | agentic lens entry | Smallest output cap a call is fitted to when the reservation cannot cover its full cap. A call that would reach it once the calls in flight settle waits for them (#1511). Unset is 16,000 |
 | `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | Opt-in: the most the OpenRouter key's own credit limit may be. Unset, the key's limit is not checked and the per-review budgets cap the spend; set, a higher key -- or an unlimited one -- is refused before inference, and the refusal names this variable |
 | `ATLAS_HEAD_CHANGE_POLICY` | webhook service | The keep-or-cancel policy for a push that lands mid-review (#702, D79): `keep` (the default) decides per push and queues a kept head as the settled review's follow-up; `cancel` restores the blanket supersede. An unknown value refuses to start |
 | `ATLAS_HEAD_CHANGE_CANCEL_FRACTION` | webhook service | The "early" threshold the cancel branch compares the lenses-settled and budget-spent fractions against, 0.0 to 1.0 (default 0.5). A code push under it on both measures cancels the running review |
@@ -3210,6 +3234,9 @@ this rule: it is about files only.
   | 2 | usage error, or another review holds the lock |
   | 3 | boundary error (GitHub, Sprites or OpenRouter refused or failed) |
   | 7 | the review finished, but its draft could not be written to `--out` |
+  | 8 | `agentic-review` only: the pull request's head moved before any model call |
+  | 9 | `agentic-review` only: the source tree is outside the archive limits |
+  | 10 | `agentic-review` only: a source archive is over the upload cap |
 
   No other exit is a review result. An uncaught crash exits 1, a
   malformed command line exits 2 from `argparse` itself, the same code as
@@ -3843,7 +3870,10 @@ D41 records the 2026-11-12 probe that did.
   settled spend and the review wall are the review's, so near either
   every lens working at that moment is held to the finalize and
   reported partial, including one whose next reply would have been its
-  natural last. The reserve does
+  natural last. The clock is read between turns, so inside a turn a
+  further test run, mutant, probe or `bash` call goes out only when its own
+  time limit and one request still fit before the lens's deadline; it is
+  answered with a note otherwise (#1510). The reserve does
   not preempt a follow-up turn already owed (the unread list, a repair, a
   stall nudge awaiting its answer) and does not fire before the attempt
   has verified anything -- a tool call that succeeded. A final reply from
@@ -3896,11 +3926,13 @@ D41 records the 2026-11-12 probe that did.
   replace that. A changed file left unread makes the lens partial and
   names the file in the draft. After the first pass the coordinator hands
   the files a lens has not read in full back to that same lens as a
-  continuation, for at most 4 rounds (`coordinator.MAX_CONTINUATIONS`).
+  continuation, for at most 12 rounds (`coordinator.MAX_CONTINUATIONS`).
   A round starts only while the review is not halted, a model call
-  remains under the call cap and the review clock has not passed, and
-  the rounds end early after one that neither finishes a file nor reads
-  further into one. A continuation is its own lens entry in the draft,
+  remains under the call cap and the review clock has not passed. It
+  starts as many continuations as the reservation's room and the calls
+  left can, and
+  the rounds end early after one that left no lens out and neither
+  finishes a file nor reads further into one. A continuation is its own lens entry in the draft,
   and partial coverage still cannot approve. On the shared-prefix path
   the unread list never occurs — coverage is attested from what the
   prefix held — so the unread-list nudge and the `diff_file` page

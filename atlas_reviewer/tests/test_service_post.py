@@ -1875,8 +1875,10 @@ def test_claim_post_refuses_a_stopped_worker(tmp_path):
     assert board.states() == ((SHA, JobState.POST_PENDING),)
 
 
-def test_the_loop_does_not_retry_a_post_after_stop(tmp_path):
+@pytest.mark.parametrize("stopped_by", ["retry", "run"])
+def test_the_loop_starts_nothing_after_a_stop(tmp_path, stopped_by):
     board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
     worker = Worker(
         board,
         lambda event, cancel: ReviewRun(True, REPORT),
@@ -1886,17 +1888,16 @@ def test_the_loop_does_not_retry_a_post_after_stop(tmp_path):
     )
     calls: list[str] = []
 
-    def run_one() -> bool:
-        worker._stop.set()
+    def step(name: str) -> bool:
+        calls.append(name)
+        if name == stopped_by:
+            worker._stop.set()
         return False
 
-    def retry_post() -> None:
-        calls.append("retry")
-
-    worker.run_one = run_one  # type: ignore[method-assign]
-    worker._retry_post = retry_post  # type: ignore[method-assign]
+    worker.run_one = lambda: step("run")  # type: ignore[method-assign]
+    worker._retry_post = lambda: step("retry")  # type: ignore[method-assign]
     worker._loop()
-    assert calls == []
+    assert calls == (["retry"] if stopped_by == "retry" else ["retry", "run"])
 
 
 def test_retry_post_does_not_claim_after_stop(tmp_path):
