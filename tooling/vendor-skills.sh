@@ -622,7 +622,7 @@ vendor_lens_coverage_hook() {
   }
   # mktemp makes the file private. Keep the mode of the one it replaces, or
   # give a new one the usual mode (`=rw` without a "who" follows the umask).
-  if ! { if [ -f "$settings_file" ]; then cp -p "$settings_file" "$tmp_settings"; else chmod =rw "$tmp_settings"; fi; } \
+  if ! { if [ -f "$settings_file" ]; then cp -p "$settings_file" "$tmp_settings"; else chmod '=rw' "$tmp_settings"; fi; } \
     || ! printf '%s\n' "$updated" | jq . > "$tmp_settings"; then
     rm -f "$tmp_settings"
     printf 'Error: failed writing the merged settings JSON; %s left untouched.\n' "$settings_file" >&2
