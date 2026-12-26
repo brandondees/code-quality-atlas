@@ -211,6 +211,25 @@ def test_unresolvable_sha_warns_on_stderr(tmp_path):
     assert "blob/unknown/LICENSE-CC-BY-4.0" in notice
 
 
+def test_a_rerun_removes_only_the_archives_an_earlier_run_wrote(tmp_path):
+    """#1551: a --collapsed run followed by a default one left both forms in
+    one folder, though the docs say never to upload both."""
+    out_dir = tmp_path / "zips"
+    run_package(out_dir, "--collapsed")
+    (out_dir / "mine.zip").write_text("not this tool's")
+    outside = tmp_path / "outside.zip"
+    outside.write_text("keep")
+    with (out_dir / ".atlas-account-zips").open("a") as listed:
+        listed.write("../outside.zip\n")
+    result = run_package(out_dir)
+    assert {p.stem for p in out_dir.glob("*.zip")} == {
+        *_expected_standalone_skill_names(),
+        "mine",
+    }
+    assert "1 other archive(s), not part of this set: mine.zip" in result.stderr
+    assert outside.exists()
+
+
 def test_a_relative_out_directory_is_under_the_callers_directory(tmp_path):
     """Before the fix (#1553) `--out ./zips` was resolved after the script had
     changed to the suite's root, so the archives landed in the clone. Runs a

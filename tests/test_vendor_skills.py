@@ -1473,3 +1473,38 @@ def test_a_symlink_to_the_clone_still_counts_as_the_clone(suite, tmp_path):
     _run_copy(suite, tmp_path, "link")
     marker = suite / ".claude" / "skills" / ".atlas-vendored"
     assert "@<self>" in marker.read_text()
+
+
+# --- #1551: another project's attribution files, and what a stale name means.
+
+
+def test_a_notice_and_license_already_there_survive_vendoring_and_uninstall(tmp_path):
+    target = tmp_path / "target-repo"
+    skills = target / ".claude" / "skills"
+    skills.mkdir(parents=True)
+    theirs = {"NOTICE.md": "their notice\n", "LICENSE-CC-BY-4.0": "their license\n"}
+    for name, text in theirs.items():
+        (skills / name).write_text(text)
+    for _ in range(2):  # a rerun has the marker of the first run
+        result = run_vendor(target, "--collapsed")
+        assert "NOTICE.md was not written by this tool" in result.stderr
+        assert {name: (skills / name).read_text() for name in theirs} == theirs
+        ours = (skills / "NOTICE-code-quality-atlas.md").read_text()
+        assert "`LICENSE-CC-BY-4.0-code-quality-atlas`" in ours
+        assert (skills / "LICENSE-CC-BY-4.0-code-quality-atlas").read_text() == (
+            ROOT / "LICENSE-CC-BY-4.0"
+        ).read_text()
+    run_vendor(target, "--uninstall")
+    assert {p.name: p.read_text() for p in skills.iterdir()} == theirs
+
+
+def test_switching_forms_says_the_old_skills_belong_to_the_other_form(tmp_path):
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target)
+    to_collapsed = run_vendor(target, "--collapsed").stdout
+    assert f"{N_SKILLS} previously-vendored skill(s) belong to the standalone" in (
+        to_collapsed
+    )
+    assert "no longer in the suite" not in to_collapsed
+    assert "belong to the collapsed form" in run_vendor(target).stdout

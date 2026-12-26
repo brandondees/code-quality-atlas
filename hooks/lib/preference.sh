@@ -9,30 +9,47 @@
 # _code_quality_atlas_preference FILE KEY "VALUE VALUE ..." prints the first
 # `KEY: VALUE` line's value that is one of the listed ones, or nothing. Text in
 # an HTML comment does not count (the template ships its examples that way), a
-# trailing `# ...` note is dropped. Callers treat "nothing" as off.
+# trailing `# ...` note is dropped, and a list dash before the key or quotes
+# around the value make no difference. Callers treat "nothing" as off; a line
+# that is there but has no listed value says so on stderr (#1551).
 #
 # bash 3.2 compatible (macOS default).
 
 _code_quality_atlas_preference() {
   local file=$1 key=$2 allowed=$3
-  [ -f "$file" ] || return 0
+  [ -r "$file" ] || return 0
   awk -v key="$key" -v allowed="$allowed" '
     BEGIN {
       n = split(allowed, names, " ")
       for (i = 1; i <= n; i++) known[names[i]] = 1
     }
-    # A one-line comment first, so it cannot leave incomment stuck on.
-    /<!--.*-->/ { next }
-    /<!--/      { incomment = 1; next }
-    /-->/       { incomment = 0; next }
-    incomment   { next }
     {
-      sub(/#.*$/, "")
-      sub(/^[ \t]+/, "")
-      if (index($0, key ":") != 1) next
-      value = substr($0, length(key) + 2)
+      # Keep only what is outside HTML comments, however many a line holds.
+      rest = $0; line = ""
+      while (rest != "") {
+        if (incomment) {
+          at = index(rest, "-->")
+          if (!at) break
+          rest = substr(rest, at + 3); incomment = 0
+        } else {
+          at = index(rest, "<!--")
+          if (!at) { line = line rest; break }
+          line = line substr(rest, 1, at - 1)
+          rest = substr(rest, at + 4); incomment = 1
+        }
+      }
+      sub(/#.*$/, "", line)
+      sub(/^[ \t]*(-[ \t]+)?/, "", line)
+      if (index(line, key ":") != 1) next
+      value = substr(line, length(key) + 2)
       gsub(/^[ \t]+|[ \t\r]+$/, "", value)
-      if (value in known) { print value; exit }
+      if (value ~ /^".*"$/ || value ~ /^\047.*\047$/) value = substr(value, 2, length(value) - 2)
+      if (value in known) { found = 1; print value; exit }
+      if (!misread) misread = key ": " value
     }
-  ' "$file" 2>/dev/null
+    END {
+      if (misread && !found)
+        printf "code-quality-atlas: \"%s\" in %s is not one of: %s. Treated as off.\n", misread, FILENAME, allowed > "/dev/stderr"
+    }
+  ' "$file"
 }

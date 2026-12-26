@@ -50,6 +50,10 @@ UNINSTALL=0
 WITH_LENS_COVERAGE_HOOK=0
 SUBDIR=".claude/skills"
 MARKER_NAME=".atlas-vendored"
+# Where the attribution files go when the target repo has its own under the
+# usual names (write_attribution).
+OWN_NOTICE_NAME="NOTICE-code-quality-atlas.md"
+OWN_LICENSE_NAME="LICENSE-CC-BY-4.0-code-quality-atlas"
 # Bumped only if the marker's line shape changes in a way an older reader
 # would misparse (#377) -- the per-line `[a-z0-9-]+` validation below is the
 # actual safety net for that; this is a secondary, explicit signal.
@@ -370,13 +374,27 @@ vendor_one() {
   return 0
 }
 
+# write_attribution always signs a notice with this phrase, so without it the
+# file was never this tool's, or someone has edited it since.
+is_our_notice() {
+  # Literal markdown backticks, not an unexpanded command substitution.
+  # shellcheck disable=SC2016
+  grep -qF 'by `tooling/vendor-skills.sh`.' "$1" 2>/dev/null
+}
+
+# True when $1 exists and no earlier run into $2 got as far as writing the
+# attribution files, which its marker would say.
+was_there_before() {
+  [ -f "$1" ] && ! grep -Eqs '^# (source|license)=' "$2/$MARKER_NAME"
+}
+
 # Copy the license and record in the marker that this run wrote it. A run that
 # stops before write_marker_and_summary leaves no `# source=` line, so this one
 # is how do_uninstall tells the license from a file the target repo already had
 # (#1341). The end-of-run rewrite drops it; `# source=` then says the same.
 write_license() {
-  local dest_root=$1
-  cp "LICENSE-CC-BY-4.0" "$dest_root/LICENSE-CC-BY-4.0"
+  local dest_root=$1 license_name=$2
+  cp "LICENSE-CC-BY-4.0" "$dest_root/$license_name"
   grep -q '^# license=' "$dest_root/$MARKER_NAME" 2>/dev/null ||
     printf '# license=LICENSE-CC-BY-4.0\n' >>"$dest_root/$MARKER_NAME"
 }
@@ -387,8 +405,24 @@ write_license() {
 # self-contained and doesn't depend on a live fetch from GitHub to see the
 # terms it's actually operating under (issue #1157, filed against a consumer
 # repo whose copy had only the link).
+#
+# A NOTICE.md or license that this tool did not write stays as it is (#1551):
+# ours then goes beside it under a name of its own, which is also how
+# do_uninstall tells later that the plain-named file is the target repo's.
 write_attribution() {
   local dest_root=$1 sha=$2
+  local notice="$dest_root/NOTICE.md" license_name="LICENSE-CC-BY-4.0"
+  if [ -e "$dest_root/$OWN_NOTICE_NAME" ] ||
+    { was_there_before "$notice" "$dest_root" && ! is_our_notice "$notice"; }; then
+    printf 'Warning: %s was not written by this tool; keeping it and writing %s instead.\n' "$notice" "$OWN_NOTICE_NAME" >&2
+    notice="$dest_root/$OWN_NOTICE_NAME"
+  fi
+  if [ -e "$dest_root/$OWN_LICENSE_NAME" ] ||
+    { was_there_before "$dest_root/$license_name" "$dest_root" &&
+      ! cmp -s "$license_name" "$dest_root/$license_name"; }; then
+    printf 'Warning: %s was not written by this tool; keeping it and writing %s instead.\n' "$dest_root/$license_name" "$OWN_LICENSE_NAME" >&2
+    license_name="$OWN_LICENSE_NAME"
+  fi
   if [ "$sha" = "<self>" ]; then
     # Self-vendoring (main()'s marker_sha): there is no separate upstream
     # commit to pin a link to -- the content and this notice are written by
@@ -396,7 +430,7 @@ write_attribution() {
     # attributed. Naming a specific SHA here would be false the instant it's
     # written (#382), so this case gets its own prose instead of a formatted
     # $sha substitution.
-    cat >"$dest_root/NOTICE.md" <<EOF
+    cat >"$notice" <<EOF
 # Attribution notice
 
 The skill content in this directory was vendored from this same repository's
@@ -407,7 +441,7 @@ The names actually vendored are recorded in \`.atlas-vendored\`, alongside
 this notice.
 
 It is licensed under CC BY 4.0. The full license text is vendored alongside
-this notice as \`LICENSE-CC-BY-4.0\`, copied verbatim from
+this notice as \`$license_name\`, copied verbatim from
 [LICENSE-CC-BY-4.0](https://github.com/brandondees/code-quality-atlas/blob/main/LICENSE-CC-BY-4.0)
 at the repository root. This notice satisfies the attribution requirement for
 this vendored copy; do not remove either file while the content remains here.
@@ -417,10 +451,10 @@ this repo's own maintainers placed here directly, not through this tool)
 is not covered by this notice and carries its own license/attribution —
 see that subdirectory's own files, not this one (issue #375).
 EOF
-    write_license "$dest_root"
+    write_license "$dest_root" "$license_name"
     return 0
   fi
-  cat >"$dest_root/NOTICE.md" <<EOF
+  cat >"$notice" <<EOF
 # Attribution notice
 
 The skill content in this directory was vendored from
@@ -429,7 +463,7 @@ The skill content in this directory was vendored from
 vendored are recorded in \`.atlas-vendored\`, alongside this notice.
 
 It is licensed under CC BY 4.0. The full license text is vendored alongside
-this notice as \`LICENSE-CC-BY-4.0\`, copied verbatim from the source
+this notice as \`$license_name\`, copied verbatim from the source
 repository at the commit above (see also
 [LICENSE-CC-BY-4.0](https://github.com/brandondees/code-quality-atlas/blob/$sha/LICENSE-CC-BY-4.0)
 in the source repository, pinned to the same commit so the linked text
@@ -442,7 +476,7 @@ the target repo's own maintainers placed here directly, not through this
 tool) is not covered by this notice and carries its own license/attribution
 — see that subdirectory's own files, not this one (issue #375).
 EOF
-  write_license "$dest_root"
+  write_license "$dest_root" "$license_name"
 }
 
 # Ensure one PostToolUse/PreToolUse hook entry exists in a settings.json
@@ -685,16 +719,16 @@ do_uninstall() {
   # case, deleting it without --force would remove content this tool doesn't
   # actually own. A missing NOTICE.md counts as "ours" (nothing to protect).
   local attribution_is_ours=1
-  # Literal markdown backticks in a grep -F pattern below, not an unexpanded
-  # command substitution.
-  # shellcheck disable=SC2016
-  if [ -e "$notice" ] && ! grep -qF 'by `tooling/vendor-skills.sh`.' "$notice" 2>/dev/null; then
-    attribution_is_ours=0
+  # A copy of ours beside it means the plain-named file is the target repo's.
+  local own_notice="$dest_root/$OWN_NOTICE_NAME" own_license="$dest_root/$OWN_LICENSE_NAME"
+  if [ -e "$notice" ] && ! is_our_notice "$notice"; then
+    if [ -e "$own_notice" ]; then notice=; else attribution_is_ours=0; fi
   fi
+  if [ -e "$own_license" ]; then license=; fi
   # A finished run always wrote the license, and one that stopped partway
   # (#1341) says so in the marker if it got that far. With neither line, a
   # license that is there was there before, whether or not a notice is.
-  if [ -e "$license" ] && [ "$FORCE" -ne 1 ] &&
+  if [ -n "$license" ] && [ -e "$license" ] && [ "$FORCE" -ne 1 ] &&
     ! grep -Eq '^# (source|license)=' "$marker"; then
     printf 'Warning: leaving %s in place -- the run being removed stopped before it wrote one, so this looks like your own file; delete it by hand if not.\n' \
       "$license" >&2
@@ -707,8 +741,10 @@ do_uninstall() {
 
   if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$clear_attribution" -eq 1 ]; then
-      [ -e "$notice" ] && printf '  - (dry-run) would remove: %s\n' "$notice"
-      [ -n "$license" ] && [ -e "$license" ] && printf '  - (dry-run) would remove: %s\n' "$license"
+      local file
+      for file in "$notice" "$own_notice" "$license" "$own_license"; do
+        [ -n "$file" ] && [ -e "$file" ] && printf '  - (dry-run) would remove: %s\n' "$file"
+      done
       printf '  - (dry-run) would remove marker: %s\n' "$marker"
     elif [ "$attribution_is_ours" -ne 1 ]; then
       printf 'Warning: %s does not look like something this tool wrote (missing its attribution signature)%s; pass --force to remove it anyway, or delete it by hand if you are sure.\n' \
@@ -757,7 +793,7 @@ do_uninstall() {
     return 1
   fi
 
-  rm -f "$notice" ${license:+"$license"} "$marker"
+  rm -f ${notice:+"$notice"} "$own_notice" ${license:+"$license"} "$own_license" "$marker"
   # Remove the vendored root itself only if uninstalling emptied it -- other,
   # non-tool-managed content may share the same .claude/skills/ directory.
   if [ -d "$dest_root" ] && [ -z "$(ls -A "$dest_root" 2>/dev/null)" ]; then
@@ -960,8 +996,22 @@ prune_stale_skills() {
     # #377: previously silent -- a refresh with no --prune kept re-listing
     # withdrawn lenses in the marker forever with no indication anything
     # was stale or that --prune would remove them.
-    printf 'Note: %s previously-vendored skill(s) are no longer in the suite and were left in place: %s -- re-run with --prune to remove them.\n' \
-      "${#stale_names[@]}" "${stale_names[*]}"
+    # A name the other form still ships was not withdrawn: the target holds
+    # both forms after a switch (#1551).
+    local other_form="standalone" other_subdir="skills" name
+    [ "$SKILLS_SUBDIR" != "skills" ] || { other_form="collapsed" other_subdir="collapsed/skills"; }
+    local other_names=() withdrawn=()
+    for name in "${stale_names[@]}"; do
+      if [ -f "$other_subdir/$name/SKILL.md" ]; then
+        other_names+=("$name")
+      else
+        withdrawn+=("$name")
+      fi
+    done
+    [ "${#other_names[@]}" -eq 0 ] || printf 'Note: %s previously-vendored skill(s) belong to the %s form and were left in place: %s -- a repo needs one form; re-run with --prune to remove them.\n' \
+      "${#other_names[@]}" "$other_form" "${other_names[*]}"
+    [ "${#withdrawn[@]}" -eq 0 ] || printf 'Note: %s previously-vendored skill(s) are no longer in the suite and were left in place: %s -- re-run with --prune to remove them.\n' \
+      "${#withdrawn[@]}" "${withdrawn[*]}"
   fi
 }
 

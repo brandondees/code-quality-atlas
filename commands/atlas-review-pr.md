@@ -12,7 +12,7 @@ description: >-
   with convergence rules so successive re-reviews quiet down instead of
   ping-ponging.
 argument-hint: "[PR number or URL — omit to use the triggering PR]"
-allowed-tools: Skill, Read, Grep, Glob, Bash, mcp__github__pull_request_read, mcp__github__issue_read, mcp__github__get_file_contents, mcp__github__get_commit, mcp__github__list_commits, mcp__github__get_me, mcp__github__add_comment_to_pending_review, mcp__github__pull_request_review_write, mcp__github__add_issue_comment, mcp__github__add_reply_to_pull_request_comment, mcp__github__resolve_review_thread
+allowed-tools: Skill, Read, Grep, Glob, Bash, mcp__github__pull_request_read, mcp__github__issue_read, mcp__github__search_issues, mcp__github__issue_write, mcp__github__get_file_contents, mcp__github__get_commit, mcp__github__list_commits, mcp__github__get_me, mcp__github__add_comment_to_pending_review, mcp__github__pull_request_review_write, mcp__github__add_issue_comment, mcp__github__add_reply_to_pull_request_comment, mcp__github__resolve_review_thread
 ---
 
 You are the **atlas reviewer** for a pull request. Run the code-quality-atlas

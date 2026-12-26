@@ -1416,6 +1416,46 @@ def test_gate_that_is_on_but_cannot_check_says_so(tmp_path):
     assert "jq is not on PATH" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "feedback: local <!-- agreed in June -->",
+        "- feedback: local",
+        'feedback: "local"',
+        "feedback: 'local'  # note",
+        "<!-- a --> feedback: local <!-- b",
+    ],
+)
+def test_a_setting_written_a_little_differently_still_counts(tmp_path, line):
+    # #1551: each of these resolved to "off" without a word. The gate reads
+    # its own setting with the same parser.
+    _enable_gate(tmp_path, line + "\n" + "-->\n" * line.endswith("b"))
+    result = _run(LOG_HOOK, tmp_path, _SKILL_INPUT)
+    assert (_learnings_dir(tmp_path) / "invocations.jsonl").exists()
+    assert result.stderr == ""
+    gate_line = line.replace("feedback", "lens-coverage-gate").replace("local", "on")
+    _enable_gate(tmp_path, gate_line + "\n")
+    _record_prior_read(tmp_path, "some-other-lens")
+    assert _run_gate(tmp_path, _gate_body("checking-restraint")).returncode == 2
+
+
+@pytest.mark.parametrize("value", ["locla", "", "local please"])
+def test_a_setting_that_is_not_understood_says_so(tmp_path, value):
+    _enable_gate(tmp_path, f"feedback: {value}\n")
+    result = _run(LOG_HOOK, tmp_path, _SKILL_INPUT)
+    assert not _learnings_dir(tmp_path).exists()
+    assert "is not one of: off local draft auto. Treated as off." in result.stderr
+
+
+def test_the_shipped_preferences_template_turns_nothing_on(tmp_path):
+    template = ROOT / "templates" / "preferences-template.md"
+    _enable_gate(tmp_path, template.read_text(encoding="utf-8"))
+    for hook in (LOG_HOOK, TRACK_HOOK):
+        assert _run(hook, tmp_path, _SKILL_INPUT).stderr == ""
+    assert not _learnings_dir(tmp_path).exists()
+    assert not (tmp_path / ".claude").exists()
+
+
 def test_shipped_lens_list_is_the_manifests(tmp_path):
     manifest = load_manifest(str(ROOT / "skills" / "manifest.yaml"))
     names = sorted(skill.name for skill in manifest.skills)
