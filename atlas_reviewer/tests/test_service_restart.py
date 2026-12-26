@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""What a restart does with the reviews the dead process left."""
+"""What a restart does with the reviews the dead process left, and what a
+worker does first."""
 
 import time
 from decimal import Decimal
@@ -24,6 +25,12 @@ from .test_service_receive import (
     _progress_record,
     _run_start_record,
     _spend,
+)
+
+DRAFT = (
+    '<!-- atlas-review-status: {"review_event": "COMMENT", "proposed_event":'
+    ' "COMMENT", "coverage_complete": true, "changed_files": 1,'
+    ' "unreviewed_files": 0} -->\n'
 )
 
 
@@ -261,3 +268,38 @@ def test_what_the_old_run_spent_is_booked_once_when_it_gives_way(tmp_path, how):
     assert not left.exists()
     assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")
     assert "cqa-rev-pr7-left" in FileLedger(tmp_path / "runners.ledger").backends()
+
+
+def test_due_posts_go_out_before_the_next_review_starts(tmp_path):
+    """#1471: a post that failed once was due after seconds, and waited for
+    a whole other review."""
+    board = Board(tmp_path / "queue.json")
+    waiting = [PrEvent("o/a", number, "1" * 40) for number in (1, 2)]
+    for event in waiting:
+        board.enqueue(event, at=at(1))
+        job = board.claim()
+        assert job is not None
+        directory = run_dir(tmp_path, event)
+        directory.mkdir(parents=True)
+        (directory / "draft.md").write_text(DRAFT, encoding="utf-8")
+        board.settle(job, JobState.POST_PENDING)
+    board.enqueue(MINE, at=at(1))
+    done: list[str] = []
+
+    def runner(event, cancel):
+        done.append(f"review {event.pr_number}")
+        return ReviewRun(False, error="no")
+
+    def publisher(event, report):
+        done.append(f"post {event.pr_number}")
+        return False
+
+    worker = Worker(
+        board, runner, Telemetry(SystemClock()), publisher, state_root=tmp_path
+    )
+    worker.start()
+    try:
+        assert _until(lambda: len(done) == 3)
+    finally:
+        worker.stop()
+    assert done == ["post 1", "post 2", "review 7"]

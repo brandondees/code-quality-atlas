@@ -2222,10 +2222,13 @@ class Worker:
                 )
                 if self._stop.is_set():
                     return
-                self.run_one()
+                # The due posts first (#1471): each delivers a review that
+                # is already paid for, and a review takes tens of minutes.
+                while self._retry_post():
+                    pass
                 if self._stop.is_set():
                     return
-                self._retry_post()
+                self.run_one()
                 self._board.retry_save()
             except Exception as exc:  # noqa: BLE001 -- the thread has to outlive one failure
                 event = getattr(exc, "event", None)
@@ -2240,20 +2243,23 @@ class Worker:
                 except Exception:  # noqa: BLE001, S110 -- the log itself failed
                     pass
 
-    def _retry_post(self) -> None:
+    def _retry_post(self) -> bool:
+        """Try one due post. False when none is due; one that fails again
+        is due later."""
         if self._publisher is None:
-            return
+            return False
         if self._stop.is_set() or self._draining.is_set():
-            return
+            return False
         job = self._board.claim_post(self._now(), stop=self._stop)
         if job is None:
-            return
+            return False
         try:
             self._publish_saved(job)
         except _StoppedUnsaved as exc:
             self._left_unsaved(job, exc)
         except Exception as exc:  # noqa: BLE001 -- a post retry must not kill the worker
             self._fail_closed(job, exc)
+        return True
 
     def _recover(self) -> None:
         """Queue a pending head whose pull request has no active job
