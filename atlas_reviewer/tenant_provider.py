@@ -53,14 +53,12 @@ from atlas_reviewer.budget import (
     BudgetRefusedError,
     CallLimits,
     CallRecord,
-    InputTokenMeter,
     ReviewBudget,
     TokenBoundError,
     check_tokens,
     input_token_bound,
     worst_case_usd,
 )
-from atlas_reviewer.cache_stats import CacheLedger
 from atlas_reviewer.completions import (
     RETRYABLE,
     named_wait,
@@ -123,9 +121,9 @@ from atlas_reviewer.tool_model import (
     _one_call,
     _priced,
     _remember,
-    _session_label,
     _tokens,
     _tool,
+    _UsageTracker,
 )
 
 ENV_TENANT_MODEL_KEY = "ATLAS_TENANT_MODEL_KEY"
@@ -504,11 +502,8 @@ class TenantLensModel:
         self.provider = provider
         self.per_call = AgenticLimits().resolve() if per_call is None else per_call
         self._ready_for_turn: tuple[ModelTerms, ResolvedCall] | None = None
-        self._meter = InputTokenMeter()
+        self._usage = _UsageTracker()
         self._bound_note = ""
-        self._last_system: str | None = None
-        self._cache = CacheLedger()
-        self._session_system: str | None = None
 
     @property
     def name(self) -> str:
@@ -529,7 +524,7 @@ class TenantLensModel:
     def cache_sessions(self) -> tuple[Any, ...]:
         """Every prompt-cache session this adapter served, in order. A
         tenant endpoint that does not report cache counts records none."""
-        return self._cache.sessions()
+        return self._usage.cache.sessions()
 
     def _terms(self) -> ModelTerms:
         if self.provider._terms is None:
@@ -543,16 +538,11 @@ class TenantLensModel:
         self._ready_for_turn = (terms, _bounds(self.per_call, terms, request))
         bounds = self._ready_for_turn[1]
         payload = _tenant_payload(request, terms, bounds, self.provider.served_id)
-        if request.system != self._last_system:
-            # A different system prompt is a different conversation (a
-            # retry attempt names the previous refusal; a continuation a
-            # new scope), so the last reported baseline prices content
-            # that is no longer there: reset to the byte bound.
-            self._meter.reset()
+        self._usage.reset_if_new(request.system)
         prefix = replace(
-            request, messages=request.messages[: self._meter.sent_messages]
+            request, messages=request.messages[: self._usage.meter.sent_messages]
         )
-        bound, self._bound_note = self._meter.bound(
+        bound, self._bound_note = self._usage.meter.bound(
             len(json.dumps(payload)),
             len(
                 json.dumps(
@@ -654,21 +644,7 @@ class TenantLensModel:
             return
         usage = data.get("usage")
         usage_obj = usage if isinstance(usage, dict) else {}
-        self._meter.observe(_tokens(usage_obj, "prompt_tokens"), len(request.messages))
-        self._last_system = request.system
-        if request.system != self._session_system:
-            self._cache.start_session(_session_label(request.system))
-            self._session_system = request.system
-        prompt_details = usage_obj.get("prompt_tokens_details")
-        self._cache.observe(
-            _tokens(usage_obj, "prompt_tokens"),
-            _tokens(prompt_details, "cached_tokens")
-            if isinstance(prompt_details, dict)
-            else None,
-            _tokens(prompt_details, "cache_write_tokens")
-            if isinstance(prompt_details, dict)
-            else None,
-        )
+        self._usage.observe(usage_obj, request)
 
 
 def _refuse_status(resp: HttpResponse, model_id: str) -> None:
