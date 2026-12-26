@@ -311,9 +311,9 @@ runs on the standard model and its draft says so.
 A path pattern in this file is matched against the whole path from the
 repo root. Write a directory as `src/payments/**`: `src/payments`,
 `src/payments/` and `/src/payments/**` match no file. Only `*` and `?` are
-wildcards, so `app/[slug]/**` names that folder as it is written. The
-review's draft names, by its position in the line, an entry that can match
-no file.
+wildcards, so `app/[slug]/**` names that folder as it is written, and
+`*.[ch]` is not a pattern for two endings. The review's draft names, by its
+position in the line, an entry that can match no file.
 
 A line starting `review_mode:` followed by `quick` or `deep` sets how
 deep this repo's reviews go. `deep` runs the review on the strong tier at
@@ -438,14 +438,15 @@ review's runner while the network is open), and it is the same
 fail-open-with-a-named-note read the other keys use. Without a line the
 runner stays deny-all from the start, exactly as before.
 
-A line holds at most 4 commands of at most 8 tokens each. A token holds
-only letters, digits and `_ . + / -`, is not a bare `.` or `..`, and is
-not an absolute path, so `pytest==8.1`, `.[dev]`, `--flag=value` and
-`npm run build:ci` are refused. Put version pins in a file, name it in
-`review_setup_files:`, and install it with `-r`. `-e .` could not work
-anyway: setup runs in a directory that holds only the declared files. When
-a line is refused, the review's note says which command and token it was
-and why.
+The line holds at most 4 commands of at most 8 tokens each. Besides the two
+placeholders above, a token holds only letters, digits and `_ . + / -`, is
+not a bare `.` or `..`, and is not an absolute path, so `pytest==8.1`,
+`.[dev]`, `--flag=value` and `npm run build:ci` are refused. Put version
+pins in a file, name it in `review_setup_files:`, and install it with `-r`.
+`-e .` could not work anyway: setup runs in a directory that holds only the
+declared files. When a command or token breaks these limits, the review's
+note says which one and why. A second `review_setup_commands:` line makes
+both unusable, and the note then gives the number of lines.
 
 A `review_setup_files:` line names the **default-branch files the setup
 commands read** — a comma-separated list of repo-root-relative paths,

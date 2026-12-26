@@ -2961,8 +2961,10 @@ false note, and it skips fenced code blocks, so a policy file's
 documented example of a future key is not read as an attempt to
 configure it. A known key in a form no parser reads (a leading space, a
 list bullet, a hyphen in the key, a space before the colon) is named the
-same way, for the keys of both branches, and its value is not applied
-(#1447). The
+same way, and its value is not applied (#1447). The scan reads the merge
+base's copy only: it knows the default-branch keys too, but a line that is
+wrong on the default branch alone is not named, and one that was corrected
+there is still named until the branch holds the correction. The
 override is recorded in the Lens selection
 note whenever it is present, "nothing needed changing" when the picks
 already satisfy it, so an operator can tell applied-and-satisfied from
@@ -3004,8 +3006,9 @@ glob-lite: `*` and `?` over letters, digits, spaces and
 `/` (fnmatch's semantics, so `src/**` and `src/*` name the same set);
 bracket classes are outside the grammar, and a pattern with no wildcard
 must match the whole path exactly -- write `dist/**`, not `dist/`. An
-entry that can match no file (a leading `/` or `./`, a trailing `/`, or a
-directory of the merge base without `/**`) is named by its position
+entry that can match no file (a leading `/` or `./`, a trailing `/`, a
+directory of the merge base without `/**`, or brackets that name nothing in
+the merge base, as in `src/*.[ch]`) is named by its position
 (#1448). The same grammar and notes hold for `review_strong_paths:`,
 `review_deep_paths:`, `review_risk_paths:` and `review_fast_paths:`; the
 first three can only raise a review's depth, so one bad entry there leaves

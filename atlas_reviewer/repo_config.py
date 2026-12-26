@@ -1961,7 +1961,9 @@ _FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 # A line that means to set a key but is not in the form the parsers read: a
 # leading space, a list bullet, a hyphen in the key, or a space before the
 # colon. The key letters are the exact form's own, so naming one carries no
-# author text, and an uppercase key stays prose, as above.
+# author text, and an uppercase key stays prose, as above. An example in an
+# indented code block is named too: it looks the same as a setting indented by
+# mistake, and an opt-out that is ignored in silence costs more than a note.
 _NEAR_KEY_LINE = re.compile(
     r"^[ \t]*(?:[-*+][ \t]+)?(review[-_][a-z0-9_-]{1,80})[ \t]*:"
 )
