@@ -11,7 +11,7 @@ description: >-
   (brandondees/code-quality-atlas) docs/runbooks/pr-review-automation.md
   ("Model B") for when to pick this over the event-triggered design.
 argument-hint: "<repo, or comma-separated repo list> [label/author filter] — a repo scope is required, not optional. A scheduled routine sweeping a dynamically-attached repo set should read that set from its own session/system-prompt repo-scope declaration each tick and pass it through explicitly (see body) rather than omitting this argument."
-allowed-tools: Task, Skill, Read, Grep, Glob, Bash, mcp__github__list_pull_requests, mcp__github__pull_request_read, mcp__github__get_file_contents, mcp__github__get_commit, mcp__github__list_commits, mcp__github__get_me, mcp__github__update_pull_request_branch, mcp__github__add_comment_to_pending_review, mcp__github__pull_request_review_write, mcp__github__add_issue_comment, mcp__github__add_reply_to_pull_request_comment, mcp__github__resolve_review_thread
+allowed-tools: Task, Skill, Read, Grep, Glob, Bash, mcp__github__list_pull_requests, mcp__github__pull_request_read, mcp__github__issue_read, mcp__github__get_file_contents, mcp__github__get_commit, mcp__github__list_commits, mcp__github__get_me, mcp__github__update_pull_request_branch, mcp__github__add_comment_to_pending_review, mcp__github__pull_request_review_write, mcp__github__add_issue_comment, mcp__github__add_reply_to_pull_request_comment, mcp__github__resolve_review_thread
 ---
 
 **`allowed-tools` above is intended to cover both the top-level sweep and every
