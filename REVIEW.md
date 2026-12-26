@@ -431,8 +431,18 @@ before anything of the review runs. The line is read from the repo's
 could carry its own setup commands would name installs into its own
 review's runner while the network is open), and it is the same
 fail-open-with-a-named-note read the other keys use. Without a line the
-runner stays deny-all from the start, exactly as before. A
-`review_setup_files:` line names the **default-branch files the setup
+runner stays deny-all from the start, exactly as before.
+
+A line holds at most 4 commands of at most 8 tokens each. A token holds
+only letters, digits and `_ . + / -`, is not a bare `.` or `..`, and is
+not an absolute path, so `pytest==8.1`, `.[dev]`, `--flag=value` and
+`npm run build:ci` are refused. Put version pins in a file, name it in
+`review_setup_files:`, and install it with `-r`. `-e .` could not work
+anyway: setup runs in a directory that holds only the declared files. When
+a line is refused, the review's note says which command and token it was
+and why.
+
+A `review_setup_files:` line names the **default-branch files the setup
 commands read** — a comma-separated list of repo-root-relative paths,
 each fetched from the same default branch (never the PR head) and
 uploaded into the runner's setup directory under its own name before

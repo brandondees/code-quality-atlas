@@ -620,6 +620,7 @@ _SETUP_FILE_NAME = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 # only from the default branch, run before any PR content exists, and
 # are the owner's own words.
 _SETUP_ARG_TOKEN = re.compile(r"[A-Za-z0-9_.+/-]{1,120}")
+_SETUP_ARG_CHARS = re.compile(r"[A-Za-z0-9_.+/-]+")
 # `review_setup_outputs:` (D1265, corrected by D1266): the paths a setup
 # leaves that the review's tools need, relative to the checkout
 # (`node_modules`, `vendor/bundle`) or to the runner's home (`~/.cargo`).
@@ -661,9 +662,21 @@ def _setup_files(raw: str | None) -> tuple[str, ...] | None:
     return tuple(files)
 
 
-def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
-    """The comma-separated declared commands of one line's value, or None
-    when the value is unusable, by the S7 proposal grammar's own rules --
+class _CommandError(ValueError):
+    """Why a setup or verify line's commands cannot be used (#1446): fixed
+    text and positions, never the token, which is the repo's own text."""
+
+    def __init__(self, reason: str, command: int = 0, token: int = 0) -> None:
+        where = f"command {command}" if command else "the line"
+        if token:
+            where += f", token {token}"
+        super().__init__(f"{where}: {reason}")
+
+
+def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...]:
+    """The comma-separated declared commands of one line's value, or a
+    `_CommandError` with the first thing that makes the value unusable, by
+    the S7 proposal grammar's own rules --
     empty, a token outside its grammar, a traversal-shaped argument
     token, more tokens or commands than the bounds, a program whose path
     the bridge's own path rule refuses, or the same command twice -- with
@@ -675,31 +688,46 @@ def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
     the grammar accepts, so it is unusable, like any other
     out-of-grammar token."""
     if raw is None or not raw.strip():
-        return None
+        raise _CommandError("it names no command")
     commands: list[tuple[str, ...]] = []
-    for piece in raw.split(","):
+    for number, piece in enumerate(raw.split(","), start=1):
         tokens = piece.split()
-        if not tokens or len(tokens) > _MAX_COMMAND_TOKENS:
-            return None
-        program, *args = tokens
-        if program not in (_SETUP_PLACEHOLDER, _SETUP_UV_PLACEHOLDER) and (
-            not _COMMAND_PROGRAM_TOKEN.fullmatch(program)
-            or path_problem(program) is not None
-        ):
-            return None
-        # `{python}` may also stand as an argument (`{uv} pip install
-        # --python {python} ...`): the controller's own resolved path,
-        # never a repo-named one.
-        if not all(
-            token == _SETUP_PLACEHOLDER or _setup_arg_ok(token) for token in args
-        ):
-            return None
+        if number > _MAX_SETUP_COMMANDS:
+            raise _CommandError(f"more than {_MAX_SETUP_COMMANDS} commands")
+        if not tokens:
+            raise _CommandError("no program", number)
+        if len(tokens) > _MAX_COMMAND_TOKENS:
+            raise _CommandError(f"more than {_MAX_COMMAND_TOKENS} tokens", number)
+        for at, token in enumerate(tokens, start=1):
+            reason = _setup_token_problem(token, program=at == 1)
+            if reason:
+                raise _CommandError(reason, number, at)
         if tuple(tokens) in commands:
-            return None
+            raise _CommandError("the same command twice", number)
         commands.append(tuple(tokens))
-    if len(commands) > _MAX_SETUP_COMMANDS:
-        return None
     return tuple(commands)
+
+
+def _setup_token_problem(token: str, *, program: bool) -> str:
+    """Why one token of a setup command is refused, or an empty string."""
+    # `{python}` may also stand as an argument (`{uv} pip install
+    # --python {python} ...`): the controller's own resolved path,
+    # never a repo-named one.
+    if token == _SETUP_PLACEHOLDER or (program and token == _SETUP_UV_PLACEHOLDER):
+        return ""
+    if token == _SETUP_UV_PLACEHOLDER:
+        return "{uv} can only be the program"
+    if not _SETUP_ARG_CHARS.fullmatch(token):
+        return "a character outside A-Z a-z 0-9 _ . + / -"
+    if token in _TRAVERSAL_ARGS:
+        return "a bare . or .."
+    if token.startswith("/"):
+        return "an absolute path"
+    if program:
+        if not _COMMAND_PROGRAM_TOKEN.fullmatch(token) or path_problem(token):
+            return "not a plain relative program path"
+        return ""
+    return "" if _setup_arg_ok(token) else "too long, or not a plain relative path"
 
 
 def _setup_arg_ok(token: str) -> bool:
@@ -772,10 +800,16 @@ def _unusable_setup_outputs_note(lines: int) -> str:
     )
 
 
-def _unusable_setup_note(lines: int) -> str:
+def _first_problem(problem: str) -> str:
+    """The end of an unusable commands line's note: where the first problem
+    is and what it is (#1446). Empty when the problem is a second line."""
+    return f". The first problem is in {problem}" if problem else ""
+
+
+def _unusable_setup_note(lines: int, problem: str = "") -> str:
     """The note for the offending `review_setup_commands:` lines: the key,
-    the condition, the count, and the default that stands -- no setup
-    phase -- and never any rejected value."""
+    the condition, the count, the default that stands -- no setup phase --
+    and the first problem, and never any rejected value."""
     if lines == 1:
         return (
             f"the reviewed repo's default-branch {REVIEW_MD} carries a "
@@ -784,7 +818,7 @@ def _unusable_setup_note(lines: int) -> str:
             "one line per key, the program token may be the {python} "
             "or {uv} placeholder); it is ignored and the runner runs no setup "
             "phase -- the execution tools stay as unavailable as they "
-            "were without one"
+            f"were without one{_first_problem(problem)}"
         )
     return (
         f"the reviewed repo's default-branch {REVIEW_MD} carries "
@@ -793,7 +827,7 @@ def _unusable_setup_note(lines: int) -> str:
         "commands, one line per key, the program token may be the "
         "{python} or {uv} placeholder); they are ignored and the runner runs no "
         "setup phase -- the execution tools stay as unavailable as they "
-        "were without one"
+        f"were without one{_first_problem(problem)}"
     )
 
 
@@ -870,6 +904,7 @@ def parse_setup_commands(text: str | None) -> SetupRead:
     files: tuple[str, ...] | None = None
     outputs: tuple[str, ...] | None = None
     commands_unusable = False
+    commands_problem = ""
     files_unusable = False
     outputs_unusable = False
     commands_lines = 0
@@ -879,8 +914,13 @@ def parse_setup_commands(text: str | None) -> SetupRead:
         match = SETUP_COMMANDS_LINE.match(line)
         if match is not None:
             commands_lines += 1
-            parsed_commands = _setup_commands(match.group(1))
-            if parsed_commands is None or commands is not None:
+            try:
+                parsed_commands = _setup_commands(match.group(1))
+            except _CommandError as exc:
+                commands_problem = commands_problem or str(exc)
+                commands_unusable = True
+                continue
+            if commands is not None:
                 commands_unusable = True
             else:
                 commands = parsed_commands
@@ -904,7 +944,7 @@ def parse_setup_commands(text: str | None) -> SetupRead:
                 outputs = parsed_outputs
     notes: list[str] = []
     if commands_unusable:
-        notes.append(_unusable_setup_note(commands_lines))
+        notes.append(_unusable_setup_note(commands_lines, commands_problem))
     if files_unusable or (files is not None and commands is None):
         notes.append(_unusable_setup_files_note(files_lines))
     if outputs_unusable or (outputs is not None and commands is None):
@@ -927,17 +967,17 @@ VERIFY_COMMANDS_LINE = re.compile(
 )
 
 
-def _unusable_verify_note(lines: int) -> str:
+def _unusable_verify_note(lines: int, problem: str = "") -> str:
     """The note for the offending `review_verify_commands:` lines: the
-    key, the condition, the count, and the default that stands -- no
-    verify commands -- and never any rejected value."""
+    key, the condition, the count, the default that stands -- no verify
+    commands -- and the first problem, and never any rejected value."""
     if lines == 1:
         return (
             f"the reviewed repo's default-branch {REVIEW_MD} carries a "
             "review_verify_commands: line it cannot use as the environment's "
             "verify commands (a comma-separated list of commands in the "
             "setup commands' grammar, one line per key); it is ignored and "
-            "the environment has no verify commands"
+            f"the environment has no verify commands{_first_problem(problem)}"
         )
     return (
         f"the reviewed repo's default-branch {REVIEW_MD} carries "
@@ -945,6 +985,7 @@ def _unusable_verify_note(lines: int) -> str:
         "environment's verify commands (a comma-separated list of commands "
         "in the setup commands' grammar, one line per key); they are "
         "ignored and the environment has no verify commands"
+        f"{_first_problem(problem)}"
     )
 
 
@@ -978,19 +1019,25 @@ def parse_verify_commands(text: str | None) -> VerifyRead:
         return DEFAULT_VERIFY
     commands: tuple[tuple[str, ...], ...] | None = None
     unusable = False
+    problem = ""
     lines = 0
     for line in setting_lines(text):
         match = VERIFY_COMMANDS_LINE.match(line)
         if match is None:
             continue
         lines += 1
-        parsed = _setup_commands(match.group(1))
-        if parsed is None or commands is not None:
+        try:
+            parsed = _setup_commands(match.group(1))
+        except _CommandError as exc:
+            problem = problem or str(exc)
+            unusable = True
+            continue
+        if commands is not None:
             unusable = True
         else:
             commands = parsed
     if unusable:
-        return VerifyRead((), (_unusable_verify_note(lines),))
+        return VerifyRead((), (_unusable_verify_note(lines, problem),))
     if commands is None:
         return DEFAULT_VERIFY
     return VerifyRead(commands)
