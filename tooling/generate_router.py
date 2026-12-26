@@ -8,12 +8,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
-
 from tooling.generate_common import (
     _escape_table_cell,
-    _gen_trailer,
     _generate_composition,
+    _skill_md,
     modes_section,
 )
 from tooling.manifest import Entrypoint, Manifest, Router
@@ -316,14 +314,6 @@ def build_router_md(manifest: Manifest) -> str:
     # this prose. Counting the manifest keeps the sentence true by construction
     # the next time a repo-shaped lens is added.
     n_repo_audits = sum(1 for s in manifest.skills if s.shape == "repo")
-    front = {
-        "name": r.name,
-        "description": r.description,
-        "provenance": {"taxonomy_version": manifest.taxonomy_version, "built_from": []},
-    }
-    fm = yaml.safe_dump(
-        front, sort_keys=False, default_flow_style=False, allow_unicode=True
-    ).strip()
     body = (
         f"# {r.name}\n\n"
         "## When to use\n\n"
@@ -333,7 +323,7 @@ def build_router_md(manifest: Manifest) -> str:
         + _routes_table_section(r)
         + _catalog_section(manifest)
     )
-    return f"---\n{fm}\n---\n\n{body}" + _gen_trailer()
+    return _skill_md(r.name, r.description, manifest.taxonomy_version, body)
 
 
 def generate_router(manifest: Manifest, skills_root: str = "skills") -> Path:

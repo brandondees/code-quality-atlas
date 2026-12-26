@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # tooling/generate_common.py
 """Helpers shared by the generate_skill / generate_router / generate_synthesizer /
-generate_collapsed modules: reference-file assembly, table-cell escaping, the
-diff/repo/decision/artifact scope line, depth-mode rendering, and category
+generate_collapsed modules: SKILL.md and reference-file assembly,
+table-cell escaping, the diff/repo/decision/artifact scope line, depth-mode rendering, and category
 ownership. Split out of tooling/generate.py so each generation concern's edits
 land in the file that owns it.
 
@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
+
+import yaml
 
 from tooling.manifest import Manifest, Skill
 from tooling.sections import extract_section, extract_subsection, strip_priority
@@ -111,6 +113,64 @@ def _gen_trailer(skill: Skill | None = None, *, with_examples: bool = False) -> 
     marker text and same `skill`/`with_examples` semantics, appended after the
     body instead of before it."""
     return "\n" + _gen_header(skill, with_examples=with_examples).rstrip("\n") + "\n"
+
+
+def _skill_md(
+    name: str,
+    description: str,
+    taxonomy_version: str,
+    body: str,
+    *,
+    built_from: list[dict] | None = None,
+    skill: Skill | None = None,
+) -> str:
+    """A whole generated SKILL.md: the YAML frontmatter, `body`, then the
+    generated-file trailer. `built_from` is the provenance `drift` checks, and
+    stays empty for a manifest-built skill (router, prepass, synthesizer,
+    collapsed entrypoint). `skill` is the lens the trailer cites research
+    sources for; without it the trailer cites the manifest."""
+    front = {
+        "name": name,
+        "description": description,
+        "provenance": {
+            "taxonomy_version": taxonomy_version,
+            "built_from": built_from or [],
+        },
+    }
+    fm = yaml.safe_dump(
+        front, sort_keys=False, default_flow_style=False, allow_unicode=True
+    ).strip()
+    return f"---\n{fm}\n---\n\n{body}" + _gen_trailer(skill)
+
+
+def _artifacts_section(skill: Skill, link_dir: str = "") -> str:
+    """The `## Artifacts` detect→rubric table of an artifact-shaped lens.
+    `link_dir` is where the rubric files sit relative to the linking file:
+    `reference/` from a standalone SKILL.md, empty from a collapsed bundle's
+    body.md, which sits beside them."""
+    rows = "\n".join(
+        f"| {_escape_table_cell(a.name)} | {_escape_table_cell(a.detect)} | "
+        f"[{link_dir}{a.slug}.md]({link_dir}{a.slug}.md) |"
+        for a in skill.artifacts
+    )
+    return (
+        "## Artifacts\n\n"
+        "Detect which artifact the change adds or touches, then open its rubric "
+        "and review the artifact against that published standard:\n\n"
+        "| Artifact | Activate when | Rubric to apply |\n"
+        "|---|---|---|\n"
+        f"{rows}\n\n"
+    )
+
+
+def _rubric_links(skill: Skill, link_dir: str = "") -> str:
+    """One `## Going deeper` bullet per artifact rubric; `link_dir` as in
+    `_artifacts_section`."""
+    return "".join(
+        f"- [{link_dir}{a.slug}.md]({link_dir}{a.slug}.md) — the rubric for "
+        f"{a.name}; open it on a presence hit and review against it.\n"
+        for a in skill.artifacts
+    )
 
 
 def build_reference(skill: Skill, kind: str, docs_root: str = ".") -> str:
@@ -273,6 +333,18 @@ def _strip_leading_frontmatter_and_going_deeper(full: str, source: str) -> str:
     return body
 
 
+def _seed_eval_json(skill_dir: Path, name: str) -> None:
+    """Write an empty `evals/eval.json` the first time a skill is generated,
+    and never overwrite it: an author's own scenarios survive every later
+    regeneration. The caller has already made the `evals/` directory."""
+    path = skill_dir / "evals" / "eval.json"
+    if not path.exists():
+        path.write_text(
+            json.dumps({"skills": [name], "scenarios": []}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+
 def _generate_composition(
     manifest: Manifest,
     name: str,
@@ -285,17 +357,11 @@ def _generate_composition(
     the manifest component's own `.name` field (e.g. `manifest.router.name`)
     — passed explicitly rather than re-derived here, since which manifest
     attribute holds it differs per caller and this helper has no way to know
-    which. `evals/eval.json` is seeded once, the first time this component is
-    generated, and never overwritten thereafter: an author's own scenarios,
-    once written, survive every later regeneration."""
+    which."""
     out = Path(skills_root, name)
     (out / "evals").mkdir(parents=True, exist_ok=True)
     (out / "SKILL.md").write_text(build_md(manifest), encoding="utf-8")
-    if not (out / "evals" / "eval.json").exists():
-        (out / "evals" / "eval.json").write_text(
-            json.dumps({"skills": [name], "scenarios": []}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    _seed_eval_json(out, name)
     return out
 
 

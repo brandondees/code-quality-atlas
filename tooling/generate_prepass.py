@@ -10,12 +10,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
-
 from tooling.generate_common import (
     _escape_table_cell,
-    _gen_trailer,
     _generate_composition,
+    _skill_md,
     _strip_leading_frontmatter_and_going_deeper,
 )
 from tooling.manifest import Manifest, Prepass
@@ -27,14 +25,6 @@ def build_prepass_md(manifest: Manifest) -> str:
     is triggered by manifest edits, not docs drift."""
     p = manifest.prepass
     assert p is not None, "callers guard on manifest.prepass is not None"
-    front = {
-        "name": p.name,
-        "description": p.description,
-        "provenance": {"taxonomy_version": manifest.taxonomy_version, "built_from": []},
-    }
-    fm = yaml.safe_dump(
-        front, sort_keys=False, default_flow_style=False, allow_unicode=True
-    ).strip()
     router_name = manifest.router.name if manifest.router else "choosing-review-lenses"
     synth_name = (
         manifest.synthesizer.name
@@ -64,7 +54,7 @@ def build_prepass_md(manifest: Manifest) -> str:
         "- Each lens's own `reference/tool-rules.md` — the specific rule ids in "
         "that lens's domain, for wiring a tool up in a repo that has none.\n"
     )
-    return f"---\n{fm}\n---\n\n{body}" + _gen_trailer()
+    return _skill_md(p.name, p.description, manifest.taxonomy_version, body)
 
 
 def _why_section() -> str:
