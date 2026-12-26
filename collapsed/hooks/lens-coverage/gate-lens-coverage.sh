@@ -116,15 +116,17 @@ posted_text="$(printf '%s' "$input" | jq -r '[.tool_input | .. | strings] | join
 
 # The finding-line convention (skills/synthesizing-review-findings/examples.md):
 # "... (lens-slug)", or several for a finding more than one lens raised. Take
-# every bracketed group, split it as a list, then keep only the items that are
-# exactly a lens name.
+# every bracketed group (and what is left of an outer one without its inner
+# one), split it as a list, cut a note after a colon or a dash, then keep only
+# the items that are exactly a lens name. A slash splits only with spaces around
+# it, so a path is no citation.
+one_line="$(printf '%s' "$posted_text" | tr '\n' ' ')"
 cited_lenses="$(
-  printf '%s' "$posted_text" \
-    | tr '\n' ' ' \
+  printf '%s\n' "$one_line" "$(printf '%s' "$one_line" | sed 's/([^()]*)//g')" \
     | grep -oE '\([^()]*\)' \
-    | sed -E 's/[()`*]//g; s/ and /,/g' \
+    | sed -E 's/[()`*]//g; s: (and|/) :,:g' \
     | tr ',;+&' '\n' \
-    | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
+    | sed -E 's/(:| - | – | — ).*$//; s/^[[:space:]]+//; s/[[:space:]]+$//' \
     | grep -Fx -f "$lens_list" \
     | sort -u
 )"
@@ -143,7 +145,7 @@ $cited_lenses
 EOF
 
 if [ -n "$missing" ]; then
-  printf 'atlas-lens-coverage: this post attributes finding(s) to%s, but that lens'"'"'s body.md/SKILL.md was never loaded this session. Load reference/lenses/<lens>/body.md, invoke skills/<lens>/SKILL.md as a Skill, or Read it directly, for each lens before attributing a finding to it, or drop the attribution if the finding did not actually come from that lens'"'"'s checklist.\n' "$missing" >&2
+  printf 'atlas-lens-coverage: this post attributes finding(s) to%s, but that lens'"'"'s body.md/SKILL.md was never loaded this session. Load reference/lenses/<lens>/body.md, invoke skills/<lens>/SKILL.md as a Skill, or Read it directly, for each lens before attributing a finding to it, or drop the attribution if the finding did not actually come from that lens'"'"'s checklist. If the post only lists lenses that did not run, write that list without brackets: a lens name in brackets reads as an attribution.\n' "$missing" >&2
   exit 2
 fi
 

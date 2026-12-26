@@ -985,10 +985,9 @@ def _installed_copy(home, folder, *, recorded):
     return copy, outer
 
 
-def _build_note(copy, home):
-    result = _run(
-        copy / "hooks" / "route.sh", home, "", {"CLAUDE_PLUGIN_ROOT": str(copy)}
-    )
+def _build_note(copy, home, env_extra=None):
+    env = {"CLAUDE_PLUGIN_ROOT": str(copy), **(env_extra or {})}
+    result = _run(copy / "hooks" / "route.sh", home, "", env)
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
     return context.partition("(code-quality-atlas build ")[2].partition(")")[0]
 
@@ -1010,6 +1009,25 @@ def test_installed_copy_reports_the_commit_claude_code_recorded(tmp_path):
     _run(copy / "hooks" / LOG_HOOK.name, tmp_path, _SKILL_INPUT, env_extra=env)
     log = _learnings_dir(tmp_path) / "invocations.jsonl"
     assert json.loads(log.read_text())["plugin_sha"] == _RECORDED_SHA
+
+
+def test_installed_copy_ignores_a_git_dir_the_caller_exported(tmp_path):
+    copy, _ = _installed_copy(tmp_path, "0.1.0", recorded=False)
+    env = {"GIT_DIR": str(tmp_path / ".git"), "GIT_WORK_TREE": str(copy)}
+    assert _build_note(copy, tmp_path, env) == "unknown"
+
+
+def test_installed_copy_with_two_recorded_commits_is_unknown(tmp_path):
+    copy, _ = _installed_copy(tmp_path, "0.1.0", recorded=True)
+    records = tmp_path / ".claude" / "plugins" / "installed_plugins.json"
+    data = json.loads(records.read_text())
+    entries = data["plugins"]["code-quality-atlas@m"]
+    entries.append({**entries[1], "scope": "user"})
+    records.write_text(json.dumps(data))
+    assert _build_note(copy, tmp_path) == _RECORDED_SHA[:12]
+    entries[2]["gitCommitSha"] = "e" * 40
+    records.write_text(json.dumps(data))
+    assert _build_note(copy, tmp_path) == "unknown"
 
 
 def test_installed_copy_falls_back_to_a_commit_named_cache_folder(tmp_path):
@@ -1367,10 +1385,29 @@ def test_gate_checks_every_lens_in_a_bracketed_list(tmp_path):
         "`hunting-silent-failures`, `checking-restraint`",
         "checking-restraint and hunting-silent-failures",
         "checking-restraint + hunting-silent-failures",
+        "checking-restraint / hunting-silent-failures",
+        "hunting-silent-failures: confirmed",
+        "hunting-silent-failures — high, checking-restraint",
+        "checking-restraint, hunting-silent-failures (new)",
     ):
         result = _run_gate(tmp_path, _gate_body(cited))
         assert result.returncode == 2, cited
         assert "to hunting-silent-failures," in result.stderr
+
+
+def test_gate_says_how_to_list_lenses_that_did_not_run(tmp_path):
+    # A coverage section names them; in brackets the names read as citations.
+    _enable_gate(tmp_path)
+    _record_prior_read(tmp_path, "checking-restraint")
+    not_run = "reviewing-llm-integration, reviewing-agentic-safety"
+    for text, code in (
+        (f"Not selected ({not_run}): no model call.", 2),
+        (f"Not selected: {not_run} (no model call).", 0),
+    ):
+        stdin = json.dumps({"session_id": "s1", "tool_input": {"body": text}})
+        result = _run_gate(tmp_path, stdin)
+        assert result.returncode == code
+        assert ("write that list without brackets" in result.stderr) == (code == 2)
 
 
 def test_gate_does_not_read_a_bracketed_path_as_a_citation(tmp_path):
@@ -1421,6 +1458,7 @@ def test_gate_that_is_on_but_cannot_check_says_so(tmp_path):
     [
         "feedback: local <!-- agreed in June -->",
         "- feedback: local",
+        "* feedback: local",
         'feedback: "local"',
         "feedback: 'local'  # note",
         "<!-- a --> feedback: local <!-- b",

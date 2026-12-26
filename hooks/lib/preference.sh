@@ -9,9 +9,9 @@
 # _code_quality_atlas_preference FILE KEY "VALUE VALUE ..." prints the first
 # `KEY: VALUE` line's value that is one of the listed ones, or nothing. Text in
 # an HTML comment does not count (the template ships its examples that way), a
-# trailing `# ...` note is dropped, and a list dash before the key or quotes
-# around the value make no difference. Callers treat "nothing" as off; a line
-# that is there but has no listed value says so on stderr (#1551).
+# trailing `# ...` note is dropped, and a list mark (`-`, `*`) before
+# the key or quotes around the value make no difference. Callers treat "nothing"
+# as off; a line that is there but has no listed value says so on stderr (#1551).
 #
 # bash 3.2 compatible (macOS default).
 
@@ -39,7 +39,7 @@ _code_quality_atlas_preference() {
         }
       }
       sub(/#.*$/, "", line)
-      sub(/^[ \t]*(-[ \t]+)?/, "", line)
+      sub(/^[ \t]*([-*][ \t]+)?/, "", line)
       if (index(line, key ":") != 1) next
       value = substr(line, length(key) + 2)
       gsub(/^[ \t]+|[ \t\r]+$/, "", value)
