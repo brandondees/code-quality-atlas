@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # tests/test_rebase_identity.py
 """tooling/rebase_identity.py at its own level. Exit 0 must mean that the
-rebased head is, outside docs/, exactly the clean rebase of the approved head.
+rebased head is, outside docs/, exactly the new main plus the approved head's
+change.
 So each construction that once got a wrong exit 0 is pinned here: from review
 round 1 mode bits, missing end-of-file newlines, moved positions and an ambient
 external diff driver; from #1542 line endings, text after a form feed, a --repo
-subdirectory, ignored submodules and a change re-applied at its old line. The
+subdirectory, ignored submodules and a change re-applied at its old line; from
+its review a file lost through a directory rename and a merge driver. The
 misuses must fail closed: an unknown ref, an unrelated history, and an old head
 that is not a pre-rebase head. The legitimate paths are pinned too: the
 docs-only rebase that proves identical, a rename, a binary file, a multi-commit
@@ -342,7 +344,7 @@ def test_an_ambient_external_diff_driver_cannot_empty_the_proof(
 
 def test_ambient_settings_cannot_hide_a_path_from_the_proof(tmp_path: Path) -> None:
     """Rename, relative-path and submodule settings each change what git
-    merges or lists; the check pins them, so the verdicts stay."""
+    merges or lists; the check asks git for neither, so the verdicts stay."""
     repo = _repo(tmp_path / "repo")
     _base_state(repo)
     old_head = _topic_with_code_and_docs(repo)
@@ -608,6 +610,140 @@ def test_main_adding_lines_above_the_change(tmp_path: Path) -> None:
     assert not check(old_head, "main", repo).ok
 
 
+def _topic_adds_a_file_to_lib(repo: Path) -> str:
+    """Main moves lib/ under docs/ while the approved head adds a file to it.
+    Left on main; returns the approved head."""
+    _base_state(repo)
+    (repo / "lib").mkdir()
+    (repo / "lib" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    _commit(repo, "base: a library")
+    _git(repo, "checkout", "-b", "topic")
+    (repo / "lib" / "new.py").write_text("approved = True\n", encoding="utf-8")
+    _commit(repo, "topic: add a library file")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "main")
+    _git(repo, "mv", "lib", "docs/lib")
+    _commit(repo, "main: move the library under docs/")
+    return old_head
+
+
+@pytest.mark.parametrize("setting", ["conflict", "true", "false"])
+def test_a_directory_rename_into_docs_does_not_exempt_the_code(
+    tmp_path: Path, setting: str
+) -> None:
+    """Git puts the approved file where main moved its folder, which is under
+    docs/, where nothing is compared. Lost or moved there, it did not arrive."""
+    repo = _repo(tmp_path / "repo")
+    old_head = _topic_adds_a_file_to_lib(repo)
+    _git(repo, "config", "merge.directoryRenames", setting)
+    _git(repo, "checkout", "-b", "rebased")
+    _git(repo, "commit", "--allow-empty", "-m", "the topic, its file dropped")
+    report = check(old_head, "main", repo)
+    assert not report.ok
+    assert "only the approved head changed ['lib/new.py']" in report.detail
+    (repo / "docs" / "lib" / "new.py").write_text("approved = True\n", "utf-8")
+    _commit(repo, "the topic, its file under docs/")
+    assert not check(old_head, "main", repo).ok
+
+
+def test_a_file_one_side_moved_and_the_other_edited_is_refused(
+    tmp_path: Path,
+) -> None:
+    """Stricter than the rebase, which is clean here and carries the edit into
+    the renamed file: the check follows no rename, so it has no answer."""
+    repo = _repo(tmp_path / "repo")
+    lines = [f"line{n} = {n}\n" for n in range(1, 10)]
+    (repo / "code.py").write_text("".join(lines), encoding="utf-8")
+    _commit(repo, "base")
+    _git(repo, "checkout", "-b", "topic")
+    (repo / "code.py").write_text("".join(["top = 0\n", *lines[1:]]), "utf-8")
+    _commit(repo, "topic: edit the file")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "main")
+    _git(repo, "mv", "code.py", "moved.py")
+    _commit(repo, "main: rename the file")
+    _rebase_topic_onto_main(repo)
+    assert "top = 0" in (repo / "moved.py").read_text(encoding="utf-8")
+    report = check(old_head, "main", repo)
+    assert not report.ok
+    assert "no clean merge): ['code.py']" in report.detail
+
+
+def test_only_the_docs_directory_itself_is_exempt(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    old_head = _rebased_topic(repo, b"value = 2\n")
+    (repo / "docs_gen.py").write_text("x\n", encoding="utf-8")
+    _commit(repo, "a root file whose name starts with docs")
+    report = check(old_head, "main", repo)
+    assert "['docs_gen.py']" in report.detail
+
+
+@pytest.mark.parametrize("driver", ["union", "keep-mains"])
+def test_a_merge_driver_cannot_settle_a_code_conflict(
+    tmp_path: Path, driver: str
+) -> None:
+    """A driver makes a real conflict merge "cleanly", or drops the approved
+    side without a word. The rebase runs with it; the check does not."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _git(repo, "config", "merge.keep-mains.driver", "true")
+    (repo / ".git" / "info" / "attributes").write_text(f"*.py merge={driver}\n")
+    old_head = _topic_with_code_and_docs(repo)
+    _git(repo, "checkout", "main")
+    (repo / "code.py").write_text("value = 9\n", encoding="utf-8")
+    _commit(repo, "main: change the same line")
+    _rebase_topic_onto_main(repo)
+    report = check(old_head, "main", repo)
+    assert not report.ok
+    assert "conflicts outside docs/" in report.detail
+
+
+@pytest.mark.parametrize("kind", ["binary", "mode", "added-twice"])
+def test_two_changes_with_no_text_merge_are_refused(tmp_path: Path, kind: str) -> None:
+    """Even when HEAD keeps the approved side whole."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    name = "new.py" if kind == "added-twice" else "code.py"
+    if kind == "binary":
+        (repo / name).write_bytes(b"\0 base")
+        _commit(repo, "base: a binary file")
+    _git(repo, "checkout", "-b", "topic")
+    (repo / name).write_bytes(b"\0 topic" if kind == "binary" else b"topic\n")
+    _commit(repo, "topic: change the file")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "main")
+    if kind == "mode":
+        (repo / name).chmod(0o755)
+    else:
+        (repo / name).write_bytes(b"\0 main" if kind == "binary" else b"main\n")
+    _commit(repo, "main: change the file")
+    _git(repo, "checkout", "-b", "rebased")
+    _git(repo, "checkout", old_head, "--", name)
+    _commit(repo, "the topic's side")
+    report = check(old_head, "main", repo)
+    assert f"no clean merge): ['{name}']" in report.detail
+
+
+def test_only_the_approved_heads_net_change_counts(tmp_path: Path) -> None:
+    """The limit D1003 states: a change the branch made and took back is not
+    part of what must arrive, though a rebase replays both commits."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _git(repo, "checkout", "-b", "topic")
+    for value in (2, 1):
+        (repo / "code.py").write_text(f"value = {value}\n", encoding="utf-8")
+        _commit(repo, f"topic: value {value}")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "main")
+    (repo / "code.py").write_text("value = 2\n", encoding="utf-8")
+    _commit(repo, "main: the same change")
+    _git(repo, "checkout", "-b", "rebased")
+    assert check(old_head, "main", repo).ok
+    (repo / "code.py").write_text("value = 1\n", encoding="utf-8")
+    _commit(repo, "the value a replay ends on")
+    assert not check(old_head, "main", repo).ok
+
+
 def test_only_a_conflict_inside_docs_may_be_resolved(tmp_path: Path) -> None:
     """A docs conflict is the case the fast path exists for. A code conflict is
     never proven, not even when HEAD keeps the approved side of it whole."""
@@ -627,7 +763,7 @@ def test_only_a_conflict_inside_docs_may_be_resolved(tmp_path: Path) -> None:
         report = check(old_head, "main", repo)
         assert report.ok is ok, report.detail
         if not ok:
-            assert "conflicts outside docs/: ['code.py']" in report.detail
+            assert "no clean merge): ['code.py']" in report.detail
 
 
 def test_an_unknown_ref_raises_instead_of_guessing(tmp_path: Path) -> None:
@@ -701,38 +837,41 @@ def test_every_git_failure_the_check_can_hit_surfaces_as_cannot_verify(
     IdentityError (exit 2, cannot verify), never as a crash or a verdict.
     The fake _run fails exactly one command shape per pass and lets the
     rest run for real."""
-    import subprocess as real_subprocess
-
     import tooling.rebase_identity as module
 
     repo = _repo(tmp_path / "repo")
-    _base_state(repo)
-    old_head = _topic_with_code_and_docs(repo)
-    _main_moves_docs_forward(repo)
+    lines = [f"line{n} = {n}\n" for n in range(1, 10)]
+    (repo / "code.py").write_text("".join(lines), encoding="utf-8")
+    _commit(repo, "base")
+    _git(repo, "checkout", "-b", "topic")
+    (repo / "code.py").write_text("".join(["top = 0\n", *lines[1:]]), "utf-8")
+    _commit(repo, "topic: edit the top")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "main")
+    (repo / "code.py").write_text("".join([*lines[:-1], "end = 0\n"]), "utf-8")
+    _commit(repo, "main: edit the end")
     _rebase_topic_onto_main(repo)
+    assert check(old_head, "main", repo).ok
     real_run = module._run
 
-    def _fake(fail_when):
-        def run(repo_arg, args, **kwargs):
-            if fail_when(args):
-                return real_subprocess.CompletedProcess(
-                    args, 128, stdout="", stderr="boom"
-                )
-            return real_run(repo_arg, args, **kwargs)
+    def _failing(command: list[str]):
+        def run(repo_arg, args, stdin=b""):
+            if args[: len(command)] == command:
+                return subprocess.CompletedProcess(args, 128, b"", b"boom")
+            return real_run(repo_arg, args, stdin)
 
         return run
 
-    cases = [
-        # the is-ancestor probe
-        lambda args: args[:2] == ["merge-base", "--is-ancestor"],
-        # the merge-base lookup
-        lambda args: args[0] == "merge-base" and args[1] != "--is-ancestor",
-        # the clean rebase, as on a git without `merge-tree --write-tree`
-        lambda args: "merge-tree" in args,
-        # the tree comparison
-        lambda args: args[0] == "diff-tree",
-    ]
-    for fail_when in cases:
-        monkeypatch.setattr(module, "_run", _fake(fail_when))
-        with pytest.raises(IdentityError, match="failed"):
+    for command in (
+        ["merge-base", "--is-ancestor"],
+        ["merge-base", old_head],
+        ["ls-tree"],
+        ["cat-file"],
+        ["hash-object"],
+    ):
+        monkeypatch.setattr(module, "_run", _failing(command))
+        with pytest.raises(IdentityError, match=f"{command[0]}.* failed: boom"):
             check(old_head, "main", repo)
+    # The one command whose error looks like a conflict: refused all the same.
+    monkeypatch.setattr(module, "_run", _failing(["merge-file"]))
+    assert not check(old_head, "main", repo).ok
