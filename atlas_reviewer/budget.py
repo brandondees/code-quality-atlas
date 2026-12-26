@@ -585,19 +585,24 @@ def repo_daily_budget_usd(env: Mapping[str, str]) -> Decimal:
     operator setting that is unusable stops the deployment, the way the
     other operator variables' loaders do, instead of silently unbounding
     or zeroing every repo's day."""
-    raw = env.get(ENV_REPO_DAILY_BUDGET_USD)
+    return positive_dollars(
+        env, ENV_REPO_DAILY_BUDGET_USD, DEFAULT_REPO_DAILY_BUDGET_USD
+    )
+
+
+def positive_dollars(env: Mapping[str, str], name: str, default: Decimal) -> Decimal:
+    """An operator's dollar setting `name`: `default` when unset or empty,
+    and a `ValueError` naming the variable when it is not a positive amount."""
+    raw = env.get(name)
     if raw is None or raw == "":
-        return DEFAULT_REPO_DAILY_BUDGET_USD
+        return default
+    refusal = f"{name} must be a positive dollar amount, not {raw!r}"
     try:
         value = Decimal(raw)
     except ArithmeticError:
-        raise ValueError(
-            f"{ENV_REPO_DAILY_BUDGET_USD} must be a positive dollar amount, not {raw!r}"
-        ) from None
+        raise ValueError(refusal) from None
     if not value.is_finite() or value <= 0:
-        raise ValueError(
-            f"{ENV_REPO_DAILY_BUDGET_USD} must be a positive dollar amount, not {raw!r}"
-        )
+        raise ValueError(refusal)
     return value
 
 
