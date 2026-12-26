@@ -336,7 +336,7 @@ _SEVERITY = r"(?:blocker|major|minor|nit)s?\b"
 _SEVERITY_LABEL = re.compile(
     r"\b(?:Blocker|Major|Minor|Nit|BLOCKER|MAJOR|MINOR|NIT)s?\b"
     r"|[:(\[]\s*(?:(?:blocker|nit)s?\b|(?:major|minor)s?\b"
-    r"(?!-?\s*(?!(?:issue|finding|bug|defect|problem|flaw|risk)s?\b)\w))"
+    r"(?!-?\s*(?!(?:issue|finding|bug|defect|problem|flaw)s?\b)\w))"
 )
 _SEVERITIES = (
     rf"{_SEVERITY}(?:(?:\s*[,/]\s*|\s+)(?:(?:or|and|nor)\s+)?{_SEVERITY})*"

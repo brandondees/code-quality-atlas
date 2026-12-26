@@ -178,8 +178,8 @@ _SIBLING_LOOKED_LABEL = re.compile(rf"({_LOOKED}):(?=\s)", re.IGNORECASE)
 _SIBLING_LOOKED = re.compile(
     rf"^\W*(?:(?:i|we|also|only)\s+)?{_LOOKED}"
     # "checked lines 40 and 52, both share the bug" names two siblings, and
-    # "checked lines 40 and 52 for the same bug" none.
-    r"(?!(?:(?!\bfor\b).)*\b(?:same|shares?|bugs?|broken|unguarded|missing|lacks?"
+    # "checked lines 40 and 52 for the same bug" or ", no bugs" none.
+    r"(?!(?:(?!\b(?:for|no|none|nothing|neither)\b).)*\b(?:same|shares?|bugs?|broken|unguarded|missing|lacks?"
     r"|fails?|(?:not|never)\s+(?:yet\s+)?guarded|(?:is|are)n['\u2019]t\s+guarded)\b)"
     # "lines 10 and 20 are guarded", and never "are never guarded".
     r"|^(?!.*(?:\b(?:not|never|none|neither|nor|no)\b|n['\u2019]t\b))"

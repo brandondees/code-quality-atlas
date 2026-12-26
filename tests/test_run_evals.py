@@ -186,6 +186,7 @@ def test_assemble_context_raises_when_reference_dir_is_only_deeper_files(tmp_pat
         "No findings.\n\n- Blocker: zero\n- Major: \u2014",
         "No findings.\n\nMajor: \u2014\n\nThe change is small.",
         "No findings. Minor version bump only.",
+        "No findings: minor risk only, contained change.",
         # A severity ruled out, or an adjective.
         "No findings: minor version bump only, behaviour unchanged.",
         "No findings at Major or above.",
