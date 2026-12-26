@@ -4,10 +4,13 @@ tier, and a sensitive path raises it."""
 
 from __future__ import annotations
 
+from argparse import Namespace
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
+from atlas_reviewer import cli
 from atlas_reviewer.model_tier import (
     ENV_FAST_WALL_FACTOR,
     ENV_MODEL_FAST,
@@ -24,6 +27,13 @@ from atlas_reviewer.model_tier import (
     tier_models,
     tier_wall_factors,
     tiers_fit_sources,
+)
+from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.repo_config import (
+    CeilingRead,
+    LensPreferencesRead,
+    ModelTierRead,
+    RepoConfig,
 )
 
 TIERED = {
@@ -254,3 +264,67 @@ def test_a_tier_scale_only_raises():
     ):
         with pytest.raises(ValueError):
             TierScale(**bad)
+
+
+class _Provider:
+    """A live provider whose endpoint list has no row for ``unread``."""
+
+    def __init__(self, unread: tuple[str, ...]) -> None:
+        self.unread = unread
+        self.route = SimpleNamespace(model_id="vendor/standard-1", providers=("p",))
+
+    def configure(self, route) -> None:
+        self.route = route
+
+    def load_terms(self):
+        if self.route.model_id in self.unread:
+            raise BoundaryError("no eligible endpoint")
+        rate = Decimal(1)
+        return SimpleNamespace(input_rate=rate, completion_rate=rate), None
+
+
+@pytest.mark.parametrize(
+    ("asked", "unread", "tier", "model"),
+    [
+        ({}, ("vendor/large-1",), STANDARD, "vendor/standard-1"),
+        ({"tier": FAST}, ("vendor/large-1",), FAST, "vendor/small-1"),
+        ({"fast_paths": ("*",)}, ("vendor/large-1",), FAST, "vendor/small-1"),
+        # As a review without the mode: its own endpoint check then refuses.
+        (
+            {"tier": FAST},
+            ("vendor/large-1", "vendor/small-1"),
+            FAST,
+            "vendor/small-1",
+        ),
+        # Strong was asked for, so nothing falls back.
+        ({"tier": STRONG}, ("vendor/large-1",), STRONG, "vendor/large-1"),
+        ({"tier": FAST}, (), STRONG, "vendor/large-1"),
+    ],
+)
+def test_a_mode_that_cannot_have_strong_leaves_the_review_its_own_model(
+    asked, unread, tier, model
+):
+    """#1541: only a review on the standard tier fell back. One on the fast
+    tier stayed on a route that could not be read, and lost every call."""
+    args = Namespace(
+        model=None, provider="openrouter", providers="amazon-bedrock",
+        allow_safety_retention=False, no_require_zdr=False,
+    )  # fmt: skip
+    env = {
+        ENV_MODEL_FAST: "vendor/small-1",
+        ENV_MODEL_STRONG: "vendor/large-1",
+        "ATLAS_REVIEW_MODE_MAX": "deep",
+    }
+    config = RepoConfig(
+        CeilingRead(None, ""),
+        LensPreferencesRead(None, ""),
+        model_tier=ModelTierRead(mode="deep", **asked),
+    )
+    provider = _Provider(unread)
+    choice, scale = cli._model_tier(args, env, config, ("a.py",), provider)
+    assert (choice.tier, provider.route.model_id) == (tier, model)
+    assert choice.mode == "deep" and scale.tier == tier
+    fell_back = f"so the review ran on the {tier} model" in choice.note
+    assert fell_back == (tier != STRONG)
+    if choice.model is not None:
+        assert f"ran on the {tier} model tier, {model}" in choice.note
