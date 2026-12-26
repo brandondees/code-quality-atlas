@@ -188,12 +188,7 @@ class SettingsApp:
         ):
             return self._rate_limited(WRITE_WINDOW_S)
         submitted = form.get("csrf", "")
-        # Compared as encoded bytes: `compare_digest` refuses non-ASCII
-        # `str` outright, and a hostile token is not allowed to become
-        # a 500 — it is just a mismatch (#794's review's sibling check).
-        if not submitted or not hmac.compare_digest(
-            submitted.encode("utf-8"), session.csrf.encode("utf-8")
-        ):
+        if not submitted or not _same_text(submitted, session.csrf):
             return self._page(pages.error_page("Refused", CSRF_REFUSED), 403)
         handler = self.actions().get(action)
         if handler is None:
@@ -206,9 +201,6 @@ class SettingsApp:
                 GitHubUser(session.user_id or 0, session.login or ""), session
             )
             covered = self._require_gate()
-        except AuthorizationRefused as refused:
-            return refused.response
-        try:
             # The gate's just-verified coverage rides along: a refusal
             # re-render shows the real count, not a hardcoded zero.
             return handler(session, form, covered)
@@ -368,43 +360,34 @@ class SettingsApp:
     def _post_tier_floor(
         self, session: Session, form: dict[str, str], covered: int
     ) -> Response:
-        raw = form.get("tier_floor", "").strip()
-        if raw not in ("", *TIERS):
-            return self._settings_render(session, TIER_FLOOR_REFUSED, 400, covered)
-        floor = raw or None
-        self._write(
+        return self._write_choice(
             session,
+            form.get("tier_floor", ""),
+            TIERS,
+            TIER_FLOOR_REFUSED,
             "set-tier-floor",
-            lambda: self.store.set_tier_floor(self.config.installation_id, floor),
+            self.store.set_tier_floor,
             covered,
         )
-        return self._redirect("/settings")
 
     def _post_mode_cap(
         self, session: Session, form: dict[str, str], covered: int
     ) -> Response:
-        raw = form.get("mode_cap", "").strip()
-        if raw not in ("", *MODES):
-            return self._settings_render(session, MODE_CAP_REFUSED, 400, covered)
-        cap = raw or None
-        self._write(
+        return self._write_choice(
             session,
+            form.get("mode_cap", ""),
+            MODES,
+            MODE_CAP_REFUSED,
             "set-review-mode-cap",
-            lambda: self.store.set_review_mode_cap(self.config.installation_id, cap),
+            self.store.set_review_mode_cap,
             covered,
         )
-        return self._redirect("/settings")
 
     def _post_delete(
         self, session: Session, form: dict[str, str], covered: int
     ) -> Response:
         confirm = form.get("confirm", "").strip()
-        # Compared as encoded bytes: `compare_digest` refuses non-ASCII
-        # `str` outright, and a hostile confirm value is not allowed to
-        # become a 500 — it is just a mismatch.
-        if not hmac.compare_digest(
-            confirm.encode("utf-8"), DELETE_CONFIRM_WORD.encode("utf-8")
-        ):
+        if not _same_text(confirm, DELETE_CONFIRM_WORD):
             return self._settings_render(session, DELETE_MISMATCH, 400, covered)
         try:
             self._write(
@@ -433,6 +416,29 @@ class SettingsApp:
         return self._redirect("/", set_cookie=cleared_cookie_header())
 
     # ---- shared write plumbing -------------------------------------
+
+    def _write_choice(
+        self,
+        session: Session,
+        submitted: str,
+        choices: tuple[str, ...],
+        refusal: str,
+        action: str,
+        setter: Callable[[str, str | None], object],
+        covered: int,
+    ) -> Response:
+        """A setting picked from a closed list: an empty value clears
+        it, and anything outside the list is refused before the store."""
+        value = submitted.strip()
+        if value not in ("", *choices):
+            return self._settings_render(session, refusal, 400, covered)
+        self._write(
+            session,
+            action,
+            lambda: setter(self.config.installation_id, value or None),
+            covered,
+        )
+        return self._redirect("/settings")
 
     def _write(
         self,
@@ -473,13 +479,13 @@ class SettingsApp:
             self.audit.record(action, self.config.installation_id, session.user_id or 0)
         except OSError as exc:
             raise AuthorizationRefused(
-                Response(
-                    500,
+                self._page(
                     pages.error_page(
                         "Audit gap",
                         "the change was applied but could not be recorded "
                         "in the audit log",
-                    ).encode("utf-8"),
+                    ),
+                    500,
                 )
             ) from exc
         if unconfirmed:
@@ -600,12 +606,7 @@ class SettingsApp:
             or session.signed_in
             or session.state is None
             or not state
-            # Compared as encoded bytes: `compare_digest` refuses
-            # non-ASCII `str` outright, and a hostile state is not
-            # allowed to become a 500 — it is just a mismatch.
-            or not hmac.compare_digest(
-                state.encode("utf-8"), session.state.encode("utf-8")
-            )
+            or not _same_text(state, session.state)
         ):
             return self._page(pages.error_page("Refused", LOGIN_FAILED), 403)
         if not code:
@@ -743,16 +744,10 @@ class SettingsApp:
             consent_acknowledged_at=(
                 record.consent_acknowledged_at if record is not None else None
             ),
-            daily_cap_usd=(
-                None
-                if record is None or record.daily_cap_usd is None
-                else _cap_text(record.daily_cap_usd)
-            ),
+            daily_cap_usd=(None if record is None else _cap_text(record.daily_cap_usd)),
             csrf=csrf,
             review_ceiling_usd=(
-                None
-                if record is None or record.review_ceiling_usd is None
-                else _cap_text(record.review_ceiling_usd)
+                None if record is None else _cap_text(record.review_ceiling_usd)
             ),
             review_wall_s=None if record is None else record.review_wall_s,
             model_tier_floor=None if record is None else record.model_tier_floor,
@@ -794,11 +789,18 @@ class SettingsApp:
         return self._page(pages.error_page("Not found", "there is no such page"), 404)
 
 
-def _cap_text(cap: object) -> str:
+def _same_text(submitted: str, expected: str) -> bool:
+    """A constant-time comparison of visitor input with the expected
+    value. Compared as encoded bytes: `compare_digest` refuses non-ASCII
+    `str` outright, and a hostile value is not allowed to become a 500 —
+    it is just a mismatch (#794's review's sibling check)."""
+    return hmac.compare_digest(submitted.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _cap_text(cap: Decimal | None) -> str | None:
     """The stored cap as the page shows it — a schema-validated decimal
-    the store already accepted, formatted plainly."""
-    assert isinstance(cap, Decimal)
-    return f"{cap:f}"
+    the store already accepted, formatted plainly; None when unset."""
+    return None if cap is None else f"{cap:f}"
 
 
 def parse_form(body: bytes) -> dict[str, str]:
