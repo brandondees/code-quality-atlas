@@ -216,6 +216,7 @@ from atlas_reviewer.lens_loop import (
     GAP_STATUSES,
     AgenticLimits,
     AssistantCalls,
+    AssistantText,
     Derivation,
     FinalReply,
     LensJob,
@@ -1571,7 +1572,8 @@ def review_lenses(
     verifying each finding's line-numbered evidence. Every downgrade or
     drop it proposes is an annotation -- the verdict is computed over
     the findings as the controller verified them -- and a call the
-    limits refuse, or a reply that does not reconcile, fails the review
+    limits refuse, or a reply the contract refuses twice (it gets one
+    repair turn), fails the review
     closed with the findings standing unmerged."""
     funding = noted_funding_source()
     # The ceiling read holds the run's configured limits: a big
@@ -5471,6 +5473,63 @@ def _merge_head(
     return None if sources.unreadable else sources.head
 
 
+def _reconciled_or_repaired(
+    text: str,
+    findings: Sequence[MintedFinding],
+    first_turn: UserText,
+    system: str,
+    model: LensModel,
+    spend: Spend,
+    clock: Clock,
+    deadline: float,
+    scrubber: Redactor,
+) -> tuple[tuple[MintedFinding, ...], MergeResult] | str:
+    """The merge reply reconciled, or a string saying why it could not be.
+    A reply the contract refuses earns one repair turn, as a lens's does:
+    the model's own reply goes back with what was refused, so prose or
+    half a JSON object does not fail the whole review closed."""
+    try:
+        return reconcile(parse_merge_reply(text), findings)
+    except ContractError as first_exc:
+        refused = scrubber(str(first_exc)).text
+        unreconciled = f"the merge reply did not reconcile ({refused})"
+        try:
+            repaired = _reserved_turn(
+                model,
+                TurnRequest(
+                    system,
+                    (
+                        first_turn,
+                        AssistantText(text),
+                        UserText(
+                            f"Your reply was refused: {refused}. Send the "
+                            "corrected reply now, as one JSON object with "
+                            "the keys clusters and dispositions and "
+                            "nothing else."
+                        ),
+                    ),
+                    (),
+                    None,
+                ),
+                spend,
+                clock,
+                deadline,
+                fit=False,
+                what="the merge repair call",
+                usage_lens="merge",
+            )
+            return reconcile(parse_merge_reply(repaired.text), findings)
+        except (KeyRefusedError, ByokRefusedError, BoundedCallRefused) as exc:
+            return (
+                f"{unreconciled}; the repair was refused "
+                f"({scrubber(str(exc)).text}); the findings stand unmerged"
+            )
+        except ContractError as exc:
+            return f"{unreconciled}; the repair also failed ({scrubber(str(exc)).text}); the findings stand unmerged"
+        except Exception as exc:  # noqa: BLE001 -- a failed repair leaves the findings standing
+            return f"{unreconciled}; its repair failed ({type(exc).__name__}: {scrubber(str(exc)).text}); the findings stand unmerged"
+
+
 def _with_merge(
     review: AgenticReview,
     event: PrEvent,
@@ -5500,7 +5559,8 @@ def _with_merge(
     A review with no minted findings runs no merge call: there is
     nothing to merge, verify or reconcile, and its draft is exactly what
     the mechanical synthesis wrote. A call the review's limits refuse,
-    one that fails, or a reply that does not reconcile leaves the
+    one that fails, or a reply the contract refuses even after one
+    repair turn leaves the
     findings unmerged and fails the review closed -- `coverage_complete`
     False, REVIEW INCOMPLETE, the cause named -- never a silent pass."""
     findings = review.findings
@@ -5576,13 +5636,20 @@ def _with_merge(
             return not_applied(str(exc))
         except Exception as exc:  # noqa: BLE001 -- a failed merge leaves the findings standing
             return not_applied(described(exc))
-    try:
-        kept, result = reconcile(parse_merge_reply(reply.text), findings)
-    except ContractError as exc:
-        return not_applied(
-            f"the merge reply did not reconcile ({scrubber(str(exc)).text}); "
-            "the findings stand unmerged"
-        )
+    outcome = _reconciled_or_repaired(
+        reply.text,
+        findings,
+        first_turn,
+        fallback.system,
+        lens_trace.wrap_model(model),
+        spend,
+        clock,
+        deadline,
+        scrubber,
+    )
+    if isinstance(outcome, str):
+        return not_applied(outcome)
+    kept, result = outcome
     note = _merge_section_note(result)
     if tools_fault:
         # The draft renders an applied note as prose, and the fault can hold
