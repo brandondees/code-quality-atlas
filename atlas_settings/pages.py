@@ -44,12 +44,45 @@ class StoredCredentials:
     model: str
 
 
-def layout(title: str, body: str, flash: str | None = None, head: str = "") -> str:
+@dataclass(frozen=True)
+class SignedIn:
+    """Who a page is rendered for, and the token that lets it sign out."""
+
+    login: str
+    csrf: str
+
+
+# What `/login` is asked to have GitHub offer a choice of accounts. Without
+# it GitHub signs in the account the browser already uses there.
+OTHER_ACCOUNT_QUERY = "account=other"
+_OTHER_ACCOUNT = (
+    f'<a href="/login?{OTHER_ACCOUNT_QUERY}" rel="nofollow">'
+    "Use another GitHub account</a>"
+)
+
+
+def layout(
+    title: str,
+    body: str,
+    flash: str | None = None,
+    head: str = "",
+    signed_in: SignedIn | None = None,
+) -> str:
     """One page: the stylesheet link, the flash line when a status
     message rides the render, the body. The flash is escaped like every
     other interpolated text — it is written by this page from fixed
     phrases, but the escape is not a judgment call."""
     flash_html = f'<p class="flash" role="status">{esc(flash)}</p>' if flash else ""
+    bar = (
+        f"""
+<form method="post" action="/settings/sign-out">
+<input type="hidden" name="csrf" value="{esc_attr(signed_in.csrf)}">
+<p>Signed in as <strong>{esc(signed_in.login)}</strong>
+<button type="submit">Sign out</button></p>
+</form>"""
+        if signed_in is not None
+        else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -59,7 +92,7 @@ def layout(title: str, body: str, flash: str | None = None, head: str = "") -> s
 <link rel="stylesheet" href="/static/styles.css">{head}
 </head>
 <body>
-<header><h1>Atlas reviewer — BYOK settings</h1></header>
+<header><h1>Atlas reviewer — BYOK settings</h1>{bar}</header>
 {flash_html}
 <main>
 {body}
@@ -74,6 +107,7 @@ reviewer settings. Only the installation's administrator — the org
 owner, or the owner of the user account the App is installed on — may
 use this page.</p>
 <p><a href="/login" rel="nofollow">Sign in with GitHub</a></p>"""
+    body += f"\n<p>{_OTHER_ACCOUNT}</p>"
     return layout("Sign in", body)
 
 
@@ -87,10 +121,16 @@ def signed_in_page() -> str:
     )
 
 
-def error_page(title: str, message: str) -> str:
+def error_page(
+    title: str, message: str, signed_in: SignedIn | None = None, account: str = ""
+) -> str:
+    """`account` is the GitHub login a refusal is about."""
     body = f"<p>{esc(message)}</p>"
+    if account:
+        body += f"<p>GitHub account: <strong>{esc(account)}</strong>. "
+        body += f"{_OTHER_ACCOUNT}</p>"
     body += '<p><a href="/">Start over</a></p>'
-    return layout(title, body)
+    return layout(title, body, signed_in=signed_in)
 
 
 def settings_page(
@@ -110,6 +150,7 @@ def settings_page(
     served_tiers: frozenset[str] = frozenset(),
     flash: str | None = None,
     typed: Mapping[str, str] | None = None,
+    signed_in: SignedIn | None = None,
 ) -> str:
     """The settings page itself. The key is never shown — not even
     partly — after it is saved; what is shown is that a key is set, when
@@ -137,7 +178,9 @@ def settings_page(
         )
     )
     sections.append(_danger_section(csrf, credentials is not None))
-    return layout("Installation settings", "\n".join(sections), flash=flash)
+    return layout(
+        "Installation settings", "\n".join(sections), flash=flash, signed_in=signed_in
+    )
 
 
 def _installation_section(

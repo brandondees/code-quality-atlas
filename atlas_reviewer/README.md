@@ -1790,7 +1790,9 @@ installation covers no repository on `ATLAS_REVIEW_REPOS`, checked at
 sign-in and again on every write; never widened or bypassed here. The
 coverage read stops at ten pages of one hundred repositories and
 treats an exhausted bound as unproven, so the bound can only refuse,
-never satisfy, the gate.
+never satisfy, the gate. A sign-in that either rule refuses names the GitHub
+account it was made with and offers another one (GitHub's
+`prompt=select_account`).
 
 **Sessions and request safety.** Server-side sessions behind a signed
 cookie (`HttpOnly`, `Secure`) keyed by
@@ -1805,7 +1807,10 @@ redirect to `/settings`: it goes to `/signed-in`, a page with nothing of
 the session in it, which opens `/settings` itself, so the browser sends
 the new `Strict` cookie. A signed-in session's TTL is 30
 minutes of idle time with a 12-hour absolute cap; a pre-login session
-lives 10 minutes. Every
+lives 10 minutes. Every page of a signed-in session names the GitHub user
+and has a **Sign out** button, which needs the CSRF token but no answer from
+GitHub, so it works for a user who lost the role and during an outage.
+Starting a new sign-in ends the session the browser had. Every
 state-changing POST carries the session's CSRF token, only POST
 changes state, request bodies are bounded at 8 KiB, and sign-in and
 writes are rate limited (per IP on sign-in, per session and per IP on

@@ -41,7 +41,9 @@ def test_every_action_has_exactly_one_form_and_every_form_an_action(
             assert form.method == "post", form.action
             assert form.fields["csrf"] == world.csrf(), form.action
     assert {form.action for form in (*before, *after)} == {
-        f"/settings/{action}" for action in world.app.actions()
+        *(f"/settings/{action}" for action in world.app.actions()),
+        # Not a write, and on every page of a signed-in session.
+        "/settings/sign-out",
     }
 
 

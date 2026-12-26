@@ -154,12 +154,18 @@ class GitHubClient:
     web_url: str = GITHUB_WEB_URL
     encode: JwtEncoder = field(default=rs256)
 
-    def authorize_url(self, challenge: LoginChallenge, redirect_uri: str) -> str:
+    def authorize_url(
+        self,
+        challenge: LoginChallenge,
+        redirect_uri: str,
+        *,
+        choose_account: bool = False,
+    ) -> str:
         """The App's user-authorization URL: the client id, the page's
         redirect URI, the session-bound state, and the PKCE S256
         challenge. No scope parameter — GitHub Apps take no OAuth scope,
         and the parameter does not control a user access token's
-        permissions."""
+        permissions. `choose_account` has GitHub ask which account to use."""
         query = "&".join(
             f"{name}={_urlquote(value)}"
             for name, value in (
@@ -171,6 +177,7 @@ class GitHubClient:
                     code_challenge(challenge.verifier),
                 ),
                 ("code_challenge_method", "S256"),
+                *((("prompt", "select_account"),) if choose_account else ()),
             )
         )
         return f"{self.web_url}/login/oauth/authorize?{query}"

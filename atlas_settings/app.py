@@ -12,6 +12,7 @@ endpoint, the model, the cap and the two limits."""
 
 from __future__ import annotations
 
+import dataclasses
 import hmac
 import urllib.parse
 from collections.abc import Callable, Mapping
@@ -154,7 +155,7 @@ class SettingsApp:
                 return self._redirect("/settings")
             return self._page(pages.login_page(), 200)
         if path == "/login":
-            return self._start_login(remote_addr)
+            return self._start_login(query, cookie, remote_addr)
         if path == "/callback":
             return self._callback(query, cookie, remote_addr)
         if path == "/signed-in":
@@ -163,7 +164,7 @@ class SettingsApp:
             return self._settings_page(cookie)
         if path == "/static/styles.css":
             return self._stylesheet()
-        return self._not_found()
+        return self._not_found(self.sessions.get(cookie))
 
     def head(self, path: str, query: str, cookie: str, remote_addr: str) -> Response:
         """A GET's answer, whose body the server leaves out. The two routes
@@ -188,12 +189,18 @@ class SettingsApp:
         session = self.sessions.get(cookie)
         if session is None or not session.signed_in:
             return self._page(pages.error_page("Session expired", SESSION_EXPIRED), 403)
-        if not self.limiter.allow(
-            f"write-session:{session.sid}", WRITE_SESSION_LIMIT, WRITE_WINDOW_S
-        ) or not self.limiter.allow(
-            f"write-ip:{remote_addr}", WRITE_IP_LIMIT, WRITE_WINDOW_S
+        # Signing out (issue #1374) is no write: it asks GitHub nothing and
+        # has no limit, so it works for a user who may do nothing else here.
+        signing_out = action == "sign-out"
+        if not signing_out and (
+            not self.limiter.allow(
+                f"write-session:{session.sid}", WRITE_SESSION_LIMIT, WRITE_WINDOW_S
+            )
+            or not self.limiter.allow(
+                f"write-ip:{remote_addr}", WRITE_IP_LIMIT, WRITE_WINDOW_S
+            )
         ):
-            return self._rate_limited(WRITE_WINDOW_S)
+            return self._rate_limited(WRITE_WINDOW_S, session)
         submitted = form.get("csrf", "")
         # Compared as encoded bytes: `compare_digest` refuses non-ASCII
         # `str` outright, and a hostile token is not allowed to become
@@ -201,18 +208,20 @@ class SettingsApp:
         if not submitted or not hmac.compare_digest(
             submitted.encode("utf-8"), session.csrf.encode("utf-8")
         ):
-            return self._page(pages.error_page("Refused", CSRF_REFUSED), 403)
+            return self._error("Refused", CSRF_REFUSED, 403, session)
+        if signing_out:
+            self.sessions.destroy(session)
+            return self._redirect("/", set_cookie=cleared_cookie_header())
         handler = self.actions().get(action)
         if handler is None:
-            return self._not_found()
+            return self._not_found(session)
         try:
             # The admin check and the gate are re-verified on every
             # write, fail closed: any GitHub error refuses, never waves
             # the write through.
-            self._require_admin_user(
-                GitHubUser(session.user_id or 0, session.login or ""), session
-            )
-            covered = self._require_gate()
+            user = GitHubUser(session.user_id or 0, session.login or "")
+            self._require_admin_user(user, session)
+            covered = self._require_gate(user, session)
         except AuthorizationRefused as refused:
             return refused.response
         try:
@@ -419,6 +428,7 @@ class SettingsApp:
                 "delete-installation",
                 lambda: self.store.delete(self.config.installation_id),
                 covered,
+                ends_session=True,
             )
         except AuthorizationRefused as refused:
             if refused.response.status == 500:
@@ -448,6 +458,8 @@ class SettingsApp:
         write: Callable[[], object],
         covered: int,
         typed: Mapping[str, str] | None = None,
+        *,
+        ends_session: bool = False,
     ) -> None:
         """The store write first, then the audit line for it. An audit
         failure after a successful store write is answered with the
@@ -481,18 +493,18 @@ class SettingsApp:
         except OSError as exc:
             self._log_audit_failure(action, exc)
             raise AuthorizationRefused(
-                Response(
+                self._error(
+                    "Audit gap",
+                    "the change was applied but could not be recorded in the audit log",
                     500,
-                    pages.error_page(
-                        "Audit gap",
-                        "the change was applied but could not be recorded "
-                        "in the audit log",
-                    ).encode("utf-8"),
+                    None if ends_session else session,
                 )
             ) from exc
         if unconfirmed:
             raise AuthorizationRefused(
-                self._page(pages.error_page("Not confirmed", unconfirmed), 500)
+                self._error(
+                    "Not confirmed", unconfirmed, 500, None if ends_session else session
+                )
             )
 
     def _store_refused(
@@ -540,14 +552,14 @@ class SettingsApp:
             ) from exc
         except GitHubRefused as exc:
             self._log_check_failure("administrator", exc)
-            raise AuthorizationRefused(self._github_error_page()) from exc
+            raise AuthorizationRefused(self._github_error_page(session)) from exc
         if not admin:
             raise AuthorizationRefused(
-                self._page(pages.error_page("Refused", ADMIN_REFUSED), 403)
+                self._error("Refused", ADMIN_REFUSED, 403, session, account=user.login)
             )
         return account
 
-    def _require_gate(self) -> int:
+    def _require_gate(self, user: GitHubUser, session: Session) -> int:
         """The invite-only gate, fail closed, re-checked wherever the
         admin check is: the installation must cover at least one repo on
         the allowlist, and a read that cannot establish the coverage
@@ -556,23 +568,38 @@ class SettingsApp:
             repos = self.github.installation_repositories()
         except GitHubRefused as exc:
             self._log_check_failure("allowlist", exc)
-            raise AuthorizationRefused(self._github_error_page()) from exc
+            raise AuthorizationRefused(self._github_error_page(session)) from exc
         covered = sum(1 for name in repos if name in self.config.allowlist)
         if covered == 0:
             raise AuthorizationRefused(
-                self._page(pages.error_page("Refused", GATE_REFUSED), 403)
+                self._error("Refused", GATE_REFUSED, 403, session, account=user.login)
             )
         return covered
 
-    def _rate_limited(self, window_s: float) -> Response:
-        return Response(
-            429,
-            pages.error_page("Refused", RATE_LIMITED).encode("utf-8"),
+    def _rate_limited(self, window_s: float, session: Session | None) -> Response:
+        return dataclasses.replace(
+            self._error("Refused", RATE_LIMITED, 429, session),
             headers=(("Retry-After", str(int(window_s))),),
         )
 
-    def _github_error_page(self) -> Response:
-        return self._page(pages.error_page("Refused", GITHUB_CHECK_FAILED), 502)
+    def _github_error_page(self, session: Session) -> Response:
+        return self._error("Refused", GITHUB_CHECK_FAILED, 502, session)
+
+    def _error(
+        self,
+        title: str,
+        message: str,
+        status: int,
+        session: Session | None,
+        *,
+        account: str = "",
+    ) -> Response:
+        """An error page. It names who is signed in when `session` is a
+        signed-in one, and offers another account when `account` is refused."""
+        body = pages.error_page(
+            title, message, signed_in=_signed_in(session), account=account
+        )
+        return self._page(body, status)
 
     def _log_check_failure(self, check: str, exc: GitHubRefused) -> None:
         """Why a check against GitHub failed, so that a setup mistake does
@@ -592,14 +619,23 @@ class SettingsApp:
 
     # ---- flows ------------------------------------------------------
 
-    def _start_login(self, remote_addr: str) -> Response:
+    def _start_login(self, query: str, cookie: str, remote_addr: str) -> Response:
+        session = self.sessions.get(cookie)
         if not self.limiter.allow(
             f"login-ip:{remote_addr}", LOGIN_LIMIT, LOGIN_WINDOW_S
         ):
-            return self._rate_limited(LOGIN_WINDOW_S)
+            return self._rate_limited(LOGIN_WINDOW_S, session)
+        if session is not None and session.signed_in:
+            # The answer replaces the cookie that names it, so nobody could
+            # use or end this session any more.
+            self.sessions.destroy(session)
         challenge = new_login_challenge()
         _session, value = self.sessions.start_login(challenge.state, challenge.verifier)
-        url = self.github.authorize_url(challenge, self._redirect_uri())
+        url = self.github.authorize_url(
+            challenge,
+            self._redirect_uri(),
+            choose_account=query == pages.OTHER_ACCOUNT_QUERY,
+        )
         # Lax, not Strict: the binding's only job is to survive the
         # round trip through GitHub's authorize page, and the redirect
         # back is a cross-site top-level GET navigation — a Strict
@@ -613,14 +649,14 @@ class SettingsApp:
         )
 
     def _callback(self, query: str, cookie: str, remote_addr: str) -> Response:
+        session = self.sessions.get(cookie)
         if not self.limiter.allow(
             f"callback-ip:{remote_addr}", LOGIN_LIMIT, LOGIN_WINDOW_S
         ):
-            return self._rate_limited(LOGIN_WINDOW_S)
+            return self._rate_limited(LOGIN_WINDOW_S, session)
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
         state = (params.get("state") or [""])[0]
         code = (params.get("code") or [""])[0]
-        session = self.sessions.get(cookie)
         if (
             session is None
             or session.signed_in
@@ -633,7 +669,7 @@ class SettingsApp:
                 state.encode("utf-8"), session.state.encode("utf-8")
             )
         ):
-            return self._page(pages.error_page("Refused", LOGIN_FAILED), 403)
+            return self._error("Refused", LOGIN_FAILED, 403, session)
         if not code:
             return self._page(pages.error_page("Refused", LOGIN_FAILED), 400)
         assert session.verifier is not None
@@ -646,7 +682,7 @@ class SettingsApp:
             return self._page(pages.error_page("Refused", LOGIN_FAILED), 502)
         try:
             self._require_admin_user(user, session)
-            self._require_gate()
+            self._require_gate(user, session)
         except AuthorizationRefused as refused:
             return refused.response
         try:
@@ -683,20 +719,18 @@ class SettingsApp:
             return self._redirect("/login")
         assert session.user_id is not None and session.login is not None
         try:
-            account = self._require_admin_user(
-                GitHubUser(session.user_id, session.login), session
-            )
-            covered = self._require_gate()
+            user = GitHubUser(session.user_id, session.login)
+            account = self._require_admin_user(user, session)
+            covered = self._require_gate(user, session)
         except AuthorizationRefused as refused:
             return refused.response
         try:
             record = self._load_record()
         except InstallationStoreError as exc:
-            return self._page(
-                pages.error_page("Store unavailable", f"{STORE_UNREAD_PREFIX}{exc}"),
-                503,
+            return self._error(
+                "Store unavailable", f"{STORE_UNREAD_PREFIX}{exc}", 503, session
             )
-        body = self._render_settings(account, covered, record, session.csrf, flash=None)
+        body = self._render_settings(account, covered, record, session, flash=None)
         return self._page(body, 200)
 
     def _settings_render(
@@ -726,18 +760,17 @@ class SettingsApp:
         try:
             record = self._load_record()
         except InstallationStoreError as exc:
-            return self._page(
-                pages.error_page(
-                    "Store unavailable",
-                    f"{STORE_UNREAD_PREFIX}{exc}; nothing was changed",
-                ),
+            return self._error(
+                "Store unavailable",
+                f"{STORE_UNREAD_PREFIX}{exc}; nothing was changed",
                 503,
+                session,
             )
         body = self._render_settings(
             account,
             covered,
             record,
-            session.csrf,
+            session,
             flash=flash,
             typed=typed,
         )
@@ -750,7 +783,7 @@ class SettingsApp:
         account: InstallationAccount,
         covered: int,
         record: InstallationRecord | None,
-        csrf: str,
+        session: Session,
         flash: str | None,
         typed: Mapping[str, str] | None = None,
     ) -> str:
@@ -780,7 +813,8 @@ class SettingsApp:
                 if record is None or record.daily_cap_usd is None
                 else _cap_text(record.daily_cap_usd)
             ),
-            csrf=csrf,
+            csrf=session.csrf,
+            signed_in=_signed_in(session),
             review_ceiling_usd=(
                 None
                 if record is None or record.review_ceiling_usd is None
@@ -822,8 +856,14 @@ class SettingsApp:
         css = (STYLES_ROOT / "styles.css").read_bytes()
         return Response(200, css, content_type="text/css; charset=utf-8")
 
-    def _not_found(self) -> Response:
-        return self._page(pages.error_page("Not found", "there is no such page"), 404)
+    def _not_found(self, session: Session | None = None) -> Response:
+        return self._error("Not found", "there is no such page", 404, session)
+
+
+def _signed_in(session: Session | None) -> pages.SignedIn | None:
+    if session is None or session.login is None:
+        return None
+    return pages.SignedIn(session.login, session.csrf)
 
 
 def _cap_text(cap: object) -> str:
