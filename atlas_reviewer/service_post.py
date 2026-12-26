@@ -37,6 +37,7 @@ the body this module already sends.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -93,6 +94,7 @@ from atlas_reviewer.repo_config import (
     POST_VERBOSITY_BRIEF,
     PostConfigRead,
 )
+from atlas_reviewer.retry import RetryingTransport
 from atlas_reviewer.service import (
     FALLBACK_FULL_CHANNEL,
     PostAuthError,
@@ -1122,6 +1124,7 @@ class ReviewPoster:
         # scope stays pull_requests only. None skips that channel.
         self._check_tokens = check_tokens
         self._status_tokens = status_tokens
+        self._verdict_transport = _repeating(transport)
         # One poster is shared by every worker. The attempt deadline is
         # per thread so one worker finishing cannot clear another's.
         self._attempt = threading.local()
@@ -1155,6 +1158,7 @@ class ReviewPoster:
         ledger_key = f"{key} error" if errored else key
         marker = error_marker_for(key) if errored else marker_for(key)
         if self._ledger.seen(ledger_key) is not None:
+            self._publish_verdict(event, report)
             return True
         self._attempt.deadline = self._now() + _ATTEMPT_DEADLINE_S
         self._attempt.optional_reads = self._now() + _OPTIONAL_READS_BUDGET_S
@@ -1162,6 +1166,7 @@ class ReviewPoster:
             existing = self._find(event, marker)
             if existing is not None:
                 self._ledger.record(ledger_key, existing)
+                self._publish_verdict(event, report)
                 return True
             # After the list, under the queue lock, and before the create.
             # A review GitHub has already accepted cannot be recalled.
@@ -1250,7 +1255,12 @@ class ReviewPoster:
         commit status. Best effort: the review is already posted, so a
         missing `statuses: write` grant, a refused mint or a GitHub error
         costs the status and nothing else. An errored review never
-        publishes one."""
+        publishes one.
+
+        The write is repeated when it was lost or refused in passing, and
+        the post ledger records the one GitHub took. A post that finds its
+        review already there publishes the status if that record is missing:
+        the service can have died between the two (#1529)."""
         where = f"repo={event.repo} pr={event.pr_number} sha={event.head_sha[:12]}"
         if report.review_error or self._status_tokens is None:
             return
@@ -1266,11 +1276,15 @@ class ReviewPoster:
             )
             _log_verdict(f"no status posted: {reason} {where}")
             return
+        ledger_key = f"{post_key(event)} verdict"
+        if self._ledger.seen(ledger_key) is not None:
+            return
         try:
-            self._fallback_write(
+            response = self._fallback_write(
                 self._status_tokens,
                 f"{self._repo_url(event)}/statuses/{quote(event.head_sha, safe='')}",
                 payload,
+                transport=self._verdict_transport,
             )
         except Exception as exc:  # noqa: BLE001 -- best effort, but never silent
             # The review is posted; the status is the only thing lost. The
@@ -1283,6 +1297,11 @@ class ReviewPoster:
                 + (f" http={code.group(1)}" if code else "")
                 + f" {where}"
             )
+            return
+        try:
+            self._ledger.record(ledger_key, _created_id(response, "commit status"))
+        except Exception as exc:  # noqa: BLE001 -- GitHub has the status; a repeat is the same one
+            _log_verdict(f"status not recorded {type(exc).__name__} {where}")
 
     def _placements(
         self, event: PrEvent, report: ReviewReport
@@ -1654,7 +1673,12 @@ class ReviewPoster:
         return _created_id(response, "commit status")
 
     def _fallback_write(
-        self, tokens: TokenSource, url: str, payload: Mapping[str, object]
+        self,
+        tokens: TokenSource,
+        url: str,
+        payload: Mapping[str, object],
+        *,
+        transport: Transport | None = None,
     ) -> HttpResponse:
         """One fallback write, with a token the caller's channel minted.
         Any refusal raises with the status code only: a response body is
@@ -1672,7 +1696,7 @@ class ReviewPoster:
             ):
                 raise _ChannelRefused(f"token mint HTTP {minted.status}") from None
             raise
-        response = self._transport.request(
+        response = (transport or self._transport).request(
             "POST",
             url,
             {
@@ -1813,6 +1837,13 @@ class ReviewPoster:
             body,
             timeout,
         )
+
+
+def _repeating(transport: Transport) -> Transport:
+    """``transport`` for a request that is safe to send twice: a commit
+    status, where the newest one stands, and a token mint. The retries are
+    bounded for each request, so the service's life needs no total."""
+    return RetryingTransport(transport, methods=frozenset({"POST"}), total_s=math.inf)
 
 
 def _mint(source: TokenSource) -> str:
@@ -2043,7 +2074,7 @@ def publisher_from_env(
         repositories=repository_names(allowlist),
     )
     status_tokens = AppInstallationTokens(
-        transport,
+        _repeating(transport),
         clock,
         app_id=app_id,
         private_key=private_key,

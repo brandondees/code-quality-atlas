@@ -47,7 +47,9 @@ from __future__ import annotations
 
 import contextvars
 import dataclasses
+import itertools
 import json
+import math
 import os
 import shutil
 import signal
@@ -125,12 +127,20 @@ CLAIM_FAIL_EXIT_S = 300.0
 # is sent within this long rather than at the next renewal, so a worker
 # that dies right after a create has most likely already sent it.
 LEDGER_CHECK_S = 1.0
-# After a failed renewal, how long a pending Sprite record waits before
-# the next early attempt (a due renewal still goes on time).
+# How long after a failed renewal the next one goes. Waiting RENEW_S again
+# could let the lease lapse after the store is back.
 RENEW_RETRY_S = 5.0
 # How long a queued run may wait for a worker before the coordinator
 # gives it up, on top of the review's own deadline.
 CLAIM_WAIT_S = 600.0
+# The fewest times the coordinator tries a store call before it gives its
+# run up. Outside a cancel it also keeps trying for LEASE_S: until then the
+# worker holds the run and goes on with it.
+RETRY_ATTEMPTS = 5
+# How often a worker tries to hand in a finished review. The waits between
+# (2, 4 and then RENEW_RETRY_S each) cover LEASE_S, and none is long
+# enough for the lease to lapse with the store back.
+FINISH_ATTEMPTS = 20
 # The most of one file a single renewal carries; the rest goes with the
 # next one, so a large events file cannot make one row huge.
 CHUNK_BYTES = 512 * 1024
@@ -158,6 +168,10 @@ class DispatchError(RuntimeError):
 
 class LeaseLost(DispatchError):
     """The worker no longer holds the run: it lapsed, or was abandoned."""
+
+
+class DataRefused(DispatchError):
+    """The server refused the data itself: sending it again cannot help."""
 
 
 @dataclass(frozen=True)
@@ -222,9 +236,26 @@ def event_from_json(raw: object) -> PrEvent:
         raise DispatchError(f"a run's event is invalid: {exc}") from exc
 
 
+def _storable(value: object) -> object:
+    """``value`` as ``jsonb`` takes it. A NUL and half of a surrogate pair,
+    which a provider's or a runner's raw error text can hold, become
+    U+FFFD, and a number that is not finite becomes null: `json.dumps`
+    writes all three and the server refuses the whole document (#1520)."""
+    if isinstance(value, str):
+        paired = value.encode("utf-16-le", "surrogatepass")
+        return paired.decode("utf-16-le", "replace").replace("\x00", "\ufffd")
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(_storable(key)): _storable(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_storable(item) for item in value]
+    return value
+
+
 def run_to_json(run: ReviewRun) -> dict[str, object]:
     report = None if run.report is None else dataclasses.asdict(run.report)
-    return {
+    fields = {
         "ok": run.ok,
         "report": report,
         "error": run.error,
@@ -232,6 +263,7 @@ def run_to_json(run: ReviewRun) -> dict[str, object]:
         "stderr_tail": run.stderr_tail,
         "events_trail": [dict(item) for item in run.events_trail],
     }
+    return {name: _storable(value) for name, value in fields.items()}
 
 
 def _tupled(value: object) -> Any:
@@ -449,17 +481,25 @@ class PgDispatch:
         )
 
     def renew(
-        self, claim: Claim, chunks: Sequence[Chunk], lease_s: float = LEASE_S
+        self,
+        claim: Claim,
+        chunks: Sequence[Chunk],
+        lease_s: float = LEASE_S,
+        *,
+        finishing: bool = False,
     ) -> bool:
         """Extend the lease and store ``chunks``, in one transaction.
-        Returns whether the coordinator asked the run to stop."""
+        Returns whether the coordinator asked the run to stop. A lapsed
+        lease is refused, unless the review is over and only its files are
+        left to send (``finishing``): then, as in `finish`, it holds until
+        the coordinator gives the run up."""
         with self._session("renew a review run") as cur:
             cur.execute(
                 "UPDATE atlas_runs SET lease_until = now() + %s * interval '1 second',"
                 " updated_at = now()"
                 " WHERE id = %s AND lease_id = %s AND state = %s"
-                " AND lease_until >= now() RETURNING cancel",
-                (lease_s, claim.run_id, claim.lease_id, CLAIMED),
+                " AND (%s OR lease_until >= now()) RETURNING cancel",
+                (lease_s, claim.run_id, claim.lease_id, CLAIMED, finishing),
             )
             row = cur.fetchone()
             if row is None:
@@ -478,7 +518,13 @@ class PgDispatch:
                 "UPDATE atlas_runs SET state = %s, result = %s::jsonb,"
                 " lease_until = NULL, updated_at = now()"
                 " WHERE id = %s AND lease_id = %s AND state = %s RETURNING id",
-                (DONE, json.dumps(result), claim.run_id, claim.lease_id, CLAIMED),
+                (
+                    DONE,
+                    json.dumps(result, allow_nan=False),
+                    claim.run_id,
+                    claim.lease_id,
+                    CLAIMED,
+                ),
             )
             if cur.fetchone() is None:
                 raise LeaseLost(f"review run {claim.run_id} is no longer held")
@@ -515,12 +561,24 @@ class PgDispatch:
                 raise
             except Exception as exc:
                 self._drop()
-                raise DispatchError(f"could not {what}: {type(exc).__name__}") from exc
+                name = f"could not {what}: {type(exc).__name__}"
+                code = _sqlstate(exc)
+                if code.startswith("22"):
+                    raise DataRefused(f"{name} (SQLSTATE {code})") from exc
+                raise DispatchError(name) from exc
 
     def _drop(self) -> None:
         conn, self._conn = self._conn, None
         if conn is not None:
             _close_quietly(conn)
+
+
+def _sqlstate(exc: Exception) -> str:
+    """The server's error code, or "" for an error of the client's own.
+    pg8000 raises with the error's fields as the one argument, the code
+    under ``C``."""
+    fields = exc.args[0] if exc.args else None
+    return str(fields.get("C", "")) if isinstance(fields, dict) else ""
 
 
 # -- the files --------------------------------------------------------------------
@@ -648,6 +706,7 @@ class RemoteRunner:
         deadline_s: float,
         claim_wait_s: float = CLAIM_WAIT_S,
         poll_s: float = POLL_S,
+        outage_s: float = LEASE_S,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
@@ -673,6 +732,7 @@ class RemoteRunner:
         self._wait_s = deadline_s + claim_wait_s
         self._claim_wait_s = claim_wait_s
         self._poll_s = poll_s
+        self._outage_s = outage_s
         self._clock = clock
         self._sleep = sleeper
         self._recovered = False
@@ -793,9 +853,11 @@ class RemoteRunner:
         cancelled = False
         while True:
             if cancel.is_set() and not cancelled:
-                self._retrying(lambda: self._store.cancel(run_id), until)
+                self._retrying(lambda: self._store.cancel(run_id), until, cancel)
                 cancelled = True
-            state = self._retrying(partial(self._store.poll, run_id, seq), until)
+            state = self._retrying(
+                partial(self._store.poll, run_id, seq), until, cancel
+            )
             for seq, chunk in state.chunks:
                 mirror.apply(chunk)
             if len(state.chunks) == POLL_CHUNKS:
@@ -836,21 +898,31 @@ class RemoteRunner:
             # The last poll falls at the deadline, never after it.
             self._sleep(min(self._poll_s, max(0.0, until - self._clock())))
 
-    def _retrying(self, call: Callable[[], Any], until: float) -> Any:
-        """A store call, retried through a short outage: the run goes on
-        on the worker whether or not this thread can read it. The waits
-        between attempts stop at ``until``, the run's own deadline, and
-        there is none after the last attempt. A wait that reaches
+    def _retrying(
+        self, call: Callable[[], Any], until: float, cancel: threading.Event
+    ) -> Any:
+        """A store call, retried through an outage: the run goes on on the
+        worker whether or not this thread can read it, for as long as its
+        lease lasts, so the call is retried for that long too
+        (``outage_s``, #1523) and `RETRY_ATTEMPTS` times at least. After a
+        cancel nobody waits for the review, so the count alone decides. The
+        waits between attempts stop at ``until``, the run's own deadline,
+        and there is none after the last attempt. A wait that reaches
         ``until`` ends the retries: no call starts after the deadline."""
-        attempts = 5
-        for attempt in range(attempts):
+        failing_since: float | None = None
+        for attempt in itertools.count(1):
             try:
                 return call()
             except DispatchError:
-                left = until - self._clock()
-                if attempt == attempts - 1 or left <= 0:
+                now = self._clock()
+                failing_since = now if failing_since is None else failing_since
+                given_up = attempt >= RETRY_ATTEMPTS and (
+                    cancel.is_set() or now - failing_since >= self._outage_s
+                )
+                if given_up or now >= until:
                     raise
-                self._sleep(min(30.0, self._poll_s * (2**attempt), left))
+                backoff = self._poll_s * 2 ** min(attempt - 1, 5)
+                self._sleep(min(30.0, backoff, until - now))
                 if self._clock() >= until:
                     raise
         raise AssertionError("unreachable")  # pragma: no cover
@@ -986,7 +1058,7 @@ def run_claimed(
     )
     thread.start()
     lost = False
-    renewed = clock()
+    renew_at = clock() + renew_s
     retry_at = 0.0
     while thread.is_alive():
         thread.join(min(LEDGER_CHECK_S, renew_s))
@@ -996,12 +1068,12 @@ def run_claimed(
             break
         # A new Sprite record goes at once; the rest waits for the
         # renewal it rides on.
-        # After a failed renewal a pending record waits RENEW_RETRY_S, so
+        # After a failed renewal everything waits RENEW_RETRY_S, so
         # a store outage is not retried (and reconnected) every second.
         early = ledger.pending and clock() >= retry_at
-        if clock() - renewed < renew_s and not early:
+        if clock() < renew_at and not early:
             continue
-        renewed = clock()
+        renew_at = clock() + renew_s
         try:
             if store.renew(claim, take_chunks(tails), lease_s):
                 cancel.set()
@@ -1014,6 +1086,7 @@ def run_claimed(
             # sent are read again next time from the same offsets.
             log(f"atlas-reviewer worker: {exc}")
             retry_at = clock() + RENEW_RETRY_S
+            renew_at = min(renew_at, retry_at)
             for tail in tails:
                 tail.rewind()
     thread.join()
@@ -1047,9 +1120,13 @@ def _finish(
     stays one chunk per file. A file that still has bytes to send but
     yields none (it cannot be opened) ends the sending: the result goes
     without the rest of that file, named in the log, rather than the
-    worker renewing a finished run for ever."""
+    worker renewing a finished run for ever. A result the server refuses as
+    data is not sent again: the run finishes at once as a failed review
+    that names the cause, before its lease lapses."""
     result = run_to_json(run)
-    for attempt in range(6):
+    refused = False
+    failed_calls = 0
+    while failed_calls < FINISH_ATTEMPTS:
         try:
             while True:
                 chunks = take_chunks(tails)
@@ -1062,15 +1139,27 @@ def _finish(
                         )
                     store.finish(claim, result, chunks)
                     return
-                store.renew(claim, chunks)
+                store.renew(claim, chunks, finishing=True)
         except LeaseLost as exc:
             log(f"atlas-reviewer worker: {exc}; the result is dropped")
             return
+        except DataRefused as exc:
+            log(f"atlas-reviewer worker: {exc}")
+            if refused:
+                break
+            refused = True
+            result = run_to_json(
+                ReviewRun(False, error=f"the review's result was refused: {exc}")
+            )
+            for tail in tails:
+                tail.rewind()
         except DispatchError as exc:
             log(f"atlas-reviewer worker: {exc}")
             for tail in tails:
                 tail.rewind()
-            sleeper(min(30.0, 2.0 * (2**attempt)))
+            failed_calls += 1
+            if failed_calls < FINISH_ATTEMPTS:
+                sleeper(min(RENEW_RETRY_S, 2.0**failed_calls))
     log(f"atlas-reviewer worker: could not finish run {claim.run_id}")
 
 

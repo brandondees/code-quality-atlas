@@ -88,10 +88,14 @@ read, or that met a full queue or an unusable store, is retried after
 30 s, 2 min, 10 min and 20 min, then dropped with the drop logged. Any
 other outcome is final and deletes the entry. Entries a stop left behind
 are admitted at the next boot; the queue's own dedupe makes a replayed
-entry a duplicate. More than 1,000 waiting entries answers 503, and an
-inbox that cannot be written answers 500, so GitHub records a failed
-delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off` admits
-inside the handler, as before.
+entry a duplicate. An entry the volume would not hand over for a moment
+stays and is read again at the next pass, at most 30 seconds later; only
+one whose content does not decode is set aside as `.bad`, with a log line.
+`/status` counts both (`inbox`, `inbox_bad`), and `/health` answers 503
+when the intake thread is gone. More than 1,000 waiting entries answers
+503, and an inbox that cannot be written answers 500, so GitHub records a
+failed delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off`
+admits inside the handler, as before.
 
 ### Request limits
 
@@ -181,8 +185,11 @@ cancel (a newer head, a stop) reaches the worker at its next renewal. A
 service that starts tells every run an earlier process left open to stop,
 because its queue re-runs those jobs; that assumes one service Machine,
 as the deploy keeps it. A cancel that cannot be written is logged, and a
-row nothing has renewed for a day is purged at the next submit. A worker exits after 60 seconds
-with nothing to claim.
+row nothing has renewed for a day is purged at the next submit. A worker
+exits after 60 seconds with nothing to claim. While the database is down,
+both sides keep trying for 90 seconds, so an outage of up to
+about 70 seconds costs no review that was already handed to a worker.
+Handing one over is tried once: a failure there ends that review as failed.
 
 A worker holds no per-run credentials of its own (D1232): no App key
 and no model key. It still needs `DATABASE_URL`, to claim runs, and the
@@ -3936,9 +3943,8 @@ D41 records the 2026-11-12 probe that did.
 - **Ledger and retries** (`attestation.py`). Each attempt is fsynced to an
   append-only ledger when it starts and again when it ends, keyed by
   repository, PR, head SHA, lens and body digest. A failed attestation, an
-  unparsed reply, a failed quote, an abandoned attempt or a turn that spent its
-  whole output cap (`finish_reason=length`, D1585) is retried once
-  with the body injected again; a second one escalates. A settled lens
+  unparsed reply, a failed quote or a turn that spent its whole output cap
+  (`finish_reason=length`, D1585) is retried once with the body injected again; a second one escalates. A settled lens
   keeps what the earlier attempts verified (#691): the last attempt's
   outcome stands -- its attestation and causes, so a retry that still
   failed is still partial or failed -- with the earlier attested attempts'
@@ -3947,9 +3953,10 @@ D41 records the 2026-11-12 probe that did.
   the retry's unverified copy at the same citation, and one the retry does
   not restate is appended; the identity is the location, the severity,
   valence and attribution, and the normalized finding and evidence text).
-  A crash leaves an
-  abandoned attempt that counts as used. A lens already settled for this
-  head and body is reused without a runner, and (D73) the reused result
+  A crash or a stop leaves an abandoned attempt. It uses up no retry, and
+  the attempt after it is not told that an earlier one failed, but a lens
+  with three of them (`MAX_ABANDONED`) is settled as failed. A lens already
+  settled for this head and body is reused without a runner, and (D73) the reused result
   keeps its findings while a moved evidence-snapshot digest -- the
   gathered CI items and the PR's remarks, fetch times excluded,
   stored with the finished attempt -- earns it one bounded no-tools

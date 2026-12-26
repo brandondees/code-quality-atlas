@@ -1354,7 +1354,7 @@ def test_a_changed_body_is_a_new_lens_run(tmp_path):
     assert len(ledger(tmp_path).attempts(KEY)) == 1
 
 
-def test_a_crash_mid_attempt_counts_the_attempt_and_the_rerun_retries(tmp_path):
+def test_a_crash_mid_attempt_counts_the_attempt_and_the_rerun_starts_afresh(tmp_path):
     class Crash(Exception):
         pass
 
@@ -1368,8 +1368,10 @@ def test_a_crash_mid_attempt_counts_the_attempt_and_the_rerun_retries(tmp_path):
     result, model, _ = review(tmp_path, [READ_ALL, final()])
     (lens,) = result.lenses
     assert (lens.state, lens.attempts) == (LensState.CLEAN, 2)
+    # Nothing was wrong with an answer the first attempt never gave (#1527).
     assert (
-        "A previous attempt of this lens was not accepted" in model.requests[0].system
+        "A previous attempt of this lens was not accepted"
+        not in model.requests[0].system
     )
 
 
