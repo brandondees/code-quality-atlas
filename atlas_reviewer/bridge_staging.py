@@ -794,7 +794,7 @@ def collection_script(
     python: TrustedPython,
 ) -> str:
     """One staging exec (D80's 2026-11-26 update): a fresh disposable copy
-    of the HEAD tree (`stage_copy_steps` -- its exit is framed as its own
+    of the HEAD tree (`stage_copy` -- its exit is framed as its own
     STAGE block, so a copy that could not be built is a staging failure,
     never a verdict), then `pytest --co -q` in it, run as the same
     non-root user the execution tools run as, bounded on its own. The
@@ -816,7 +816,7 @@ def collection_script(
     return "\n".join(
         (
             f"cd {quoted_root}",
-            *stage_copy_steps(root, git, scratch, head),
+            stage_copy(root, git, scratch, head),
             "stage=$?",
             'if [ "$stage" = 0 ]; then',
             collect,
@@ -860,6 +860,14 @@ def parse_collection(code: int | None, text: str) -> tuple[bool, str]:
         # import failure: the named broken-environment gap.
         return True, ""
     return False, guest_text(base64.b64decode(tail).decode("utf-8", "replace"), 512)
+
+
+def stage_copy(root: str, git: str, scratch: str, head: str, slot: str = "") -> str:
+    """`stage_copy_steps` as one shell list, whose status is that of the
+    first step that failed: a full disk or a missing object stops the build
+    there. Joined by newlines the status was the last step's alone, and a
+    partial copy ran as if it were the change (#1516)."""
+    return " && \\\n".join(stage_copy_steps(root, git, scratch, head, slot))
 
 
 def stage_copy_steps(
