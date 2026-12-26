@@ -190,7 +190,9 @@ Sprites token its runner uses (`ATLAS_SPRITES_TOKEN` or
 `ATLAS_SPRITES2_TOKEN`). The service resolves each run's read token,
 tenant credentials, review limits and funding choice (or, with no named
 funding source, its own model key) in the worker thread, at the point a
-local run would, and serves them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
+local run would, adds the review settings set on itself
+(`service_run.CHILD_SETTINGS`, no credential among them, and no trace
+endpoint with a query string or a user name), which win over the worker's own, and serves them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
 8080). That port is not in `fly.service.toml`'s services, so on Fly
 only Machines on the organisation's private network can reach it. The
 worker reads the run's random submit token from its claim, asks
@@ -3624,7 +3626,8 @@ D41 records the 2026-11-12 probe that did.
   `LimitsUnsetError`, naming each unset field, before any model, runner or
   ledger work. `retries` is 1. `call_retries` is 0 to 3 and defaults
   to 1: a failed model call is sent again after a backoff of 2s times
-  the number of failed calls so far (2s, then 4s, then 6s), and each
+  the number of failed calls so far (2s, then 4s, then 6s), or the
+  longer wait the provider's `Retry-After` names, up to 8s, and each
   call reserves its own worst case (D49). Composed with the one timeout
   retry (D58), one logical turn's request can be sent up to
   2 × (`call_retries` + 1) times per attempt — 4 at the default. `pool_size` is 1 to 16. It defaults to

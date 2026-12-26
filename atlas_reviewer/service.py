@@ -3954,7 +3954,7 @@ def _remote_runner(
         start_inputs_server,
     )
     from atlas_reviewer.service_pool import pool_from_env
-    from atlas_reviewer.service_run import _read_token
+    from atlas_reviewer.service_run import _read_token, sent_settings
 
     dispatch = PgDispatch(env.get(DATABASE_URL_ENV, "").strip())
     try:
@@ -3969,6 +3969,7 @@ def _remote_runner(
         tenant_source=tenant_source,
         limits_source=_installation_limits_source(store, env),
         register_secret=run_secrets.register,
+        settings=sent_settings(env),
     )
     runner = RemoteRunner(
         dispatch,

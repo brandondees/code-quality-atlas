@@ -19,6 +19,7 @@ from atlas_reviewer.lens_contract import (
 )
 from atlas_reviewer.quotes import (
     QuoteSource,
+    SourceReader,
     SourceText,
     Unverified,
     Verified,
@@ -657,3 +658,29 @@ def test_a_one_line_margin_between_copies_is_not_enough():
     found = far_sources((20, b"value = compute(1)"), (31, b"value = compute(1)"))
     close = check_quote(finding(LineRange("m.py", 45, 45), "value = compute(1)"), found)
     assert isinstance(close, Unverified)
+
+
+def test_a_review_reads_each_head_file_once_for_all_its_lenses(monkeypatch):
+    """Issue #1371: every lens checked and read the archive again, and kept
+    its own copy of the lines."""
+    archive = source_tarball({**HEAD_FILES, "extra.py": b"x = 1\n"}, "t")
+    read = []
+    real = quotes._head_lines
+    monkeypatch.setattr(quotes, "_head_lines", lambda *a: read.append(a[1]) or real(*a))
+    reader = SourceReader(archive, quotes.DEFAULT_UNPACK)
+    one, two = reader.read(DIFF, ["calc.py"]), reader.read(DIFF, ["calc.py"])
+    assert len(read) == 1
+    assert one.head["calc.py"] is two.head["calc.py"]
+    for diff, paths in ((DIFF, ["calc.py"]), (DIFF, []), ("", ["extra.py", "no.py"])):
+        assert reader.read(diff, paths) == read_sources(archive, diff, paths)
+    read.clear()
+    reader.read("", ["no.py"])
+    assert read == [], "a file that is not there is not looked for again"
+
+
+def test_the_shared_reader_says_why_the_head_tree_is_unreadable():
+    reader = SourceReader(b"not a tarball", quotes.DEFAULT_UNPACK)
+    for _ in range(2):
+        assert reader.read(DIFF, ["calc.py"]) == read_sources(
+            b"not a tarball", DIFF, ["calc.py"]
+        )

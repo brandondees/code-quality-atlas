@@ -39,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import Any, TextIO
 
 from atlas_reviewer import audit_fixture, repo_audit, skip_causes
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
@@ -1125,6 +1125,7 @@ class _DryRunLensModel:
     confirming every prior finding by silence."""
 
     name = "dry-run"
+    timeout_s: float | None = None
 
     def worst_case_usd(self, request: TurnRequest) -> Decimal:
         return Decimal("0.01")
@@ -1544,7 +1545,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             def live_model() -> LensModel:
                 adapter = _live_lens_model(provider, limits)
                 live_models.append(adapter)
-                return cast(LensModel, adapter)
+                return adapter
 
             lens_model = live_model()
             model_factory = live_model

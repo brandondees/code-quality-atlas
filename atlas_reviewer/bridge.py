@@ -1138,10 +1138,11 @@ def _selector(selector: str) -> str:
 # ------------------------------------------------- controller-side contents
 
 
-def tree_files(tarball: bytes) -> dict[str, bytes]:
-    """The regular files of one staged tree (`tree_entries`), for the
-    callers that read content as source text. A symlink is not in it."""
-    return tree_entries(tarball)[0]
+def tree_files(trees: SourceTrees, rev: Rev) -> Mapping[str, bytes]:
+    """The regular files of one staged tree, the review's one copy of them
+    (`SourceTrees.unpacked`), for the callers that read content as source
+    text. A symlink is not in it."""
+    return trees.unpacked(rev, tree_entries)[0]
 
 
 def tree_entries(tarball: bytes) -> tuple[dict[str, bytes], dict[str, bytes]]:
@@ -2667,14 +2668,14 @@ class Bridge:
     # and the tree it names survive the rebuild.
     _mutation: MutationRecord | None = field(default=None, repr=False)
     # The controller's own copy of every staged tree's files (D80 round
-    # 2), built once from the tarballs it holds, plus the recorded
-    # mutation's splice for MUTANT. `read_file`, `grep` and `list_files`
+    # 2), read-only and shared by the review's bridges, plus this bridge's
+    # own splice of the recorded mutation for MUTANT. `read_file`, `grep` and `list_files`
     # answer from these maps and never from the runner's state.
-    _contents: dict[Rev, dict[str, bytes]] = field(default_factory=dict, repr=False)
+    _contents: dict[Rev, Mapping[str, bytes]] = field(default_factory=dict, repr=False)
     # The same trees' symlinks, each with its target path (issue #1370).
     # `read_file` and `list_files` show them; every reader that takes
     # content as source text, and `grep` as git does, never sees one.
-    _links: dict[Rev, dict[str, bytes]] = field(default_factory=dict, repr=False)
+    _links: dict[Rev, Mapping[str, bytes]] = field(default_factory=dict, repr=False)
     # The attempt now running, as `_spent`'s refusals name it, and the
     # counters its budget spends. Empty/unspent until `begin_attempt`.
     _attempt: str = field(default="", repr=False)
@@ -2703,9 +2704,11 @@ class Bridge:
     def __post_init__(self) -> None:
         if not self.commits:
             self.commits = self.staged.commits
-        for rev, data in self.trees.staged():
+        for rev, _data in self.trees.staged():
             if rev in self.staged.commits:
-                self._contents[rev], self._links[rev] = tree_entries(data)
+                self._contents[rev], self._links[rev] = self.trees.unpacked(
+                    rev, tree_entries
+                )
 
     def _mutant_contents(self) -> dict[str, bytes]:
         """MUTANT's controller-side map: the head tree with the recorded
