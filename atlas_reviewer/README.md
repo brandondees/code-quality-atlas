@@ -554,7 +554,10 @@ diff the placements are built from is read under its own read-only
 token -- the comparison endpoint's Contents read, which the posting
 token does not carry -- and inside the optional reads' own share of the
 post attempt, so a slow read costs the inline comments, never the
-review. The event stays COMMENT; the idempotency key and the marker are
+review. A post that goes on without one of these features writes one line
+to the service log, `inline comments degraded:` with the step (`diff-read`,
+`prior-comments`, `review-threads` or `inline-refused`), the exception's
+class and the HTTP status, never the response's text. The event stays COMMENT; the idempotency key and the marker are
 unchanged; and a held finding -- below the severity floor -- is not in
 this post in any form.
 
