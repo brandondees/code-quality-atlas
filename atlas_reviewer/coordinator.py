@@ -592,8 +592,9 @@ class LensResult:
     reprovision_note: str = ""
     """Controller text naming this lens's one re-provision (S3): the
     first runner failed before the lens's first model call and the lens
-    ran once more on a fresh Sprite, with the first failure as the why.
-    Empty when the lens was never re-provisioned."""
+    ran once more on a fresh Sprite, with the first failure as the why, or
+    (after `NOT_REPROVISIONED`) why it did not. Empty when no re-provision
+    came up."""
 
     @property
     def state(self) -> LensState:
@@ -3249,28 +3250,36 @@ def _not_run(
         return _LensRun(result, [], None, spend, ())
 
 
+# What a re-provision note starts with when no fresh Sprite was made.
+NOT_REPROVISIONED = "skipped: "
+
+
 class _ReprovisionedRefusal(CreateRefusedError):
     """A create refused on the re-provision's own provisioning: the
     original refusal propagates to the caller's NOT RUN handling, and the
     note it carries is what keeps the re-provision named in the draft
-    whatever the retry's outcome."""
+    whatever the retry's outcome. It also carries what the first runner
+    left: its report, whose Sprite may still be up (#1507), and the
+    session's secrets and flagged values."""
 
-    reprovision_note: str
-
-    def __init__(self, message: str, reprovision_note: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        reprovision_note: str = "",
+        earlier_reports: tuple[RunnerReport, ...] = (),
+    ) -> None:
         super().__init__(message)
         self.reprovision_note = reprovision_note
+        self.earlier_reports = earlier_reports
+        self.secrets: list[BridgeSecret] = []
+        self.flagged: tuple[str, ...] = ()
 
 
-class SpriteReprovisionQueueExhausted(SpriteQueueExhausted):
+class SpriteReprovisionQueueExhausted(_ReprovisionedRefusal, SpriteQueueExhausted):
     """The slot queue ran out on the re-provision's own create: the
     lens's first runner already ran and failed, so the lens did not go
     unstarted, and the note naming that runner is what the draft keeps
     beside the queue's own reason."""
-
-    def __init__(self, message: str, reprovision_note: str = "") -> None:
-        super().__init__(message)
-        self.reprovision_note = reprovision_note
 
 
 def _queue_reason(exc: CreateRefusedError) -> str:
@@ -3347,18 +3356,23 @@ def _refused_lens_run(
     lens did start. The refusal's own text is debug detail (issue #926):
     the fixed reason is what the draft and the post render, and the
     trace and the telemetry keep the refusal itself."""
-    if isinstance(exc, SpriteQueueExhausted):
-        return _not_run(
-            trace, lens, index, assigned, _queue_reason(exc), spend,
-            reprovision_note=getattr(exc, "reprovision_note", ""),
-            telemetry=telemetry, recorded=str(exc),
-        )  # fmt: skip
-    return _not_run(
-        trace, lens, index, assigned, SANDBOX_REFUSED_REASON, spend,
-        reprovision_note=getattr(exc, "reprovision_note", ""),
+    queued_out = isinstance(exc, SpriteQueueExhausted)
+    spent = exc if isinstance(exc, _ReprovisionedRefusal) else None
+    ran = _not_run(
+        trace, lens, index, assigned,
+        _queue_reason(exc) if queued_out else SANDBOX_REFUSED_REASON, spend,
+        reprovision_note=spent.reprovision_note if spent else "",
         telemetry=telemetry,
         recorded=str(exc),
     )  # fmt: skip
+    if spent is None:
+        return ran
+    return replace(
+        ran,
+        secrets=spent.secrets,
+        flagged=spent.flagged,
+        earlier_reports=spent.earlier_reports,
+    )
 
 
 @dataclass
@@ -3823,17 +3837,21 @@ def _review_one(
             history_base=history.base_sha if history is not None else "",
         )
 
-    report, reprovision_note, earlier_reports = _provisioned_report(
-        provision,
-        turns=turns,
-        deadline=deadline,
-        clock=clock,
-        scrub=scrub,
-        telemetry=telemetry,
-        lens=lens,
-        spend=spend,
-        fleet=fleet,
-    )
+    try:
+        report, reprovision_note, earlier_reports = _provisioned_report(
+            provision,
+            turns=turns,
+            deadline=deadline,
+            clock=clock,
+            scrub=scrub,
+            telemetry=telemetry,
+            lens=lens,
+            spend=spend,
+            fleet=fleet,
+        )
+    except _ReprovisionedRefusal as exc:
+        exc.secrets, exc.flagged = list(session.secrets), tuple(session.flagged())
+        raise
     result = replace(
         _result(key, ledger.attempts(key), resolved, index),
         lens=lens,
@@ -4020,8 +4038,10 @@ def _provisioned_report(
     spent at all when the review has halted in the meantime, because a
     stopped review provisions no Sprite. Returns the
     standing report, the re-provision note (empty when there was none),
-    and the earlier runners' reports -- every runner's report is kept, so
-    an unverified delete of the first reaches the draft. A refusal the
+    and the earlier runners' reports, the standing one never among them --
+    every runner's report is kept, so an unverified delete of the first
+    reaches the draft, also when the re-provision's create was refused
+    (`_ReprovisionedRefusal`). A refusal the
     wall cannot answer propagates: the caller's NOT RUN handling is what
     a refused lens has always earned, never an assert.
 
@@ -4081,7 +4101,8 @@ def _provisioned_report(
         # re-provision would create a Sprite the halted review will
         # never use, so the failed first report stands and the note
         # names the halt instead of a fresh Sprite.
-        return first, "the review halted before its re-provision", (first,)
+        halted = f"{NOT_REPROVISIONED}the review halted before its re-provision"
+        return first, halted, earlier
     if fleet is not None:
         earlier_failure = fleet.fallback_failure(
             lens, _fallback_signature(first_failure)
@@ -4099,12 +4120,11 @@ def _provisioned_report(
                     {"lens": lens, "like": earlier_failure},
                 )
             skipped = (
-                "the first runner failed before the lens's first model call, "
-                "and the re-provision was skipped: the same failure already "
-                f"ended {earlier_failure}'s runner this review, so the "
-                "review stopped repeating it"
+                f"{NOT_REPROVISIONED}the first runner failed before the lens's "
+                f"first model call, as {earlier_failure}'s runner already had "
+                "this review, so the review stopped repeating it"
             )
-            return (first, skipped, (first,))
+            return first, skipped, earlier
     if telemetry is not None:
         telemetry.record(
             "runner", "re-provisioned", {"lens": lens, "why": first_failure}
@@ -4122,8 +4142,8 @@ def _provisioned_report(
             # lens's first runner already ran and failed, so "not
             # started" would be false -- the re-provision's own reason
             # says that, and the note naming the first runner is kept.
-            raise SpriteReprovisionQueueExhausted(str(exc), note) from exc
-        raise _ReprovisionedRefusal(str(exc), note) from exc
+            raise SpriteReprovisionQueueExhausted(str(exc), note, (first,)) from exc
+        raise _ReprovisionedRefusal(str(exc), note, (first,)) from exc
 
 
 def _reassess_key(key: LensKey) -> LensKey:
@@ -7872,9 +7892,10 @@ def _lens_line(
     else:
         line = f"{head}; " + "; ".join(_lens_line_parts(r, scrub))
     if r.reprovision_note:
-        line += "; re-provisioned: " + quote_untrusted(
-            r.reprovision_note, QUOTED_CHARS, scrub=scrub
-        )
+        note = r.reprovision_note.removeprefix(NOT_REPROVISIONED)
+        skipped = note != r.reprovision_note
+        line += "; re-provision skipped: " if skipped else "; re-provisioned: "
+        line += quote_untrusted(note, QUOTED_CHARS, scrub=scrub)
     if recovered_by is not None:
         line += f"; {recovered_note(recovered_by)}"
     return line
