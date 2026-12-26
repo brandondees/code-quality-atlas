@@ -47,6 +47,9 @@ Today's keys:
   either direction (D81 Q2 keeps D68's semantics), and the ceiling
   actually used is resolved by `review_wide.resolve_ceiling` and named
   in the draft and the post through D68's ceiling note.
+- `review_wall_seconds:` (D1165) -- the wall time of one review, a whole
+  number of seconds from 1 to 999999, in place of the derived wall; the
+  service holds it between its own bounds. Read from the merge-base tree.
 - `review_grounding_budget_seconds:` (issue #1012) -- the wall budget of
   the grounding pre-pass that runs the repo's declared CI commands, a
   whole number of seconds from 1 to `GROUNDING_BUDGET_MAX_S`; absent or
@@ -227,7 +230,7 @@ import re
 import tarfile
 from collections.abc import Collection
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from functools import cached_property
 
 from atlas_reviewer.approval import CommandProposal
@@ -256,6 +259,9 @@ CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)
 # The `REVIEW.md` line the reviewed repo sets its review's wall time
 # with (D1165): whole seconds, the ceiling line's value grammar.
 WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+# A dollar amount below a million, to the cent. A bare `Decimal` also read
+# `1E+999999`, whose clamp note was a million characters long (#1449).
+_CEILING_VALUE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,2})?")
 _WALL_VALUE = re.compile(r"[0-9]{1,6}")
 # The `REVIEW.md` line the reviewed repo sets the grounding pre-pass's
 # wall budget with (issue #1012): whole seconds, the wall line's grammar,
@@ -335,7 +341,7 @@ def setting_lines(text: str) -> list[str]:
 _UNUSABLE_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} carries a "
     "review_ceiling_usd: line that is not a positive dollar amount; it is "
-    "ignored and the configured ceiling (default $10) stands"
+    "ignored and the next ceiling setting that applies stands"
 )
 # What a seen-but-unusable wall line says (D1165): fail-open, named.
 _UNUSABLE_WALL_NOTE = (
@@ -1198,14 +1204,11 @@ def _ceiling_value(text: str) -> CeilingRead:
         if found is not None:
             return CeilingRead(None, _UNUSABLE_NOTE)
         seen_line = True
-        raw = match.group(1)
-        if raw is None or not raw.strip():
+        raw = (match.group(1) or "").strip()
+        if not _CEILING_VALUE.fullmatch(raw):
             return CeilingRead(None, _UNUSABLE_NOTE)
-        try:
-            found = Decimal(raw)
-        except InvalidOperation:
-            return CeilingRead(None, _UNUSABLE_NOTE)
-    if found is None or not found.is_finite() or found <= 0:
+        found = Decimal(raw)
+    if found is None or found <= 0:
         if seen_line:
             return CeilingRead(None, _UNUSABLE_NOTE)
         return CeilingRead(None, "")
@@ -1256,7 +1259,7 @@ def _grounding_budget_value(text: str) -> GroundingBudgetRead:
 _UNUSABLE_TIER_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_model_tier: "
     "line that is not one of fast, standard or strong, or has more than "
-    "one; it was ignored and the standard model tier stands"
+    "one; it was ignored and the next tier setting that applies stands"
 )
 _UNUSABLE_STRONG_PATHS_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_strong_paths: "
@@ -1273,7 +1276,7 @@ _UNUSABLE_FAST_PATHS_NOTE = (
 _UNUSABLE_MODE_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_mode: line "
     "that is not a review mode name, or has more than one; it was ignored "
-    "and the quick mode stands"
+    "and the next mode setting that applies stands"
 )
 _UNUSABLE_SIBLING_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_sibling_search: "
@@ -1875,13 +1878,13 @@ _DEFAULT_BRANCH_KEYS = frozenset(
 # applies when its line could not be read. The over-bound notes are built
 # from this table, so a key added here is always named in one (#1447).
 _MERGE_BASE_KEYS = {
-    "review_ceiling_usd": "the configured ceiling (default $10) stands",
+    "review_ceiling_usd": "the next ceiling setting that applies stands",
     "review_wall_seconds": "the derived review wall stands",
     "review_grounding_budget_seconds": "the default grounding budget stands",
-    "review_model_tier": "the standard model tier stands",
+    "review_model_tier": "the next tier setting that applies stands",
     "review_strong_paths": "no path raises the model tier",
     "review_fast_paths": "no path lowers the model tier",
-    "review_mode": "the review mode is set without it",
+    "review_mode": "the next mode setting that applies stands",
     "review_deep_paths": "no path deepens the review",
     "review_sibling_search": "the review mode decides",
     "review_dependency_advisories": (

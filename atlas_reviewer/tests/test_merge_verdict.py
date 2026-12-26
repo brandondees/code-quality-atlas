@@ -142,7 +142,8 @@ def test_status_payload_maps_states_and_rejects_foreign_values():
     assert ok == {
         "state": "success",
         "context": "atlas/verdict",
-        "description": "clean: every rule-based check passed and the review raised nothing",
+        "description": "clean: every rule-based check passed and the review raised "
+        "nothing that sets a verdict",
     }
     waiting = mv.status_payload(
         {"state": "needs_review", "failed": [mv.CI, mv.SIZE], "vetoed": True}

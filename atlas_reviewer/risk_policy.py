@@ -10,8 +10,8 @@ merge-base `REVIEW.md` (`repo_config.RiskRead`).
 The result is a `RiskAssessment`. Its `level` is one of `trivial`,
 `normal`, `elevated`, `critical`. Its `signal` is the three-valued
 `RiskSignal` (`low`, `medium`, `high`) that the review-mode escalation
-reads (the review-mode escalation (not yet in the tree)). This module chooses no model and no
-mode. It only says how risky the change looks and why.
+reads (`review_mode`). This module chooses no model and no mode. It
+only says how risky the change looks and why.
 
 Recall comes first. Anything this module cannot classify scores
 `normal`, never `trivial`; `trivial` needs a positive reason (every

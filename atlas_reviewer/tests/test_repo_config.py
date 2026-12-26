@@ -81,6 +81,22 @@ def test_an_unusable_ceiling_value_is_ignored_not_refused():
         assert "ignored" in read.note
 
 
+def test_only_a_plain_dollar_amount_is_a_ceiling():
+    """#1449: `1E+999999` parsed, and the clamp's note was a million
+    characters long. `1_000` and full-width digits parsed as well."""
+    for raw in ("1E+999999", "1_000", "\uff12\uff15", "-1", "+5", "0", "0.00", "NaN"):
+        read = review_md_ceiling(
+            _tarball({"REVIEW.md": f"review_ceiling_usd: {raw}\n".encode()})
+        )
+        assert read.value is None, raw
+        assert "not a positive dollar amount" in read.note, raw
+    for raw in ("25", "25.5", "0.50"):
+        read = review_md_ceiling(
+            _tarball({"REVIEW.md": f"review_ceiling_usd: {raw}\n".encode()})
+        )
+        assert (read.value, read.note) == (Decimal(raw), "")
+
+
 def test_an_oversized_review_md_is_not_parsed_cut():
     """A REVIEW.md over the read bound is unparseable, not truncated
     text: a cut inside the value could read as a number it is not."""
@@ -1166,7 +1182,7 @@ def test_an_unusable_tier_line_is_ignored_and_keeps_a_usable_path_list():
         assert read.tier is None, raw
         assert read.strong_paths == ("auth/*",)
         assert "review_model_tier:" in read.note
-        assert "standard model tier stands" in read.note
+        assert "next tier setting that applies stands" in read.note
         for echoed in ("opus", "vendor"):
             assert echoed not in read.note
 
