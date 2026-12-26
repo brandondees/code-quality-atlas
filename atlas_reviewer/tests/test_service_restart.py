@@ -25,7 +25,9 @@ from .test_service_receive import (
     REPORT,
     _append_events,
     _config,
+    _funding_pair,
     _progress_record,
+    _refused_report,
     _run_start_record,
     _spend,
 )
@@ -264,6 +266,86 @@ def test_a_review_that_must_start_over_gives_way_to_the_waiting_head(tmp_path, h
     assert claimed.event.delta_from == ""
     boot.settle(claimed, JobState.DONE)
     assert boot.claim() is None
+
+
+@pytest.mark.parametrize("how", ["crash", "stop"])
+def test_the_waiting_head_takes_the_slot_of_the_review_it_replaces(tmp_path, how):
+    """A push that replaces a running review can take the queue past its
+    cap for a moment. The exchange needs no slot more than there was."""
+    board = Board(tmp_path / "queue.json", max_remembered=2)
+    board.enqueue(MINE, at=at(1))
+    job = board.claim()
+    assert job is not None
+    assert board.keep_head(NEXT, at=at(2)) is Enqueue.KEPT
+    other = PrEvent("o/b", 9, "3" * 40)
+    board.enqueue(other, at=at(1))
+    assert board.claim() is not None
+    # Its first review runs on until it sees the cancel: three active jobs.
+    newer = PrEvent("o/b", 9, "4" * 40)
+    assert board.enqueue(newer, at=at(2)) is Enqueue.QUEUED
+    if how == "stop":
+        assert board.release_claim(job) is JobState.SUPERSEDED
+    else:
+        # The reload ends the cancelled review, so the cap is one lower.
+        board = Board(tmp_path / "queue.json", max_remembered=1)
+    states = dict(board.states())
+    assert states[NEXT.head_sha] is JobState.QUEUED
+    # A save may have trimmed the ended job.
+    assert states.get(MINE.head_sha, JobState.SUPERSEDED) is JobState.SUPERSEDED
+
+
+@pytest.mark.parametrize("how", ["crash", "stop"])
+def test_the_waiting_head_keeps_the_review_request_of_the_one_it_replaces(
+    tmp_path, how
+):
+    """The request is still pending on the pull request, and only the post
+    of a job that carries it takes it off."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1), requested_reviewer="decoy")
+    job = board.claim()
+    assert job is not None
+    assert board.keep_head(NEXT, at=at(2)) is Enqueue.KEPT
+    if how == "stop":
+        board.release_claim(job)
+    claimed = Board(tmp_path / "queue.json").claim()
+    assert claimed is not None and claimed.event == NEXT
+    assert claimed.requested_reviewer == "decoy"
+
+
+def test_a_refused_funding_source_gives_way_to_the_waiting_head(tmp_path):
+    """The next source would run the old commit from the start too."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+    ran: list[str] = []
+    posted: list[str] = []
+
+    def runner(event, cancel):
+        ran.append(event.head_sha)
+        _left_run(tmp_path, event)
+        if event == MINE:
+            assert board.keep_head(NEXT, at=at(2)) is Enqueue.KEPT
+            return ReviewRun(True, _refused_report("1.00"))
+        return ReviewRun(True, REPORT)
+
+    def publisher(event, report):
+        posted.append(event.head_sha)
+        return True
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        publisher,
+        state_root=tmp_path,
+        spend=_spend(tmp_path),
+        funding=_funding_pair(),
+    )
+    while worker.run_one():
+        pass
+    assert ran == [MINE.head_sha, NEXT.head_sha]
+    assert posted == [NEXT.head_sha]
+    assert dict(board.states())[MINE.head_sha] is JobState.SUPERSEDED
+    assert not run_dir(tmp_path, MINE).exists()
 
 
 def test_a_failed_save_of_the_exchange_keeps_the_running_review(tmp_path, monkeypatch):

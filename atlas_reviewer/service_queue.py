@@ -698,11 +698,15 @@ class Board:
         head_key: tuple[str, int],
         finished: PrEvent,
         succeeded: bool,
+        *,
+        replaced: Job | None = None,
     ) -> _TakePlan | None:
         """The pending head to install, installed in memory, with the
         rollback record -- the lock is held; the caller saves. None when
         there is nothing to install, in which case a stale pending entry
-        was dropped here."""
+        was dropped here. A job it is installed in place of (`replaced`)
+        gives it its slot, so no cap applies, and the review request that
+        its post would have taken off."""
         pending = self._pending.get(head_key)
         if pending is None:
             return None
@@ -721,8 +725,8 @@ class Board:
         if key in self._seen or any(job.key() == key for job in self._jobs):
             self._pending.pop(head_key, None)
             return None
-        if sum(1 for job in self._jobs if job.state in _ACTIVE) >= (
-            self._max_remembered
+        if replaced is None and self._max_remembered <= sum(
+            1 for job in self._jobs if job.state in _ACTIVE
         ):
             # The slot this job freed is already taken. The pending
             # head stays recorded; the idle recovery retries it.
@@ -734,7 +738,8 @@ class Board:
             delta_from=finished.head_sha if succeeded else "",
         )
         self._pending.pop(head_key, None)
-        self._jobs.append(Job(event, JobState.QUEUED))
+        asked = replaced.requested_reviewer if replaced is not None else ""
+        self._jobs.append(Job(event, JobState.QUEUED, requested_reviewer=asked))
         return _TakePlan(event, pending)
 
     def _give_way(self, job: Job) -> _TakePlan | None:
@@ -747,7 +752,7 @@ class Board:
         the job is as it was."""
         state = job.state
         job.state = JobState.SUPERSEDED
-        plan = self._take_plan(job.key()[:2], job.event, False)
+        plan = self._take_plan(job.key()[:2], job.event, False, replaced=job)
         if plan is None:
             job.state = state
         else:
