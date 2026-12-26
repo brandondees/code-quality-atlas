@@ -193,6 +193,11 @@ def test_assemble_context_raises_when_reference_dir_is_only_deeper_files(tmp_pat
         "No findings at Major severity.",
         "No findings: nothing reaches Minor or higher.",
         "No findings \u2014 nothing here is Major.",
+        # An empty label in the headline's own sentence.
+        "No findings: Blocker: none.",
+        "No findings: Blocker: none, Major: none, Minor: no issues.",
+        "No findings: Blocker/Major: none; Minor: nothing to report here.",
+        "No findings.\n\nMajor: nothing to report here.",
     ],
 )
 def test_is_no_findings_true_for_observed_formattings(text):
@@ -230,6 +235,9 @@ def test_is_no_findings_true_for_observed_formattings(text):
         "No findings on naming.\n\nMajor: nothing validates the token.",
         "No findings on naming.\n\nMajor: none of the callers check it.",
         "No findings on naming.\n\nMajor: zero-length input crashes it.",
+        "No findings: Blocker: retry loop drops errors.",
+        "No findings: Blocker: none, Major: retry loop drops errors.",
+        "No findings: Blocker: none of the callers check it.",
     ],
 )
 def test_is_no_findings_false_for_real_findings(text):
@@ -237,7 +245,7 @@ def test_is_no_findings_false_for_real_findings(text):
 
 
 @pytest.mark.parametrize(
-    "unit", [". ", "\n", "_", "- ", "Major ", "Major\n", "nothing "]
+    "unit", [". ", "\n", "_", "- ", "Major ", "Major: ", "Major\n", "nothing "]
 )
 def test_is_no_findings_reads_a_long_response_in_linear_time(unit):
     """Mutant: a whole severity list matched ahead of "or above", which is

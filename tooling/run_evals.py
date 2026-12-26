@@ -360,8 +360,15 @@ _EMPTY = (
     r"(?:none\b(?! of\b)|n/a\b"
     r"|(?:no|0|zero) (?:(?:new|other|further|such|real|open|blocking) )?"
     r"(?:findings?|issues?|defects?|problems?|concerns?)\b"
-    r"|(?:nothing(?: (?:to (?:report|flag|add|note)|found|new|here|else))?|0|zero)"
+    r"|(?:nothing(?: (?:to (?:report|flag|add|note)(?: here)?|found|new|here|else))?|0|zero)"
     r"[ \t*_`]*(?:[.,;!)]|$))"
+)
+# "Blocker: none", "Blocker/Major: none" within a sentence. The list is bounded,
+# or a long one is read again from each of its words.
+_SEVERITY_EMPTY = re.compile(
+    rf"\b(?:{_SEVERITY}\W{{1,3}}(?:(?:or|and|nor) )?){{0,3}}{_SEVERITY}"
+    rf"\s*[:\u2014\u2013-]\s*{_EMPTY}",
+    re.IGNORECASE,
 )
 # A severity that opens a line or a sentence, set off from what it reports:
 # "Major: retry loop", "- **Major** retry loop", "### Major" over a list.
@@ -398,7 +405,8 @@ def is_no_findings(text: str) -> bool:
     first = re.sub(r"[*_#`\s]+", " ", first).strip()
     if not first.lower().startswith("no findings"):
         return False
-    if _SEVERITY_LABEL.search(_SEVERITY_ABSENT.sub("", first)):
+    first = _SEVERITY_EMPTY.sub("", _SEVERITY_ABSENT.sub("", first))
+    if _SEVERITY_LABEL.search(first):
         return False
     return _FINDING_OPENS.search(plain.replace("_", " ")) is None
 
