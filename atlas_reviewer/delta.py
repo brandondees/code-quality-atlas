@@ -1515,10 +1515,12 @@ def _quoted_removed(
     evident = False
     for line in map(str.strip, evidence.splitlines()):
         if line and line not in removed:
-            line = line.removeprefix("-").strip()
-            if line and line not in removed:
+            unmarked = line.removeprefix("-").strip()
+            if unmarked and unmarked not in removed:
                 return False
-        evident = evident or bool(line)
+            evident = evident or bool(unmarked)
+        else:
+            evident = evident or bool(line)
     return evident
 
 
@@ -1536,15 +1538,16 @@ def followed_to_head(result: CarryResult, delta: DeltaScope) -> CarryResult:
     kept: list[tuple[str, Finding]] = []
     lost: list[str] = []
     for identifier, finding in result.unanchored:
+        followed = finding
         place = finding.location
         path = _cited_path(place)
         if path is not None and (delta.gate_reason or path in delta.resolution_paths):
             moved = _moved(place, delta.moves.get(path))
             if moved is not None:
-                finding = replace(finding, location=moved)
+                followed = replace(finding, location=moved)
             elif isinstance(place, LineRange):
                 lost.append(identifier)
-        kept.append((identifier, finding))
+        kept.append((identifier, followed))
     notes = result.notes
     if lost:
         note = (

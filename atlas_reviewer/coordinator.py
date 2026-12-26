@@ -2921,13 +2921,15 @@ def _continuation_rounds(
             )
             if diff:
                 limit = pass_limits[0 if lens == DOC_CLAIMS_LENS_NAME else 1]
-                paths = bounded_scope(diff, paths, limit, dict(at))
-                at = tuple((path, offset) for path, offset in at if path in paths)
-            if handed.get(lens) == (paths, at):
+                scope = bounded_scope(diff, paths, limit, dict(at))
+                at = tuple((path, offset) for path, offset in at if path in scope)
+            else:
+                scope = paths
+            if handed.get(lens) == (scope, at):
                 continue
             if _continuation_blocked(runs, lens, fleet, telemetry):
                 continue
-            batch.append((lens, paths, at))
+            batch.append((lens, scope, at))
         ready = len(batch)
         batch = _within_reservation(batch, spend, telemetry, names)
         if not batch:

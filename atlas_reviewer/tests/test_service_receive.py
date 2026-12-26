@@ -5767,7 +5767,7 @@ def test_the_admission_read_shares_the_handlers_read_budget(tmp_path, monkeypatc
             board,
             _newer_body(SHA_B, "2026-11-12T20:00:00Z"),
             admission_reader=slow_read,
-            classifier=lambda running, new: _code_push(running, new),
+            classifier=_code_push,
             telemetry=telemetry,
         )
         # The spent budget is the keep default, flagged as the gap.
@@ -6498,9 +6498,7 @@ def _spend(tmp_path, *, budget=Decimal("100.00"), cap=None):
     return DailySpend(
         tmp_path,
         budget,
-        cap_for=(lambda installation: caps.get(installation))
-        if cap is not None
-        else no_installation_cap,
+        cap_for=caps.get if cap is not None else no_installation_cap,
         today=lambda: _BUDGET_DAY,
     )
 

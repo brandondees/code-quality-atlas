@@ -295,7 +295,7 @@ def test_a_good_charge_survives_a_retry_that_overlaps_the_first(snippet):
         "do_charge": do_charge,
         "release": claimed.discard,
         "ChargeDeclined": _ChargeDeclined,
-        "remember": lambda key, resp: stored.setdefault(key, resp),
+        "remember": stored.setdefault,
         "timezone": timezone,
     }
     _run(snippet, env)
@@ -328,7 +328,7 @@ def test_a_good_charge_frees_its_key_only_when_nothing_was_charged(
         "release": claimed.discard,
         "stored_response": lambda key: stored.get(key, "409"),
         "do_charge": do_charge,
-        "remember": lambda key, resp: stored.setdefault(key, resp),
+        "remember": stored.setdefault,
         "ChargeDeclined": _ChargeDeclined,
     }
     _run(snippet, env)
