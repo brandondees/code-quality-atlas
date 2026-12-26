@@ -345,7 +345,7 @@ _SEVERITIES = (
 # A severity ruled out, or the round's floor: "no Blocker or Major", "at or
 # above Minor", "no findings at Major", "Major or above", "nothing is Major".
 _SEVERITY_ABSENT = re.compile(
-    r"\b(?:no|above|below|no findings (?:at|of)"
+    r"\b(?:no|zero|(?<!\.)0|above|below|no findings (?:at|of)"
     r"|nothing(?: (?!but\b|except\b)\w+){0,3} is(?: an?)?)"
     rf"\s+{_SEVERITIES}|\b{_SEVERITY}(?:\s+severity)?\s+(?:or|and)\s+(?:above|higher)\b",
     re.IGNORECASE,
@@ -355,11 +355,19 @@ _SENTENCE_END = re.compile(
     r"(?<!\be\.g)(?<!\bi\.e)[.!?][*_`\"')\]]{0,4}(?:\s+(?![a-z\s])|\s*$)|\n"
 )
 # What a severity's own section says when it is empty: "none", "no new
-# issues", "nothing to report", "zero". "Nothing validates it" is a finding.
+# issues", "nothing to report", "zero". "Nothing validates it" is a finding,
+# and so is "no issues are displayed when validation fails": there the words
+# go on to say what happens, not that the section is empty.
+_GOES_ON = (
+    r"(?! (?:(?:are|is|were|was|get|gets|can|will|would) (?!(?:found|identified"
+    r"|detected|noted|observed|reported|raised|seen|present|introduced)\b)"
+    r"|(?:appear|show|surface|reach|displayed|shown|logged|returned)\b)"
+    r"|[^.;,\n]{0,60}\b(?:when|although|even though|despite)\b)"
+)
 _EMPTY = (
     r"(?:none\b(?! of\b)|n/a\b"
     r"|(?:no|0|zero) (?:(?:new|other|further|such|real|open|blocking) )?"
-    r"(?:findings?|issues?|defects?|problems?|concerns?)\b"
+    rf"(?:findings?|issues?|defects?|problems?|concerns?)\b{_GOES_ON}"
     r"|(?:nothing(?: (?:to (?:report|flag|add|note)(?: here)?|found|new|here|else))?|0|zero)"
     r"[ \t*_`]*(?:[.,;!)]|$))"
 )
@@ -389,7 +397,8 @@ def is_no_findings(text: str) -> bool:
     appended, also as a list item, a quote or in backticks. A sentence that
     opens that way and then names a severity ("No findings on concurrency,
     but the SQL is injectable: Blocker") reports a finding (#1441), and so
-    does one with a labelled finding below it ("Major: retry loop"). The
+    does one with a labelled finding below it ("Major: retry loop"). A finding
+    below it that names no severity is not seen. The
     runbook's own naive baseline (case-sensitive
     `response.startswith("no findings")`) misses all three; a
     case-insensitive `text.lower().startswith("no findings")` catches the

@@ -1654,6 +1654,18 @@ def test_probe_grades_only_the_fixtures_own_pull_request(tmp_path, monkeypatch):
         assert f"annotated at {'e' * 40}" in skipped["reason"]
 
 
+def test_probe_refuses_a_fixture_of_another_pull_request(tmp_path):
+    """Its review would be graded against the pull request `--pr` names."""
+    rows, _judge, _verify, fixture = _live_probe_harness(tmp_path)
+    event = fixture / "event.json"
+    body = json.loads(event.read_text(encoding="utf-8"))
+    body["pr_number"] = 43
+    event.write_text(json.dumps(body), encoding="utf-8")
+    parsed = cli.bench_load_rows(rows, aacr.parse_row)
+    with pytest.raises(cli.UsageError, match="--pr 42 is not .* 43"):
+        cli._probe_rows(parsed, 42, fixture)
+
+
 def test_probe_names_the_version_it_had_no_row_to_judge_for(tmp_path, monkeypatch):
     """One version annotated only an earlier push, so its judge had nothing
     to match, and the report read a recall of zero. Mutant: the empty

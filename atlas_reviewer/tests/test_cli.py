@@ -5394,6 +5394,27 @@ def test_eval_bench_still_refuses_one_repetition_twice(tmp_path):
     assert "run-1.json and run-0.json are both repetition 1 of head" in err
 
 
+def test_eval_bench_takes_two_pull_requests_that_share_a_head(tmp_path):
+    """One branch can be proposed to two bases."""
+    head = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+    _first, code, out, err = _bench_runs(
+        tmp_path, (7952, head, "other.py"), (7953, head, "other.py")
+    )
+    assert code == cli.EXIT_OK, err
+    (report,) = json.loads(out)["benchmarks"]
+    assert len(report["results"]) == 1
+    assert [skipped["pr"] for skipped in report["runs_skipped"]] == [7953]
+
+
+def test_eval_bench_reads_one_repository_in_two_spellings_as_one(tmp_path):
+    head = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+    _bench_runs(tmp_path, (7952, head, "other.py"))
+    (row, _foreign) = bench_key.load_rows(tmp_path / "rows", aacr.parse_row)
+    respelt = replace(row, repo=row.repo.upper(), head_commit="")
+    run = SimpleNamespace(pr=7952, head_sha=head)
+    assert cli._rows_of_run([row, respelt], run) == [row, respelt]
+
+
 def test_eval_bench_refuses_an_unknown_version(tmp_path):
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(

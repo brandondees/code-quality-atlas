@@ -198,6 +198,10 @@ def test_assemble_context_raises_when_reference_dir_is_only_deeper_files(tmp_pat
         "No findings: Blocker: none, Major: none, Minor: no issues.",
         "No findings: Blocker/Major: none; Minor: nothing to report here.",
         "No findings.\n\nMajor: nothing to report here.",
+        "No findings: zero Major or Minor issues.",
+        "No findings: 0 Blocker, 0 Major.",
+        "No findings: Major: no issues were found.",
+        "No findings.\n\nMajor: no issues in this change.",
     ],
 )
 def test_is_no_findings_true_for_observed_formattings(text):
@@ -238,6 +242,10 @@ def test_is_no_findings_true_for_observed_formattings(text):
         "No findings: Blocker: retry loop drops errors.",
         "No findings: Blocker: none, Major: retry loop drops errors.",
         "No findings: Blocker: none of the callers check it.",
+        "No findings on naming, but Major: no issues are shown on failure.",
+        "No findings on naming.\n\nMajor: no issues are displayed on failure.",
+        "No findings on naming.\n\nMajor: no problems reported when it fails.",
+        "No findings on naming, but Major: zero-length input crashes.",
     ],
 )
 def test_is_no_findings_false_for_real_findings(text):

@@ -4817,9 +4817,10 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
         revision = bench_supplied_revision(Path(args.rows))
     except EvalFormatError as exc:
         raise UsageError(str(exc)) from exc
-    taken: dict[tuple[str, int], str] = {}
+    taken: dict[tuple[int, str, int], str] = {}
     for recorded_run in recorded:
-        slot = (recorded_run.head_sha, recorded_run.repetition)
+        # Two pull requests can share a head commit.
+        slot = (recorded_run.pr, recorded_run.head_sha, recorded_run.repetition)
         if slot in taken:
             raise UsageError(
                 f"{recorded_run.name} and {taken[slot]} are both repetition "
@@ -4866,8 +4867,8 @@ def _rows_of_run(rows: Sequence[BenchRow], run: ParityRun) -> list[BenchRow]:
     row annotated at the commit the run reviewed (#1439). A row that names
     no commit is graded with its repository's others; it identifies none."""
     numbered = [row for row in rows if row.pr == run.pr]
-    repos = {row.repo for row in numbered if row.head_commit == run.head_sha}
-    return [row for row in numbered if row.repo in repos]
+    repos = {r.repo.casefold() for r in numbered if r.head_commit == run.head_sha}
+    return [row for row in numbered if row.repo.casefold() in repos]
 
 
 def _row_versions(rows: Sequence[BenchRow]) -> tuple[str, ...]:
@@ -5100,6 +5101,10 @@ def _probe_rows(
     if not (fixture / "event.json").is_file():
         raise UsageError(f"the fixture carries no event.json: {fixture}")
     event = load_event(fixture / "event.json")
+    if event.pr_number != pr:
+        raise UsageError(
+            f"--pr {pr} is not the fixture's pull request, {event.pr_number}"
+        )
     own = [row for row in numbered if row.repo.casefold() == event.repo.casefold()]
     if not own:
         raise UsageError(
