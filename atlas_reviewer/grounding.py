@@ -997,14 +997,6 @@ def _workflow_commands(
 
 _CONTROL_OPENERS = ("if", "for", "while", "until", "case", "select")
 _CONTROL_CLOSERS = ("fi", "done", "esac")
-
-
-def _segment_head(segment: str) -> str:
-    """The first word of a shell segment, or an empty string."""
-    words = segment.split()
-    return words[0] if words else ""
-
-
 _CONTROL_PREFIXES = ("then", "do", "else", "time", "!")
 """Words that may lead a segment before its real head: `then if b`,
 `else if c`, `do while d`, `time if e` (round-1 review of #1092 follow-up:
