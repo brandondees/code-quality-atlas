@@ -1897,7 +1897,14 @@ class Spend:
                 return self._reservation_stop(projected)
             if clock is None or wait_until is None:
                 return self._reservation_stop(projected)
-            self._wait_for_settle(worst_usd, clock, wait_until)
+            self._wait_for_settle(
+                lambda: (
+                    self.committed_usd + worst_usd <= cap
+                    or self.settled_usd + worst_usd > cap
+                ),
+                clock,
+                wait_until,
+            )
             if self._halted.is_set():
                 # The wait ended on the halt, not on room: nothing commits
                 # (D92's fix round).
@@ -1911,10 +1918,27 @@ class Spend:
         self.committed_usd += worst_usd
         return None
 
+    def wait_for_more(self, left: Decimal, clock: Clock, wait_until: float) -> bool:
+        """Wait, as a reservation does, until more than ``left`` of the
+        reservation is free because a call in flight settled. False when
+        none did: nothing is in flight, the wait ran out, or the review
+        halted."""
+        cap = self.limits.reservation_usd
+        with self._lock:
+            self._wait_for_settle(
+                lambda: (
+                    cap - self.committed_usd > left
+                    or self.committed_usd <= self.settled_usd
+                ),
+                clock,
+                wait_until,
+            )
+            return not self._halted.is_set() and cap - self.committed_usd > left
+
     def _wait_for_settle(
-        self, worst_usd: Decimal, clock: Clock, wait_until: float
+        self, done: Callable[[], bool], clock: Clock, wait_until: float
     ) -> None:
-        """Wait for an in-flight call to settle, bounded by the review
+        """Wait for in-flight calls to settle until `done`, bounded by the review
         wall: `wait_until` is the caller's wall deadline on `clock`'s own
         scale, and the wait ends when that wall passes. A settle (or a
         halt) wakes the wait; each wake re-checks the room under the held
@@ -1928,9 +1952,7 @@ class Spend:
         while True:
             if self._halted.is_set():
                 return
-            if self.committed_usd + worst_usd <= self.limits.reservation_usd:
-                return
-            if self.settled_usd + worst_usd > self.limits.reservation_usd:
+            if done():
                 return
             now = clock.monotonic()
             if now >= wait_until:
@@ -2007,6 +2029,12 @@ class Spend:
     def left(self) -> Decimal:
         with self._lock:
             return self.limits.reservation_usd - self.committed_usd
+
+    def left_when_settled(self) -> Decimal:
+        """What the reservation has left at most once the calls in flight
+        settle."""
+        with self._lock:
+            return self.limits.reservation_usd - self.settled_usd
 
     def settle(self, worst_usd: Decimal, actual_usd: Any) -> None:
         """Settle a sent call: to its reported cost when that is a cost,
@@ -2641,15 +2669,27 @@ def _fit_to_reservation(
     """Fit the call's output cap to what the reservation has left, when
     that leaves at least `min_output_tokens`. The fitted cap is the one
     sent as `max_tokens`, so its worst case is still a bound. Otherwise
-    the refusal stands and names the cap the reservation could cover."""
+    the refusal stands and names the cap the reservation could cover.
+
+    What is left counts the worst cases of the calls in flight, many times
+    what they cost. When the cap would reach the floor without them, the fit
+    waits for one to settle, until `wait_until` at most, and tries again
+    (#1511)."""
     floor = spend.limits.min_output_tokens
-    left = spend.left()
-    try:
-        cap = model.output_tokens_within(request, left)
-    except LimitRefused:
-        return refused
-    except BoundaryError as exc:
-        return _fit_stopped(refused, left, f"could not be fitted ({exc})")
+    while True:
+        left = spend.left()
+        try:
+            cap = model.output_tokens_within(request, left)
+            if cap >= floor or (
+                model.output_tokens_within(request, spend.left_when_settled()) < floor
+            ):
+                break
+        except LimitRefused:
+            return refused
+        except BoundaryError as exc:
+            return _fit_stopped(refused, left, f"could not be fitted ({exc})")
+        if not spend.wait_for_more(left, clock, wait_until):
+            break
     if cap < floor:
         # D68's stop text is kept: the derivation's configured value and
         # setting name the formula and the knobs, and the observed value
@@ -4709,11 +4749,12 @@ def _reserve_call(
         request, model, spend, refused, clock, wait_until
     )  # fmt: skip
     if isinstance(fitted_call, LimitHit):
-        return _stopped(fitted_call)
+        fitted_call = request, worst, fitted_call
     fitted_request, worst, refused_again = fitted_call
     if spend.halted:
-        # The fitted reservation committed before the halt showed: the
-        # same release (D92's fix round).
+        # The fit can wait for a settle too, and end on the halt. A fitted
+        # reservation that committed before the halt showed: the same
+        # release (D92's fix round).
         if refused_again is None:
             spend.settle_failure(worst, None)
         return Cause.MODEL_ERROR, HALTED_CALL

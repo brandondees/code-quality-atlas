@@ -2764,6 +2764,92 @@ def test_a_fitted_reservation_that_committed_before_the_halt_is_released(
     assert spend.committed_usd == Decimal("0.00")
 
 
+class _PennyATenth:
+    """A tenth of a cent a token, and 600 tokens when nothing caps them."""
+
+    name = "penny"
+
+    def worst_case_usd(self, req):
+        return Decimal(req.max_output_tokens or 600) / 1000
+
+    def output_tokens_within(self, req, budget):
+        return int(budget * 1000)
+
+
+def _near_the_cap(settled="0.45", in_flight="0.50"):
+    spend = Spend(
+        replace(
+            LIMITS, reservation_usd=Decimal("1.00"), min_output_tokens=100
+        ).resolve()
+    )
+    assert spend.reserve(Decimal(settled)) is None
+    spend.settle(Decimal(settled), Decimal(settled))
+    if in_flight:
+        assert spend.reserve(Decimal(in_flight)) is None
+    return spend
+
+
+def _reserved_while(spend, then, *, clock=None, wait_until=10**6):
+    """`_reserve_call`, with `then` run once it waits."""
+    results: list[object] = []
+    ask = TurnRequest("system", (UserText("Review the change."),), ())
+    waiting = threading.Thread(
+        target=lambda: results.append(
+            _reserve_call(_PennyATenth(), ask, spend, clock or FakeClock(), wait_until)
+        ),
+        daemon=True,
+    )
+    waiting.start()
+    waiting.join(timeout=0.3)
+    waited = waiting.is_alive()
+    then()
+    waiting.join(timeout=5)
+    assert not waiting.is_alive()
+    return results[0], waited
+
+
+def test_a_call_near_the_cap_waits_for_the_one_in_flight():
+    """#1511: five cents were left beside a call that held fifty and cost
+    two, and the lens was cut at once with a dollar stop."""
+    spend = _near_the_cap()
+    placed, waited = _reserved_while(
+        spend, lambda: spend.settle(Decimal("0.50"), Decimal("0.02"))
+    )
+    assert waited
+    assert placed.request.max_output_tokens == 530
+    assert placed.worst == Decimal("0.53")
+    assert spend.committed_usd == Decimal("1.00")
+
+
+@pytest.mark.parametrize(
+    ("settled", "in_flight"),
+    [("0.95", ""), ("0.95", "0.02")],
+    ids=["nothing in flight", "too little even then"],
+)
+def test_a_fit_that_no_settle_can_help_stops_at_once(settled, in_flight):
+    spend = _near_the_cap(settled, in_flight)
+    stopped, waited = _reserved_while(spend, lambda: None)
+    assert not waited
+    assert stopped[0] is Cause.BUDGET
+    assert "under min_output_tokens 100" in stopped[1]
+
+
+def test_a_halt_while_the_fit_waits_is_the_halts_outcome():
+    spend = _near_the_cap()
+    stopped, waited = _reserved_while(spend, lambda: spend.halt("model key refused"))
+    assert waited
+    assert stopped == (Cause.MODEL_ERROR, HALTED_CALL)
+
+
+def test_the_fits_wait_ends_at_the_lens_deadline():
+    spend, clock = _near_the_cap(), FakeClock()
+    stopped, waited = _reserved_while(
+        spend, lambda: clock.advance(60), clock=clock, wait_until=60
+    )
+    assert waited
+    assert stopped[0] is Cause.BUDGET
+
+
 def test_a_priced_response_the_turn_rejected_settles_at_its_cost(tmp_path):
     """D92's fix round: a served call whose response priced and whose turn
     then failed settles at the parsed cost -- the real bill -- not at $0
