@@ -2650,7 +2650,10 @@ are sent once, because it answers GitHub within seconds. The error that is left 
 a permission, or not serving a diff that large; a mint lost this way shows on
 the pull request as "GitHub did not answer", not as refused credentials.
 
-**CI evidence ingestion** (`gather.py`, `archive.py`). Every GitHub list
+**CI evidence ingestion** (`gather.py`, `archive.py`). Check runs and GitHub
+Actions are read; commit statuses, the older API that Jenkins and some other
+CI services report through, are not, and the evidence block says so in a note
+(#1481). Every GitHub list
 (check runs, workflow runs, the PR's commits, jobs, artifacts) follows
 `Link: rel="next"` up to 10 pages. Workflow runs listed by branch name are
 kept only at the PR's own commits (GitHub lists at most 250), so a
