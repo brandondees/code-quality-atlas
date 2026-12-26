@@ -24,11 +24,13 @@
 #     lens has been read at all) fails OPEN -- exit 0, never block on our own
 #     breakage or on a repo where lens content isn't vendored/available
 #     locally (see track-lens-reads.sh's stated scope gap for the GitHub-API-
-#     fetch fallback case).
-#   - A cited lens slug is only ever checked against lenses that exist for
-#     real on this filesystem (see known_lenses below) -- otherwise an
-#     ordinary parenthetical in review prose ("(see below)", "(TODO)") would
-#     misread as a phantom lens citation and block an innocent post.
+#     fetch fallback case). With the gate on, a missing jq or lens list says
+#     so on stderr: the repo asked for a check it is not getting.
+#   - A cited name counts only if it is one of this suite's lenses, read from
+#     lenses.txt beside this script (generated from skills/manifest.yaml by
+#     tooling.cli generate) -- never from the skill folders on this machine:
+#     a plugin install keeps those outside the project, and a repo's own
+#     skill named `docs` made "fix(docs)" read as a citation (#1549).
 #   - Only a clean, positive signal -- a real lens slug cited with zero
 #     matching recorded read -- fails CLOSED (exit 2, blocking the tool call,
 #     per Claude Code's PreToolUse blocking contract), with the reason on
@@ -50,8 +52,6 @@
 set -u
 
 input="$(cat)"
-
-command -v jq >/dev/null 2>&1 || exit 0
 
 # Anchor every project-relative path below to $CLAUDE_PROJECT_DIR when the
 # harness sets it (round-4 CodeRabbit review, PR #398) -- a hook can run
@@ -91,6 +91,16 @@ if [ -f "$gate_prefs" ]; then
 fi
 [ -n "$gate_on" ] || exit 0   # opt-in, default off -- see this header
 
+lens_list="$(dirname -- "$0")/lenses.txt"
+if ! command -v jq >/dev/null 2>&1; then
+  printf 'atlas-lens-coverage: the gate is on, but jq is not on PATH; this post was not checked.\n' >&2
+  exit 0
+fi
+if [ ! -s "$lens_list" ]; then
+  printf 'atlas-lens-coverage: the gate is on, but %s is missing; this post was not checked.\n' "$lens_list" >&2
+  exit 0
+fi
+
 session_id="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)"
 [ -n "$session_id" ] || exit 0
 # Defense in depth (Copilot review, PR #398): session_id is interpolated
@@ -117,33 +127,19 @@ state_file="$project_dir/.claude/.atlas-lens-coverage/$session_id.txt"
 posted_text="$(printf '%s' "$input" | jq -r '[.tool_input | .. | strings] | join("\n")' 2>/dev/null)"
 [ -n "$posted_text" ] || exit 0
 
-# Lenses that exist for real on this filesystem, in either shape a bundle can
-# ship in -- the allowlist that keeps an ordinary parenthetical from being
-# misread as a lens citation. Matched on the marker FILE each shape actually
-# carries (body.md / SKILL.md), not just the containing directory (Copilot
-# review, PR #398): a bare directory match would misclassify any unrelated
-# */skills/* directory a consumer repo happens to have (e.g. a non-atlas
-# skills/todo/ with no SKILL.md) as a "known lens," letting an innocuous
-# "(todo)" parenthetical in review prose block a post.
-known_lenses="$(
-  {
-    find "$project_dir" -maxdepth 7 -type f -path '*/reference/lenses/*/body.md' -not -path '*/.git/*' 2>/dev/null \
-      | sed -E 's#/body\.md$##; s#.*/reference/lenses/##; s#/.*##'
-    find "$project_dir" -maxdepth 4 -type f -path '*/skills/*/SKILL.md' -not -path '*/.git/*' 2>/dev/null \
-      | sed -E 's#/SKILL\.md$##; s#.*/skills/##; s#/.*##'
-  } | sort -u
-)"
-[ -n "$known_lenses" ] || exit 0   # can't tell what a real lens is here -- nothing safe to enforce
-
 # The finding-line convention (skills/synthesizing-review-findings/examples.md):
-# "... (lens-slug)." -- pull every parenthesized, lens-slug-shaped token,
-# then keep only the ones that are actually a known lens.
+# "... (lens-slug)", or several for a finding more than one lens raised. Take
+# every bracketed group, split it as a list, then keep only the items that are
+# exactly a lens name.
 cited_lenses="$(
   printf '%s' "$posted_text" \
-    | grep -oE '\([a-z][a-z0-9-]+\)' \
-    | tr -d '()' \
-    | sort -u \
-    | comm -12 - <(printf '%s\n' "$known_lenses")
+    | tr '\n' ' ' \
+    | grep -oE '\([^()]*\)' \
+    | sed -E 's/[()`*]//g; s/ and /,/g' \
+    | tr ',;+&' '\n' \
+    | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
+    | grep -Fx -f "$lens_list" \
+    | sort -u
 )"
 [ -n "$cited_lenses" ] || exit 0   # nothing that resolves to a real lens -- e.g. a plain ACK comment
 

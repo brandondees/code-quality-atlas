@@ -90,14 +90,15 @@ skill invocation and session end regardless of what the session asked for.
 |---|---|
 | `hooks/lib/feedback-tier.sh` | shared opt-in-tier resolver for the D17 logging hooks |
 | `.code-quality-atlas/preferences.md` (consumer repo) | sets the `feedback:` tier the logging hooks gate on |
+| `skills/manifest.yaml` | `tooling.cli generate` writes its lens names to `hooks/lens-coverage/lenses.txt`, the only names the lens-coverage gate takes for a citation |
 | `collapsed/hooks/` | byte-identical mirror of `hooks/` (except `route.sh`) for the collapsed plugin install; gated by `tests/test_hooks.py` |
 
 ## See
 
 - Source: `hooks/hooks.json`, `hooks/route.sh`, `hooks/log-skill-invocation.sh`,
   `hooks/queue-session-retro.sh`, `hooks/lib/feedback-tier.sh`,
-  `hooks/lens-coverage/` (`track-lens-reads.sh`, `gate-lens-coverage.sh`),
-  `collapsed/hooks/` (its mirror)
+  `hooks/lens-coverage/` (`track-lens-reads.sh`, `gate-lens-coverage.sh`,
+  `lenses.txt`), `collapsed/hooks/` (its mirror)
 - `docs/open-questions.md` D17, Q23
 - Verified 2026-09-14 (#504) — rewrote the `## Shape` section: added
   `PreToolUse` to the event-key enumeration, corrected the

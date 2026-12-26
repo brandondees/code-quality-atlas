@@ -476,7 +476,7 @@ merge_settings_hook() {
 }
 
 # Vendors the #357/Q23 lens-coverage enforcement hook into a target repo:
-# the two scripts under hooks/lens-coverage/, plus the settings.json wiring
+# the scripts and lens list under hooks/lens-coverage/, plus the settings.json wiring
 # that makes them fire. This is deliberately NOT part of the main skill-
 # vendoring loop above (vendor_one/the .atlas-vendored marker/--prune) --
 # those exist to manage Skill-tool-loaded content; this writes hook
@@ -513,6 +513,7 @@ vendor_lens_coverage_hook() {
   if ! mkdir -p "$hook_dest" \
     || ! cp "$hook_src/track-lens-reads.sh" "$hook_dest/track-lens-reads.sh" \
     || ! cp "$hook_src/gate-lens-coverage.sh" "$hook_dest/gate-lens-coverage.sh" \
+    || ! cp "$hook_src/lenses.txt" "$hook_dest/lenses.txt" \
     || ! chmod +x "$hook_dest/track-lens-reads.sh" "$hook_dest/gate-lens-coverage.sh"; then
     printf 'Error: failed to install the lens-coverage hook scripts into %s; %s left untouched.\n' "$hook_dest" "$settings_file" >&2
     return 1

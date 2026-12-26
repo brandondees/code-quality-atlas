@@ -13,6 +13,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tooling.generate_lens_list import generate_lens_list
+from tooling.manifest import load_manifest
+
 ROOT = Path(__file__).resolve().parent.parent
 LOG_HOOK = ROOT / "hooks" / "log-skill-invocation.sh"
 RETRO_HOOK = ROOT / "hooks" / "queue-session-retro.sh"
@@ -1123,12 +1126,6 @@ def _enable_gate(cwd, prefs_text="lens-coverage-gate: on\n"):
     (prefs_dir / "preferences.md").write_text(prefs_text)
 
 
-def _make_known_lens(cwd, name):
-    lens_dir = cwd / "skills" / name
-    lens_dir.mkdir(parents=True, exist_ok=True)
-    (lens_dir / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
-
-
 def _record_prior_read(cwd, lens, session_id="s1"):
     # Writes the state file directly rather than via track-lens-reads.sh --
     # these gate tests exercise gate-lens-coverage.sh in isolation (the
@@ -1144,7 +1141,6 @@ def _record_prior_read(cwd, lens, session_id="s1"):
 
 
 def test_gate_off_by_default_even_with_a_missing_lens_citation(tmp_path):
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 0
@@ -1154,7 +1150,6 @@ def test_gate_commented_out_template_example_stays_inert(tmp_path):
     # Same shape as the shipped preferences template: the whole example lives
     # inside an HTML comment block. A gate line in there must never activate.
     _enable_gate(tmp_path, "<!--\nlens-coverage-gate: on\n-->\n")
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 0
@@ -1162,7 +1157,6 @@ def test_gate_commented_out_template_example_stays_inert(tmp_path):
 
 def test_gate_ratified_line_blocks_a_missing_lens_citation(tmp_path):
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 2
@@ -1181,7 +1175,6 @@ def test_gate_template_shaped_trailing_comment_still_activates(tmp_path):
         "#                     lens)\n"
         "decided: 2026-01-01, @alice\n",
     )
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 2
@@ -1189,7 +1182,6 @@ def test_gate_template_shaped_trailing_comment_still_activates(tmp_path):
 
 def test_gate_passes_when_the_cited_lens_was_actually_read(tmp_path):
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "hunting-silent-failures")
     _run(
         TRACK_HOOK,
         tmp_path,
@@ -1207,7 +1199,6 @@ def test_gate_passes_when_the_cited_lens_was_actually_read(tmp_path):
 
 def test_gate_ignores_a_benign_parenthetical_that_is_not_a_known_lens(tmp_path):
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(
         tmp_path,
@@ -1223,39 +1214,99 @@ def test_gate_ignores_a_benign_parenthetical_that_is_not_a_known_lens(tmp_path):
     assert result.returncode == 0
 
 
-def test_gate_ignores_a_skills_directory_with_no_skill_md_marker(tmp_path):
-    # Copilot review, PR #398: known_lenses must be built from the marker
-    # FILE each lens shape actually carries (SKILL.md/body.md), not just the
-    # containing directory -- otherwise an unrelated skills/<name>/ a
-    # consumer repo happens to have (no SKILL.md at all, e.g. a non-atlas
-    # skills/todo/) is misread as a "known lens," and a benign "(todo)"
-    # parenthetical in review prose falsely trips the gate.
+def test_gate_ignores_a_repos_own_skill_named_in_brackets(tmp_path):
+    # Copilot review, PR #398, then #1549: a consumer repo's own skills are
+    # not lenses, whether their folder holds a SKILL.md (docs) or not (todo).
+    # Only the shipped lens list decides, so "fix(docs):" is no citation.
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     (tmp_path / "skills" / "todo").mkdir(parents=True)
+    docs_skill = tmp_path / ".claude" / "skills" / "docs"
+    docs_skill.mkdir(parents=True)
+    (docs_skill / "SKILL.md").write_text("---\nname: docs\n---\n")
     _record_prior_read(tmp_path, "some-other-lens")
-    result = _run_gate(
-        tmp_path,
-        json.dumps(
-            {
-                "session_id": "s1",
-                "tool_input": {"body": "See the todo list (todo) for details."},
-            }
-        ),
-    )
+    for body in ("See the todo list (todo).", "Title should be `fix(docs): y`."):
+        result = _run_gate(
+            tmp_path, json.dumps({"session_id": "s1", "tool_input": {"body": body}})
+        )
+        assert (result.returncode, result.stderr) == (0, "")
+
+
+def test_gate_checks_every_lens_in_a_bracketed_list(tmp_path):
+    # #1549: only a name alone in its brackets was checked, so adding a
+    # second one let an unread lens through.
+    _enable_gate(tmp_path)
+    _record_prior_read(tmp_path, "checking-restraint")
+    for cited in (
+        "checking-restraint, hunting-silent-failures",
+        "`hunting-silent-failures`, `checking-restraint`",
+        "checking-restraint and hunting-silent-failures",
+        "checking-restraint + hunting-silent-failures",
+    ):
+        result = _run_gate(tmp_path, _gate_body(cited))
+        assert result.returncode == 2, cited
+        assert "to hunting-silent-failures," in result.stderr
+
+
+def test_gate_does_not_read_a_bracketed_path_as_a_citation(tmp_path):
+    _enable_gate(tmp_path)
+    _record_prior_read(tmp_path, "some-other-lens")
+    result = _run_gate(tmp_path, _gate_body("skills/checking-restraint/SKILL.md"))
     assert result.returncode == 0
+
+
+def test_gate_does_not_take_a_longer_name_for_the_cited_lens(tmp_path):
+    _enable_gate(tmp_path)
+    _record_prior_read(tmp_path, "checking-restraint-and-more")
+    result = _run_gate(tmp_path, _gate_body("checking-restraint"))
+    assert result.returncode == 2
+
+
+def test_gate_one_line_comment_neither_opts_in_nor_hides_the_real_line(tmp_path):
+    _record_prior_read(tmp_path, "some-other-lens")
+    _enable_gate(tmp_path, "<!-- lens-coverage-gate: on -->\n")
+    assert _run_gate(tmp_path, _gate_body("checking-restraint")).returncode == 0
+    _enable_gate(tmp_path, "<!-- agreed in June -->\nlens-coverage-gate: on\n")
+    assert _run_gate(tmp_path, _gate_body("checking-restraint")).returncode == 2
+
+
+def test_gate_that_is_on_but_cannot_check_says_so(tmp_path):
+    # #1549: a repo that turned the gate on is told when a post went unchecked.
+    hook = tmp_path / "plugin" / GATE_HOOK.name
+    hook.parent.mkdir()
+    shutil.copy(GATE_HOOK, hook)
+    _record_prior_read(tmp_path, "some-other-lens")
+    stdin = _gate_body("checking-restraint")
+    assert _run(hook, tmp_path, stdin).stderr == ""
+    _enable_gate(tmp_path)
+    assert "lenses.txt is missing" in _run(hook, tmp_path, stdin).stderr
+
+    no_jq = tmp_path / "bin"
+    no_jq.mkdir()
+    for tool in ("bash", "cat", "awk", "sed", "grep", "dirname"):
+        (no_jq / tool).symlink_to(shutil.which(tool))
+    result = _run(GATE_HOOK, tmp_path, stdin, env_extra={"PATH": str(no_jq)})
+    assert "jq is not on PATH" in result.stderr
+
+
+def test_shipped_lens_list_is_the_manifests(tmp_path):
+    manifest = load_manifest(str(ROOT / "skills" / "manifest.yaml"))
+    names = sorted(skill.name for skill in manifest.skills)
+    assert GATE_HOOK.with_name("lenses.txt").read_text().splitlines() == names
+    assert generate_lens_list(manifest, tmp_path) is None  # ships no hooks
+    (tmp_path / "hooks" / "lens-coverage").mkdir(parents=True)
+    out = generate_lens_list(manifest, tmp_path)
+    assert out is not None
+    assert out.read_text().splitlines() == names
 
 
 def test_gate_fails_open_when_no_state_file_exists_yet_for_this_session(tmp_path):
     # Distinct code path from test_gate_ratified_line_blocks_a_missing_lens_citation:
-    # there, a state file exists (created by _make_known_lens's session having
-    # tracked something) but doesn't list the cited lens, and the gate
+    # there, a state file exists (written by _record_prior_read) but doesn't list the cited lens, and the gate
     # correctly blocks. Here, track-lens-reads.sh has never run at all for
     # this session_id -- no state file on disk -- and the gate must fail
     # open rather than block, per its own stated design (the common case for
     # a repo where the suite isn't vendored/available locally at all).
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     assert not _lens_coverage_state(tmp_path).exists()
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 0
@@ -1265,13 +1316,16 @@ def test_gate_rejects_a_path_traversal_shaped_session_id(tmp_path):
     # Copilot review, PR #398: same interpolation-into-a-path pattern as the
     # tracker's own regression test above. A hostile-shaped session_id must
     # fail open (harmlessly), never touch a path outside the state directory.
+    # The file it points at exists and lists another lens, so a gate that
+    # followed the path would block (#1549: without it this could not fail).
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
+    _lens_coverage_state(tmp_path).parent.mkdir(parents=True)
+    (tmp_path / "evil.txt").write_text("some-other-lens\n")
     result = _run_gate(
         tmp_path,
         json.dumps(
             {
-                "session_id": "../../../../tmp/evil",
+                "session_id": "../../evil",
                 "tool_input": {
                     "body": "Major\n- x.py:1 (tracing-correctness-and-invariants)"
                 },

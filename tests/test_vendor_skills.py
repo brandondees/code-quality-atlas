@@ -1057,6 +1057,18 @@ def test_with_lens_coverage_hook_never_corrupts_a_settings_json_it_cannot_merge_
     assert leftovers == [], f"temp file(s) not cleaned up: {leftovers}"
 
 
+def test_with_lens_coverage_hook_ships_the_files_the_gate_needs(tmp_path):
+    """The gate reads its lens names from a list beside it (#1549), so a
+    vendored copy without that list would check nothing."""
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target, "--with-lens-coverage-hook")
+    vendored = target / ".claude" / "hooks" / "lens-coverage"
+    assert (vendored / "lenses.txt").read_text() == (
+        ROOT / "hooks" / "lens-coverage" / "lenses.txt"
+    ).read_text()
+
+
 def test_with_lens_coverage_hook_leaves_no_settings_json_when_script_install_fails(
     tmp_path,
 ):
