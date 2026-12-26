@@ -217,6 +217,8 @@ def test_root_guideline_files_that_link_outside_are_not_copied(tmp_path):
         ("audit_paths_exclude:  # e.g. collapsed/, .claude/\n", ()),
         ("audit_paths_exclude: ^a[{]/, ^b/\n", ("^a[{]/", "^b/")),
         ("audit_paths_exclude: ^a\\{/, ^b/\n", ("^a\\{/", "^b/")),
+        ("audit_paths_exclude: ^a[],]/, ^b/\n", ("^a[],]/", "^b/")),
+        ("audit_paths_exclude: ^a[^],]/, ^b/\n", ("^a[^],]/", "^b/")),
     ],
 )
 def test_exclude_line_comment_and_class_edges(line, expected):

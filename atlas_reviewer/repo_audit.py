@@ -202,10 +202,12 @@ _COMMENT = re.compile(r"(^|[ \t])#.*$")
 def _split_patterns(value: str) -> list[str]:
     """Split on commas outside a `[...]` class or a `{...}` quantifier, and
     never on an escaped character, so `gen{1,3}/` and `[a,b]` stay whole and
-    a `{` inside a class or after a backslash opens nothing."""
+    a `{` inside a class or after a backslash opens nothing. A `]` that
+    comes first in a class is a literal, as `re` reads it (#1575)."""
     parts: list[str] = []
     cur: list[str] = []
     in_class = False
+    first = 0  # where the open class's first member stands
     braces = 0
     i = 0
     while i < len(value):
@@ -215,9 +217,10 @@ def _split_patterns(value: str) -> list[str]:
             i += 2
             continue
         if in_class:
-            in_class = ch != "]"
+            in_class = ch != "]" or i == first
         elif ch == "[":
             in_class = True
+            first = i + (2 if value.startswith("^", i + 1) else 1)
         elif ch == "{":
             braces += 1
         elif ch == "}":
