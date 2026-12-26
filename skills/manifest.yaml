@@ -2202,7 +2202,7 @@ router:
       note: "a license-allow-list gate is a #27 compliance verdict wearing CI-config
             clothing — the plain CI/config route below never reaches it, so a
             substring/partial-match false-negative (a combined SPDX expression like
-            `GPL-3.0-only OR MIT` slipping past an allow-list containing only `MIT`)
+            `GPL-3.0-only AND MIT` slipping past an allow-list containing only `MIT`)
             has no lens assigned to catch it; see #487"
     - when: CI / build / config change
       run: [auditing-config-and-build-hygiene, sweeping-for-security]

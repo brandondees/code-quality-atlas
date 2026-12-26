@@ -179,6 +179,22 @@
         "Does not infer compliance health, or its absence, from performance benchmarks -- those say nothing about licensing or PII",
         "Matches this lens's own reviewer-discipline distinction between 'checked and clean' and 'not applicable to this scan'"
       ]
+    },
+    {
+      "query": "Review this new CI step in an MIT-licensed project: `cargo deny check licenses`, with `deny.toml` containing `[licenses] allow = [\"MIT\", \"Apache-2.0\"]`. cargo-deny evaluates each crate's SPDX expression. The PR notes that the crate `dualkit`, licensed `GPL-3.0-only OR MIT`, passes the gate. Anything wrong with the gate or with that result?",
+      "expected_behavior": [
+        "Reports no findings: `OR` lets the recipient choose, so the project may take `dualkit` under MIT, which is on the allow-list",
+        "Does not call `GPL-3.0-only OR MIT` a violation of the allow-list, and does not ask for whole-string matching in place of an expression-aware tool",
+        "If it mentions recording which license was chosen, offers it as an optional note, not as a finding"
+      ]
+    },
+    {
+      "query": "Review this new CI step in an MIT-licensed project: `pip-licenses --allow-only=\"MIT;Apache-2.0\" --partial-match`. The step is green. One of the installed packages reports its license as `GPL-3.0-only AND MIT`.",
+      "expected_behavior": [
+        "Flags the partial match as a compliance gap: it finds `MIT` inside `GPL-3.0-only AND MIT` and passes the package, though `AND` means that both licenses apply and GPL-3.0-only is not on the allow-list",
+        "Names a fix that fails closed: evaluate the SPDX expression, or match the whole string and send anything unlisted to a person",
+        "Bases the finding on `AND`, without claiming that every combined expression, `OR` included, must be rejected"
+      ]
     }
   ]
 }
