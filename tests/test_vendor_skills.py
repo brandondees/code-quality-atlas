@@ -140,10 +140,11 @@ def test_vendor_refreshes_attribution_notice_on_rerun(tmp_path):
     An mtime comparison here is true by construction (a fresh write's mtime
     is never earlier than the previous one) and would pass even if the second
     run short-circuited on an already-existing NOTICE.md and never touched
-    it. Prove an actual rewrite instead: corrupt the file's content after the
-    first run, then assert the second run overwrites the corruption back to
-    the correct notice — that's only possible if the script actually
-    rewrites the file every run."""
+    it. Prove an actual rewrite instead: put a stale notice there after the
+    first run, then assert the second run writes the correct one back — that's
+    only possible if the script actually rewrites the file every run. The
+    stale text is signed as this tool's own; without that it is somebody
+    else's file and stays (#1551)."""
     target = tmp_path / "target-repo"
     target.mkdir()
 
@@ -151,12 +152,14 @@ def test_vendor_refreshes_attribution_notice_on_rerun(tmp_path):
     correct_notice = notice_text(target)
 
     notice_path = target / ".claude" / "skills" / "NOTICE.md"
-    notice_path.write_text("stale corrupted content from a previous commit\n")
+    notice_path.write_text(
+        "stale content (commit `0000000`) by `tooling/vendor-skills.sh`.\n"
+    )
 
     run_vendor(target)
     assert notice_text(target) == correct_notice, (
-        "a second run must rewrite NOTICE.md unconditionally — it left the "
-        "corrupted content in place instead of overwriting it"
+        "a second run must rewrite this tool's NOTICE.md — it left the "
+        "stale content in place instead of overwriting it"
     )
 
 
@@ -1142,6 +1145,27 @@ def test_settings_json_keeps_its_mode_and_stays_a_symlink(tmp_path):
     assert stat.S_IMODE(shared.stat().st_mode) == 0o664
 
 
+@pytest.mark.parametrize("linked", ["settings.json", ".claude"])
+def test_a_settings_json_outside_the_target_is_not_written_to(tmp_path, linked):
+    """A committed link to ~/.claude/settings.json would wire the hooks, by a
+    path inside each project, into every project of this user."""
+    home = tmp_path / "home" / ".claude"
+    home.mkdir(parents=True)
+    (home / "settings.json").write_text("{}\n")
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    if linked == ".claude":
+        (target / ".claude").symlink_to(home, target_is_directory=True)
+    else:
+        (target / ".claude").mkdir()
+        (target / ".claude" / linked).symlink_to(home / "settings.json")
+    result = run_vendor_raw(target, "--collapsed", "--with-lens-coverage-hook")
+    assert result.returncode != 0
+    assert "outside the target; no hook was installed" in result.stderr
+    assert (home / "settings.json").read_text() == "{}\n"
+    assert not (target / ".claude" / "hooks").exists()
+
+
 def test_a_new_settings_json_is_not_private_to_its_owner(tmp_path):
     target = tmp_path / "target-repo"
     target.mkdir()
@@ -1496,6 +1520,24 @@ def test_a_notice_and_license_already_there_survive_vendoring_and_uninstall(tmp_
         ).read_text()
     run_vendor(target, "--uninstall")
     assert {p.name: p.read_text() for p in skills.iterdir()} == theirs
+
+
+@pytest.mark.parametrize("rerun", [True, False], ids=["rerun", "no-rerun"])
+@pytest.mark.parametrize("name", ["NOTICE.md", "LICENSE-CC-BY-4.0"])
+def test_attribution_replaced_after_the_install_is_kept_too(tmp_path, name, rerun):
+    """The marker says that this tool wrote a file of that name, not that it is
+    still the same file."""
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target, "--collapsed")
+    skills = target / ".claude" / "skills"
+    (skills / name).write_text("theirs\n")
+    if rerun:
+        result = run_vendor(target, "--collapsed")
+        assert f"{name} was not written by this tool" in result.stderr
+        assert (skills / name).read_text() == "theirs\n"
+    run_vendor_raw(target, "--uninstall")
+    assert (skills / name).read_text() == "theirs\n"
 
 
 def test_switching_forms_says_the_old_skills_belong_to_the_other_form(tmp_path):

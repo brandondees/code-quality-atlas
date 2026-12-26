@@ -382,10 +382,9 @@ is_our_notice() {
   grep -qF 'by `tooling/vendor-skills.sh`.' "$1" 2>/dev/null
 }
 
-# True when $1 exists and no earlier run into $2 got as far as writing the
-# attribution files, which its marker would say.
-was_there_before() {
-  [ -f "$1" ] && ! grep -Eqs '^# (source|license)=' "$2/$MARKER_NAME"
+# The license is only ever a copy of ours, byte for byte.
+is_our_license() {
+  cmp -s "LICENSE-CC-BY-4.0" "$1"
 }
 
 # Copy the license and record in the marker that this run wrote it. A run that
@@ -406,20 +405,20 @@ write_license() {
 # terms it's actually operating under (issue #1157, filed against a consumer
 # repo whose copy had only the link).
 #
-# A NOTICE.md or license that this tool did not write stays as it is (#1551):
+# A NOTICE.md or license that this tool did not write stays as it is (#1551),
+# whatever the marker says, as it may have been put there since the last run:
 # ours then goes beside it under a name of its own, which is also how
 # do_uninstall tells later that the plain-named file is the target repo's.
 write_attribution() {
   local dest_root=$1 sha=$2
   local notice="$dest_root/NOTICE.md" license_name="LICENSE-CC-BY-4.0"
   if [ -e "$dest_root/$OWN_NOTICE_NAME" ] ||
-    { was_there_before "$notice" "$dest_root" && ! is_our_notice "$notice"; }; then
+    { [ -f "$notice" ] && ! is_our_notice "$notice"; }; then
     printf 'Warning: %s was not written by this tool; keeping it and writing %s instead.\n' "$notice" "$OWN_NOTICE_NAME" >&2
     notice="$dest_root/$OWN_NOTICE_NAME"
   fi
   if [ -e "$dest_root/$OWN_LICENSE_NAME" ] ||
-    { was_there_before "$dest_root/$license_name" "$dest_root" &&
-      ! cmp -s "$license_name" "$dest_root/$license_name"; }; then
+    { [ -f "$dest_root/$license_name" ] && ! is_our_license "$dest_root/$license_name"; }; then
     printf 'Warning: %s was not written by this tool; keeping it and writing %s instead.\n' "$dest_root/$license_name" "$OWN_LICENSE_NAME" >&2
     license_name="$OWN_LICENSE_NAME"
   fi
@@ -552,16 +551,6 @@ vendor_lens_coverage_hook() {
   local hook_dest="$abs_target/$HOOK_SUBDIR"
   local settings_file="$abs_target/.claude/settings.json"
 
-  if ! mkdir -p "$hook_dest" \
-    || ! cp "$hook_src/track-lens-reads.sh" "$hook_dest/track-lens-reads.sh" \
-    || ! cp "$hook_src/gate-lens-coverage.sh" "$hook_dest/gate-lens-coverage.sh" \
-    || ! cp "$hook_src/lenses.txt" "$hook_dest/lenses.txt" \
-    || ! cp "hooks/lib/preference.sh" "$hook_dest/preference.sh" \
-    || ! chmod +x "$hook_dest/track-lens-reads.sh" "$hook_dest/gate-lens-coverage.sh"; then
-    printf 'Error: failed to install the lens-coverage hook scripts into %s; %s left untouched.\n' "$hook_dest" "$settings_file" >&2
-    return 1
-  fi
-
   # Write to the file a symlinked settings.json points at, so the link stays.
   # The -e also ends the walk at a dangling or circular link.
   local link
@@ -572,6 +561,29 @@ vendor_lens_coverage_hook() {
       *) settings_file="$(dirname -- "$settings_file")/$link" ;;
     esac
   done
+  # Not outside the target, though: that file may be the one every project
+  # reads, and a repo can commit such a link. Checked before anything is copied.
+  local target_dir settings_dir
+  mkdir -p "$abs_target/.claude"
+  target_dir="$(cd -- "$abs_target" && pwd -P)"
+  settings_dir="$(cd -- "$(dirname -- "$settings_file")" && pwd -P)"
+  case "$settings_dir/" in
+    "${target_dir%/}"/*) ;;
+    *)
+      printf 'Error: %s/.claude/settings.json leads into %s, outside the target; no hook was installed. Merge the lens-coverage hook in by hand -- see hooks/lens-coverage/ in code-quality-atlas.\n' "$abs_target" "$settings_dir" >&2
+      return 1
+      ;;
+  esac
+
+  if ! mkdir -p "$hook_dest" \
+    || ! cp "$hook_src/track-lens-reads.sh" "$hook_dest/track-lens-reads.sh" \
+    || ! cp "$hook_src/gate-lens-coverage.sh" "$hook_dest/gate-lens-coverage.sh" \
+    || ! cp "$hook_src/lenses.txt" "$hook_dest/lenses.txt" \
+    || ! cp "hooks/lib/preference.sh" "$hook_dest/preference.sh" \
+    || ! chmod +x "$hook_dest/track-lens-reads.sh" "$hook_dest/gate-lens-coverage.sh"; then
+    printf 'Error: failed to install the lens-coverage hook scripts into %s; %s left untouched.\n' "$hook_dest" "$settings_file" >&2
+    return 1
+  fi
 
   local current='{}'
   if [ -f "$settings_file" ]; then
@@ -727,10 +739,11 @@ do_uninstall() {
   if [ -e "$own_license" ]; then license=; fi
   # A finished run always wrote the license, and one that stopped partway
   # (#1341) says so in the marker if it got that far. With neither line, a
-  # license that is there was there before, whether or not a notice is.
+  # license that is there was there before, whether or not a notice is. One
+  # with another text is not ours either, whatever the marker says.
   if [ -n "$license" ] && [ -e "$license" ] && [ "$FORCE" -ne 1 ] &&
-    ! grep -Eq '^# (source|license)=' "$marker"; then
-    printf 'Warning: leaving %s in place -- the run being removed stopped before it wrote one, so this looks like your own file; delete it by hand if not.\n' \
+    { ! grep -Eq '^# (source|license)=' "$marker" || ! is_our_license "$license"; }; then
+    printf 'Warning: leaving %s in place -- this tool did not write it, so it looks like your own file; delete it by hand if not.\n' \
       "$license" >&2
     license=
   fi
