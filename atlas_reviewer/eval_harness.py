@@ -825,11 +825,6 @@ def _score_file(
 _REFERENCES = Path(__file__).resolve().parent / "fixtures" / "eval-references"
 
 
-def reference_identities() -> tuple[tuple[str, int, int, str], ...]:
-    """The checked-in protocol rows, as (repo, pr, round, reviewed_commit)."""
-    return tuple(load_reference_set())
-
-
 def load_reference_set() -> dict[tuple[str, int, int, str], ReferenceRow]:
     """The package's protocol rows. Missing, empty, or malformed fails closed.
 

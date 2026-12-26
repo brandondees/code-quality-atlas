@@ -2370,12 +2370,6 @@ def _create_waits(retries: int) -> tuple[float, ...]:
     return replace(CREATE_BACKOFF, retries=retries).waits()
 
 
-def _control_waits(retries: int) -> tuple[float, ...]:
-    """The short control schedule's waits for a contract given `retries`:
-    the create-stall and the upload paths' bounded retries."""
-    return replace(CONTROL_BACKOFF, retries=retries).waits()
-
-
 def _retry_losses[T](
     run: _Run,
     backoff: Backoff,
