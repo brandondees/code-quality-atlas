@@ -222,8 +222,8 @@ def _allowlist(environ: Mapping[str, str]) -> frozenset[str]:
 
 
 def _check_base_url(base_url: str) -> None:
-    """The page's own base URL: https with a host, no userinfo, and no
-    control character. Plain http is the local-testing escape, and only
+    """The page's own base URL: https with a host, nothing after it but one
+    slash, no userinfo, and no control character. Plain http is the local-testing escape, and only
     that — http on `127.0.0.1`, `::1` or `localhost` is accepted for an
     operator testing locally, and every other non-https scheme is
     refused, loopback or not: the deployed page is behind https."""
@@ -246,6 +246,10 @@ def _check_base_url(base_url: str) -> None:
         raise SettingsConfigError(f"{ENV_BASE_URL} must name a host")
     if parts.username is not None or parts.password is not None:
         raise SettingsConfigError(f"{ENV_BASE_URL} must not carry userinfo")
+    if parts.path not in ("", "/") or "?" in base_url or "#" in base_url:
+        raise SettingsConfigError(
+            f"{ENV_BASE_URL} must end after its host: the page is served from the root"
+        )
 
 
 def parse_daily_cap(raw: str) -> Decimal | None:

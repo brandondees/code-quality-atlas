@@ -13,8 +13,10 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
+
 from atlas_settings.app import Response
-from atlas_settings.server import SettingsServer, serve
+from atlas_settings.server import SettingsHandler, SettingsServer, serve
 
 from .harness import build_world
 
@@ -143,6 +145,59 @@ def test_a_malformed_request_line_still_gets_an_answer(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_a_head_request_is_answered_like_a_get_without_the_body(
+    tmp_path: Path,
+) -> None:
+    """Issue #1402: uptime checks send HEAD, and got the stdlib's 501."""
+    world = build_world(tmp_path)
+    server, thread = _serve(world, tmp_path)
+
+    def raw(path: str) -> bytes:
+        with socket.create_connection(
+            ("127.0.0.1", server.server_address[1]), timeout=10
+        ) as sock:
+            sock.sendall(f"HEAD {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            return b"".join(iter(lambda: sock.recv(4096), b""))
+
+    try:
+        index = raw("/")
+        shown = _get(server, "/").body_text  # type: ignore[attr-defined]
+        assert index.startswith(b"HTTP/1.0 200 ")
+        assert f"Content-Length: {len(shown.encode())}\r\n".encode() in index
+        assert index.endswith(b"\r\n\r\n")
+        # The two that act on a visit do nothing for a HEAD.
+        for path in ("/login", "/callback?code=c&state=s"):
+            refused = raw(path)
+            assert refused.startswith(b"HTTP/1.0 405 ")
+            assert b"Allow: GET\r\n" in refused
+            assert b"Set-Cookie" not in refused
+        assert world.github.requests == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("host", "family"),
+    [("::1", socket.AF_INET6), ("::", socket.AF_INET6), ("127.0.0.1", socket.AF_INET)],
+)
+def test_the_address_family_is_the_hosts(
+    host: str, family: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asserted at the socket call, since a test machine may have no IPv6."""
+    asked: list[int] = []
+
+    def opened(address_family: int, _kind: int) -> object:
+        asked.append(address_family)
+        raise OSError("far enough")
+
+    monkeypatch.setattr("socketserver.socket.socket", opened)
+    with pytest.raises(OSError, match="far enough"):
+        SettingsServer((host, 0), SettingsHandler)
+    assert asked == [family]
 
 
 def test_an_unsupported_method_gets_the_headers_too(tmp_path: Path) -> None:

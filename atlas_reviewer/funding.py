@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from atlas_reviewer.http import UrllibTransport, safe_url
+from atlas_reviewer.http import UrllibTransport, safe_url, usable_key
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
     KEY_OUT_OF_CREDIT,
@@ -151,8 +151,8 @@ def load_funding_sources(env: Mapping[str, str]) -> tuple[FundingSource, ...] | 
     """The operator's sources, in spend order, or None when unset.
 
     None is today's single key. A present document that is not a
-    non-empty array of sources, or whose key variable is missing or
-    empty, raises ``ValueError`` naming the setting.
+    non-empty array of sources, or whose key variable is missing,
+    empty or no usable key, raises ``ValueError`` naming the setting.
     """
     raw = env.get(ENV_FUNDING_SOURCES)
     if raw is None or raw.strip() == "":
@@ -197,6 +197,13 @@ def load_funding_sources(env: Mapping[str, str]) -> tuple[FundingSource, ...] | 
                 f"{ENV_FUNDING_SOURCES} source {index} names a key variable "
                 "which is unset"
             )
+        try:
+            usable_key(key)
+        except ValueError as exc:
+            raise ValueError(
+                f"{ENV_FUNDING_SOURCES} source {index} names a key variable "
+                f"which is not usable: {exc}"
+            ) from None
         names.add(source.name)
         key_envs.add(source.key_env)
         sources.append(source)
@@ -344,7 +351,7 @@ def funding_key_values(env: Mapping[str, str]) -> tuple[str, ...]:
         return ()
     values: list[str] = []
     for source in sources:
-        key = env.get(source.key_env, "")
+        key = usable_key(env[source.key_env])
         if len(key) >= 8 and key not in values:
             values.append(key)
     return tuple(values)
@@ -356,9 +363,8 @@ def self_test_key_document(env: Mapping[str, str]) -> str:
     source runs on (``providers``, ``require_zdr``, ``key_ceiling_usd``,
     ``model_filter``), so each key is checked as a review would use it.
     Empty when no sources are configured (the child then checks the
-    single ``ATLAS_OPENROUTER_API_KEY``). A source whose key variable is
-    empty is left out. An unreadable document yields empty: boot already
-    refused it."""
+    single ``ATLAS_OPENROUTER_API_KEY``). An unreadable document yields
+    empty: boot already refused it."""
     try:
         sources = load_funding_sources(env)
     except ValueError:
@@ -369,16 +375,15 @@ def self_test_key_document(env: Mapping[str, str]) -> str:
         {
             "name": source.name,
             "kind": source.kind,
-            "key": env[source.key_env],
+            "key": usable_key(env[source.key_env]),
             "providers": list(source.providers),
             "require_zdr": source.require_zdr,
             "key_ceiling_usd": format(source.key_ceiling_usd, "f"),
             "model_filter": source.model_filter,
         }
         for source in sources
-        if env.get(source.key_env, "")
     ]
-    return json.dumps(items) if items else ""
+    return json.dumps(items)
 
 
 def key_probe(key: str) -> KeyStatus:
@@ -595,9 +600,13 @@ class FundingSelector:
         without being marked unavailable. The reason names the source
         and not the key. This does not touch the unavailable set; the
         caller records a refusal under the lock."""
-        key = self._env.get(source.key_env, "")
-        if key.strip() == "":
+        raw = self._env.get(source.key_env, "")
+        if raw.strip() == "":
             return f"{source.name}: the key is unset"
+        try:
+            key = usable_key(raw)
+        except ValueError:
+            return f"{source.name}: the key is not usable"
         if source.kind == KIND_OPENCODE_GO:
             return self._probe_go(source, key)
         try:

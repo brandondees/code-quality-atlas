@@ -1039,8 +1039,8 @@ endpoint class served the review — the operator's, or the installation's
 own.
 
 **The egress guard.** A user-supplied base URL is user-controlled egress.
-The tenant transport is HTTPS-only and refuses a URL with userinfo. At
-connect time every address the hostname resolves to is checked against
+The tenant transport is HTTPS-only and refuses a URL with userinfo, or
+one whose host or port cannot be used, by name. At connect time every address the hostname resolves to is checked against
 the blocked set — the plan §4 list (the RFC 1918 ranges, `127.0.0.0/8`,
 `169.254.0.0/16`, `0.0.0.0/8`, `100.64.0.0/10`, ULA `fc00::/7`,
 link-local `fe80::/10`, `::1`, `::`, all IPv4-mapped IPv6
@@ -1048,7 +1048,7 @@ link-local `fe80::/10`, `::1`, `::`, all IPv4-mapped IPv6
 IPv4-embedding IPv6 forms an HTTPS model API has no business on —
 IPv4-compatible `::/96`, 6to4 `2002::/16`, NAT64 `64:ff9b::/96` and
 `64:ff9b:1::/48`, Teredo `2001::/32` — plus the discard-only `100::/64`,
-IPv6 multicast `ff00::/8`, and the IPv4 multicast, benchmarking and
+the retired site-local `fec0::/10`, IPv6 multicast `ff00::/8`, and the IPv4 multicast, benchmarking and
 reserved ranges. The check runs over IPv4 and IPv6 alike, and any blocked
 address refuses the whole host — the connection never races a round-robin
 resolver — then the socket connects to the checked address itself while
@@ -1065,8 +1065,8 @@ failure named plainly in fixed phrases — never a clean-looking
 
 **Retention.** The uninstall webhook (`X-GitHub-Event: installation`
 with `"action": "deleted"`) deletes the installation's stored state —
-credentials, cap and consent — and any temp file a crashed write of it
-left behind. No other `installation` action deletes anything. A delivery
+credentials, cap, review limits, tier floor, mode cap and consent — and
+any temp file a crashed write of it left behind. No other `installation` action deletes anything. A delivery
 the service cannot honor right now (a store it cannot read) is a 500,
 with the gap named on the telemetry. GitHub does not send it again by
 itself: with the intake inbox on (the default), the intake thread retries
@@ -1763,7 +1763,8 @@ no separate role):
 
 The admin check is re-verified on **every** write (and every settings
 page read), not only at login, and it fails closed: any API error,
-timeout, or unexpected shape refuses the request. **Operator setup
+timeout, or unexpected shape refuses the request. An org admin who
+renamed the GitHub account is signed out and asked to sign in again. **Operator setup
 step, not done:** if the App does not carry Organization "Members:
 read" today, the org-admin check refuses — the mint fails, the page
 refuses, and nothing works around the missing permission. Granting
@@ -1806,14 +1807,19 @@ no log.
 it was last saved (from the page's own audit log), the endpoint, and
 the chosen model — never the key, not even partly, after it is saved.
 Saving credentials validates the endpoint with part A's rules (HTTPS
-only, no userinfo, and the host must pass the egress guard's
-resolution check) and the model against the operator's price table
+only, no userinfo, query, fragment or space, and the host must pass the
+egress guard's resolution check) and the model against the operator's price table
 (the same public-catalog read part A's provider runs; no entry
 refuses, a zero-priced model is allowed) — and makes **no test model
-call**, which would spend the installation's money. Rotation is the
-same form again; revocation removes the key (the cap and the consent
-survive); deleting everything removes credentials, cap, and consent
-together behind a typed confirmation.
+call**, which would spend the installation's money. A key with a space,
+a line break or a non-ASCII character inside is refused, since no request
+could carry it; white space around a paste is dropped. Rotation is the
+same form again, opened with the stored endpoint and model, so only the
+key is typed. Revocation removes the key, the endpoint and the model;
+the other settings and the consent survive. Deleting everything removes
+all of them together behind a typed confirmation. Either way, reviews of
+the repositories on the operator's list then run on the operator's own
+key (D89), and the page says so beside both buttons.
 
 **Consent before use.** The settings page shows the plan §7 decision 3
 statement — "The PR diff is sent to the installation's own endpoint." —
@@ -1824,8 +1830,8 @@ why.
 **The daily cap.** The installation admin sets or clears it. The value
 is a positive dollar amount of at most two decimal places up to
 $10,000 (D90's sane upper bound); anything else is refused with one
-fixed phrase that never echoes the value. An unset cap means no
-installation cap applies, and the page says plainly that S9's
+fixed phrase, and the field shows the typed value again. An unset cap
+means no installation cap applies, and the page says plainly that S9's
 stricter-wins combination and the operator's max per review remain the
 outer bounds either way.
 
@@ -1833,9 +1839,9 @@ outer bounds either way.
 defaults for every repository the installation covers: a dollar ceiling
 per review, in the daily cap's grammar and bounds, and a time limit per
 review, a whole number of seconds from 1 to 999999. One submit writes
-both, the form is refilled with the stored values, and a refused value
-changes neither. Each default applies only where the reviewed repo's own
-`REVIEW.md` does not set that value. The store keeps what the admin
+both and the form is refilled with the stored values. A refused value
+changes neither, and the form then shows both as they were typed. Each
+default applies only where the reviewed repo's own `REVIEW.md` does not set that value. The store keeps what the admin
 typed; the review clamps it to the operator's bounds when it runs and
 names the clamp in the draft. The write is audited as
 `set-review-limits`.
@@ -1869,7 +1875,7 @@ is set, naming the missing ones:
 | `ATLAS_SETTINGS_GITHUB_CLIENT_ID` | yes | The App's OAuth client id (the "Client ID" on the App settings page, not the App id) |
 | `ATLAS_SETTINGS_GITHUB_CLIENT_SECRET` | yes | The App's client secret, for the server-side code exchange |
 | `ATLAS_SETTINGS_SESSION_KEY` | yes | The HMAC key the session cookie is signed under (generate: `python -c "import secrets; print(secrets.token_urlsafe(32))"`). Must be at least 32 characters — shorter is refused at startup |
-| `ATLAS_SETTINGS_BASE_URL` | yes | The page's own base URL; `redirect_uri` is `<base>/callback`. Must be https (a loopback http URL is accepted for local testing) |
+| `ATLAS_SETTINGS_BASE_URL` | yes | The page's own base URL; `redirect_uri` is `<base>/callback`. Must be https with nothing after the host but an optional `/` (a loopback http URL is accepted for local testing) |
 | `ATLAS_GITHUB_APP_ID` | no (part A) | The App's numeric id, for the App JWT the admin check reads with |
 | `ATLAS_GITHUB_APP_PRIVATE_KEY` | no (part A) | The App's PEM private key, for the App JWT and the installation-token mints |
 | `ATLAS_GITHUB_INSTALLATION_ID` | no (part A) | The installation this deployment reviews for — the page manages exactly it |
@@ -1878,8 +1884,9 @@ is set, naming the missing ones:
 | `ATLAS_REVIEWER_STATE_DIR` | no (part A) | The state directory the page shares with the review service. Set it to the **same absolute path** the service runs with: the default is cwd-relative (`.atlas-reviewer-state`), so two processes started from different working directories would silently open different stores and the per-installation `flock` would no longer serialize their writes |
 
 All of the above are documented here and set in no deployment yet.
-`--host` (default `127.0.0.1`) and `--port` (default 8090) are CLI
-arguments, not environment variables. A bind failure — the port
+`--host` (default `127.0.0.1`, or an IPv6 address such as `::1`) and
+`--port` (default 8090) are CLI arguments, not environment variables. A
+bind failure — the port
 already in use, the usual accident of a fixed default port — exits 2
 with `atlas_settings: <reason>` on stderr, the same shape a
 misconfigured environment gets. Ctrl-C stops the page cleanly; SIGTERM

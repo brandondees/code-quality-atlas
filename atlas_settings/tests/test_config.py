@@ -313,6 +313,24 @@ def test_a_malformed_base_url_refuses_with_the_named_error(url: str) -> None:
     assert url not in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "tail", ["/byok", "/byok/", "//", "?x=1", "/?x=1", "#top", "?", "#"]
+)
+def test_a_base_url_with_anything_after_the_host_refuses(tail: str) -> None:
+    """Issue #1402: every route starts at the root, so GitHub's reply to
+    `<base>/callback` was a 404 and only the sign-in showed it."""
+    env = dict(BASE_ENV)
+    env["ATLAS_SETTINGS_BASE_URL"] = f"https://settings.example.com{tail}"
+    with pytest.raises(SettingsConfigError, match="ATLAS_SETTINGS_BASE_URL must end"):
+        settings_config(env)
+
+
+def test_a_base_url_may_end_in_one_slash() -> None:
+    env = dict(BASE_ENV)
+    env["ATLAS_SETTINGS_BASE_URL"] = "https://settings.example.com/"
+    assert settings_config(env).base_url == "https://settings.example.com/"
+
+
 def test_an_over_long_app_id_is_refused() -> None:
     env = dict(BASE_ENV)
     env["ATLAS_GITHUB_APP_ID"] = "1" * 65
