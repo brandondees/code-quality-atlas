@@ -8,12 +8,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
-
 from tooling.generate_common import (
     _escape_table_cell,
-    _gen_trailer,
     _generate_composition,
+    _skill_md,
 )
 from tooling.manifest import Manifest, Synthesizer
 
@@ -481,14 +479,6 @@ def build_synthesizer_md(manifest: Manifest) -> str:
     triggered by manifest edits, not docs drift."""
     sy = manifest.synthesizer
     assert sy is not None, "callers guard on manifest.synthesizer is not None"
-    front = {
-        "name": sy.name,
-        "description": sy.description,
-        "provenance": {"taxonomy_version": manifest.taxonomy_version, "built_from": []},
-    }
-    fm = yaml.safe_dump(
-        front, sort_keys=False, default_flow_style=False, allow_unicode=True
-    ).strip()
     severity = " > ".join(f"**{s}**" for s in sy.severity_order)
     top, *_ = sy.severity_order
     tension_rows = "\n".join(
@@ -507,7 +497,7 @@ def build_synthesizer_md(manifest: Manifest) -> str:
         + _reviewer_discipline_section()
         + _going_deeper_section(router_name)
     )
-    return f"---\n{fm}\n---\n\n{body}" + _gen_trailer()
+    return _skill_md(sy.name, sy.description, manifest.taxonomy_version, body)
 
 
 def generate_synthesizer(manifest: Manifest, skills_root: str = "skills") -> Path:

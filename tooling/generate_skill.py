@@ -5,18 +5,17 @@
 
 from __future__ import annotations
 
-import json
 import warnings
 from pathlib import Path
 
-import yaml
-
 from tooling.generate_common import (
+    _artifacts_section,
     _cross_ref_note,
-    _escape_table_cell,
     _gen_header,
-    _gen_trailer,
+    _rubric_links,
     _scope_line,
+    _seed_eval_json,
+    _skill_md,
     build_reference,
     mechanizing_and_process_notes,
     reviewer_discipline_intro,
@@ -138,14 +137,6 @@ def build_skill_md(
                 "hash": section_hash(text, src.section),
             }
         )
-    front = {
-        "name": skill.name,
-        "description": skill.description,
-        "provenance": {"taxonomy_version": taxonomy_version, "built_from": built_from},
-    }
-    fm = yaml.safe_dump(
-        front, sort_keys=False, default_flow_style=False, allow_unicode=True
-    ).strip()
     # A one-line scannable summary (the same `picker` the router catalog uses),
     # surfaced at the top of each lens so the lens is recognizable at a glance
     # without reading the full trigger-rich description below it.
@@ -155,26 +146,10 @@ def build_skill_md(
     # because its checks live in per-artifact bundled rubrics loaded on a presence hit
     # (D15 — pay only when the artifact is present).
     if skill.shape == "artifact":
-        rows = "\n".join(
-            f"| {_escape_table_cell(a.name)} | {_escape_table_cell(a.detect)} | "
-            f"[reference/{a.slug}.md](reference/{a.slug}.md) |"
-            for a in skill.artifacts
-        )
-        core_block = (
-            "## Artifacts\n\n"
-            "Detect which artifact the change adds or touches, then open its rubric "
-            "and review the artifact against that published standard:\n\n"
-            "| Artifact | Activate when | Rubric to apply |\n"
-            "|---|---|---|\n"
-            f"{rows}\n\n"
-        )
+        core_block = _artifacts_section(skill, "reference/")
         going_deeper = (
             "## Going deeper\n\n"
-            + "".join(
-                f"- [reference/{a.slug}.md](reference/{a.slug}.md) — the rubric for "
-                f"{a.name}; open it on a presence hit and review against it.\n"
-                for a in skill.artifacts
-            )
+            + _rubric_links(skill, "reference/")
             + "- [examples.md](examples.md) — concrete good/bad findings, and the "
             "output format to match.\n"
             "- [reference/tool-rules.md](reference/tool-rules.md) — the tools that "
@@ -227,7 +202,14 @@ def build_skill_md(
         f"{mechanizing_and_process_notes()}"
         f"{going_deeper}"
     )
-    return f"---\n{fm}\n---\n\n{body}" + _gen_trailer(skill)
+    return _skill_md(
+        skill.name,
+        skill.description,
+        taxonomy_version,
+        body,
+        built_from=built_from,
+        skill=skill,
+    )
 
 
 def build_artifact_rubric(
@@ -321,9 +303,5 @@ def generate_skill(
             "<!-- Add concrete good/bad input→finding pairs during refinement. -->\n",
             encoding="utf-8",
         )
-    if not (out / "evals" / "eval.json").exists():
-        (out / "evals" / "eval.json").write_text(
-            json.dumps({"skills": [skill.name], "scenarios": []}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    _seed_eval_json(out, skill.name)
     return out
