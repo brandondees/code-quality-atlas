@@ -5,6 +5,7 @@ same socket reached by the guest script through `LocalSprites`."""
 import socket
 import threading
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,9 @@ from atlas_reviewer.keepalive import (
 )
 from atlas_reviewer.ports import (
     BoundaryError,
+    NotFoundError,
+    RateLimitedError,
+    RefusedError,
     StreamTimeoutError,
     TransportTimeoutError,
 )
@@ -39,9 +43,12 @@ from atlas_reviewer.runner import (
     _Attempt,
     _Create,
     _Destroyer,
+    _Exec,
+    _exec,
     _Run,
     run_session,
 )
+from atlas_reviewer.sprite_hold import HoldRefusedError
 from atlas_reviewer.telemetry import Telemetry
 
 from .helpers import FakeClock, LocalSprites
@@ -751,6 +758,41 @@ def test_a_keepalive_refresh_does_not_overlap_a_tool_exec():
     assert api.max_inside == 1
 
 
+def test_a_refresh_can_run_while_an_exec_waits_to_try_again(monkeypatch):
+    """#1514: a 429's Retry-After is honored on each of six retries, 12
+    minutes in all, and the exec held the lock through them: no refresh got
+    in, and the hold expired after five."""
+
+    class Limited:
+        calls = 0
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            self.calls += 1
+            if self.calls <= 2:
+                raise RateLimitedError("Sprites HTTP 429", retry_after=120.0)
+            return f"{START_MARKER}\nout\n{EXIT_MARKER}0\n".encode()
+
+    api, clock, ledger = Limited(), FakeClock(), MemoryLedger()
+    telemetry = Telemetry(clock)
+    run = _Run(
+        api=api, attempt=_Attempt("n"), deadline=Deadline(clock, 900),
+        telemetry=telemetry, ledger=ledger,
+        destroyer=_Destroyer(api, ledger, "n", telemetry, _Create(), clock),
+    )  # fmt: skip
+    free: list[bool] = []
+
+    def waits(_seconds: float) -> None:
+        taken = run.exec_lock.acquire(blocking=False)
+        free.append(taken)
+        if taken:
+            run.exec_lock.release()
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", waits)
+    code, text = _exec(run, _Exec("upload", "digest", "true\n", idempotent=True))
+    assert (code, text) == (0, "out")
+    assert free == [True, True]
+
+
 class _Overlap:
     def __init__(self) -> None:
         self.inside = 0
@@ -811,6 +853,81 @@ def test_a_lens_hold_tolerates_unanswered_refreshes_and_resets_on_a_landed_one()
     assert client.events[-1] == "delete"
 
 
+@pytest.mark.parametrize(
+    "lost", [BoundaryError("Sprites HTTP 502"), RateLimitedError("Sprites HTTP 429")]
+)
+def test_a_refresh_the_control_plane_lost_does_not_fail_a_finished_lens(lost):
+    """#1514: one 502 stopped the refreshes and failed the lens after its
+    work was done."""
+    client = _Flaky(refresh=[lost, None])
+    beats = iter([False, False, True])
+    hold = LensHold(
+        client, NAME, wait=lambda _s: next(beats), missed_refreshes_tolerated=2
+    )
+    with hold:
+        hold._thread.join(5)
+    assert client.events == ["create", "refresh", "refresh", "delete"]
+
+
+@pytest.mark.parametrize(("server_fail", "error"), [("PUT", "PUT failed"), ("", "")])
+def test_the_exec_client_tells_a_guest_refusal_from_a_lost_exec(
+    tmp_path, server, server_fail, error
+):
+    server.fail = server_fail
+
+    class Api(LocalSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if not server_fail and len(server.order) == 1:
+                server.order.append("lost")
+                raise BoundaryError("Sprites HTTP 502")
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    seen: list[int] = []
+
+    def body(session):
+        with lens_hold(session, "ab", str(server.path)) as hold:
+            try:
+                hold.refresh()
+            finally:
+                seen.append(hold._misses)
+        return "done"
+
+    report = run_session(
+        Api(), MemoryLedger(), body,
+        name="cqa-rev-hold", deadline_s=30, clock=FakeClock(),
+    )  # fmt: skip
+    if server_fail:
+        assert report.status is RunnerStatus.FAILED and error in report.note
+        assert seen == [0]
+    else:
+        assert report.status is RunnerStatus.COMPLETED, report.note
+        assert seen == [1]
+
+
+def test_an_unexpected_error_in_the_refresh_thread_is_raised_at_exit():
+    client = _Flaky(refresh=[OSError("no space for the event")])
+    hold = LensHold(client, NAME, wait=lambda _s: False, missed_refreshes_tolerated=2)
+    with pytest.raises(OSError, match="no space"), hold:
+        hold._thread.join(5)
+        assert not hold._thread.is_alive()
+    assert client.events == ["create", "refresh", "delete"]
+
+
+def test_the_refresh_thread_runs_in_the_lenss_own_context():
+    span: ContextVar[str] = ContextVar("span", default="none")
+    seen: list[str] = []
+
+    class Client(_Flaky):
+        def refresh(self, name: str) -> None:
+            seen.append(span.get())
+
+    beats = iter([False, True])
+    span.set("the lens")
+    with LensHold(Client(), NAME, wait=lambda _s: next(beats)) as hold:
+        hold._thread.join(5)
+    assert seen == ["the lens"]
+
+
 @pytest.mark.parametrize("timeout", [StreamTimeoutError, TransportTimeoutError])
 def test_a_silent_create_falls_back_to_the_upsert_but_a_refusal_does_not(timeout):
     silent = _Flaky(create=[timeout("no frame")])
@@ -829,9 +946,15 @@ def test_a_silent_create_falls_back_to_the_upsert_but_a_refusal_does_not(timeout
 
 
 def test_a_refusal_or_a_deadline_is_never_tolerated_as_a_missed_refresh():
-    """Only a refresh nothing answered is carried on: a refusal (an error
-    status from the guest) and a spent deadline fail the hold at once."""
-    for error in (BoundaryError("HTTP 500"), DeadlineExceededError("deadline")):
+    """Only a refresh that was lost is carried on: a refusal (an error
+    status from the guest, a 4xx from the control plane) and a spent
+    deadline fail the hold at once."""
+    for error in (
+        HoldRefusedError("HTTP 500"),
+        RefusedError("Sprites HTTP 403"),
+        NotFoundError("Sprites HTTP 404"),
+        DeadlineExceededError("deadline"),
+    ):
         client = _Flaky(refresh=[error])
         hold = LensHold(client, NAME, missed_refreshes_tolerated=2)
         with pytest.raises(type(error)), hold, pytest.raises(type(error)):

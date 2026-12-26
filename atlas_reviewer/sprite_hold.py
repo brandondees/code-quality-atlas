@@ -39,6 +39,7 @@ from urllib.parse import quote
 
 from atlas_reviewer.ports import (
     BoundaryError,
+    RateLimitedError,
     StreamTimeoutError,
     TransportTimeoutError,
 )
@@ -144,7 +145,7 @@ def _checked(socket_path: str, method: str, target: str, body: str) -> None:
     try:
         exchange(socket_path, method, target, body)
     except (RuntimeError, OSError) as exc:
-        raise BoundaryError(str(exc)) from exc
+        raise HoldRefusedError(str(exc)) from exc
 
 
 def hold_script(socket_path: str, method: str, target: str, body: str) -> str:
@@ -164,6 +165,22 @@ def hold_script(socket_path: str, method: str, target: str, body: str) -> str:
         + " "
         + shlex.quote(encoded)
         + "\n"
+    )
+
+
+class HoldRefusedError(BoundaryError):
+    """The guest answered a hold call, and the answer was no."""
+
+
+def missed(exc: BaseException) -> bool:
+    """Whether a refresh was lost on its way rather than refused by the
+    guest: nothing answered it, or the control plane failed or throttled
+    the exec that carries it (#1514). A 5xx and a dead connection arrive as
+    the plain `BoundaryError`; any other 4xx is an answer."""
+    return (
+        unanswered(exc)
+        or isinstance(exc, RateLimitedError)
+        or type(exc) is BoundaryError
     )
 
 
@@ -277,7 +294,7 @@ class ExecTaskClient:
             # status comes last (D1315).
             tail = re.sub(r"[^\x20-\x7e]+", " ", text).strip()[-200:]
             detail = f": {tail}" if tail else ""
-            error = BoundaryError(
+            error = HoldRefusedError(
                 f"sprite task hold {method} failed (exit {code}){detail}"
             )
             status = _GUEST_HTTP_RE.search(tail)
