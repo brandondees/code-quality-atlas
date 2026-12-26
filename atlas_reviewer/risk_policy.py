@@ -60,7 +60,6 @@ HUGE_LINES = 1500
 LARGE_FILES = 25
 
 _DOC_EXT = (".md", ".rst", ".adoc")
-_DOC_DIRS = ("docs/", "doc/")
 _TEST_PATH = re.compile(
     r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$"
 )
@@ -254,7 +253,7 @@ def _is_dependency_file(path: str) -> bool:
     )
 
 
-def _intent(paths: Sequence[str], all_paths: Sequence[str], pr_text: str) -> str:
+def _intent(paths: Sequence[str], all_paths: Sequence[str]) -> str:
     """What the change looks like it does. Docs and tests are judged on
     every touched path, so a rename out of a policy or source file into
     `docs/` is not documentation."""
@@ -390,7 +389,7 @@ def assess_risk(
     new = _new_paths(paths)
     every = _all_paths(paths)
     lines = max(0, added) + max(0, removed)
-    intent = _intent(new, every, pr_text)
+    intent = _intent(new, every)
     signals = (
         _path_signals(paths, sensitive_paths)
         + _text_signals(any(map(_is_dependency_file, every)), risky_code, pr_text)

@@ -876,27 +876,20 @@ def _caught(note: _Note, caught: Exception | None) -> None:
     note.error(text)
 
 
-def _bounded(call: Callable[[], Any], timeout_s: float = _FLUSH_MS / 1000) -> None:
-    """Run ``call`` on its own thread and wait at most ``timeout_s`` for it.
+def _flush_failure(call: Callable[[], Any], timeout_s: float = _FLUSH_MS / 1000) -> str:
+    """Run a forced flush on its own thread, wait at most ``timeout_s``
+    for it, and say how it failed, or "".
 
     The SDK's ``force_flush`` ignores its timeout on 1.45.2, so a dead
     collector would otherwise hold the review's exit for one export
     timeout per batch. The thread is a daemon: a flush that outlives the
-    wait keeps running and is abandoned."""
-    thread = threading.Thread(target=call, daemon=True)
-    thread.start()
-    thread.join(timeout_s)
-
-
-def _flush_failure(call: Callable[[], Any], timeout_s: float = _FLUSH_MS / 1000) -> str:
-    """Run a forced flush like ``_bounded`` and say how it failed, or "".
+    wait keeps running and is abandoned.
 
     The answer is one of three fixed phrases plus, for a raise, the
     exception's type name. The exception's message is not read: it can
     quote a collector URL or header. The raise is caught on the flush
     thread, so the interpreter's thread hook does not print its
-    traceback. A flush still running when the wait ends is reported as
-    timed out and left to finish on its daemon thread."""
+    traceback."""
     outcome: list[str] = []
 
     def run() -> None:
