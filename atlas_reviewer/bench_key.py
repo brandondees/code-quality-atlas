@@ -124,6 +124,16 @@ def _read_array(path: Path) -> list[object]:
     return payload
 
 
+def other_head_reason(row: BenchRow, head_sha: str) -> str | None:
+    """Why a review of `head_sha` cannot be graded against this row, or
+    None: the row was annotated at another commit, so its lines name
+    another tree. Pull request numbers collide across the repositories a
+    benchmark covers, and the commit tells those rows apart too (#1439)."""
+    if not row.head_commit or row.head_commit == head_sha:
+        return None
+    return f"the golden was annotated at {row.head_commit}, the run reviewed {head_sha}"
+
+
 def hits(row: BenchRow, path: str, line: int | None, end_line: int | None) -> bool:
     """The span rule, applied to one row: a placed candidate counts when
     its line-numbered span sits inside the row's span. Whether the

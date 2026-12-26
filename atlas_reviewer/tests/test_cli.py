@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from atlas_reviewer import aacr, cli
+from atlas_reviewer import aacr, bench_key, cli
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.domain import PrEvent
@@ -46,7 +46,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     lens_runner_name,
 )
-from atlas_reviewer.service_run import POSTABLE_EXITS
+from atlas_reviewer.service_run import _EXIT_REASONS, POSTABLE_EXITS
 from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.sprites2 import Sprites2Client
 from atlas_reviewer.sprites_api import SpritesClient
@@ -1650,7 +1650,7 @@ def test_a_concurrent_setup_timing_returns_only_after_every_runner_joins(tmp_pat
     neither returned nor raised -- a wrapper that joined only the first
     thread, or raised a sibling failure before joining the rest, is back
     with runners still live. Once the blocked siblings finish, the
-    wrapper raises the crashed sibling's error and every Sprite is
+    command names the crashed sibling's error and every Sprite is
     gone."""
     review_md = setup_spec_dir(tmp_path)
 
@@ -1722,8 +1722,8 @@ def test_a_concurrent_setup_timing_returns_only_after_every_runner_joins(tmp_pat
     worker.join(_SETUP_SYNC_WAIT_S)
     assert len(result) == 1
     outcome = result[0]
-    assert isinstance(outcome, RuntimeError)
-    assert "crashed mid-setup" in str(outcome)
+    assert outcome == cli.EXIT_CRASHED
+    assert "RuntimeError: crashed mid-setup" in err.getvalue()
     assert "runner:" not in out.getvalue()
     assert api.live_names() == ()
 
@@ -1812,8 +1812,8 @@ def test_a_setup_timing_start_failure_joins_the_started_sibling(tmp_path, monkey
     worker.join(_SETUP_SYNC_WAIT_S)
     assert len(result) == 1
     outcome = result[0]
-    assert isinstance(outcome, RuntimeError)
-    assert "can't start new thread" in str(outcome)
+    assert outcome == cli.EXIT_CRASHED
+    assert "RuntimeError: can't start new thread" in err.getvalue()
     assert api.live_names() == ()
 
 
@@ -5317,6 +5317,104 @@ def test_eval_bench_names_a_run_the_rows_do_not_cover(tmp_path):
         assert "no rows" in skipped["reason"]
 
 
+def _bench_runs(tmp_path, *runs, foreign_head="f" * 40):
+    """`eval-bench` over run files of (pull request, head, path, line) and a
+    dataset of two repositories that both have a pull request 7952."""
+    ours = json.loads((aacr.FIXTURE_DIR / "v1.json").read_text("utf-8"))
+    (first, *_rest) = [r for r in ours if r["pr_url"].endswith("ComfyUI/pull/7952")]
+    foreign = {
+        **first,
+        "pr_url": "https://github.com/other-org/other-app/pull/7952",
+        "pr_target_commit": foreign_head,
+        "path": "other.py",
+    }
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps([first, foreign]), encoding="utf-8")
+    directory = tmp_path / "runs"
+    directory.mkdir()
+    for index, (pr, head, path) in enumerate(runs):
+        body = {
+            "pr": pr, "model": "m", "repetition": 1, "head_sha": head,
+            "coverage_complete": True, "lenses_run": [], "lenses_not_run": [],
+            "lenses_failed": [], "limit_stops": [],
+            "findings": [{"severity": "minor", "path": path, "quote": "q",
+                          "verified": True, "line": first["from_line"],
+                          "end_line": first["from_line"], "lens": None}],
+        }  # fmt: skip
+        (directory / f"run-{index}.json").write_text(json.dumps(body), "utf-8")
+    code, out, err = run_cli(
+        "eval-bench", "--runs", str(directory), "--rows", str(rows)
+    )
+    return first, code, out, err
+
+
+def test_eval_bench_tells_two_repositories_with_one_number_apart(tmp_path):
+    """Two run files of one number were refused, and each run was given both
+    repositories' rows (#1439). The commit a run reviewed says which it is."""
+    ours = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+    first, code, out, err = _bench_runs(
+        tmp_path,
+        (7952, ours, "comfy_extras/nodes_string.py"),
+        (7952, "f" * 40, "other.py"),
+        (7952, "0" * 40, "other.py"),
+    )
+    assert code == cli.EXIT_OK, err
+    (report,) = json.loads(out)["benchmarks"]
+    assert first["path"] == "comfy_extras/nodes_string.py"
+    assert [r["own_score"]["recall_on_correct"] for r in report["results"]] == [1, 1]
+    assert [r["rows_skipped"] for r in report["results"]] == [[], []]
+    (skipped,) = report["runs_skipped"]
+    assert skipped["run"] == "run-2.json"
+    assert "at the commit the run reviewed" in skipped["reason"]
+
+
+def test_eval_bench_never_takes_a_row_without_a_commit_as_the_runs_repository(
+    tmp_path,
+):
+    """The adapter accepts an empty commit. Such a row matched every head, so
+    another repository's lowered this run's recall."""
+    ours = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+    _first, code, out, err = _bench_runs(
+        tmp_path, (7952, ours, "comfy_extras/nodes_string.py"), foreign_head=""
+    )
+    assert code == cli.EXIT_OK, err
+    (report,) = json.loads(out)["benchmarks"]
+    assert [r["own_score"]["recall_on_correct"] for r in report["results"]] == [1]
+    rows = bench_key.load_rows(tmp_path / "rows", aacr.parse_row)
+    ours_run = SimpleNamespace(pr=7952, head_sha=ours)
+    kept = cli._rows_of_run([*rows, replace(rows[0], head_commit="")], ours_run)
+    assert [row.head_commit for row in kept] == [ours, ""]
+
+
+def test_eval_bench_still_refuses_one_repetition_twice(tmp_path):
+    run = (7952, "f" * 40, "other.py")
+    _first, code, _out, err = _bench_runs(tmp_path, run, run)
+    assert code == cli.EXIT_USAGE
+    assert "run-1.json and run-0.json are both repetition 1 of head" in err
+
+
+def test_eval_bench_takes_two_pull_requests_that_share_a_head(tmp_path):
+    """One branch can be proposed to two bases."""
+    head = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+    _first, code, out, err = _bench_runs(
+        tmp_path, (7952, head, "other.py"), (7953, head, "other.py")
+    )
+    assert code == cli.EXIT_OK, err
+    (report,) = json.loads(out)["benchmarks"]
+    assert len(report["results"]) == 1
+    assert [skipped["pr"] for skipped in report["runs_skipped"]] == [7953]
+
+
+def test_eval_bench_reads_one_repository_in_two_spellings_as_one(tmp_path):
+    head = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+    _bench_runs(tmp_path, (7952, head, "other.py"))
+    (row, _foreign) = bench_key.load_rows(tmp_path / "rows", aacr.parse_row)
+    respelt = replace(row, repo=row.repo.upper(), head_commit="")
+    run = SimpleNamespace(pr=7952, head_sha=head)
+    assert cli._rows_of_run([row, respelt], run) == [row, respelt]
+
+
 def test_eval_bench_refuses_an_unknown_version(tmp_path):
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
@@ -5485,6 +5583,85 @@ def test_eval_run_live_fills_the_run_files_cache_fields(tmp_path, monkeypatch):
     assert record.cost_usd == 0.02
 
 
+def _live_twice(tmp_path, monkeypatch, *command):
+    """The lens turns each of two live runs of `command` makes in one
+    state directory, over the sample fixture. Everything is a fake: the
+    lens model is scripted and the Sprites are local."""
+    from atlas_reviewer.lens_script import LensScriptModel, load_lens_script
+    from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import OpenRouterFake
+
+    script = load_lens_script(FIXTURE / "scenarios" / "blocker.json")
+    turns = []
+
+    class Counting(LensScriptModel):
+        def turn(self, request):
+            turns.append(request)
+            return super().turn(request)
+
+        def cache_sessions(self):
+            return ()
+
+    monkeypatch.setattr(cli, "_live_lens_model", lambda _p, _l: Counting(script))
+    monkeypatch.setattr(
+        cli, "AppInstallationTokens",
+        lambda transport, clock, **kw: type("T", (), {"secrets": lambda self: ()})(),
+    )  # fmt: skip
+    monkeypatch.setattr(cli, "GitHubClient", lambda _t, _s: FixtureGitHub(FIXTURE))
+    monkeypatch.setattr(cli, "BRIDGE_ROOT", str(tmp_path / "bridge"))
+    state = tmp_path / "state"
+    state.mkdir()
+    counts = []
+    with LocalTasks(state / "tasks.sock") as tasks:
+        monkeypatch.setattr(cli, "SOCKET_PATH", str(tasks.path))
+        for number in (1, 2):
+            turns.clear()
+            err = io.StringIO()
+            code = cli.main(
+                ["--state-dir", str(state), *command,
+                 "--provider", "openrouter", "--allow-live-inference",
+                 "--model", f"vendor/model-{number}",
+                 "--depth", "triage", "--pool-size", "1",
+                 "--out", str(tmp_path / f"draft-{number}.md")],
+                env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+                out=io.StringIO(),
+                err=err,
+                sprites_factory=lambda _env: LocalSprites(),
+                openrouter_factory=lambda key, limits: OpenRouterProvider(
+                    OpenRouterFake(), key, limits=limits
+                ),
+            )  # fmt: skip
+            assert code == cli.EXIT_CHANGES_REQUESTED, err.getvalue()
+            counts.append(len(turns))
+    return state, counts
+
+
+def test_a_repeated_live_eval_run_starts_from_nothing(tmp_path, monkeypatch):
+    """Issue #1438: the live eval shared the state directory's attempt
+    ledger, so a second repetition, even with another --model, found every
+    lens settled and scored the first run's findings again. Mutant: the
+    run's own ledger path dropped, which leaves the second run without its
+    lens turns."""
+    state, (first, second) = _live_twice(
+        tmp_path, monkeypatch, "eval-run", "--fixture", str(FIXTURE),
+        "--lenses", "tracing-correctness-and-invariants",
+    )  # fmt: skip
+    assert first == second
+    assert not (state / "attestation.ledger").exists()
+
+
+def test_a_repeated_live_agentic_review_still_reuses_its_ledger(tmp_path, monkeypatch):
+    """The other side of #1438: a review retried after a crash resumes
+    from `<state dir>/attestation.ledger`, so its lenses don't run again."""
+    state, (first, second) = _live_twice(
+        tmp_path, monkeypatch, "agentic-review", "--event", EVENT
+    )
+    assert second < first
+    assert (state / "attestation.ledger").is_file()
+
+
 def test_the_run_files_clean_count_is_per_lens_not_per_entry():
     """D76's rule in the run file's `lenses_clean`: a planned lens counts
     once when any of its entries ran clean. A lens retried after a NOT
@@ -5512,6 +5689,110 @@ def test_the_run_files_clean_count_is_per_lens_not_per_entry():
     payload = cli._run_file_from(planned, event, "recorded-fixture", 1, 0.0, ())
     assert payload["lenses_planned"] == 2
     assert payload["lenses_clean"] == 2
+    # The gate fails every lens named not run, so the recovered lens is not
+    # one (#1442), and each lens that ran is named once.
+    assert payload["lenses_run"] == ["lens-a", "lens-b"]
+    assert payload["lenses_not_run"] == []
+    assert payload["lenses_failed"] == []
+
+
+def test_the_run_file_still_names_a_lens_that_never_recovered():
+    """The other side of #1442: without a clean entry of its own a lens
+    keeps every gap it had, whatever a sibling lens did."""
+    from atlas_reviewer.attestation import AttemptOutcome, Attestation
+    from atlas_reviewer.coordinator import AgenticReview, LensResult, Verdict
+
+    clean = AttemptOutcome(Attestation.ATTESTED)
+    failed = AttemptOutcome(Attestation.NOT_DELIVERED)
+    review = AgenticReview(
+        (
+            LensResult("lens-a", 1, None, clean),
+            LensResult("lens-b", 1, None, None),
+            LensResult("lens-b", 2, None, None),
+            LensResult("lens-c", 1, None, None),
+            LensResult("lens-c", 2, None, failed),
+        ),
+        (),
+        Verdict.APPROVE,
+    )
+    event = PrEvent("example-org/example-app", 7, "a" * 40)
+    payload = cli._run_file_from(review, event, "recorded-fixture", 1, 0.0, ())
+    assert payload["lenses_run"] == ["lens-a"]
+    assert payload["lenses_not_run"] == ["lens-b", "lens-c"]
+    assert payload["lenses_failed"] == ["lens-c"]
+
+
+def test_a_merged_findings_other_location_is_still_found(tmp_path):
+    """Issue #1442: the merge step folds two findings in one file into one,
+    and the run file wrote only the survivor's location, so the better the
+    merge, the more key findings read as lost. The run file is written from
+    a real merge and read by the loader. Mutant: `also_cited` left out."""
+    from atlas_reviewer.coordinator import AgenticReview, Verdict
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        LineRange,
+        Route,
+        Severity,
+        Valence,
+    )
+    from atlas_reviewer.parity_key import (
+        KeyFinding,
+        Span,
+        grade_findings,
+        load_run,
+    )
+    from atlas_reviewer.synthesis import parse_merge_reply, reconcile
+
+    def minted(finding_id: str, line: int, says: str) -> MintedFinding:
+        return MintedFinding(
+            id=finding_id,
+            lens="hunting-silent-failures",
+            finding=Finding(
+                LineRange("app.py", line, line),
+                Severity.MINOR,
+                Valence.DEFECT,
+                Route.ENG,
+                Attribution.INTRODUCED,
+                says,
+                "",
+                evidence="the line",
+            ),
+            verified=True,
+            source="head",
+        )
+
+    kept, _result = reconcile(
+        parse_merge_reply(
+            json.dumps(
+                {"clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": "one cause"}]}
+            )
+        ),
+        [minted("L1-F1", 353, "the 500 has no cause"), minted("L2-F1", 402, "dropped")],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    review = AgenticReview((), kept, Verdict.APPROVE)
+    event = PrEvent("example-org/example-app", 7, "a" * 40)
+    payload = cli._run_file_from(review, event, "recorded-fixture", 1, 0.0, ())
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    (finding,) = load_run(path).findings
+    (cited,) = finding.also_cited
+    assert (cited.path, cited.line, cited.message) == ("app.py", 402, "dropped")
+    assert (cited.source, cited.verified) == ("head", True)
+
+    def key(name: str, start: int, end: int) -> KeyFinding:
+        span = Span("app.py", start, end)
+        return KeyFinding(name, 7, "a" * 40, "s", "minor", "d", (span,), (), (), (), ())
+
+    graded = grade_findings([key("k1", 400, 404)], [finding])
+    assert graded.grades == ("found",)
+    both = grade_findings([key("k1", 350, 354), key("k2", 400, 404)], [finding])
+    assert both.grades == ("found", "found")
+    # One posted finding: its second place is no extra and no duplicate.
+    twice = grade_findings([key("k1", 350, 410)], [finding])
+    assert (twice.extras, twice.duplicates) == (0, 0)
 
 
 def test_the_run_files_findings_carry_the_lens_confidence():
@@ -6464,6 +6745,151 @@ def test_eval_run_refuses_a_repetition_below_one(tmp_path):
     assert "--repetition must be a positive integer" in err.getvalue()
 
 
+def _bad_eval_run(tmp_path, monkeypatch, *extra):
+    """An `eval-run` that must be refused before the review's first model
+    turn: exit 2, one line on stderr and no run file."""
+
+    def no_model(*_args, **_kwargs):
+        raise AssertionError("the review started")
+
+    monkeypatch.setattr(cli, "review_lenses", no_model)
+    monkeypatch.setattr(cli, "_traced_pick", no_model)
+    err = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path / "state"), "eval-run",
+         "--fixture", str(FIXTURE), "--depth", "triage", *extra],
+        env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+        out=io.StringIO(),
+        err=err,
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    return err.getvalue()
+
+
+@pytest.mark.parametrize("flag", ["--run-file", "--tool-log", "--usage-log"])
+def test_eval_run_checks_its_output_files_before_the_review(
+    flag, tmp_path, monkeypatch
+):
+    """The run file was written after the paid review, so a bad path lost
+    the run's cost and findings (#1437). A missing parent folder is still
+    created, so only a path that cannot be a file is refused."""
+    (tmp_path / "plain").write_text("a file", encoding="utf-8")
+    for bad in (tmp_path, tmp_path / "plain" / "below" / "run.json"):
+        err = _bad_eval_run(tmp_path, monkeypatch, flag, str(bad))
+        assert f"{flag} {bad}: not a file in an existing directory" in err
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("tracing-correctness-and-invariant", "tracing-correctness-and-invariant"),
+        ("tracing-correctness-and-invariants, nope", "no known lens: nope\n"),
+        ("picker,sweeping-for-security", "no known lens: picker\n"),
+        ("", "--lenses names no lens"),
+        (" , ", "--lenses names no lens"),
+    ],
+)
+def test_eval_run_refuses_lenses_it_does_not_know(
+    value, message, tmp_path, monkeypatch
+):
+    """A misspelt lens was dropped, so a paid run went without it."""
+    assert message in _bad_eval_run(tmp_path, monkeypatch, "--lenses", value)
+
+
+def test_eval_run_lenses_picker_is_the_default_selection():
+    """The help and the README name `picker` as the default, and it was
+    looked up as a lens."""
+    event = cli.load_event(Path(EVENT))
+    for value in (None, "picker"):
+        assert cli._eval_lenses(argparse.Namespace(lenses=value), event) is None
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        ("--dry-run", "--allow-live-inference", "--provider", "openrouter"),
+        ("--dry-run", "--allow-live-inference"),
+        ("--provider", "openrouter"),
+    ],
+)
+def test_an_offline_eval_run_refuses_live_options(live, tmp_path, monkeypatch):
+    """The mix ran offline and recorded the live model's name."""
+    err = _bad_eval_run(tmp_path, monkeypatch, *live, "--model", "vendor/x")
+    assert "a dry run is offline" in err
+
+
+def test_agentic_review_refuses_a_dry_run_with_live_options(tmp_path):
+    code, out, err = run_cli(
+        "--state-dir", str(tmp_path), "agentic-review", "--event", EVENT, "--dry-run",
+        "--allow-live-inference", "--provider", "openrouter",
+    )  # fmt: skip
+    assert (code, out) == (cli.EXIT_USAGE, "")
+    assert "a dry run is offline" in err
+
+
+def test_an_offline_eval_run_never_records_a_real_models_name(tmp_path):
+    run_file = tmp_path / "new" / "folder" / "run.json"
+    code, _out, err = run_cli(
+        "--state-dir", str(tmp_path / "state"), "eval-run", "--fixture", str(FIXTURE),
+        "--lenses", "tracing-correctness-and-invariants", "--depth", "triage",
+        "--pool-size", "1", "--model", "vendor/x", "--run-file", str(run_file),
+        "--out", str(tmp_path / "draft.md"),
+    )  # fmt: skip
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+    assert json.loads(run_file.read_text("utf-8"))["model"] == "recorded-fixture"
+
+
+def test_an_unreadable_operator_file_is_a_usage_error(tmp_path):
+    """A file that is not UTF-8 left as a traceback with exit 1."""
+    bad = tmp_path / "bad"
+    bad.write_bytes(b"\xff\xfe{\xff")
+    head = ("--state-dir", str(tmp_path))
+    for argv in (
+        (*head, "agentic-review", "--dry-run", "--event", str(bad)),
+        (*head, "agentic-review", "--dry-run", "--event", EVENT,
+         "--lens-script", str(bad)),
+        ("bake-toolchain", "--review-md", str(bad), "--workspace", str(tmp_path),
+         "--out", str(tmp_path / "baked")),
+        ("snapshot-build", "--repo", "o/r", "--pr", "1", "--head-sha", "a" * 40,
+         "--base-sha", "b" * 40, "--branch", "x", "--out", str(tmp_path / "snap"),
+         "--body-file", str(tmp_path / "missing.md")),
+    ):  # fmt: skip
+        code, _out, err = run_cli(*argv)
+        assert code == cli.EXIT_USAGE, (argv, err)
+        assert "internal error" not in err
+
+
+def test_an_unexpected_error_is_one_scrubbed_line_with_its_own_exit(
+    tmp_path, monkeypatch
+):
+    """A raw traceback skipped the credential scrub and exited 1, the code
+    `eval --gate` and `eval-parity` use for a failed gate."""
+    secret = "sk-or-v1-" + "0123456789abcdef" * 4
+
+    def crash(_path):
+        raise OSError(f"no space left\nwhile sending {secret}")
+
+    monkeypatch.setattr(cli, "load_event", crash)
+    code, _out, err = run_cli(
+        "--state-dir", str(tmp_path), "agentic-review", "--dry-run", "--event", EVENT,
+        env={cli.ENV_OPENROUTER_KEY: secret},
+    )  # fmt: skip
+    assert code == cli.EXIT_CRASHED
+    (line,) = err.splitlines()
+    assert line.startswith("atlas_reviewer: internal error: OSError: no space left")
+    assert "(test_cli.py:" in line and " in crash)" in line
+    assert secret not in line
+
+
+def test_a_crash_exits_with_a_code_no_other_outcome_uses():
+    """The service reads the cause from the code alone, so a crash that shared
+    one would be shown as a review replaced by a newer head."""
+    exits = {n: v for n, v in vars(cli).items() if n.startswith("EXIT_")}
+    assert [n for n, v in exits.items() if v == cli.EXIT_CRASHED] == ["EXIT_CRASHED"]
+    assert cli.EXIT_CRASHED not in _EXIT_REASONS
+    assert cli.EXIT_CRASHED not in POSTABLE_EXITS
+
+
 def test_the_tool_log_appends_parseable_jsonl_lines(tmp_path):
     """One tool result per physical line: two appended entries are two
     lines `json.loads` can each take -- the round-6 review of #848: the
@@ -6600,7 +7026,8 @@ def test_the_reviews_own_call_hands_the_fleet_the_runners_ledger(tmp_path, monke
         def complete(self, prompt):
             return '{"lenses": ["reviewing-test-quality"]}'
 
-    class Reached(Exception):
+    # Not an `Exception`, which `main` would end as a crash of the command.
+    class Reached(BaseException):
         pass
 
     captured = {}

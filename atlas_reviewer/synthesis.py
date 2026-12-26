@@ -87,6 +87,7 @@ from atlas_reviewer.lens_contract import (
     reply_json,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
+from atlas_reviewer.quotes import QuoteSource
 
 MERGE_TARGET_PREFIX = "Merge target (from the controller):"
 """The merge turn's first line. The controller writes the turn's first
@@ -353,6 +354,23 @@ def merge_turn(
     return "\n\n".join(parts)
 
 
+def merge_first_turn(
+    event: PrEvent,
+    findings: Sequence[MintedFinding],
+    head: Mapping[str, Sequence[str]] | None,
+    priors: UntrustedBlock | None,
+    context: Sequence[UntrustedBlock],
+    nonce: str,
+) -> str:
+    """The merge call's first user turn from the findings themselves,
+    with the head file's lines around each citation (`head` None when the
+    head tree could not be read). The review and the benchmark's verify
+    step (`bench_verify`) both build it here, so what the benchmark
+    measures is what the review sends (issue #1440)."""
+    excerpts = None if head is None else head_excerpts(findings, head)
+    return merge_turn(event, findings_block(findings, excerpts), priors, context, nonce)
+
+
 def findings_block(
     findings: Sequence[MintedFinding],
     excerpts: Mapping[str, str] | None = None,
@@ -363,7 +381,8 @@ def findings_block(
     `MERGE_EVIDENCE_CHARS` -- in the order the controller holds them.
     The IDs are the reply's only addresses; an unverified finding is
     named as such, because a proposal against it judges a finding the
-    quote gate already refused. `excerpts` maps a finding's ID to the
+    quote gate already refused, and so is one that quotes removed lines,
+    whose location is the old file's. `excerpts` maps a finding's ID to the
     head file's lines around its citation (`head_excerpts`), shown
     beneath it so the call judges the claim against the code."""
     lines = []
@@ -371,6 +390,8 @@ def findings_block(
         x = f.finding
         lenses = ", ".join(f.lenses) if f.lenses else f.lens
         standing = "verified" if f.verified else f"NOT verified ({f.problem})"
+        if f.verified and f.source == QuoteSource.REMOVED:
+            standing = "verified in the removed lines"
         line = (
             f"{f.id} [{x.severity.value} {x.valence.value} "
             f"{x.attribution.value}] {x.location} (lens {lenses}, {standing}): "
@@ -395,12 +416,15 @@ def head_excerpts(
     to `radius` after it, each cut to `EXCERPT_LINE_CHARS` and the whole
     to `EXCERPT_CHARS`. The controller reads them from the head tree the
     quote gate already read; a finding with no line range, an unverified
-    one, or one whose file is not at head gets none, and nothing here
-    asks the model for a line."""
+    one, one that quotes removed lines (its numbers are the old file's), or
+    one whose file is not at head gets none, and nothing here asks the
+    model for a line."""
     out: dict[str, str] = {}
     for f in findings:
         location = f.finding.location
         if not f.verified or not isinstance(location, LineRange):
+            continue
+        if f.source == QuoteSource.REMOVED:
             continue
         lines = head.get(location.path)
         if not lines:
@@ -633,8 +657,7 @@ def reconcile(
         uncarried = [
             held[i]
             for i in ids
-            if i != representative.id
-            and not carries(representative.finding.location, held[i].finding.location)
+            if i != representative.id and not carries(representative, held[i])
         ]
         # A member the representative's lines carry is still a distinct
         # claim when its statement says something the representative's

@@ -5,6 +5,7 @@ every disposition the reply proposes is checked against the findings
 the controller holds before anything is composed. Pure."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -604,8 +605,8 @@ def test_a_cluster_whose_representative_does_not_carry_a_same_file_member_keeps_
     assert kept[0].finding.location == LineRange("toolchain.py", 406, 406)
     assert kept[0].lenses == ("naming", "sweeping-for-security", "tracing")
     assert kept[0].also_cited == (
-        CoCitation("L2-F1", env.finding.location, env.finding.finding),
-        CoCitation("L3-F1", kill.finding.location, kill.finding.finding),
+        CoCitation("L2-F1", env.finding.location, env.finding.finding, "head"),
+        CoCitation("L3-F1", kill.finding.location, kill.finding.finding, "head"),
     )
     assert result.merged == (("L1-F1", ("L2-F1", "L3-F1")),)
     assert result.clusters == 1
@@ -648,6 +649,7 @@ def test_one_defect_anchored_at_distant_lines_of_one_file_merges():
             "L9-F1",
             LineRange("app.py", 353, 353),
             "operators cannot tell why the write returned 500",
+            "head",
         ),
     )
     assert result.merged == (("L7-F1", ("L9-F1",)),)
@@ -971,6 +973,39 @@ def test_head_excerpts_clamp_to_the_file_and_skip_what_has_no_head_lines():
     assert list(out) == ["L1-F1"]
     assert out["L1-F1"].splitlines()[0].endswith("| line 1")
     assert out["L1-F1"].splitlines()[-1].endswith("| line 3")
+
+
+def test_a_finding_about_removed_lines_is_shown_no_head_lines():
+    """Its line numbers are the old file's, so the head lines at those
+    numbers are unrelated code the call was told to judge it by. Mutant: the
+    source check dropped from either."""
+    gone = replace(minted("L1-F1", "tracing"), source="removed lines")
+    here = minted("L2-F1", "naming")
+    excerpts = head_excerpts([gone, here], HEAD)
+    assert list(excerpts) == ["L2-F1"]
+    first, second = str(findings_block([gone, here], excerpts).content).split("L2-F1")
+    assert "verified in the removed lines" in first
+    assert "removed" not in second
+
+
+@pytest.mark.parametrize(
+    "sources", [("removed lines", "head"), ("head", "removed lines")]
+)
+def test_a_cluster_keeps_the_citation_of_the_other_side_of_the_diff(sources):
+    """The same number names two lines, one in the old file and one in the
+    new, so neither finding's location carries the other's. Mutant: the
+    ranges compared by number alone."""
+    one, two = (
+        replace(minted(f"L{n}-F1", f"lens-{n}"), source=source)
+        for n, source in enumerate(sources, 1)
+    )
+    kept, _result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}])
+        ),
+        [one, two],
+    )
+    assert [(c.id, c.source) for c in kept[0].also_cited] == [("L2-F1", sources[1])]
 
 
 def test_head_excerpts_are_capped():

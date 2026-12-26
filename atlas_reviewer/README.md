@@ -1625,7 +1625,15 @@ Nov 25 analysis found missing.
 `--lenses picker` (the default) selects as a production review does;
 `--lenses owners` runs exactly the parity key's owner lenses for the
 fixture's pull request, no picker call; a comma-separated list fixes the
-set by name. `--run-file PATH` writes the eval-parity run file from the
+set by name, and a name the suite does not have is refused.
+
+Every run starts from nothing but the fixture. Its round log and its
+attestation ledger are its own, in `<state dir>/eval-runs/run-*/`, so a
+second repetition, or a run with another `--model`, calls the model for
+every lens again, also in the same state directory. Nothing removes those
+directories: delete them when you no longer need a run's records.
+
+`--run-file PATH` writes the eval-parity run file from the
 completed review — the loader's own schema, with this run's own settled
 usage recorded: the cost the review committed and the wall the command
 took, the lens plan's size (`lenses_planned`) and the planned lenses at
@@ -2081,7 +2089,8 @@ reference findings is below 1, a selected lens was NOT RUN or failed,
 a lens named by a reference finding was not run, or file coverage is
 incomplete. An extra finding, a different verdict,
 and a different severity do not fail it. A match is the same path and
-a line within five. The hand-built fixture is expected to fail the
+a line within five, and a citation more than ten lines longer than the
+reference finding's matches nothing. The hand-built fixture is expected to fail the
 gate. The reference directory holds protocol rounds from
 PRs #602–#637 and has no candidates, so the gate fails closed. Exit 2
 is a fixture that does not parse, including one that is not UTF-8 or
@@ -2100,8 +2109,8 @@ golden comment's span, never marker-word grepping. On a mixed set
 correct/incorrect attribution; on a positive-only set it reads recall.
 A finding the golden set cannot grade is named unattributed, never
 judged. Every row the scorer leaves out is named with the reason -- the
-scored slice's scope (Python first), a left-side span, no line span --
-and the per-review cost readout (dollars, tokens, wall time) comes from
+scored slice's scope (Python first), a left-side span, no line span, a
+comment made at another commit than the run reviewed -- and the per-review cost readout (dollars, tokens, wall time) comes from
 the run file's own recorded usage. Exit 2 is a run or row file that does
 not parse, or an empty `REVISION` file beside the rows (below); every
 report exits 0.
@@ -2153,8 +2162,9 @@ reservation), and `input_tokens` and `output_tokens`, the counts the
 replies reported (a call that reported none adds nothing). The vendor
 section's cover that dataset version's judge calls, a failed run's
 included. All three are `null` when no live provider
-exists. When the ceiling left the live verify step no room, `cost_usd` is
-`0.0`. The token counts are also `null` when no call reported any. The verify step
+exists. When the ceiling left the live verify step no room, or no row of a
+dataset version was annotated at the commit the run reviewed, so the live
+judge had nothing to match, `cost_usd` is `0.0`. The token counts are also `null` when no call reported any. The verify step
 feeds the golden comments
 through the quote check and the merge/verify call as if lenses had
 reported them, and scores what survives against the labels; a refused
@@ -3238,7 +3248,8 @@ this rule: it is about files only.
   | 9 | `agentic-review` only: the source tree is outside the archive limits |
   | 10 | `agentic-review` only: a source archive is over the upload cap |
 
-  No other exit is a review result. An uncaught crash exits 1, a
+  No other exit is a review result. An error no command expected exits 11
+  with one scrubbed line on stderr that names where it was raised, a
   malformed command line exits 2 from `argparse` itself, the same code as
   the usage errors above, and a stop ends the process on SIGINT (130 in a
   shell).

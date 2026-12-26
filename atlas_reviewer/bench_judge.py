@@ -164,23 +164,33 @@ Your answer:
 def parse_matched(reply: str, reference_count: int) -> tuple[int, ...]:
     """The matched numbers in the reply's last bracketed array, clamped
     to the reference list. No array, or none within range, matches
-    nothing -- the vendor's own reading of an unusable reply."""
+    nothing -- the vendor's own reading of an unusable reply
+    (`usable_reply` tells the two apart)."""
+    return tuple(
+        index for index in _last_array(reply) or () if 1 <= index <= reference_count
+    )
+
+
+def usable_reply(reply: str, reference_count: int) -> bool:
+    """Whether the judge answered at all: an empty array is a real "no
+    match", and no array, or one that names only numbers it was not shown,
+    is not (#1441)."""
+    parsed = _last_array(reply)
+    return parsed is not None and (
+        not parsed or bool(parse_matched(reply, reference_count))
+    )
+
+
+def _last_array(reply: str) -> list[int] | None:
+    """The reply's last bracketed array of numbers, or None."""
     arrays = _ARRAY.findall(reply)
     if not arrays:
-        return ()
+        return None
     try:
-        parsed = json.loads(arrays[-1])
+        parsed: list[int] = json.loads(arrays[-1])
     except json.JSONDecodeError:
-        return ()
-    if not isinstance(parsed, list):
-        return ()
-    return tuple(
-        index
-        for index in parsed
-        if isinstance(index, int)
-        and not isinstance(index, bool)
-        and 1 <= index <= reference_count
-    )
+        return None
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -201,6 +211,8 @@ class OpenRouterJudge:
     model: str
     provider: OpenRouterProvider
     calls: list[str] = field(default_factory=list)
+    unusable: list[str] = field(default_factory=list)
+    """The path of each generated comment whose reply was no answer."""
 
     def applied_sampling(self) -> dict[str, Any]:
         """The settings that rode a served request: all four vendor
@@ -234,6 +246,8 @@ class OpenRouterJudge:
             reasoning_off=True,
         )
         self.calls.append(path)
+        if not usable_reply(reply, len(reference_notes)):
+            self.unusable.append(path)
         return parse_matched(reply, len(reference_notes))
 
 
@@ -394,6 +408,7 @@ def vendor_metric(
     # comments that match nothing are in the precision denominator, not
     # silently dropped from it.
     generated_notes = sum(1 for finding in generated if raw_note(finding))
+    unusable = list(getattr(judge, "unusable", ()))
     expected_notes = sum(len(entries) for entries in references.values())
     precision = _rate(matched_generated, generated_notes)
     recall = _rate(len(covered), expected_notes)
@@ -410,6 +425,11 @@ def vendor_metric(
         "file_semantic_match_rate": precision,
         "file_semantic_recall_rate": recall,
         "balanced_score": _balanced(precision, recall),
+        # Replies that were a refusal or malformed. The rates read them as
+        # "no match", as the vendor does, so a low rate beside a count here
+        # is the judge's failure and not the review's.
+        "unusable_replies": len(unusable),
+        "unusable_reply_paths": unusable,
         "generated_comments": per_comment,
     }
 

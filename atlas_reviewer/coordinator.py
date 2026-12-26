@@ -359,10 +359,8 @@ from atlas_reviewer.synthesis import (
     MERGE_PRIORS_CHARS,
     MergeResult,
     dedupe_merged,
-    findings_block,
-    head_excerpts,
+    merge_first_turn,
     merge_system,
-    merge_turn,
     merged_away,
     parse_merge_reply,
     proposals_on,
@@ -5513,12 +5511,10 @@ def _with_merge(
     )
     lens_trace = trace.with_scrub(lambda text: scrubber(text).text)
     first_turn = UserText(
-        merge_turn(
+        merge_first_turn(
             event,
-            findings_block(
-                findings,
-                None if head is None else head_excerpts(findings, head),
-            ),
+            findings,
+            head,
             _priors_block(round_log, event),
             blocks,
             fence_nonce,

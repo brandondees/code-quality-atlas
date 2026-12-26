@@ -650,3 +650,58 @@ def test_run_from_parity_carries_the_recorded_usage():
     assert bench_run.input_tokens == 41_000
     assert bench_run.output_tokens == 990
     assert bench_run.wall_seconds == 60.0
+
+
+def test_a_merged_findings_other_location_counts_once(tmp_path: Path):
+    """A location the merge step folded away still covers its golden
+    (#1442), and the finding stays one: a merged location is neither a
+    second hit nor an unattributed finding."""
+    golden = next(r for r in _rows(tmp_path) if r.label == bench_key.CORRECT)
+    line = golden.line_start
+    inside = CitedFinding(golden.path, "", "minor", True, line, line)
+    merged = replace(inside, line=900, end_line=900, also_cited=(inside,))
+    twice = replace(inside, also_cited=(inside, merged))
+    for findings, hits, unattributed in (
+        ((merged,), 1, 0),
+        ((twice,), 1, 0),
+        ((replace(merged, also_cited=(replace(inside, path="other.py"),)),), 0, 1),
+    ):
+        own = bench_score.score_run(_run(findings=findings), [golden], "v1")
+        assert own["own_score"]["hits_on_correct"] == hits
+        assert own["own_score"]["unattributed_findings"] == unattributed
+
+
+def test_a_finding_about_removed_lines_covers_no_golden(tmp_path: Path):
+    """Its line numbers belong to the old file (#1441)."""
+    golden = next(r for r in _rows(tmp_path) if r.label == bench_key.CORRECT)
+    line = golden.line_start
+    removed = replace(_finding(golden.path, line), source="removed lines")
+    own = bench_score.score_run(_run(findings=(removed,)), [golden], "v1")["own_score"]
+    assert own["hits_on_correct"] == 0
+    assert own["unattributed_findings"] == 1
+
+
+class _NoDownload:
+    def get(self, url: str) -> bytes:
+        raise AssertionError(f"downloaded {url}")
+
+
+@pytest.mark.parametrize("marker", ["0" * 40, "", None])
+def test_a_fetch_never_relabels_another_revisions_rows(tmp_path: Path, marker):
+    """The directory has one marker, so a second fetch reported the first
+    version's rows at the new pin (#1441)."""
+    (tmp_path / "v2.json").write_text("[]", encoding="utf-8")
+    if marker is not None:
+        (tmp_path / "REVISION").write_text(marker, encoding="utf-8")
+    with pytest.raises(EvalFormatError, match="holds v2.json at revision"):
+        bench_fetch.fetch_dataset("v1", tmp_path, _NoDownload())
+    (tmp_path / "REVISION").write_text(bench_fetch.REVISION, encoding="utf-8")
+    assert bench_fetch.fetch_dataset("v1", tmp_path, _fake_reader()).is_file()
+
+
+@pytest.mark.parametrize("below", ["", "below/deeper"])
+def test_a_fetch_into_a_file_is_refused_before_the_download(tmp_path: Path, below):
+    plain = tmp_path / "plain"
+    plain.write_text("a file", encoding="utf-8")
+    with pytest.raises(EvalFormatError, match="cannot be a directory"):
+        bench_fetch.fetch_dataset("v1", plain / below, _NoDownload())

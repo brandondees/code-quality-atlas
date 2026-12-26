@@ -17,7 +17,7 @@
           "tracing-correctness-and-invariants",
           "hunting-silent-failures"
         ],
-        "line": 321
+        "line": 314
       },
       {
         "severity": "minor",
@@ -26,7 +26,7 @@
         "lenses": [
           "reviewing-test-quality"
         ],
-        "line": 388
+        "line": 381
       }
     ]
   },

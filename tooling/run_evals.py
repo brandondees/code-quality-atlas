@@ -329,11 +329,77 @@ class ScenarioRun:
     error: str | None = None
 
 
+_SEVERITY = r"(?:blocker|major|minor|nit)s?\b"
+# A severity used as a label. In lower case the words are ordinary ones ("a
+# minor refactor") unless they follow a colon or an opening bracket, where
+# "minor version bump" is still an adjective and "(major issue)" is not.
+_SEVERITY_LABEL = re.compile(
+    r"\b(?:Blocker|Major|Minor|Nit|BLOCKER|MAJOR|MINOR|NIT)s?\b"
+    r"|[:(\[]\s*(?:(?:blocker|nit)s?\b|(?:major|minor)s?\b"
+    r"(?!-?\s*(?!(?:issue|finding|bug|defect|problem|flaw)s?\b)\w))"
+)
+_SEVERITIES = (
+    rf"{_SEVERITY}(?:(?:\s*[,/]\s*|\s+)(?:(?:or|and|nor)\s+)?{_SEVERITY})*"
+    r"(?:\s+severity\b)?"
+)
+# A severity ruled out, or the round's floor: "no Blocker or Major", "at or
+# above Minor", "no findings at Major", "Major or above", "nothing is Major".
+_SEVERITY_ABSENT = re.compile(
+    r"\b(?:no|zero|(?<!\.)0|above|below|no findings (?:at|of)"
+    r"|nothing(?: (?!but\b|except\b)\w+){0,3} is(?: an?)?)"
+    rf"\s+{_SEVERITIES}|\b{_SEVERITY}(?:\s+severity)?\s+(?:or|and)\s+(?:above|higher)\b",
+    re.IGNORECASE,
+)
+# A sentence's end. "e.g. HTTP" and a stop before a lower-case word are not.
+_SENTENCE_END = re.compile(
+    r"(?<!\be\.g)(?<!\bi\.e)[.!?][*_`\"')\]]{0,4}(?:\s+(?![a-z\s])|\s*$)|\n"
+)
+# What a severity's own section says when it is empty: "none", "no new
+# issues", "nothing to report", "zero". "Nothing validates it" is a finding,
+# and so is "no issues are displayed when validation fails": there the words
+# go on to say what happens, not that the section is empty.
+_GOES_ON = (
+    r"(?! (?:(?:are|is|were|was|get|gets|can|will|would) (?!(?:found|identified"
+    r"|detected|noted|observed|reported|raised|seen|present|introduced)\b)"
+    r"|(?:appear|show|surface|reach|displayed|shown|logged|returned)\b)"
+    r"|[^.;,\n]{0,60}\b(?:when|although|even though|despite)\b)"
+)
+_EMPTY = (
+    r"(?:none\b(?! of\b)|n/a\b"
+    r"|(?:no|0|zero) (?:(?:new|other|further|such|real|open|blocking) )?"
+    rf"(?:findings?|issues?|defects?|problems?|concerns?)\b{_GOES_ON}"
+    r"|(?:nothing(?: (?:to (?:report|flag|add|note)(?: here)?|found|new|here|else))?|0|zero)"
+    r"[ \t*_`]*(?:[.,;!)]|$))"
+)
+# "Blocker: none", "Blocker/Major: none" within a sentence. The list is bounded,
+# or a long one is read again from each of its words.
+_SEVERITY_EMPTY = re.compile(
+    rf"\b(?:{_SEVERITY}\W{{1,3}}(?:(?:or|and|nor) )?){{0,3}}{_SEVERITY}"
+    rf"\s*[:\u2014\u2013-]\s*{_EMPTY}",
+    re.IGNORECASE,
+)
+# A severity that opens a line or a sentence, set off from what it reports:
+# "Major: retry loop", "- **Major** retry loop", "### Major" over a list.
+# "Blocker: none" and "Major: \u2014" report nothing.
+_FINDING_OPENS = re.compile(
+    rf"(?:^|[.!?])[^a-z\n]{{0,12}}{_SEVERITY}(?![ \t*_`:]*[\u2014\u2013-]+[ \t]*$)"
+    r"(?:[ \t]*[\]):*`\u2014\u2013|\n]|[ \t]+-)"
+    r"[\W_]*(?=[^\W_])"
+    rf"(?!{_EMPTY}|{_SEVERITY})",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def is_no_findings(text: str) -> bool:
     """Whether a scenario response amounts to "no findings", across the
     headline formats models actually use: `**No findings**`, `## No
     findings`, or `No findings:` with the lens's own healthy-scan sentence
-    appended. The runbook's own naive baseline (case-sensitive
+    appended, also as a list item, a quote or in backticks. A sentence that
+    opens that way and then names a severity ("No findings on concurrency,
+    but the SQL is injectable: Blocker") reports a finding (#1441), and so
+    does one with a labelled finding below it ("Major: retry loop"). A finding
+    below it that names no severity is not seen. The
+    runbook's own naive baseline (case-sensitive
     `response.startswith("no findings")`) misses all three; a
     case-insensitive `text.lower().startswith("no findings")` catches the
     plain form but still misses the two markdown-prefixed ones.
@@ -343,12 +409,15 @@ def is_no_findings(text: str) -> bool:
     leading space that breaks `startswith` a second time) -- moved here, with
     tests over the observed formattings, so it stops being retyped.
     """
-    return (
-        re.sub(r"[*_#\s]+", " ", text.strip())
-        .strip()[:60]
-        .lower()
-        .startswith("no findings")
-    )
+    plain = re.sub(r"^[\s*_#>`+-]+", "", text)
+    first = _SENTENCE_END.split(plain, maxsplit=1)[0]
+    first = re.sub(r"[*_#`\s]+", " ", first).strip()
+    if not first.lower().startswith("no findings"):
+        return False
+    first = _SEVERITY_EMPTY.sub("", _SEVERITY_ABSENT.sub("", first))
+    if _SEVERITY_LABEL.search(first):
+        return False
+    return _FINDING_OPENS.search(plain.replace("_", " ")) is None
 
 
 DEFAULT_HOSTS = {"ollama": OLLAMA_HOST, "openai": OPENAI_HOST}
