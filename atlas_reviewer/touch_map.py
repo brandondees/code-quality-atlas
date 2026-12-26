@@ -119,6 +119,8 @@ _COMMON = frozenset(
     }
 )
 _HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,\d+)? @@")
+_GENERIC = r"<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>"
+"""Type parameters or arguments, nested up to three deep."""
 _DEFINES = re.compile(
     # A declaration keyword at any indent (methods sit indented) after any
     # number of modifiers, or a `const`/`let`/`var` binding at the start of
@@ -127,20 +129,24 @@ _DEFINES = re.compile(
     # extension's receiver type stand between the keyword and the name.
     r"^(?:\s*(?:(?:export|default|declare|pub(?:\([^)]*\))?|public|private"
     r"|protected|internal|static|final|abstract|sealed|partial|open|data"
-    r"|override|suspend|inline|unsafe|async|const)\s+)*"
-    r"(?:def|class|function|func|fn|fun(?:\s+interface)?|interface|type|struct"
-    r"|enum(?:\s+class)?|trait|module|record|object)"
+    r"|override|suspend|inline|unsafe|async|const|readonly|ref)\s+)*"
+    r"(?:def|class|function|func|fn|(?P<kotlin>fun(?:\s+interface)?|object)"
+    r"|interface|type|struct|enum(?:\s+class)?|trait|module"
+    r"|record(?:\s+(?:struct|class))?)"
     r"|(?:export\s+)?(?:const|let|var))"
-    r"\s+(?:\([^)]*\)\s*|<[^>]*>\s*)?(?:[A-Za-z_]\w*(?:<[^>]*>)?\??\.)*"
-    r"([A-Za-z_][A-Za-z0-9_]*)"
+    rf"\s+(?:\([^)]*\)\s*|{_GENERIC}\s*)?(?:[A-Za-z_]\w*(?:{_GENERIC})?\??\.)*"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
 )
+_KOTLIN_SUFFIXES = (".kt", ".kts")
+"""`fun` and `object` open a definition in these files; elsewhere they are
+words of a sentence."""
 _METHOD = re.compile(
     # A Java or C# method has no keyword: modifiers, a type, the name, `(`.
     r"^\s*(?:(?:public|private|protected|internal|static|final|abstract"
     r"|synchronized|native|virtual|override|sealed|async|extern|unsafe"
-    r"|default|partial)\s+)+(?:<[^>]*>\s+)?"
+    rf"|default|partial)\s+)+(?:{_GENERIC}\s+)?"
     r"[A-Za-z_][\w.]*(?:<[^()=;]*>)?(?:\[\])*\??\s+"
-    r"([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*\("
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*\("
 )
 _METHOD_SUFFIXES = (".java", ".cs")
 _PY_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]*)?=(?!=)")
@@ -186,6 +192,15 @@ _DATA_SUFFIXES = (
 )  # fmt: skip
 _DATA_DIRS = ("fixtures/", "node_modules/", "vendor/", "third_party/", "dist/")
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
+_CODE_SUFFIXES = (
+    ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+    ".vue", ".svelte", ".go", ".rs", ".rb", ".java", ".kt", ".kts", ".scala",
+    ".cs", ".php", ".swift", ".dart", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh",
+    ".hpp", ".m", ".mm", ".lua", ".ex", ".exs", ".pl", ".pm", ".sh",
+)  # fmt: skip
+"""Files that define or use names. An image, a font or a long document that
+was not read has none, so it is no gap in the map: naming it as one would
+keep a review of such a change from approving."""
 
 
 def _is_data(path: str) -> bool:
@@ -261,10 +276,13 @@ def _diff_lines(
 
 def _defined(path: str, line: str) -> str | None:
     """The name one source line of `path` defines, or None."""
+    lowered = path.lower()
     match = _DEFINES.match(line)
-    if match is None and path.lower().endswith(_METHOD_SUFFIXES):
+    if match and match["kotlin"] and not lowered.endswith(_KOTLIN_SUFFIXES):
+        return None
+    if match is None and lowered.endswith(_METHOD_SUFFIXES):
         match = _METHOD.match(line)
-    return match.group(1) if match else None
+    return match["name"] if match else None
 
 
 def removed_symbols(path: str, lines: tuple[str, ...]) -> tuple[str, ...]:
@@ -557,9 +575,10 @@ def touch_map_block(
     if head.problem is not None:
         return None, (Omission(TOUCH_MAP_SOURCE, "head tree", head.problem),)
     omissions: list[Omission] = []
-    if head.unread:
-        shown = ", ".join(head.unread[:NAMES_PER_LINE])
-        more = len(head.unread) - NAMES_PER_LINE
+    unread = [p for p in head.unread if p.lower().endswith(_CODE_SUFFIXES)]
+    if unread:
+        shown = ", ".join(unread[:NAMES_PER_LINE])
+        more = len(unread) - NAMES_PER_LINE
         omissions.append(
             Omission(
                 TOUCH_MAP_SOURCE,

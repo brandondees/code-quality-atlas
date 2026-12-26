@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from atlas_reviewer import touch_map
 from atlas_reviewer.prompt import RepoText
 from atlas_reviewer.source_archive import DEFAULT_UNPACK
@@ -146,6 +148,14 @@ def test_definitions_behind_modifiers_and_without_a_keyword_are_read():
         ("a.kt", "fun interface Handler {", "Handler"),
         ("a.kt", "enum class Colour {", "Colour"),
         ("a.kt", "object Registry {", "Registry"),
+        ("a.kt", "fun <T : Comparable<T>> largestOf(): T {", "largestOf"),
+        ("a.kt", "fun MutableList<Pair<Int, Int>>.flattenAll() {", "flattenAll"),
+        ("a.kt", "fun <K, V : Map<K, List<K>>> V.keysOf() {", "keysOf"),
+        ("A.cs", "public record struct Point(int X);", "Point"),
+        ("A.cs", "public sealed record class Person(string N);", "Person"),
+        ("A.cs", "public readonly struct Vec2D {", "Vec2D"),
+        ("A.cs", "public readonly ref struct Window {", "Window"),
+        ("A.java", "  public <T extends Comparable<T>> T maxOf(T a) {", "maxOf"),
         ("a.ts", "export abstract class Widget {", "Widget"),
         ("a.ts", "export const enum Colour {", "Colour"),
         ("a.ts", "export const loadCart = async () => {", "loadCart"),
@@ -160,6 +170,8 @@ def test_definitions_behind_modifiers_and_without_a_keyword_are_read():
         ("A.java", "    public Widget(int x) {"),
         ("a.ts", "    public int computeTotal() {"),
         ("a.kt", "    companion object {"),
+        ("m.py", "    object holding the rows"),
+        ("a.go", "fun facts about the parser"),
     ):
         assert changed_symbols(path, line, frozenset({1})) == (), line
 
@@ -446,6 +458,17 @@ def test_a_changed_file_that_was_not_read_has_no_removed_names():
         assert block is None
         assert len(omissions) == 1
         assert "not read" in omissions[0].detail and "src/big.py" in omissions[0].detail
+
+
+@pytest.mark.parametrize("path", ["logo.png", "font.WOFF2", "CHANGELOG.md", "a.bin"])
+def test_a_changed_file_with_no_code_is_no_gap_in_the_map(path):
+    """Any context omission keeps a review from approving, so an added image
+    or a long changelog blocked every one."""
+    diff = _diff(path, "@@ -0,0 +1 @@\n+x\n")
+    for source in (b"\x89PNG\0", "word\n" * 110_000):
+        head = touch_map.head_texts(_tarball({path: source}), {path})
+        assert head.unread == (path,)
+        assert touch_map_block(diff, _tarball({path: source}), None) == (None, ())
 
 
 def test_a_deleted_file_s_names_are_still_removed_ones():
