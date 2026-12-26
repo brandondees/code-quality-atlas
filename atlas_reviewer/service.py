@@ -2435,7 +2435,14 @@ class Worker:
         try:
             tenant = self._tenant_active()
         except InstallationStoreError as exc:
-            return ReviewRun(False, error=f"the tenant path refused: {exc}"), None
+            return (
+                ReviewRun(
+                    False,
+                    error=f"the tenant path refused: {exc}",
+                    reason=service_status.TENANT_REFUSED,
+                ),
+                None,
+            )
         if tenant:
             return None, None
         selection = self._funding.choose()
@@ -2457,6 +2464,7 @@ class Worker:
             ReviewRun(
                 False,
                 error=selection.error or "no funding source is available",
+                reason=service_status.FUNDING_UNAVAILABLE,
             ),
             None,
         )
@@ -2613,7 +2621,11 @@ class Worker:
             else:
                 run = skipped
         except Exception as exc:  # noqa: BLE001 -- a review bug must not post
-            run = ReviewRun(False, error=f"{type(exc).__name__}: {exc}")
+            run = ReviewRun(
+                False,
+                error=f"{type(exc).__name__}: {exc}",
+                reason=service_status.INTERNAL_ERROR,
+            )
         finally:
             if token is not None:
                 active_choice.reset(token)
@@ -2670,7 +2682,9 @@ class Worker:
             # The pull request learns what stopped the review, as one
             # reason class from the fixed mapping -- never the child's
             # stderr text (issue #910).
-            phase, reason = service_status.phase_for_error(run.error or "review failed")
+            phase, reason = service_status.phase_for_error(
+                run.error or "review failed", run.reason
+            )
             self._status_update(job.event, phase, reason)
             return
         if self._advance_on_refusal(job, run.report, choice):

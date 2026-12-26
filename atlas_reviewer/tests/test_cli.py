@@ -28,6 +28,9 @@ from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.interpreter import PYENV_VERSIONS, PYTHON_TAG
 from atlas_reviewer.parity_key import KEY_DIR, load_key, load_runs
 from atlas_reviewer.ports import (
+    EXIT_HEAD_MOVED,
+    EXIT_SOURCE_REFUSED,
+    EXIT_SOURCE_TOO_LARGE,
     KEY_OUT_OF_CREDIT,
     BoundaryError,
     KeyRefusedError,
@@ -44,6 +47,7 @@ from atlas_reviewer.runner import (
     lens_runner_name,
 )
 from atlas_reviewer.service_run import POSTABLE_EXITS
+from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.sprites2 import Sprites2Client
 from atlas_reviewer.sprites_api import SpritesClient
 from atlas_reviewer.tracing import ReviewTrace
@@ -1876,6 +1880,7 @@ from pathlib import Path
 from atlas_reviewer import cli
 from atlas_reviewer.fakes import FakeSprites
 from atlas_reviewer.github_fixture import FixtureGitHub
+from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.stops import install_interrupts
 
 fixture = Path(os.environ["STOP_FIXTURE"])
@@ -4103,7 +4108,7 @@ def _agentic_on(tmp_path, fixtures, *extra, env=None):
 def test_agentic_review_refuses_a_pr_whose_head_is_not_the_event_sha(tmp_path):
     fixtures = _fixture_copy(tmp_path, head={"sha": "0" * 40, "ref": "moved"})
     code, out, err = _agentic_on(tmp_path, fixtures, "--depth", "triage")
-    assert code == cli.EXIT_BOUNDARY
+    assert code == EXIT_HEAD_MOVED
     assert "the PR head is no longer the event SHA" in err
     assert out == ""
 
@@ -4123,8 +4128,27 @@ def test_agentic_review_refuses_a_head_that_moved_while_the_diff_was_fetched(
 
     monkeypatch.setattr(FixtureGitHub, "get_pull", moving)
     code, out, err = _agentic_dry_run(tmp_path)
-    assert code == cli.EXIT_BOUNDARY
+    assert code == EXIT_HEAD_MOVED
     assert "the PR head moved while the diff was fetched" in err
+    assert out == ""
+
+
+@pytest.mark.parametrize(
+    ("limits", "exit_code"),
+    [
+        ({"max_archive_bytes": 10}, EXIT_SOURCE_TOO_LARGE),
+        ({"max_bytes": 10}, EXIT_SOURCE_REFUSED),
+        ({"max_members": 1}, EXIT_SOURCE_REFUSED),
+    ],
+)
+def test_a_refused_source_tree_says_which_limit_by_its_exit(
+    tmp_path, monkeypatch, limits, exit_code
+):
+    """#1382: the service read "bytes" in the message as the upload cap."""
+    monkeypatch.setattr(cli, "source_limits", lambda env: UnpackLimits(**limits))
+    code, out, err = _agentic_on(tmp_path, FIXTURE, "--depth", "triage")
+    assert code == exit_code
+    assert "source tree refused" in err
     assert out == ""
 
 

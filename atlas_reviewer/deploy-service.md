@@ -734,8 +734,9 @@ never arrived:
   tree the archive limits refused, the day's budget spent, an unreadable
   record of the day's spend, a refused
   model key, no funding source available to the review, an
-  unresolvable tenant credential, an unmintable read
-  token, the wall-clock deadline, a comment that never landed, or an
+  unresolvable tenant credential, unreadable installation limits, an
+  unmintable read token, no review worker to run it, a review worker that
+  stopped, the wall-clock deadline, a comment that never landed, or an
   internal error. The child's log text, the pull request's content and
   the model's output are never echoed into a status body. A refusal —
   the review never ran — concludes a check run `neutral`; a deadline, a

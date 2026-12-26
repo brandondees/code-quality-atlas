@@ -290,15 +290,21 @@ from atlas_reviewer.picker import (
 from atlas_reviewer.ports import (
     BACKEND_SPRITES1,
     BACKEND_SPRITES2,
+    EXIT_HEAD_MOVED,
+    EXIT_SOURCE_REFUSED,
+    EXIT_SOURCE_TOO_LARGE,
     KEY_AUTH_REFUSED,
     BoundaryError,
     Clock,
     GitHubReader,
+    HeadMovedError,
     KeyRefusedError,
     ModelProvider,
     NotFoundError,
     PickRequest,
     ResponseTooLargeError,
+    SourceRefusedError,
+    SourceTooLargeError,
     SpritesApi,
     context_target,
 )
@@ -2507,7 +2513,7 @@ def _require_head(pull: object, event: PrEvent, why: str) -> None:
     head = pull.get("head") if isinstance(pull, dict) else None
     sha = head.get("sha") if isinstance(head, dict) else None
     if sha != event.head_sha:
-        raise BoundaryError(f"{why}; no model call was made")
+        raise HeadMovedError(f"{why}; no model call was made")
 
 
 def _maybe_head_ref(pull: object) -> str | None:
@@ -6138,6 +6144,9 @@ def _history_bundle(repo_root: Path, head_sha: str) -> bytes:
 _ERRORS: tuple[tuple[type[Exception], int], ...] = (
     (UsageError, EXIT_USAGE),
     (ReviewInProgressError, EXIT_USAGE),
+    (HeadMovedError, EXIT_HEAD_MOVED),
+    (SourceTooLargeError, EXIT_SOURCE_TOO_LARGE),
+    (SourceRefusedError, EXIT_SOURCE_REFUSED),
     (BoundaryError, EXIT_BOUNDARY),
 )
 

@@ -57,7 +57,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -102,7 +102,14 @@ from atlas_reviewer.openrouter import (
     ENV_REQUIRE_ZDR,
 )
 from atlas_reviewer.picker import FLOOR_TIER
-from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT, TransportError
+from atlas_reviewer.ports import (
+    EXIT_HEAD_MOVED,
+    EXIT_SOURCE_REFUSED,
+    EXIT_SOURCE_TOO_LARGE,
+    KEY_AUTH_REFUSED,
+    KEY_OUT_OF_CREDIT,
+    TransportError,
+)
 from atlas_reviewer.quotes import QuoteSource
 from atlas_reviewer.retry import RetryingTransport, rate_limited
 from atlas_reviewer.review_mode import ENV_MODE_MAX
@@ -118,6 +125,17 @@ from atlas_reviewer.review_wide import (
     operator_review_wall_max,
 )
 from atlas_reviewer.runner import CLEANUP_BUDGET_S
+from atlas_reviewer.service_status import (
+    DEADLINE,
+    INTERNAL_ERROR,
+    KILLED,
+    LIMITS_UNREADABLE,
+    SIZE_CAP,
+    STAGING_REFUSED,
+    SUPERSEDED,
+    TENANT_REFUSED,
+    reason_class,
+)
 from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
     ENV_TENANT_MODEL,
@@ -376,6 +394,15 @@ _DEADLINE_EXIT = -1
 # The CLI's review exits. 4 is incomplete file coverage and 5 is a finished
 # review that requests changes. Both still wrote a draft.
 POSTABLE_EXITS = frozenset({0, 4, 5})
+# The child's exits that name their cause. No other exit does: a boundary
+# error (3) can be any failed call. The kill is one this process did not
+# send: its own follow a deadline or a cancel, which answer first.
+_EXIT_REASONS = {
+    EXIT_HEAD_MOVED: SUPERSEDED,
+    EXIT_SOURCE_REFUSED: STAGING_REFUSED,
+    EXIT_SOURCE_TOO_LARGE: SIZE_CAP,
+    -signal.SIGKILL: KILLED,
+}
 # ``CLEANUP_BUDGET_S`` is how long a destroy may start new Sprites calls.
 # One call can still be in flight, and ``SpritesClient`` bounds that call
 # at 30 seconds. SIGKILL before both have elapsed leaves the Sprite up.
@@ -703,6 +730,10 @@ class ReviewRun:
     ok: bool
     report: ReviewReport | None = None
     error: str = ""
+    reason: str = field(default="", kw_only=True)
+    """Why a run that is not ok stopped, as one of `service_status`'s
+    classes, set where the failure is made. The pull request is told this
+    and never ``error``, which can hold the child's own output."""
     sprites_failures: tuple[dict[str, Any], ...] = ()
     """The review child's own Sprites failure events, read back from its
     events file after the run and relayed into the service log by the
@@ -925,7 +956,11 @@ def make_runner(
             try:
                 tenant = tenant_source()
             except InstallationStoreError as exc:
-                return ReviewRun(False, error=f"the tenant path refused: {exc}")
+                return ReviewRun(
+                    False,
+                    error=f"the tenant path refused: {exc}",
+                    reason=TENANT_REFUSED,
+                )
         else:
             tenant = None
         # An OpenCode Go funding choice runs on the tenant-endpoint client
@@ -941,6 +976,7 @@ def make_runner(
                 return ReviewRun(
                     False,
                     error=f"the installation's review limits could not be read: {exc}",
+                    reason=LIMITS_UNREADABLE,
                 )
         if tenant is not None and tenant_secrets is not None:
             # Registered before the child starts, so the parent's
@@ -966,7 +1002,8 @@ def make_runner(
         argv = review_argv(config, directory, event, tenant=tenant)
         token, mint_error = mint(env, event)
         if mint_error:
-            return ReviewRun(False, error=mint_error)
+            # `mint`'s own fixed texts, never the child's.
+            return ReviewRun(False, error=mint_error, reason=reason_class(mint_error))
         token_file = directory / "read-token"
         with _renewed_token(
             token_file,
@@ -992,19 +1029,31 @@ def make_runner(
             )
         failures = sprites_failures(*event_files, start_offsets=offsets)
         if code == _DEADLINE_EXIT:
-            return ReviewRun(False, error="review deadline", sprites_failures=failures)
+            return ReviewRun(
+                False,
+                error="review deadline",
+                reason=DEADLINE,
+                sprites_failures=failures,
+            )
         if code is None or cancel.is_set():
-            return ReviewRun(False, error="superseded", sprites_failures=failures)
+            return ReviewRun(
+                False,
+                error="superseded",
+                reason=SUPERSEDED,
+                sprites_failures=failures,
+            )
         if code not in POSTABLE_EXITS:
             return ReviewRun(
                 False,
                 error=f"review exited {code}: {_tail(stderr_path)}",
+                reason=_EXIT_REASONS.get(code, INTERNAL_ERROR),
                 sprites_failures=failures,
             )
         if not draft_path.is_file():
             return ReviewRun(
                 False,
                 error=f"review exited {code} without a draft: {_tail(stderr_path)}",
+                reason=INTERNAL_ERROR,
                 sprites_failures=failures,
             )
         try:
@@ -1013,6 +1062,7 @@ def make_runner(
             return ReviewRun(
                 False,
                 error=f"could not read the draft: {type(exc).__name__}",
+                reason=INTERNAL_ERROR,
                 sprites_failures=failures,
             )
         try:
@@ -1024,6 +1074,7 @@ def make_runner(
                     f"draft parse failed: {type(exc).__name__}: {exc}; "
                     f"stderr: {_tail(stderr_path)}"
                 ),
+                reason=INTERNAL_ERROR,
                 sprites_failures=failures,
             )
         return ReviewRun(

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from atlas_reviewer import cli, service_run
+from atlas_reviewer import cli, service_run, service_status
 from atlas_reviewer.attestation import (
     AttemptOutcome,
     Attestation,
@@ -33,6 +33,9 @@ from atlas_reviewer.lens_contract import (
     Valence,
 )
 from atlas_reviewer.ports import (
+    EXIT_HEAD_MOVED,
+    EXIT_SOURCE_REFUSED,
+    EXIT_SOURCE_TOO_LARGE,
     KEY_AUTH_REFUSED,
     KEY_OUT_OF_CREDIT,
     BoundaryError,
@@ -79,6 +82,7 @@ from atlas_reviewer.service_run import (
     service_mode,
     summarize_draft,
 )
+from atlas_reviewer.service_status import INTERNAL_ERROR
 
 from .helpers import FIXTURE, cut_answer, ok
 from .helpers import HEAD as FIXTURE_HEAD
@@ -1888,6 +1892,34 @@ def test_exits_0_4_and_5_are_postable_and_3_is_not(tmp_path):
     assert "exited 3" in failed.error
 
 
+@pytest.mark.parametrize(
+    ("code", "phase", "reason"),
+    [
+        (EXIT_HEAD_MOVED, service_status.SUPERSEDED, ""),
+        (EXIT_SOURCE_REFUSED, service_status.REFUSED, service_status.STAGING_REFUSED),
+        (EXIT_SOURCE_TOO_LARGE, service_status.REFUSED, service_status.SIZE_CAP),
+        (-9, service_status.FAILED, service_status.KILLED),
+        (3, service_status.FAILED, INTERNAL_ERROR),
+    ],
+)
+def test_the_childs_exit_names_the_cause_and_its_words_do_not(
+    tmp_path, code, phase, reason
+):
+    """#1382: a push that won the race with the fetch was a red "internal
+    error", and any limit counted in bytes was the upload cap."""
+
+    def popen(argv, env, stdout, stderr):
+        stderr.write(b"source tree refused: BASE unpacks to 9 bytes\n")
+        stderr.flush()
+        return _Proc(code)
+
+    run = make_runner(RunConfig("offline", False, tmp_path), {}, popen=popen)(
+        PrEvent(REPO, 7, SHA), threading.Event()
+    )
+    assert run.ok is False
+    assert service_status.phase_for_error(run.error, run.reason) == (phase, reason)
+
+
 def test_the_child_is_stopped_at_the_deadline(tmp_path):
     """The child never exits and nothing cancels it, so only the
     deadline ends the wait. The sleeper counts the polls and fails the
@@ -1937,7 +1969,7 @@ def test_a_finished_child_becomes_a_report_and_a_failure_does_not(tmp_path):
         return _Proc(3)
 
     failed = make_runner(config, {}, popen=fail)(event, threading.Event())
-    assert failed == ReviewRun(False, error="review exited 3: ")
+    assert failed == ReviewRun(False, error="review exited 3: ", reason=INTERNAL_ERROR)
 
 
 class _Proc:

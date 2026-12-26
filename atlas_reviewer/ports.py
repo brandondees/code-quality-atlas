@@ -440,6 +440,26 @@ class ResponseTooLargeError(BoundaryError):
     """A download exceeded the byte cap the caller set for it."""
 
 
+class HeadMovedError(BoundaryError):
+    """The pull request's head is no longer the commit to review: a newer
+    push won the race with the fetch. Nothing is wrong with either."""
+
+
+class SourceRefusedError(BoundaryError):
+    """The pull request's source tree is outside the archive limits, so no
+    review of it can start."""
+
+
+class SourceTooLargeError(SourceRefusedError, ResponseTooLargeError):
+    """One tree's archive is over the upload cap itself, not one of the
+    limits on what it unpacks to."""
+
+
+# The review child's own exits for the three above: the service reads why a
+# review never ran from the exit, not from what the child printed (#1382).
+EXIT_HEAD_MOVED, EXIT_SOURCE_REFUSED, EXIT_SOURCE_TOO_LARGE = 8, 9, 10
+
+
 class TransportError(BoundaryError):
     """A model call failed on the transport, before any response arrived:
     DNS, connect, write, or a read that never completed. Distinct from a

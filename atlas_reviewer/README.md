@@ -3209,6 +3209,9 @@ this rule: it is about files only.
   | 2 | usage error, or another review holds the lock |
   | 3 | boundary error (GitHub, Sprites or OpenRouter refused or failed) |
   | 7 | the review finished, but its draft could not be written to `--out` |
+  | 8 | `agentic-review` only: the pull request's head moved before any model call |
+  | 9 | `agentic-review` only: the source tree is outside the archive limits |
+  | 10 | `agentic-review` only: a source archive is over the upload cap |
 
   No other exit is a review result. An uncaught crash exits 1, a
   malformed command line exits 2 from `argparse` itself, the same code as

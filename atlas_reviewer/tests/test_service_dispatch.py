@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from atlas_reviewer import service_dispatch as sd
+from atlas_reviewer import service_status
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.ledger import RUNNER_LEDGER
 from atlas_reviewer.service_run import ReviewReport, ReviewRun, round_log_path, run_dir
@@ -491,7 +492,9 @@ def test_a_cancel_before_any_worker_abandons_the_run(tmp_path, store):
     cancel = threading.Event()
     cancel.set()
     runner = sd.RemoteRunner(store, tmp_path, deadline_s=60, poll_s=0.01)
-    assert runner(EVENT, cancel) == ReviewRun(False, error="superseded")
+    assert runner(EVENT, cancel) == ReviewRun(
+        False, error="superseded", reason=service_status.SUPERSEDED
+    )
     assert store.claim("w1") is None
 
 
@@ -507,7 +510,9 @@ def test_a_run_no_worker_claims_is_given_up(tmp_path):
         clock=clock,
         sleeper=lambda s: None,
     )
-    assert runner(EVENT, threading.Event()) == ReviewRun(False, error=sd.NO_WORKER)
+    assert runner(EVENT, threading.Event()) == ReviewRun(
+        False, error=sd.NO_WORKER, reason=service_status.NO_WORKER
+    )
     assert store.rows[1]["state"] == sd.ABANDONED
 
 
@@ -520,7 +525,9 @@ def test_a_lapsed_lease_fails_the_review(tmp_path):
         store.now += 30
 
     runner = sd.RemoteRunner(store, tmp_path, deadline_s=600, poll_s=1, sleeper=sleeper)
-    assert runner(EVENT, threading.Event()) == ReviewRun(False, error=sd.WORKER_LOST)
+    assert runner(EVENT, threading.Event()) == ReviewRun(
+        False, error=sd.WORKER_LOST, reason=service_status.WORKER_LOST
+    )
 
 
 def test_the_deadline_cancels_a_claimed_run(tmp_path):
@@ -540,7 +547,9 @@ def test_the_deadline_cancels_a_claimed_run(tmp_path):
         clock=lambda: next(ticks),
         sleeper=sleeper,
     )
-    assert runner(EVENT, threading.Event()) == ReviewRun(False, error="review deadline")
+    assert runner(EVENT, threading.Event()) == ReviewRun(
+        False, error="review deadline", reason=service_status.DEADLINE
+    )
     assert store.rows[1]["cancel"]
 
 
@@ -646,7 +655,9 @@ def test_an_abandoned_run_without_a_cancel_reads_as_a_lost_worker(tmp_path):
         store.abandon_open()
 
     runner = sd.RemoteRunner(store, tmp_path, deadline_s=60, poll_s=1, sleeper=sleeper)
-    assert runner(EVENT, threading.Event()) == ReviewRun(False, error=sd.WORKER_LOST)
+    assert runner(EVENT, threading.Event()) == ReviewRun(
+        False, error=sd.WORKER_LOST, reason=service_status.WORKER_LOST
+    )
 
 
 def test_recover_abandons_what_an_earlier_process_left(tmp_path, store):
@@ -1759,7 +1770,9 @@ def test_a_run_whose_inputs_fail_is_never_submitted(tmp_path):
     )
     runner.recover()
     assert runner(EVENT, threading.Event()) == ReviewRun(
-        False, error="the tenant path refused: down"
+        False,
+        error="the tenant path refused: down",
+        reason=service_status.TENANT_REFUSED,
     )
     assert store.rows == {}
     with pytest.raises(ValueError, match="go together"):
