@@ -19,6 +19,15 @@ import pytest
 
 from atlas_reviewer import service_dispatch as sd
 from atlas_reviewer import service_status
+from atlas_reviewer.attestation import (
+    AttemptLedger,
+    AttemptOutcome,
+    Attestation,
+    LensKey,
+    Settled,
+    next_step,
+)
+from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.ledger import RUNNER_LEDGER
 from atlas_reviewer.service_run import ReviewReport, ReviewRun, round_log_path, run_dir
@@ -77,7 +86,7 @@ class FakeDispatch:
             self.fail.remove(what)
             raise sd.DispatchError(f"could not {what}")
 
-    def submit(self, event, round_log, token):
+    def submit(self, event, round_log, token, lens_ledger=b""):
         with self.lock:
             self._maybe_fail("submit")
             run_id = self.next_id
@@ -86,6 +95,7 @@ class FakeDispatch:
                 "token": token,
                 "event": json.loads(json.dumps(sd.event_to_json(event))),
                 "round_log": bytes(round_log),
+                "lens_ledger": bytes(lens_ledger),
                 "state": sd.QUEUED,
                 "lease_id": "",
                 "lease_until": None,
@@ -183,6 +193,7 @@ class FakeDispatch:
                         sd.event_from_json(row["event"]),
                         row["round_log"],
                         row["token"],
+                        row["lens_ledger"],
                     )
             return None
 
@@ -535,6 +546,140 @@ def test_a_remote_run_mirrors_the_files_and_returns_the_result(tmp_path, store):
     # The worker keeps nothing; the coordinator dropped the finished row.
     assert not run_dir(worker, EVENT).exists()
     assert not round_log_path(worker, EVENT).exists()
+
+
+def _lens_key(lens: str) -> LensKey:
+    return LensKey(EVENT.repo, EVENT.pr_number, EVENT.head_sha, lens, "0" * 64)
+
+
+class _Lenses:
+    """A worker's child that keeps the lens ledger a review keeps: each lens
+    it has not settled runs, and ``finishing`` says when one finishes."""
+
+    def __init__(self, root: Path, finishing=lambda lens: True) -> None:
+        self.root, self.finishing = root, finishing
+        self.ran: list[str] = []
+
+    def __call__(self, event, cancel):
+        path = run_dir(self.root, event) / sd.LENS_LEDGER
+        ledger = AttemptLedger(path, SystemClock())
+        for lens in ("a", "b"):
+            key = _lens_key(lens)
+            step = next_step(ledger.attempts(key))
+            if isinstance(step, Settled):
+                continue
+            self.ran.append(lens)
+            ledger.start(key, step.number)
+            if not self.finishing(lens):
+                cancel.wait(20)
+                return ReviewRun(False, error="superseded")
+            done = AttemptOutcome(Attestation.ATTESTED, turns=1)
+            ledger.finish(key, step.number, done, scrub=str)
+        return ReviewRun(True, _report())
+
+
+def _restarted_mid_review(tmp_path, store) -> Path:
+    """The coordinator's state after its process stopped while lens ``b`` of
+    the head ran on a worker, and its next process cancelled that run."""
+    coordinator = tmp_path / "c"
+    child = _Lenses(tmp_path / "w1", finishing=lambda lens: lens != "b")
+    thread, stop = _worker_thread(store, child, tmp_path / "w1")
+
+    def sleeper(seconds):
+        ledger = AttemptLedger(
+            run_dir(coordinator, EVENT) / sd.LENS_LEDGER, SystemClock()
+        )
+        if ledger.attempts(_lens_key("b")):
+            raise KeyboardInterrupt
+        time.sleep(0.005)
+
+    runner = sd.RemoteRunner(store, coordinator, deadline_s=60, sleeper=sleeper)
+    with pytest.raises(KeyboardInterrupt):
+        runner(EVENT, threading.Event())
+    assert child.ran == ["a", "b"]
+    assert store.abandon_open() == 1
+    stop.set()
+    thread.join(5)
+    return coordinator
+
+
+def _run_again(tmp_path, store, coordinator: Path) -> _Lenses:
+    child = _Lenses(tmp_path / "w2")
+    thread, stop = _worker_thread(store, child, tmp_path / "w2")
+    runner = sd.RemoteRunner(store, coordinator, deadline_s=60, poll_s=0.01)
+    assert runner(EVENT, threading.Event()).ok
+    stop.set()
+    thread.join(5)
+    return child
+
+
+def test_a_restart_does_not_pay_again_for_the_lenses_that_finished(tmp_path, store):
+    """#1526: a local run kept its finished lenses through a restart, and a
+    worker's run threw them away."""
+    coordinator = _restarted_mid_review(tmp_path, store)
+    assert _run_again(tmp_path, store, coordinator).ran == ["b"]
+    # The coordinator's copy holds both runs, once each.
+    path = run_dir(coordinator, EVENT) / sd.LENS_LEDGER
+    lines = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert [(r["key"]["lens"], r["attempt"], r["event"]) for r in lines] == [
+        ("a", 1, "started"), ("a", 1, "finished"), ("b", 1, "started"),
+        ("b", 2, "started"), ("b", 2, "finished"),
+    ]  # fmt: skip
+
+
+def test_a_lens_record_cut_short_does_not_stop_the_next_run(tmp_path):
+    store = FakeDispatch()
+    coordinator = _restarted_mid_review(tmp_path, store)
+    path = run_dir(coordinator, EVENT) / sd.LENS_LEDGER
+    path.write_bytes(path.read_bytes()[:-20])  # b's start
+    assert _run_again(tmp_path, store, coordinator).ran == ["b"]
+    # And one cut inside a's result runs a again.
+    path.write_bytes(path.read_bytes()[:600])
+    again = _run_again(tmp_path, FakeDispatch(), coordinator)
+    assert again.ran == ["a", "b"]
+
+
+@pytest.mark.parametrize("fault", ["too large", "unreadable"])
+def test_a_lens_ledger_that_cannot_be_sent_costs_only_its_lenses(
+    tmp_path, monkeypatch, fault
+):
+    store = FakeDispatch()
+    coordinator = _restarted_mid_review(tmp_path, store)
+    if fault == "too large":
+        monkeypatch.setattr(sd, "LENS_LEDGER_BYTES", 10)
+    else:
+        path = run_dir(coordinator, EVENT) / sd.LENS_LEDGER
+        path.unlink()
+        path.symlink_to(path)  # as root, a mode would not refuse the read
+        monkeypatch.setattr(sd.RunMirror, "apply", lambda self, chunk: None)
+    assert _run_again(tmp_path, store, coordinator).ran == ["a", "b"]
+
+
+def test_the_lens_ledger_goes_back_from_where_the_claim_left_it(tmp_path):
+    store = FakeDispatch()
+    store.submit(EVENT, b"", _token(), b"{}\n")
+    claim = store.claim("w1")
+    sd.run_claimed(
+        store, _Lenses(tmp_path), tmp_path, claim, stop=threading.Event(),
+        log=lambda line: None,
+    )  # fmt: skip
+    sent = [c.offset for _, _, c in store.chunks if c.name == sd.LENS_LEDGER]
+    assert sent[0] == 3
+
+
+def test_an_older_coordinator_is_not_sent_the_lens_ledger(tmp_path):
+    """The workers are released first. A coordinator of the release before
+    leaves the column empty, and refuses a file it does not know."""
+    store = FakeDispatch()
+    store.submit(EVENT, b"", _token())
+    store.rows[1]["lens_ledger"] = None
+    claim = store.claim("w1")
+    sd.run_claimed(
+        store, _Lenses(tmp_path), tmp_path, claim, stop=threading.Event(),
+        log=lambda line: None,
+    )  # fmt: skip
+    assert store.rows[1]["state"] == sd.DONE
+    assert sd.LENS_LEDGER not in {chunk.name for _, _, chunk in store.chunks}
 
 
 def test_a_cancel_stops_the_worker_run(tmp_path, store):
@@ -1625,7 +1770,7 @@ def test_sql_poll_reads_state_and_chunks():
 def test_sql_claim_renew_finish():
     store, conn = _scripted(
         None,
-        (7, "lease", EVENT_JSON, b"r", "tok"),
+        (7, "lease", EVENT_JSON, b"r", "tok", b"lens"),
         (True,),
         None,  # the chunk's insert
         None,  # a lapsed renewal
@@ -1634,7 +1779,7 @@ def test_sql_claim_renew_finish():
     )
     assert store.claim("w1") is None
     claim = store.claim("w1")
-    assert claim == sd.Claim(7, "lease", EVENT, b"r", "tok")
+    assert claim == sd.Claim(7, "lease", EVENT, b"r", "tok", b"lens")
     assert store.renew(claim, [sd.Chunk("draft.md", 0, b"x")]) is True
     assert conn.queries[-1][1] == (7, "draft.md", 0, b"x")
     with pytest.raises(sd.LeaseLost):
@@ -1912,7 +2057,7 @@ def test_a_submit_whose_reply_was_lost_is_cancelled_by_its_token(tmp_path, claim
     store = FakeDispatch()
     real = store.submit
 
-    def submit(event, round_log, token):
+    def submit(event, round_log, token, lens_ledger):
         real(event, round_log, token)
         if claimed:
             assert store.claim("w0") is not None

@@ -159,13 +159,19 @@ CHUNK_BYTES = 512 * 1024
 POLL_CHUNKS = 200
 
 ROUND_LOG = "@round-log"
+# Which lenses of the head are finished, and with what (`attestation`).
+LENS_LEDGER = "state/attestation.ledger"
+# The largest one a claim carries. A run without it only pays again for the
+# lenses in it, and a row has to stay small enough to send.
+LENS_LEDGER_BYTES = 16 * 1024 * 1024
 # The run files the worker streams back, relative to the run directory.
 # An APPEND file keeps what the coordinator's copy already held from an
 # earlier attempt of the same head (the events trail, stderr and the
 # ledger are append-only there too); a REPLACE file is the worker's
-# whole file.
+# whole file. The round log and the lens ledger are replaced because the
+# claim hands the worker the coordinator's copy to go on from.
 APPEND_FILES = ("events.jsonl", "stderr.txt", f"state/{RUNNER_LEDGER}")
-REPLACE_FILES = ("draft.md", "events.jsonl.1", ROUND_LOG)
+REPLACE_FILES = ("draft.md", "events.jsonl.1", ROUND_LOG, LENS_LEDGER)
 RUN_FILES = APPEND_FILES + REPLACE_FILES
 
 WORKER_STOPPED = "the review worker was stopped"
@@ -201,6 +207,9 @@ class Claim:
     # The run's submit token: what the worker shows the coordinator to
     # get the run's inputs (D1232). A bearer credential: never repr'd.
     token: str = dataclasses.field(default="", repr=False)
+    # The lenses earlier runs of the head finished (#1526). None from a
+    # coordinator that does not take the file back.
+    lens_ledger: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -341,7 +350,9 @@ class PgDispatch:
 
     # coordinator side
 
-    def submit(self, event: PrEvent, round_log: bytes, token: str) -> int:
+    def submit(
+        self, event: PrEvent, round_log: bytes, token: str, lens_ledger: bytes = b""
+    ) -> int:
         """A new queued run. ``token`` is the caller's own id for it, so a
         submit whose reply was lost can still be found and cancelled
         (`cancel_token`)."""
@@ -356,9 +367,9 @@ class PgDispatch:
                 (DONE, ABANDONED, CLAIMED),
             )
             cur.execute(
-                "INSERT INTO atlas_runs (token, event, round_log)"
-                " VALUES (%s, %s::jsonb, %s) RETURNING id",
-                (token, json.dumps(event_to_json(event)), round_log),
+                "INSERT INTO atlas_runs (token, event, round_log, lens_ledger)"
+                " VALUES (%s, %s::jsonb, %s, %s) RETURNING id",
+                (token, json.dumps(event_to_json(event)), round_log, lens_ledger),
             )
             return int(cur.fetchone()[0])
 
@@ -497,7 +508,7 @@ class PgDispatch:
                 " AND o.event->>'pr_number' = r.event->>'pr_number'"
                 " AND o.event->>'head_sha' = r.event->>'head_sha')"
                 " ORDER BY r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED)"
-                " RETURNING id, lease_id, event, round_log, token",
+                " RETURNING id, lease_id, event, round_log, token, lens_ledger",
                 (CLAIMED, worker, uuid.uuid4().hex, lease_s, QUEUED, CLAIMED),
             )
             row = cur.fetchone()
@@ -509,6 +520,7 @@ class PgDispatch:
             event_from_json(row[2]),
             bytes(row[3]),
             str(row[4] or ""),
+            None if row[5] is None else bytes(row[5]),
         )
 
     def renew(
@@ -725,6 +737,17 @@ class RunMirror:
 # -- the coordinator side ---------------------------------------------------------
 
 
+def _lens_ledger(path: Path) -> bytes:
+    """What an interrupted run of the same head left finished, or nothing:
+    a file that cannot be read or sent costs those lenses, not the review."""
+    try:
+        if os.stat(path).st_size > LENS_LEDGER_BYTES:
+            return b""
+        return path.read_bytes()
+    except OSError:
+        return b""
+
+
 class RemoteRunner:
     """``make_runner``'s callable, run by a worker Machine instead of a
     child of this process (see the module docstring)."""
@@ -824,7 +847,8 @@ class RemoteRunner:
             refresh = None if source is None else partial(source, event)
             self._registry.put(token, inputs, refresh)
         try:
-            return self._dispatch(event, cancel, mirror, round_log, token)
+            lens_ledger = _lens_ledger(mirror.path(LENS_LEDGER))
+            return self._dispatch(event, cancel, mirror, round_log, token, lens_ledger)
         finally:
             if self._registry is not None:
                 self._registry.drop(token)
@@ -836,13 +860,14 @@ class RemoteRunner:
         mirror: RunMirror,
         round_log: bytes,
         token: str,
+        lens_ledger: bytes,
     ) -> ReviewRun:
         submitted = False
         try:
             if not self._recovered:
                 self.recover()
             submitted = True
-            run_id = self._store.submit(event, round_log, token)
+            run_id = self._store.submit(event, round_log, token, lens_ledger)
             if self._wake is not None:
                 self._wake()
         except DispatchError as exc:
@@ -1091,17 +1116,12 @@ def run_claimed(
     directory = run_dir(state_root, event)
     round_log = round_log_path(state_root, event)
     tails = [
-        FileTail(directory / name, name) for name in RUN_FILES if name != ROUND_LOG
+        FileTail(directory / name, name)
+        for name in RUN_FILES
+        if name not in (ROUND_LOG, LENS_LEDGER)
     ]
     try:
-        # A worker's disk holds only the run in hand: a directory left by
-        # an earlier run of the same head on this Machine is not this run's.
-        shutil.rmtree(directory, ignore_errors=True)
-        make_private_dirs(directory)
-        make_private_dirs(round_log.parent)
-        fd = os.open(round_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(claim.round_log)
+        _set_up(directory, round_log, claim)
     except OSError as exc:
         failed = ReviewRun(
             False,
@@ -1112,6 +1132,9 @@ def run_claimed(
         _clean(directory, round_log)
         return
     tails.append(FileTail(round_log, ROUND_LOG, sent=len(claim.round_log)))
+    if claim.lens_ledger is not None:
+        path, given = directory / LENS_LEDGER, len(claim.lens_ledger)
+        tails.append(FileTail(path, LENS_LEDGER, sent=given))
     ledger = next(tail for tail in tails if tail.name == f"state/{RUNNER_LEDGER}")
     cancel = threading.Event()
     outcome: list[ReviewRun] = []
@@ -1181,6 +1204,23 @@ def run_claimed(
     if not lost:
         _finish(store, claim, run, tails, sleeper=sleeper, log=log)
     _clean(directory, round_log)
+
+
+def _set_up(directory: Path, round_log: Path, claim: Claim) -> None:
+    # A worker's disk holds only the run in hand: a directory left by
+    # an earlier run of the same head on this Machine is not this run's.
+    shutil.rmtree(directory, ignore_errors=True)
+    make_private_dirs(directory)
+    _write_private(round_log, claim.round_log)
+    if claim.lens_ledger:
+        _write_private(directory / LENS_LEDGER, claim.lens_ledger)
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    make_private_dirs(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
 
 
 def _clean(directory: Path, round_log: Path) -> None:

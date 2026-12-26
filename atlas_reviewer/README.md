@@ -180,9 +180,12 @@ atlas_reviewer.service_dispatch`) claims the row, runs the same review
 child on its own disk, and writes the result back. The queue, the
 budgets and the post stay on the service. While the child runs, the
 worker streams the run's files (the draft, the events trail, stderr, the
-run's Sprite ledger and the pull request's round log) back as chunks,
-and the service writes them into its own run directory, so everything
-that reads a run directory today reads the same files.
+run's Sprite ledger, its lens ledger and the pull request's round log) back
+as chunks, and the service writes them into its own run directory, so
+everything that reads a run directory today reads the same files. The row
+carries the service's copy of the round log and of the lens ledger to the
+worker, so when the service restarts, the next run of the head keeps the
+lenses that had finished, as a local run does.
 
 A claim is a lease the worker renews every 15 seconds and that lapses 90
 seconds after the last renewal. A lapsed lease fails the review (it is
