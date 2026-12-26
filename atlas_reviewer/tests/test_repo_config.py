@@ -270,6 +270,119 @@ def test_an_oversized_review_md_names_the_bound_on_both_reads():
     assert MAX_CHECKED_BYTES == 64 * 1024
 
 
+def test_an_over_bound_file_names_every_merge_base_key_as_unread():
+    """#1447: six keys were in no over-bound note, so a repo that requires
+    the merge verdict's status got none, and no hint. The loop runs over the
+    module's own table, and the table with the default-branch keys is the
+    whole known set, so a new key cannot be left out of both."""
+    from atlas_reviewer.repo_config import (
+        _DEFAULT_BRANCH_KEYS,
+        _KNOWN_KEYS,
+        _MERGE_BASE_KEYS,
+    )
+
+    big = b"review_merge_verdict: on\n" + b"x" * (80 * 1024)
+    config = read_repo_config(_tarball({"REVIEW.md": big}))
+    # The whole read's text: every note the over-bound read leaves is in it.
+    notes = repr(config)
+    for key in _MERGE_BASE_KEYS:
+        assert f"{key}:" in notes, key
+    assert _MERGE_BASE_KEYS.keys() | _DEFAULT_BRANCH_KEYS == _KNOWN_KEYS
+    assert not _MERGE_BASE_KEYS.keys() & _DEFAULT_BRANCH_KEYS
+
+
+# --------------------------------------------------- near misses (#1447)
+
+
+def test_a_known_key_in_a_form_that_is_not_read_is_named():
+    """A leading space, a list bullet, a space before the colon or a hyphen
+    in the key made the line prose, so an opt-out from sending package names
+    was ignored and nothing said so. The value is still not applied."""
+    for line in (
+        " review_dependency_advisories: off",
+        "\treview_dependency_advisories: off",
+        "- review_dependency_advisories: off",
+        "  * review_dependency_advisories: off",
+        "review_dependency_advisories : off",
+        "review-dependency-advisories: off",
+    ):
+        config = read_repo_config(_tarball({"REVIEW.md": f"{line}\n".encode()}))
+        assert config.model_tier.dependency_advisories is None, line
+        assert len(config.unsupported_notes) == 1, line
+        note = config.unsupported_notes[0]
+        assert "review_dependency_advisories:" in note, line
+        assert "ignored" in note and "off" not in note, line
+
+
+def test_near_misses_share_one_note_beside_the_unsupported_keys_note():
+    text = b"- review_mode: deep\n- review_mode: quick\n review_ceiling_usd: 5\nreview_foo: 1\n"
+    near, unsupported = read_repo_config(
+        _tarball({"REVIEW.md": text})
+    ).unsupported_notes
+    assert near.count("review_mode:") == 1 and "review_ceiling_usd:" in near
+    assert "review_foo:" in unsupported and "review_mode" not in unsupported
+
+
+def test_prose_examples_and_unknown_names_are_no_near_miss():
+    """A line that starts with a backtick or a word is prose, a fenced line
+    is an example, and only a name the build carries can be a near miss."""
+    for text in (
+        "`review_mode:` picks the mode\n",
+        "Set review_mode: deep for this\n",
+        "- `review_mode: deep`\n",
+        "# review_mode: deep\n",
+        "```text\n review_mode: deep\n```\n",
+        "- review_notes: read these\n",
+        " REVIEW_MODE: deep\n",
+    ):
+        config = read_repo_config(_tarball({"REVIEW.md": text.encode()}))
+        assert config.unsupported_notes == (), text
+
+
+def test_neither_shipped_review_md_draws_a_near_miss_note():
+    root = Path(__file__).resolve().parents[2]
+    for rel in ("REVIEW.md", "templates/REVIEW.md"):
+        data = (root / rel).read_bytes()
+        assert read_repo_config(_tarball({"REVIEW.md": data})).unsupported_notes == ()
+
+
+def test_a_byte_order_mark_hides_no_first_line():
+    """#1447: some Windows editors write one, and the admission parse already
+    strips it. Every reader of the file's text does now."""
+    from atlas_reviewer.repo_config import (
+        parse_post_config,
+        parse_run_proposals,
+        parse_setup_commands,
+        parse_verify_commands,
+    )
+
+    bom = "\ufeff"
+    tarball = _tarball({"REVIEW.md": f"{bom}review_ceiling_usd: 5\n".encode()})
+    assert read_repo_config(tarball).ceiling.value == Decimal(5)
+    unknown = _tarball({"REVIEW.md": f"{bom}review_foo: 5\n".encode()})
+    assert "review_foo:" in read_repo_config(unknown).unsupported_notes[0]
+    assert parse_post_config(f"{bom}review_post_verbosity: brief").verbosity == "brief"
+    assert parse_run_proposals(f"{bom}review_test_commands: npm test").proposals
+    assert parse_setup_commands(f"{bom}review_setup_commands: npm ci").commands
+    assert parse_verify_commands(f"{bom}review_verify_commands: npm test").commands
+
+
+def test_fixed_words_are_read_without_regard_to_case():
+    """`review_mode: Deep` worked and `review_severity_floor: Major`, the
+    spelling the file's own prose uses, did not (#1447)."""
+    from atlas_reviewer.lens_contract import Severity
+    from atlas_reviewer.repo_config import parse_post_config
+
+    read = parse_post_config(
+        "review_severity_floor: Major\nreview_post_verbosity: Brief\n"
+    )
+    assert (read.floor, read.verbosity, read.notes) == (Severity.MAJOR, "brief", ())
+    ranks = review_md_path_ranks(
+        _tarball({"REVIEW.md": b"review_generated_files: Deprioritize\n"})
+    )
+    assert ranks == type(ranks)(PathRanks(generated=True), "")
+
+
 # ------------------------------------------------------- unsupported keys
 
 
@@ -601,14 +714,14 @@ def test_an_explicit_full_verbosity_is_the_default_made_plain():
 
 def test_an_unusable_floor_line_fails_open_and_is_named():
     """A floor value outside the closed set -- an unknown severity, a
-    protocol-style capitalized name, no value at all -- leaves the
+    misspelled one, no value at all -- leaves the
     default standing and is named: the key, the condition, the default
     that stands, and never the rejected value."""
     from atlas_reviewer.repo_config import parse_post_config
 
     for raw in (
         "review_severity_floor: important\n",
-        "review_severity_floor: Major\n",
+        "review_severity_floor: Majors\n",
         "review_severity_floor:\n",
         "review_severity_floor:   \n",
         "review_severity_floor: blocker\nreview_severity_floor: major\n",

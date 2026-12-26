@@ -507,8 +507,7 @@ limit.
 
 **An unusable line fails open to its key's default and is named.** A
 `review_severity_floor:` line that is not one of the four severity names
-(lowercase — the enum's own spelling, not the protocol prose's
-capitalization), a `review_post_verbosity:` line that is not `brief` or
+(in any case), a `review_post_verbosity:` line that is not `brief` or
 `full`, or a key that appears twice is ignored — the keys independent,
 each with its own default — with a note on a `post config` telemetry
 event that names the key, the condition and the default that stands and
@@ -2957,7 +2956,10 @@ admission-class keys by name (`review_base_include:`,
 from the default branch), so a repo that narrows its admission draws no
 false note, and it skips fenced code blocks, so a policy file's
 documented example of a future key is not read as an attempt to
-configure it. The
+configure it. A known key in a form no parser reads (a leading space, a
+list bullet, a hyphen in the key, a space before the colon) is named the
+same way, for the keys of both branches, and its value is not applied
+(#1447). The
 override is recorded in the Lens selection
 note whenever it is present, "nothing needed changing" when the picks
 already satisfy it, so an operator can tell applied-and-satisfied from

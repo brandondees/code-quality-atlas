@@ -216,6 +216,17 @@ def test_a_skip_event_removes_only_that_event():
     assert narrow(_payload("ready_for_review"), admission) is None
 
 
+def test_the_fixed_words_are_read_without_regard_to_case():
+    """#1447: the review-side words already were."""
+    admission = parse_repo_admission(
+        "review_skip_events: Opened, Synchronize\n"
+        "review_request_actions: Review_Requested\n"
+    )
+    assert admission.skip_events == {"opened", "synchronize"}
+    assert admission.request_actions == {"review_requested"}
+    assert admission.notes == ()
+
+
 def test_base_include_limits_review_to_the_named_branches():
     admission = parse_repo_admission("review_base_include: main, release*\n")
     assert narrow(_payload(base_ref="main"), admission) is None
