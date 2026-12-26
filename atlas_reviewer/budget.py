@@ -830,8 +830,10 @@ class DailySpend:
         not fatal: they are the unreadable-record case `committed` refuses
         on, and a half-written line cannot hide a key this module wrote
         whole."""
-        today = self.file(repo)
-        stem = today.name.removesuffix(f"{self.today().isoformat()}.jsonl")
+        # One reading of the date: midnight can fall between two.
+        day = self.today()
+        today = spend_file(self.state_root, repo, day)
+        stem = today.name.removesuffix(f"{day.isoformat()}.jsonl")
         for path in today.parent.glob(f"{stem}????-??-??.jsonl"):
             try:
                 text = path.read_text(encoding="utf-8")
