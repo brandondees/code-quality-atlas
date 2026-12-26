@@ -36,22 +36,20 @@ check_requirements() {
   fi
 }
 
-# Echo the repo root (directory containing skills/), or fail. $0 here
-# resolves against the CALLING script's path, not this sourced file's --
-# sourcing a file into a shell does not change its $0.
+# Echo the suite's root (physical path), or fail. Only the calling script's own
+# location counts, and only when skills/manifest.yaml is there: the directory
+# the caller stands in may be another git repository with a skills/ folder of
+# its own, which is a target, never the source (#1553). $0 here resolves
+# against the CALLING script's path, not this sourced file's -- sourcing a file
+# into a shell does not change its $0.
 repo_root() {
-  local root
-  if root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -d "$root/skills" ]; then
-    printf '%s\n' "$root"
-    return 0
-  fi
   local here
-  here=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
-  if [ -n "$here" ] && [ -d "$here/skills" ]; then
+  here=$(CDPATH='' cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
+  if [ -n "$here" ] && [ -f "$here/skills/manifest.yaml" ]; then
     printf '%s\n' "$here"
     return 0
   fi
-  printf 'Error: could not locate the repo root (no skills/ directory found here or at this script'"'"'s location).\n' >&2
+  printf 'Error: could not locate the suite root (no skills/manifest.yaml at this script'"'"'s location).\n' >&2
   return 1
 }
 

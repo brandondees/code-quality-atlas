@@ -161,7 +161,8 @@ carries a `feedback:` opt-in tier (off/local/draft/auto) for the self-improvemen
 build — [`self-improvement-loop.md`](self-improvement-loop.md)§5, D17. It's colocated for the same
 reason as the six above (one per-repo, human-ratified config surface), but it configures
 *telemetry*, not review findings, so it doesn't map onto the set/tune/suppress/acknowledge verbs
-above and stays out of this list.
+above and stays out of this list. The same goes for `lens-coverage-gate:` (off/on), which turns a
+hook check on; [`install.md`](install.md#lens-coverage-gate-opt-in-off-by-default) describes it.
 
 ### 4a. The anti-churn discipline (built-in, not a knob)
 

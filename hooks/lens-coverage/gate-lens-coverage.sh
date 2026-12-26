@@ -24,11 +24,13 @@
 #     lens has been read at all) fails OPEN -- exit 0, never block on our own
 #     breakage or on a repo where lens content isn't vendored/available
 #     locally (see track-lens-reads.sh's stated scope gap for the GitHub-API-
-#     fetch fallback case).
-#   - A cited lens slug is only ever checked against lenses that exist for
-#     real on this filesystem (see known_lenses below) -- otherwise an
-#     ordinary parenthetical in review prose ("(see below)", "(TODO)") would
-#     misread as a phantom lens citation and block an innocent post.
+#     fetch fallback case). With the gate on, a missing jq or lens list says
+#     so on stderr: the repo asked for a check it is not getting.
+#   - A cited name counts only if it is one of this suite's lenses, read from
+#     lenses.txt beside this script (generated from skills/manifest.yaml by
+#     tooling.cli generate) -- never from the skill folders on this machine:
+#     a plugin install keeps those outside the project, and a repo's own
+#     skill named `docs` made "fix(docs)" read as a citation (#1549).
 #   - Only a clean, positive signal -- a real lens slug cited with zero
 #     matching recorded read -- fails CLOSED (exit 2, blocking the tool call,
 #     per Claude Code's PreToolUse blocking contract), with the reason on
@@ -51,8 +53,6 @@ set -u
 
 input="$(cat)"
 
-command -v jq >/dev/null 2>&1 || exit 0
-
 # Anchor every project-relative path below to $CLAUDE_PROJECT_DIR when the
 # harness sets it (round-4 CodeRabbit review, PR #398) -- a hook can run
 # with a working directory other than the project root, and this and
@@ -62,34 +62,31 @@ command -v jq >/dev/null 2>&1 || exit 0
 # it) is unaffected.
 project_dir="${CLAUDE_PROJECT_DIR:-.}"
 
-# Known follow-up, not a blocker: this duplicates ../lib/feedback-tier.sh's
-# HTML-comment-stripping + `key: value` extraction instead of sharing it
-# (checking-idioms-and-consistency would flag the duplication). Correctness
-# is not at stake -- the pipeline below is kept an EXACT copy of
-# feedback-tier.sh's own logic on purpose (an un-stripped raw grep here
-# previously matched a `lens-coverage-gate: on` line sitting inside the
-# preferences template's commented-out example block, silently turning the
-# gate on -- round-1 review finding, now covered by both scripts' own
-# regression tests) -- only maintainability is at stake. Factoring a generic
-# "read one key from preferences.md" helper into lib/ is real work on its
-# own, though: gate-lens-coverage.sh is vendored standalone into consumer
-# repos (tooling/vendor-skills.sh --with-lens-coverage-hook), so a shared
-# lib/ helper would need vendoring too, plus CLAUDE_PLUGIN_ROOT-aware
-# sourcing this script doesn't currently have at all -- scoped out of this
-# change rather than bolted on as a side effect of a comment-wording fix.
-gate_prefs="$project_dir/.code-quality-atlas/preferences.md"
-gate_on=""
-if [ -f "$gate_prefs" ]; then
-  gate_on="$(awk '
-    /<!--.*-->/ { next }
-    /<!--/      { incomment=1; next }
-    /-->/       { incomment=0; next }
-    !incomment  { print }
-  ' "$gate_prefs" 2>/dev/null \
-    | sed -E 's/[[:space:]]*#.*$//' \
-    | grep -m1 -E '^[[:space:]]*lens-coverage-gate:[[:space:]]*on[[:space:]]*$')"
+hook_dir="$(dirname -- "$0")"
+# Beside this script in a vendored copy, in ../lib in the plugin.
+for lib in "$hook_dir/preference.sh" "$hook_dir/../lib/preference.sh"; do
+  if [ -f "$lib" ]; then
+    # shellcheck source=../lib/preference.sh
+    source "$lib"
+    break
+  fi
+done
+if ! command -v _code_quality_atlas_preference >/dev/null; then
+  printf 'atlas-lens-coverage: %s/preference.sh is missing; this post was not checked.\n' "$hook_dir" >&2
+  exit 0
 fi
-[ -n "$gate_on" ] || exit 0   # opt-in, default off -- see this header
+# opt-in, default off -- see this header
+[ "$(_code_quality_atlas_preference "$project_dir/.code-quality-atlas/preferences.md" lens-coverage-gate "on off")" = on ] || exit 0
+
+lens_list="$hook_dir/lenses.txt"
+if ! command -v jq >/dev/null 2>&1; then
+  printf 'atlas-lens-coverage: the gate is on, but jq is not on PATH; this post was not checked.\n' >&2
+  exit 0
+fi
+if [ ! -s "$lens_list" ]; then
+  printf 'atlas-lens-coverage: the gate is on, but %s is missing; this post was not checked.\n' "$lens_list" >&2
+  exit 0
+fi
 
 session_id="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)"
 [ -n "$session_id" ] || exit 0
@@ -117,33 +114,21 @@ state_file="$project_dir/.claude/.atlas-lens-coverage/$session_id.txt"
 posted_text="$(printf '%s' "$input" | jq -r '[.tool_input | .. | strings] | join("\n")' 2>/dev/null)"
 [ -n "$posted_text" ] || exit 0
 
-# Lenses that exist for real on this filesystem, in either shape a bundle can
-# ship in -- the allowlist that keeps an ordinary parenthetical from being
-# misread as a lens citation. Matched on the marker FILE each shape actually
-# carries (body.md / SKILL.md), not just the containing directory (Copilot
-# review, PR #398): a bare directory match would misclassify any unrelated
-# */skills/* directory a consumer repo happens to have (e.g. a non-atlas
-# skills/todo/ with no SKILL.md) as a "known lens," letting an innocuous
-# "(todo)" parenthetical in review prose block a post.
-known_lenses="$(
-  {
-    find "$project_dir" -maxdepth 7 -type f -path '*/reference/lenses/*/body.md' -not -path '*/.git/*' 2>/dev/null \
-      | sed -E 's#/body\.md$##; s#.*/reference/lenses/##; s#/.*##'
-    find "$project_dir" -maxdepth 4 -type f -path '*/skills/*/SKILL.md' -not -path '*/.git/*' 2>/dev/null \
-      | sed -E 's#/SKILL\.md$##; s#.*/skills/##; s#/.*##'
-  } | sort -u
-)"
-[ -n "$known_lenses" ] || exit 0   # can't tell what a real lens is here -- nothing safe to enforce
-
 # The finding-line convention (skills/synthesizing-review-findings/examples.md):
-# "... (lens-slug)." -- pull every parenthesized, lens-slug-shaped token,
-# then keep only the ones that are actually a known lens.
+# "... (lens-slug)", or several for a finding more than one lens raised. Take
+# every bracketed group (and what is left of an outer one without its inner
+# one), split it as a list, cut a note after a colon or a dash, then keep only
+# the items that are exactly a lens name. A slash splits only with spaces around
+# it, so a path is no citation.
+one_line="$(printf '%s' "$posted_text" | tr '\n' ' ')"
 cited_lenses="$(
-  printf '%s' "$posted_text" \
-    | grep -oE '\([a-z][a-z0-9-]+\)' \
-    | tr -d '()' \
-    | sort -u \
-    | comm -12 - <(printf '%s\n' "$known_lenses")
+  printf '%s\n' "$one_line" "$(printf '%s' "$one_line" | sed 's/([^()]*)//g')" \
+    | grep -oE '\([^()]*\)' \
+    | sed -E 's/[()`*]//g; s: (and|/) :,:g' \
+    | tr ',;+&' '\n' \
+    | sed -E 's/(:| - | – | — ).*$//; s/^[[:space:]]+//; s/[[:space:]]+$//' \
+    | grep -Fx -f "$lens_list" \
+    | sort -u
 )"
 [ -n "$cited_lenses" ] || exit 0   # nothing that resolves to a real lens -- e.g. a plain ACK comment
 
@@ -160,7 +145,7 @@ $cited_lenses
 EOF
 
 if [ -n "$missing" ]; then
-  printf 'atlas-lens-coverage: this post attributes finding(s) to%s, but that lens'"'"'s body.md/SKILL.md was never loaded this session. Load reference/lenses/<lens>/body.md, invoke skills/<lens>/SKILL.md as a Skill, or Read it directly, for each lens before attributing a finding to it, or drop the attribution if the finding did not actually come from that lens'"'"'s checklist.\n' "$missing" >&2
+  printf 'atlas-lens-coverage: this post attributes finding(s) to%s, but that lens'"'"'s body.md/SKILL.md was never loaded this session. Load reference/lenses/<lens>/body.md, invoke skills/<lens>/SKILL.md as a Skill, or Read it directly, for each lens before attributing a finding to it, or drop the attribution if the finding did not actually come from that lens'"'"'s checklist. If the post only lists lenses that did not run, write that list without brackets: a lens name in brackets reads as an attribution.\n' "$missing" >&2
   exit 2
 fi
 

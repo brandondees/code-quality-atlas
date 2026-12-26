@@ -11,11 +11,11 @@ description: >-
   preferences", "propose team preferences", "infer our house style", or
   "bootstrap the preferences overlay".
 argument-hint: "(no arguments — always reviews the whole repo)"
-allowed-tools: Read, Grep, Glob, Bash, Write
+allowed-tools: Read, Grep, Glob, Bash, Write, mcp__github__get_file_contents
 ---
 
 You are running the **inference path** of the code-quality-atlas team
-preferences overlay (see `docs/team-preferences-overlay.md`, §6). Your job is
+preferences overlay. Your job is
 to produce a **proposal document**, never the live overlay — the single
 guardrail that matters:
 
@@ -30,6 +30,19 @@ This command is explicitly invoked — never run it as part of a normal review,
 and never auto-generate a proposal just because `.code-quality-atlas/preferences.md`
 is absent.
 
+Two files of the plugin define what you write. They are not in the repo you are
+reading, so open them by the plugin's own path before step 2:
+
+- the **overlay design**, `${CLAUDE_PLUGIN_ROOT}/docs/team-preferences-overlay.md`
+  (§4: the six directive kinds, §6: ratification);
+- the **template**, `${CLAUDE_PLUGIN_ROOT}/templates/preferences-template.md`
+  (the section order and the entry format).
+
+If a path does not open, fetch that file with `mcp__github__get_file_contents`
+(`owner: brandondees`, `repo: code-quality-atlas`, `ref: refs/heads/main`, and
+the part of the path after `${CLAUDE_PLUGIN_ROOT}/`). If that fails too, say so
+and stop: a proposal in a guessed format cannot be copied into the overlay.
+
 ## 1. Check for an existing overlay or staged proposal
 
 Check for both `.code-quality-atlas/preferences.md` (the live overlay) and
@@ -42,8 +55,7 @@ only the human, editing it directly, ever does that.
 
 ## 2. Gather evidence
 
-Look for signals across the six directive kinds
-(`docs/team-preferences-overlay.md` §4). For each, gather **observations**,
+Look for signals across the six directive kinds (overlay design §4). For each, gather **observations**,
 not conclusions:
 
 - **Lens selection / weighting** — does the repo look internal-only (no
@@ -99,8 +111,7 @@ Do not use words like "your team decided" or "the convention is" — those
 claims belong to the human, not to your inference. Every entry stays in
 `observed`/`proposed rule` framing until ratified.
 
-Order the proposal by the six directive-kind sections from
-`templates/preferences-template.md`, so it reads as a companion document the
+Order the proposal by the template's six directive-kind sections, so it reads as a companion document the
 human can ratify section by section. Skip sections with no evidence rather
 than padding with weak/low-confidence candidates — a short honest proposal
 beats a long speculative one — **except improvement-valence verbosity, which
@@ -133,7 +144,7 @@ user the proposal file's path and that **nothing takes effect** until they
 copy ratified entries — with a `decided:` line — into
 `.code-quality-atlas/preferences.md` themselves. This command never performs
 that copy, in this turn or a later one — per step 1 and
-`docs/team-preferences-overlay.md` §6, only a human editing the live overlay
+overlay design §6, only a human editing the live overlay
 directly ever writes it; a later "copy items 1 and 3 in for me" request is a
 distinct, human-initiated edit outside this command's contract, not a
 follow-up action it takes. If you found no meaningful candidates for a

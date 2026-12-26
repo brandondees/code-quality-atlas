@@ -191,3 +191,20 @@ reason: local-only telemetry is abstracted at creation — a length+digest
   as "no raw content stored," not "unrecoverable." Feeds this team's own
   Q13 tuning; upstream tiers wait until stage 2+ ships
 -->
+
+<!-- ============================================================
+     8. LENS-COVERAGE GATE
+     Verb: set (opt-in, off by default). Blocks a review post that credits a
+     finding to a lens the session never loaded. While it is on, a hook keeps
+     one small file per session under .claude/.atlas-lens-coverage/ (ignore
+     that folder); while it is off, nothing is written. See the plugin's
+     docs/install.md, "Lens-coverage gate".
+     ============================================================ -->
+
+## Lens-coverage gate
+
+<!--
+lens-coverage-gate: off      # off (default) | on
+decided: 2026-01-01, @alice
+reason: reviews here are posted by agents nobody watches
+-->

@@ -190,21 +190,23 @@ suites.
   preamble in `docs/open-questions.md` describes: keep every fragment file
   from both sides; on a legacy entry, keep the base text and append the
   branch's update after main's.
-- **Prove patch identity, per layer, before pushing** — each rebased
-  layer's non-docs diff vs the new main must equal that layer's own
-  pre-rebase head's non-docs diff vs its merge-base, and a stack proves
-  every layer it is about to push, not only the one checked out:
+- **Prove patch identity, per layer, before pushing** — outside `docs/`, each
+  rebased layer must be exactly the new main plus the net change of that
+  layer's own pre-rebase head, and a stack proves every layer it is
+  about to push, not only the one checked out:
 
   `python -m tooling.rebase_identity <approved-head-sha> origin/main`
 
-  (exit 0 = identical; 1 = the patch moved, or the head is not rebased onto
-  the new base; 2 = cannot verify — an unknown ref, a binary non-docs
-  change, an old head that is not the pre-rebase head, or an unreadable
-  repository). The proof is the raw diff — file modes, hunk positions,
-  changed lines, end-of-file newline markers, with the base-measuring
-  index lines and git's derived funcname suffixes excluded — run
-  hermetically, and it fails closed: anything short of a proven-identical
-  patch is a stop.
+  (exit 0 = identical; 1 = the non-docs content differs, a non-docs file
+  conflicts, or the head is not rebased onto the new base; 2 = cannot verify
+  — an unknown ref, an old head that is not the pre-rebase head, or an
+  unreadable repository). The proof compares blobs and modes path by path: a
+  file only the approved head changed must arrive as approved, one that both
+  sides changed must be their clean text merge, and every other file must be
+  main's. Binary files, line endings and submodule pointers count like any
+  other content. Renames are not followed, so a file one side moved and the
+  other edited is exit 1 even when git rebased it cleanly. It
+  fails closed: anything short of a proven-identical tree is a stop.
 - **When identity holds, run the cheap checks before pushing.** The
   identity check proves nothing about docs content — the rebase just
   hand-merged it — so run markdownlint on the touched `.md` files and

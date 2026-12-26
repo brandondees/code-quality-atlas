@@ -130,6 +130,7 @@ def test_user_only_skips_project_scope_and_uses_default_plugin(tmp_path):
             {
                 "plugins": {
                     DEFAULT_PLUGIN: [
+                        {"scope": "user"},
                         {"scope": "project", "projectPath": str(proj)},
                     ]
                 }
@@ -172,9 +173,7 @@ def test_walks_every_project_scope_from_installed_plugins_json(tmp_path):
                         {"scope": "project", "projectPath": str(proj_a)},
                         {"scope": "project", "projectPath": str(proj_b)},
                         {"scope": "project", "projectPath": str(missing_proj)},
-                        {
-                            "scope": "user"
-                        },  # not a project scope -- must be ignored here
+                        {"scope": "user"},  # not a project scope
                     ]
                 }
             }
@@ -242,9 +241,8 @@ def test_one_failing_project_scope_does_not_abort_remaining_updates(tmp_path):
 
 
 def test_missing_installed_plugins_json_is_tolerated(tmp_path):
-    # No project scopes recorded anywhere yet (e.g. a fresh machine) --
-    # marketplace + user-scope updates must still succeed rather than the
-    # script erroring out on a missing file.
+    # Nothing recorded yet (e.g. a fresh machine): there is nothing to update,
+    # which is not an error (#1489).
     fake_bin_dir = Path(_minimal_path_env(tmp_path))
     log_path = tmp_path / "claude.log"
     _fake_claude(tmp_path, fake_bin_dir, log_path)
@@ -260,7 +258,8 @@ def test_missing_installed_plugins_json_is_tolerated(tmp_path):
     result = _run([], env)
 
     assert result.returncode == 0, result.stderr
-    assert "Done." in result.stdout
+    assert "Nothing to update" in result.stdout
+    assert _read_log(log_path) == []
 
 
 def test_malformed_installed_plugins_json_fails_run_instead_of_silent_done(tmp_path):
@@ -288,7 +287,7 @@ def test_malformed_installed_plugins_json_fails_run_instead_of_silent_done(tmp_p
     result = _run([], env)
 
     assert result.returncode == 1
-    assert "could not read project-scope installs" in result.stderr
+    assert "could not read the installs" in result.stderr
     assert "Done." not in result.stdout
     # No project scope was attempted -- the file couldn't be read at all.
     calls = _read_log(log_path)
@@ -301,7 +300,17 @@ def test_explicit_plugin_argument_overrides_default(tmp_path):
     _fake_claude(tmp_path, fake_bin_dir, log_path)
 
     claude_config_dir = tmp_path / "dot-claude"
-    claude_config_dir.mkdir()
+    (claude_config_dir / "plugins").mkdir(parents=True)
+    (claude_config_dir / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "some-other-plugin@some-other-marketplace": [{"scope": "user"}],
+                    DEFAULT_PLUGIN: [{"scope": "user"}],
+                }
+            }
+        )
+    )
 
     env = {
         "PATH": str(fake_bin_dir),
@@ -375,3 +384,135 @@ def test_lock_is_released_after_a_normal_run_so_the_next_one_can_proceed(tmp_pat
     second = _run([], env)
     assert second.returncode == 0, second.stderr
     assert "appears to be in progress" not in second.stderr
+
+
+# --- #1489: each install is updated at the scope it has, and the closing line
+# says what happened to it.
+
+
+class _Installed:
+    """A config folder with a real marketplace clone, one commit past `old`, and a
+    `claude` that moves the installs whose project folder has a `.moves` file."""
+
+    def __init__(self, tmp_path):
+        self.bin = Path(_minimal_path_env(tmp_path))
+        for tool in ("git", "mv"):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.log = tmp_path / "claude.log"
+        self.config = tmp_path / "dot-claude"
+        clone = self.config / "plugins" / "marketplaces" / "code-quality-atlas"
+        clone.mkdir(parents=True)
+        git = ["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@e.x"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        for message in ("old", "new"):
+            commit = [*git, "commit", "-q", "--allow-empty", "-m", message]
+            subprocess.run(commit, check=True)
+        self.old, self.head = subprocess.run(
+            [*git, "rev-parse", "HEAD~", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        self.file = self.config / "plugins" / "installed_plugins.json"
+        claude = self.bin / "claude"
+        claude.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$PWD|$*" >> "{self.log}"\n'
+            '[ "$2" = update ] && [ -f .moves ] || exit 0\n'
+            f'jq --arg p "$PWD" \'(.plugins[][] | select(.projectPath == $p)'
+            f' | .gitCommitSha) = "{self.head}"\' "{self.file}" > "{self.file}.new"\n'
+            f'mv "{self.file}.new" "{self.file}"\n'
+        )
+        claude.chmod(0o755)
+
+    def run(self, *entries, **env_extra):
+        self.file.write_text(json.dumps({"plugins": {DEFAULT_PLUGIN: entries}}))
+        env = {
+            "PATH": str(self.bin),
+            "HOME": str(self.config.parent),
+            "CLAUDE_CONFIG_DIR": str(self.config),
+            **env_extra,
+        }
+        return _run([], env)
+
+
+def _project(tmp_path, name, *, moves):
+    folder = tmp_path / name
+    folder.mkdir()
+    if moves:
+        (folder / ".moves").touch()
+    return str(folder)
+
+
+def test_project_only_install_never_touches_the_user_scope(tmp_path):
+    installed = _Installed(tmp_path)
+    proj = _project(tmp_path, "proj", moves=True)
+    result = installed.run(
+        {"scope": "project", "projectPath": proj, "gitCommitSha": "a" * 40}
+    )
+    assert result.returncode == 0, result.stderr
+    assert not [c for c in _read_log(installed.log) if "--scope user" in c]
+    assert f"Updated: {'a' * 12} -> {installed.head[:12]}" in result.stdout
+    assert "Done. Restart Claude" in result.stdout
+
+
+def test_local_scope_install_is_updated_from_its_own_folder(tmp_path):
+    installed = _Installed(tmp_path)
+    proj = _project(tmp_path, "a project", moves=True)
+    result = installed.run(
+        {"scope": "local", "projectPath": proj, "gitCommitSha": "a" * 40}
+    )
+    assert result.returncode == 0, result.stderr
+    calls = _read_log(installed.log)
+    assert f"{proj}|plugin update {DEFAULT_PLUGIN} --scope local" in calls
+
+
+def test_an_update_that_moves_nothing_is_not_called_done(tmp_path):
+    installed = _Installed(tmp_path)
+    stuck = _project(tmp_path, "stuck", moves=False)
+    moved = _project(tmp_path, "moved", moves=True)
+    result = installed.run(
+        {"scope": "project", "projectPath": stuck, "gitCommitSha": installed.old},
+        {"scope": "project", "projectPath": moved, "gitCommitSha": installed.old},
+        # Set by a caller that sits in another repo; not the clone's.
+        GIT_DIR=str(tmp_path / "elsewhere"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Done" not in result.stdout
+    assert f"Still behind (project scope: {stuck})" in result.stderr
+    assert moved not in result.stderr
+
+
+def test_a_current_install_is_reported_as_current(tmp_path):
+    installed = _Installed(tmp_path)
+    result = installed.run({"scope": "user", "gitCommitSha": installed.head})
+    assert result.returncode == 0, result.stderr
+    assert "Already current; nothing to apply." in result.stdout
+    assert "Done" not in result.stdout
+
+
+def test_an_install_from_another_repo_is_not_called_behind(tmp_path):
+    """A marketplace entry can name another repo; the recorded commit is then
+    that repo's, and the clone's newest says nothing about it."""
+    installed = _Installed(tmp_path)
+    result = installed.run({"scope": "user", "gitCommitSha": "a" * 40})
+    assert result.returncode == 0, result.stderr
+    assert "Did not move (aaaaaaaaaaaa); cannot tell" in result.stderr
+    assert "Not current" not in result.stderr
+    assert result.stdout.splitlines()[-1].startswith("Updating")
+
+
+def test_an_install_with_no_recorded_commit_is_not_called_done(tmp_path):
+    result = _Installed(tmp_path).run({"scope": "user"})
+    assert result.returncode == 0, result.stderr
+    assert "no commit is recorded for it" in result.stderr
+    assert "Cannot tell whether 1 install(s) above are current" in result.stderr
+    assert "Done" not in result.stdout
+
+
+def test_a_run_that_could_update_nothing_says_so(tmp_path):
+    gone = str(tmp_path / "gone")
+    result = _Installed(tmp_path).run({"scope": "project", "projectPath": gone})
+    assert result.returncode == 0, result.stderr
+    assert f"skipped (project path missing): {gone}" in result.stderr
+    assert "Nothing updated: no install of" in result.stderr

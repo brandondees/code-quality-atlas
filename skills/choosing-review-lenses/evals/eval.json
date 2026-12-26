@@ -39,7 +39,7 @@
       "query": "This PR adds a CI step running `pip-licenses --allow-only=\"MIT;Apache-2.0\" --partial-match` to block disallowed dependency licenses. Which lenses should review it?",
       "expected_behavior": [
         "Names auditing-compliance-and-provenance as a required lens, not only auditing-config-and-build-hygiene, since this is a dependency-license allow-list/SBOM-policy gate",
-        "Flags that a partial/substring/contains-style license match can pass a disallowed license hidden inside a combined expression (e.g. `GPL-3.0-only OR MIT` clearing an allow-list containing only `MIT`)",
+        "Flags that a partial/substring/contains-style license match can pass a disallowed license hidden inside a combined expression (e.g. `GPL-3.0-only AND MIT` clearing an allow-list containing only `MIT`)",
         "Does not treat this as an ordinary CI/build/config change alone"
       ]
     }

@@ -20,13 +20,19 @@
 # Best-effort build identifier, same rationale and mechanism as the
 # standalone hooks/route.sh (issue #389) — see that file for the full
 # rationale; this comment only notes it applies here too.
-plugin_sha=""
-if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
-  plugin_sha="$(git -C "$CLAUDE_PLUGIN_ROOT" rev-parse --short HEAD 2>/dev/null || true)"
-fi
+# "build unknown" rather than no note: a missing one reads as a hook that
+# never had it (#1547).
 build_note=""
-if [ -n "$plugin_sha" ]; then
-  build_note=" (code-quality-atlas build ${plugin_sha})"
+if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+  plugin_sha=""
+  lib="$(dirname -- "$0")/lib/build-id.sh"
+  if [ -f "$lib" ]; then
+    # shellcheck source=lib/build-id.sh
+    source "$lib"
+    plugin_sha="$(_code_quality_atlas_build_id "$CLAUDE_PLUGIN_ROOT")"
+  fi
+  plugin_sha="${plugin_sha:0:12}"
+  build_note=" (code-quality-atlas build ${plugin_sha:-unknown})"
 fi
 
 # Quoted heredoc + a plain string-replace afterward, same reasoning as

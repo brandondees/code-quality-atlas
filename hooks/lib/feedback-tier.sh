@@ -28,6 +28,14 @@
 #
 # bash 3.2 compatible (macOS default), matching tooling/keep-plugin-current.sh.
 
+# A missing sibling (a partial install) leaves its function undefined, so the
+# tier below resolves to "off", or the build stays unknown.
+for _lib_file in preference.sh build-id.sh; do
+  _lib_file="$(dirname "${BASH_SOURCE[0]}")/$_lib_file"
+  # shellcheck source=/dev/null
+  [ ! -f "$_lib_file" ] || source "$_lib_file"
+done
+
 _CODE_QUALITY_ATLAS_FEEDBACK_TIERS="off local draft auto"
 
 # Every append this feedback loop makes goes through _code_quality_atlas_append
@@ -69,35 +77,8 @@ feedback_tier() {
   local prefs file_tier
   prefs="$(_code_quality_atlas_project_dir)/.code-quality-atlas/preferences.md"
   if [ -f "$prefs" ]; then
-    # The template ships every example commented out inside HTML comment
-    # blocks (only a ratified, uncommented line counts) — usually with the
-    # `<!--`/`-->` markers each on their own line, but a hand-edited file can
-    # just as well carry a self-contained single-line comment (e.g. `<!--
-    # ratified 2026-01-01 -->`). Strip those first (the `/<!--.*-->/ { next }`
-    # rule, checked before the multi-line-open rule so it wins via `next` when
-    # a line matches both) so a one-line comment earlier in the file can never
-    # leave `incomment` stuck on for everything after it — that previously let
-    # a single-line comment silently swallow a real, ratified `feedback:`
-    # line further down, resolving to "off" with no error. Strip a trailing
-    # `# ...` inline comment next (#251 — the template's own shown format,
-    # `feedback: local      # off (default...) | local (...`, carries one;
-    # the strict end-anchored grep below would otherwise silently miss a
-    # team's correctly-ratified line — copied verbatim from the template —
-    # and fall through to "off" with no error). Then take the first
-    # `feedback: <value>` line, checked against the same tier list this file
-    # already keeps as the single source of truth (#365 — this grep and
-    # _CODE_QUALITY_ATLAS_FEEDBACK_TIERS previously named the four tiers
-    # twice, so adding/renaming one meant remembering both spots).
-    file_tier="$(awk '
-      /<!--.*-->/ { next }
-      /<!--/      { incomment=1; next }
-      /-->/       { incomment=0; next }
-      !incomment  { print }
-    ' "$prefs" 2>/dev/null \
-      | sed -E 's/[[:space:]]*#.*$//' \
-      | grep -m1 -E "^[[:space:]]*feedback:[[:space:]]*($(printf '%s' "$_CODE_QUALITY_ATLAS_FEEDBACK_TIERS" | tr ' ' '|'))[[:space:]]*\$" \
-      | sed -E 's/^[[:space:]]*feedback:[[:space:]]*//; s/[[:space:]]*$//')"
-    if [ -n "$file_tier" ] && _code_quality_atlas_valid_tier "$file_tier"; then
+    file_tier="$(_code_quality_atlas_preference "$prefs" feedback "$_CODE_QUALITY_ATLAS_FEEDBACK_TIERS")"
+    if [ -n "$file_tier" ]; then
       printf '%s' "$file_tier"
       return 0
     fi
@@ -173,7 +154,7 @@ _code_quality_atlas_hook_prologue() {
   # check doesn't trace a use that far across the source boundary.
   # shellcheck disable=SC2034
   if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
-    PLUGIN_SHA="$(git -C "$CLAUDE_PLUGIN_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    PLUGIN_SHA="$(_code_quality_atlas_build_id "$CLAUDE_PLUGIN_ROOT" 2>/dev/null || true)"
   fi
 }
 
