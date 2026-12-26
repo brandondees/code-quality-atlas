@@ -7,6 +7,7 @@ and one full flow served over a real loopback socket."""
 
 import http.client
 import io
+import re
 import socket
 import threading
 import time
@@ -730,6 +731,8 @@ def test_an_unexpected_exception_answers_the_generic_500(tmp_path: Path) -> None
         response = _get(server, "/")
         assert response.status == 500
         assert "secret-abc" not in response.body_text
+        (line,) = [line for line in world.logs if "internal error" in line]
+        assert re.search(r"GET: ValueError at \S+/test_server\.py:\d+$", line), line
     finally:
         server.shutdown()
         server.server_close()

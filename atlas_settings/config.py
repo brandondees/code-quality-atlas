@@ -14,7 +14,7 @@ and refuses to start without them, because a page that cannot verify
 the visitor or write the store must not start at all. The store key
 must also be a valid Fernet key: a malformed one would start a page
 that then refuses every write, the late failure this gate exists to
-prevent. The allowlist (`ATLAS_REVIEW_REPOS`) is the service variable
+prevent. The App's private key must sign, for the same reason. The allowlist (`ATLAS_REVIEW_REPOS`) is the service variable
 the page parses exactly the way the service parses it, default
 included; it is not a startup gate — the invite-only gate judges the
 installation's coverage, not the variable's presence. The README's
@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
 
+from atlas_reviewer.github_auth import normalize_pem_key, rs256
 from atlas_reviewer.installation_store import ENV_STORE_KEY
 from atlas_reviewer.model_tier import tier_models
 from atlas_settings.phrases import CAP_REFUSED, LIMITS_REFUSED
@@ -200,6 +201,13 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
             f"{ENV_APP_ID} must be the App's numeric id, a positive "
             f"integer of at most {_MAX_ID_DIGITS} ASCII digits"
         )
+    try:
+        # What every check of a visitor does with the key first.
+        rs256({}, normalize_pem_key(environ[ENV_APP_KEY]))
+    except Exception:  # noqa: BLE001 -- key errors must not echo the key
+        raise SettingsConfigError(
+            f"{ENV_APP_KEY} must be the App's private key, a PEM RSA key"
+        ) from None
     session_key = environ[ENV_SESSION_KEY].strip()
     if len(session_key) < _MIN_SESSION_KEY_CHARS:
         raise SettingsConfigError(

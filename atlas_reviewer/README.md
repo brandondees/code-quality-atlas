@@ -1777,7 +1777,10 @@ step, not done:** if the App does not carry Organization "Members:
 read" today, the org-admin check refuses — the mint fails, the page
 refuses, and nothing works around the missing permission. Granting
 the permission is an App-settings change the operator makes in
-GitHub's UI; this slice does not make it. Until then, org
+GitHub's UI; this slice does not make it. The page's log names what
+failed, for this and for every other check against GitHub, with GitHub's
+HTTP status ("the App may be missing the permission it requires (HTTP
+422)"); the visitor is told only that the check failed. Until then, org
 installations cannot use the page, and user-account installations are
 unaffected.
 
@@ -1881,7 +1884,7 @@ append-only record takes none of them as parameters. The page reads it
 back only for the credentials' last-saved time.
 
 **Run it.** The page refuses to start unless every variable it needs
-is set, naming the missing ones:
+is set, naming the missing ones, and when a key among them cannot be used:
 
 | Variable | New here | Purpose |
 | --- | --- | --- |

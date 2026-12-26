@@ -131,6 +131,9 @@ class SettingsApp:
     sessions: SessionStore
     limiter: RateLimiter
     audit: AuditLog
+    # The operator's log, one line a call: what failed and why, which the
+    # visitor is not told. Never a value from a request or an answer.
+    log: Callable[[str], None]
     resolve: Callable[[str, int], egress.Pinned] | None = None
     validate_model_fn: Validator | None = None
     # The named seam for part B2 (the per-repo pre-approved command list,
@@ -476,6 +479,7 @@ class SettingsApp:
         try:
             self.audit.record(action, self.config.installation_id, session.user_id or 0)
         except OSError as exc:
+            self._log_audit_failure(action, exc)
             raise AuthorizationRefused(
                 Response(
                     500,
@@ -535,6 +539,7 @@ class SettingsApp:
                 )
             ) from exc
         except GitHubRefused as exc:
+            self._log_check_failure("administrator", exc)
             raise AuthorizationRefused(self._github_error_page()) from exc
         if not admin:
             raise AuthorizationRefused(
@@ -550,6 +555,7 @@ class SettingsApp:
         try:
             repos = self.github.installation_repositories()
         except GitHubRefused as exc:
+            self._log_check_failure("allowlist", exc)
             raise AuthorizationRefused(self._github_error_page()) from exc
         covered = sum(1 for name in repos if name in self.config.allowlist)
         if covered == 0:
@@ -567,6 +573,22 @@ class SettingsApp:
 
     def _github_error_page(self) -> Response:
         return self._page(pages.error_page("Refused", GITHUB_CHECK_FAILED), 502)
+
+    def _log_check_failure(self, check: str, exc: GitHubRefused) -> None:
+        """Why a check against GitHub failed, so that a setup mistake does
+        not read like an outage: the refusal's fixed text, and GitHub's
+        status or else the kind of error under it."""
+        why = str(exc)
+        if exc.status is not None:
+            why += f" (HTTP {exc.status})"
+        elif exc.__cause__ is not None:
+            why += f" ({type(exc.__cause__).__name__})"
+        self.log(f"GitHub check failed: {check}: {why}")
+
+    def _log_audit_failure(self, action: str, exc: OSError) -> None:
+        self.log(
+            f"audit write failed: {action}: {type(exc).__name__} errno {exc.errno}"
+        )
 
     # ---- flows ------------------------------------------------------
 
@@ -619,7 +641,8 @@ class SettingsApp:
             user = self.github.exchange_code(
                 code, session.verifier, self._redirect_uri()
             )
-        except GitHubRefused:
+        except GitHubRefused as exc:
+            self._log_check_failure("sign-in", exc)
             return self._page(pages.error_page("Refused", LOGIN_FAILED), 502)
         try:
             self._require_admin_user(user, session)
@@ -635,7 +658,8 @@ class SettingsApp:
             return self._page(pages.error_page("Refused", LOGIN_FAILED), 403)
         try:
             self.audit.record("login", self.config.installation_id, user.id)
-        except OSError:
+        except OSError as exc:
+            self._log_audit_failure("login", exc)
             # A sign-in without its audit line is an untracked identity
             # holding an authenticated session; the session just created
             # is destroyed so none survives unrecorded.
@@ -696,7 +720,8 @@ class SettingsApp:
         key is never in it."""
         try:
             account = self.github.installation_account()
-        except GitHubRefused:
+        except GitHubRefused as exc:
+            self._log_check_failure("account", exc)
             account = InstallationAccount(0, "-", "-")
         try:
             record = self._load_record()

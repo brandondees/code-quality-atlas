@@ -16,6 +16,7 @@ import ipaddress
 import socket
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socket import SocketIO
@@ -244,7 +245,12 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
             self.log_error("the request deadline lapsed")
             return
         except Exception as exc:  # noqa: BLE001 -- a bug must not echo values
-            self.log_sink(f"internal error handling {method}: {type(exc).__name__}")
+            # The place, never the message, which may hold what was sent.
+            *_, (frame, line) = traceback.walk_tb(exc.__traceback__)
+            self.log_sink(
+                f"internal error handling {method}: {type(exc).__name__} "
+                f"at {frame.f_code.co_filename}:{line}"
+            )
             # The one bare inline body in the layer, deliberately: the
             # app is failing, so building the error through a full page
             # render could fail again; fixed text, nothing echoed.

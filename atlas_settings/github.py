@@ -69,7 +69,24 @@ _STATE_BYTES = 32
 class GitHubRefused(BoundaryError):
     """A GitHub read or exchange failed and the visitor is refused: the
     message is fixed text naming what could not be established, and
-    never carries a response body, a token, or the code."""
+    never carries a response body, a token, or the code. `status` is
+    GitHub's HTTP answer when that is what refused, for the operator's
+    log (issue #1375)."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+# The setup mistakes GitHub names when it answers a code exchange, all with
+# HTTP 200. Only a name listed here is repeated: the rest of that answer may
+# hold the user's token.
+_EXCHANGE_ERRORS = (
+    "incorrect_client_credentials",
+    "redirect_uri_mismatch",
+    "bad_verification_code",
+    "unverified_user_email",
+)
 
 
 class GitHubLoginChanged(Exception):
@@ -179,10 +196,15 @@ class GitHubClient:
         }
         resp = self._post(f"{self.web_url}/login/oauth/access_token", body)
         if resp.status != 200:
-            raise GitHubRefused("GitHub sign-in did not complete; try again")
-        data = _json_body(resp.body, "GitHub sign-in did not complete")
+            raise GitHubRefused(
+                "GitHub sign-in did not complete; try again", resp.status
+            )
+        data = _json_body(resp.body, "GitHub sign-in did not complete", resp.status)
         token = data.get("access_token")
         if not isinstance(token, str) or not token:
+            for name in _EXCHANGE_ERRORS:
+                if data.get("error") == name:
+                    raise GitHubRefused(f"GitHub sign-in did not complete: {name}")
             raise GitHubRefused("GitHub sign-in did not complete; try again")
         return token
 
@@ -254,7 +276,8 @@ class GitHubClient:
             return False, account
         if status != 200:
             raise GitHubRefused(
-                "GitHub did not answer this check as it must; the request is refused"
+                "GitHub did not answer this check as it must; the request is refused",
+                status,
             )
         member = data.get("user")
         ident = member.get("id") if isinstance(member, dict) else None
@@ -324,7 +347,8 @@ class GitHubClient:
             raise GitHubRefused(
                 "the GitHub authorization needed for this check could not "
                 "be established (the App may be missing the permission it "
-                "requires)"
+                "requires)",
+                exc.response.status if isinstance(exc, MintError) else None,
             ) from exc
 
     def _app_jwt(self) -> str:
@@ -371,7 +395,8 @@ class GitHubClient:
         status, data = self._api_status(method, path, token)
         if status != 200:
             raise GitHubRefused(
-                "GitHub did not answer this check as it must; the request is refused"
+                "GitHub did not answer this check as it must; the request is refused",
+                status,
             )
         return data
 
@@ -396,7 +421,7 @@ class GitHubClient:
                 "GitHub could not be reached for this check; the request is refused"
             ) from exc
         return resp.status, _json_body(
-            resp.body, "GitHub did not answer this check as it must"
+            resp.body, "GitHub did not answer this check as it must", resp.status
         )
 
 
@@ -408,13 +433,13 @@ def _valid_id(ident: object) -> TypeGuard[int]:
     return isinstance(ident, int) and not isinstance(ident, bool) and ident > 0
 
 
-def _json_body(raw: bytes, phrase: str) -> dict[str, Any]:
+def _json_body(raw: bytes, phrase: str, status: int) -> dict[str, Any]:
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        raise GitHubRefused(phrase) from None
+        raise GitHubRefused(phrase, status) from None
     if not isinstance(data, dict):
-        raise GitHubRefused(phrase)
+        raise GitHubRefused(phrase, status)
     return data
 
 
