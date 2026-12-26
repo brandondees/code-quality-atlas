@@ -239,6 +239,13 @@ def test_the_fixed_words_are_read_without_regard_to_case():
     )
 
 
+def test_a_requester_that_is_not_ascii_is_refused():
+    """The Kelvin sign lowercases to a plain `k`, so `user:\u212aate` let in
+    the login `kate`."""
+    admission = parse_repo_admission("review_requesters: owner, user:\u212aate\n")
+    assert admission.requesters == () and admission.notes
+
+
 def test_base_include_limits_review_to_the_named_branches():
     admission = parse_repo_admission("review_base_include: main, release*\n")
     assert narrow(_payload(base_ref="main"), admission) is None

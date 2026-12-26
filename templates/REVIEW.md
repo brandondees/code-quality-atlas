@@ -308,12 +308,14 @@ tier floor, set on the settings page, still holds over a low-risk change.
 When the operator has set no model for the tier asked for, the review
 runs on the standard model and its draft says so.
 
-A path pattern in this file is matched against the whole path from the
-repo root. Write a directory as `src/payments/**`: `src/payments`,
+A path pattern in a `review_*` line of this file is matched against the
+whole path from the repo root. Write a directory as `src/payments/**`: `src/payments`,
 `src/payments/` and `/src/payments/**` match no file. Only `*` and `?` are
 wildcards, so `app/[slug]/**` names that folder as it is written, and
 `*.[ch]` is not a pattern for two endings. The review's draft names, by its
-position in the line, an entry that can match no file.
+position in the line, an entry that can match no file. The audit's
+`audit_paths_exclude:` line is different: it takes Python regular
+expressions, such as `^src/generated/`.
 
 A line starting `review_mode:` followed by `quick` or `deep` sets how
 deep this repo's reviews go. `deep` runs the review on the strong tier at

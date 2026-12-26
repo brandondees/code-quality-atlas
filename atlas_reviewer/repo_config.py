@@ -1758,7 +1758,11 @@ def _entry_notes(key: str, read: _Patterns, tree: _BaseTree) -> str:
             *(at for at, path in read.plain if path in tree.directories),
         }
     )
-    unnamed = sorted({at for at, part in read.bracketed if not tree.names(part)})
+    # Each distinct segment once: a line can repeat one thousands of times,
+    # and every look goes through the whole tree.
+    absent = {part for _, part in read.bracketed}
+    absent -= {part for part in absent if tree.names(part)}
+    unnamed = sorted({at for at, part in read.bracketed if part in absent})
     notes = []
     for positions, says in (
         (

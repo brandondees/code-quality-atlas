@@ -7,6 +7,7 @@ read bound stands. Offline: fakes only, no model, network or secret."""
 from decimal import Decimal
 from pathlib import Path
 
+from atlas_reviewer import repo_config
 from atlas_reviewer.diffs import PathRanks
 from atlas_reviewer.picker import LensPreferences
 from atlas_reviewer.repo_config import (
@@ -1055,6 +1056,19 @@ def test_a_bracket_that_names_nothing_in_the_tree_is_named():
     # The entry still applies to a folder that the change itself adds.
     patterns, note = _pattern_read("review_risk_paths", "app/[slug]/**")
     assert patterns == ("app/[[]slug]/**",) and "names no file or directory" in note
+
+
+def test_a_repeated_bracket_entry_is_looked_up_once(monkeypatch):
+    """4,000 copies of one entry searched the whole tree 4,000 times."""
+    looked = []
+    names = repo_config._BaseTree.names
+    monkeypatch.setattr(
+        repo_config._BaseTree,
+        "names",
+        lambda self, part: looked.append(part) or names(self, part),
+    )
+    _, note = _pattern_read("review_risk_paths", ", ".join(["app/[id]/**"] * 40))
+    assert len(looked) == 1 and "entries 1, 2, 3" in note
 
 
 def test_the_notes_of_one_line_and_of_several_do_not_run_together():

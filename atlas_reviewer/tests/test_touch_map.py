@@ -139,6 +139,9 @@ def test_definitions_behind_modifiers_and_without_a_keyword_are_read():
         ),
         ("A.java", "  public <T extends Row> T firstOf(List<T> all) {", "firstOf"),
         ("A.java", "public final record Widget(int x) {}", "Widget"),
+        ("A.java", "    int computeTotal() {", "computeTotal"),
+        ("A.java", "    <T> List<T> rowsOf(Id i);", "rowsOf"),
+        ("A.cs", "    public object LoadItem(int id)", "LoadItem"),
         ("A.cs", "    public override async Task<int> LoadAsync(int id)", "LoadAsync"),
         ("A.cs", "    internal string[] Names<T>(int id)", "Names"),
         ("a.kt", "fun computeTotal() {", "computeTotal"),
@@ -168,6 +171,12 @@ def test_definitions_behind_modifiers_and_without_a_keyword_are_read():
         ("A.java", "        return computeTotal(a, b);"),
         ("A.java", "    private int total = computeTotal(a);"),
         ("A.java", "    public Widget(int x) {"),
+        ("A.java", "    private static Widget(int x) {"),
+        ("A.java", "        new Widget(a);"),
+        ("A.java", "        else computeTotal(a);"),
+        ("A.java", "        throw makeError(a);"),
+        ("A.cs", "        await LoadItem(a);"),
+        ("A.cs", "        select LoadItem(a);"),
         ("a.ts", "    public int computeTotal() {"),
         ("a.kt", "    companion object {"),
         ("m.py", "    object holding the rows"),
@@ -458,6 +467,33 @@ def test_a_changed_file_that_was_not_read_has_no_removed_names():
         assert block is None
         assert len(omissions) == 1
         assert "not read" in omissions[0].detail and "src/big.py" in omissions[0].detail
+
+
+def test_no_name_is_called_removed_while_a_changed_file_was_not_read():
+    """The name may have moved into the file that was not read."""
+    diff = _diff("A.java", "@@ -1 +0,0 @@\n-  public int computeTotal() {\n") + _diff(
+        "B.java", "@@ -0,0 +1 @@\n+  public int computeTotal() {\n"
+    )
+    moved = "  public int computeTotal() {\n" + "// pad\n" * 80_000
+    tree = {"A.java": "class A {}\n", "B.java": moved, "C.java": "b.computeTotal();\n"}
+    block, omissions = touch_map_block(diff, _tarball(tree), None)
+    assert block is None
+    assert "B.java" in omissions[0].detail and "removed" in omissions[0].detail
+    # With every changed file read, a name that is gone is still reported.
+    tree["B.java"] = "class B {}\n"
+    block, omissions = touch_map_block(diff, _tarball(tree), None)
+    assert omissions == ()
+    assert "C.java still names `computeTotal`" in block.content.text
+
+
+@pytest.mark.parametrize(
+    "path", ["schema.sql", "api.proto", "build.ps1", "bin/deploy", "a.newlang"]
+)
+def test_an_unread_file_of_a_kind_no_list_knows_is_named(path):
+    _, omissions = touch_map_block(
+        _diff(path, "@@ -0,0 +1 @@\n+x\n"), _tarball({path: "word\n" * 110_000}), None
+    )
+    assert path in omissions[0].detail
 
 
 @pytest.mark.parametrize("path", ["logo.png", "font.WOFF2", "CHANGELOG.md", "a.bin"])

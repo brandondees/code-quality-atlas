@@ -136,6 +136,7 @@ ssoprovider.py useraclservice.go networkacl.tf aclcheck.py myacls.py
 JWTs.py ACLs.py SSOs.ts JWThelper.ts SAMLresponse.java CORSmiddleware.go
 MyACLs.java CSRFtoken.ts WebAuthn.ts eventwebhooks.py prepayment.py
 selfcheckout.js einvoice.py autobilling.py userpermissions.py
+WebHook.java LogIn.java onLogIn.ts CheckOut.vue PassWord.cs webHooks.ts
 rbacrules.yaml dbpassword.py chpasswd.c awscredentials.py unescape.c
 htmlsanitizer.js processorauth.py authorauth.py
 """
@@ -162,7 +163,8 @@ CrossOrigin.ts AccessObject.java ClassOptions.java blossom.py espresso.kt
 coauthors.py authorship.py AuthorId.ts metaclass.py javaclient.py
 datacluster.py JavaClass.java miracle.py detokenize.py tokenizers.rs
 bloginfo.php loginfo.py logindex.go possessions.py assigning.py
-redesigning.py secretary.py landscape.py script.py corset.py
+logoutput.py dialogoutput.py catalogoutput.py DialogOutput.ts BlogIndex.ts
+LogInfo.java blogIndex.ts CatalogOutlet.ts redesigning.py secretary.py landscape.py script.py corset.py
 """
 
 

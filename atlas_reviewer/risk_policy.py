@@ -97,7 +97,7 @@ _MANIFESTS = (
 # joined ending ("processor", "lesson"), `acl` not before a vowel inside a
 # word ("oracle", "dataclass").
 _SECURITY = re.compile(
-    r"auth|login|logout|session|passw|credential|secret|token|crypt|signing|"
+    r"auth|login|logout(?!put)|session|passw|credential|secret|token|crypt|signing|"
     r"permission|rbac|jwt|saml|csrf|cors|saniti[sz]|escap|payment|billing|"
     r"checkout|invoice|webhook|"
     r"^sso|sso(?=$|client|config|controller|handler|manager|middleware|"
@@ -116,6 +116,12 @@ _PATH_WORD = re.compile(r"[A-Z]+s?(?![a-z])|[A-Z]?[a-z]+")
 # `JWThelper` splits as `JW` and `Thelper`, so a run of capitals is read whole
 # as well.
 _CAPITALS = re.compile(r"[A-Z]{3,}")
+# A security word that is often written as two (`WebHook`, `onLogIn`), which
+# the split at case changes takes apart.
+_TWO_WORDS = re.compile(
+    r"(?:Web|(?<![A-Za-z])web)Hook|(?:Log|(?<![A-Za-z])log)(?:In|Out)(?![a-z])|"
+    r"(?:Check|(?<![A-Za-z])check)Out(?![a-z])|(?:Pass|(?<![A-Za-z])pass)Word"
+)
 # The other signals' patterns match the lower-cased path anywhere in it.
 _LEGAL_PATH = re.compile(
     r"(^|/)(license|licence|copying|notice|patents|privacy|gdpr|consent|"
@@ -233,7 +239,9 @@ def is_security_path(path: str) -> bool:
     """Whether a word of the path names security, access or payment code.
     The one list both the risk score and the audit's ranking read."""
     words = (*path_words(path), *map(str.lower, _CAPITALS.findall(path)))
-    return any(_SECURITY.search(_ORDINARY.sub(" ", word)) for word in words)
+    return _TWO_WORDS.search(path) is not None or any(
+        _SECURITY.search(_ORDINARY.sub(" ", word)) for word in words
+    )
 
 
 def _is_doc(path: str) -> bool:

@@ -140,11 +140,17 @@ _DEFINES = re.compile(
 _KOTLIN_SUFFIXES = (".kt", ".kts")
 """`fun` and `object` open a definition in these files; elsewhere they are
 words of a sentence."""
+_MODIFIERS = (
+    r"public|private|protected|internal|static|final|abstract|synchronized"
+    r"|native|virtual|override|sealed|async|extern|unsafe|default|partial"
+)
 _METHOD = re.compile(
-    # A Java or C# method has no keyword: modifiers, a type, the name, `(`.
-    r"^\s*(?:(?:public|private|protected|internal|static|final|abstract"
-    r"|synchronized|native|virtual|override|sealed|async|extern|unsafe"
-    rf"|default|partial)\s+)+(?:{_GENERIC}\s+)?"
+    # A Java or C# method has no keyword: any modifiers, a type, the name,
+    # `(`. A word that opens a statement or a clause is not a type, and
+    # neither is a modifier, which would make a constructor a method.
+    rf"^\s*(?:(?:{_MODIFIERS})\s+)*(?:{_GENERIC}\s+)?"
+    rf"(?!(?:{_MODIFIERS}|return|new|throw|else|do|await|yield|assert|goto|case"
+    r"|in|is|as|out|and|or|not|on|by|let|when|where|select|from|join|orderby)\b)"
     r"[A-Za-z_][\w.]*(?:<[^()=;]*>)?(?:\[\])*\??\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*\("
 )
@@ -192,15 +198,20 @@ _DATA_SUFFIXES = (
 )  # fmt: skip
 _DATA_DIRS = ("fixtures/", "node_modules/", "vendor/", "third_party/", "dist/")
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
-_CODE_SUFFIXES = (
-    ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
-    ".vue", ".svelte", ".go", ".rs", ".rb", ".java", ".kt", ".kts", ".scala",
-    ".cs", ".php", ".swift", ".dart", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh",
-    ".hpp", ".m", ".mm", ".lua", ".ex", ".exs", ".pl", ".pm", ".sh",
+_NO_CODE_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".icns",
+    ".tif", ".tiff", ".psd", ".heic", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".mp4", ".m4a", ".wav", ".ogg", ".flac", ".mov", ".webm", ".avi",
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".tar", ".jar",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods",
+    ".bin", ".dat", ".db", ".sqlite", ".sqlite3", ".parquet", ".npy", ".npz",
+    ".pkl", ".onnx", ".wasm", ".so", ".dll", ".dylib", ".exe", ".pyc", ".class",
+    ".html", ".htm", ".css", ".log",
 )  # fmt: skip
-"""Files that define or use names. An image, a font or a long document that
-was not read has none, so it is no gap in the map: naming it as one would
-keep a review of such a change from approving."""
+"""Files that define no name the map could list. One that was not read is no
+gap in the map, and naming it as one would keep a review of such a change from
+approving. Any other unread file is named: a language missing from a list of
+code would be a silent gap."""
 
 
 def _is_data(path: str) -> bool:
@@ -279,7 +290,7 @@ def _defined(path: str, line: str) -> str | None:
     lowered = path.lower()
     match = _DEFINES.match(line)
     if match and match["kotlin"] and not lowered.endswith(_KOTLIN_SUFFIXES):
-        return None
+        match = None
     if match is None and lowered.endswith(_METHOD_SUFFIXES):
         match = _METHOD.match(line)
     return match["name"] if match else None
@@ -369,8 +380,8 @@ def build(
     diff: str, files: Mapping[str, str], unread: Collection[str] = ()
 ) -> TouchMap:
     """The map from the diff and the head tree's text files (path -> text).
-    `unread` are the changed files the head tree has but `files` does not:
-    what they define is unknown."""
+    `unread` are the changed code files the head tree has but `files` does
+    not: what they define is unknown."""
     added, removed = _diff_lines(diff)
     symbols: list[tuple[str, str]] = []
     for path, lines in added.items():
@@ -452,13 +463,15 @@ def _gone(
     unread: Collection[str],
 ) -> list[tuple[str, str]]:
     """(file, name) for each name a removed line defined that no changed
-    file defines at head: deleted or renamed away, not moved or edited. A
-    file that is at head but was not read says nothing about its names: they
-    may be there still (#1532)."""
+    file defines at head: deleted or renamed away, not moved or edited. None
+    when a changed file was not read: a name may be there still, or have moved
+    there (#1532)."""
+    if unread:
+        return []
     candidates = [
         (path, name)
         for path, lines in removed.items()
-        if path not in unread and not _is_data(path) and _kind(path) == 0
+        if not _is_data(path) and _kind(path) == 0
         for name in removed_symbols(path, lines)
         if not (path.endswith(".py") and name.startswith("_"))
     ]
@@ -575,7 +588,11 @@ def touch_map_block(
     if head.problem is not None:
         return None, (Omission(TOUCH_MAP_SOURCE, "head tree", head.problem),)
     omissions: list[Omission] = []
-    unread = [p for p in head.unread if p.lower().endswith(_CODE_SUFFIXES)]
+    unread = [
+        path
+        for path in head.unread
+        if _kind(path) != 2 and not path.lower().endswith(_NO_CODE_SUFFIXES)
+    ]
     if unread:
         shown = ", ".join(unread[:NAMES_PER_LINE])
         more = len(unread) - NAMES_PER_LINE
@@ -585,7 +602,8 @@ def touch_map_block(
                 f"{MAX_SCANNED_FILE_BYTES // 1024} KB of text per file",
                 f"changed file(s) not read, over the size or not text: {shown}"
                 + (f" and {more} more" if more > 0 else "")
-                + "; what they define and which files use it is not listed",
+                + "; what they define, which files use it and which names the "
+                "change removed is not listed",
             )
         )
     if head.cut:
@@ -597,7 +615,7 @@ def touch_map_block(
                 "head tree; uses in later files are not listed",
             )
         )
-    touch = build(diff, head.files, head.unread)
+    touch = build(diff, head.files, unread)
     if not touch.links and not touch.neighbors and not touch.stale:
         return None, tuple(omissions)
     text, dropped = _capped(render(touch), TOUCH_MAP_CHARS)
