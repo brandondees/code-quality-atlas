@@ -8,6 +8,7 @@ against a real server too."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import threading
@@ -757,6 +758,47 @@ def test_an_outage_the_workers_lease_outlasts_does_not_lose_the_run(tmp_path):
     """#1523: the coordinator gave up after 30 seconds, while the worker,
     whose lease lasts 90, ran the review to its end for nobody."""
     assert _Outage(tmp_path, 60, done=80).run().ok
+
+
+def test_a_failed_renewal_is_tried_again_before_the_lease_lapses(tmp_path, monkeypatch):
+    """The store is down for 70 seconds, from 14 seconds after the last
+    renewal. Waiting a whole `RENEW_S` after each failure let the lease
+    lapse with the store back."""
+    monkeypatch.setattr(sd, "LEDGER_CHECK_S", 0.001)
+    sd_state["worker"] = tmp_path
+    store, finished = FakeDispatch(), threading.Event()
+    store.submit(EVENT, b"", _token())
+    claim = store.claim("w1")
+    assert claim is not None
+    renewals: list[float] = []
+    renew = store.renew
+
+    def flaky(claim, chunks, lease_s=sd.LEASE_S, **kwargs):
+        if 29 <= store.now < 99:
+            raise sd.DispatchError("down")
+        stop = renew(claim, chunks, lease_s, **kwargs)
+        renewals.append(store.now)
+        if store.now >= 99:
+            finished.set()
+        return stop
+
+    store.renew = flaky
+
+    def clock() -> float:
+        store.now += 0.5
+        return store.now
+
+    sd.run_claimed(
+        store,
+        _writing_runner(block=lambda cancel: finished.wait(20)),
+        tmp_path,
+        claim,
+        stop=threading.Event(),
+        clock=clock,
+        log=lambda line: None,
+    )
+    assert store.rows[1]["state"] == sd.DONE
+    assert max(b - a for a, b in itertools.pairwise(renewals)) < sd.LEASE_S
 
 
 def test_an_outage_longer_than_the_lease_ends_the_review(tmp_path):

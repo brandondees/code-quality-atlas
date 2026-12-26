@@ -126,8 +126,8 @@ CLAIM_FAIL_EXIT_S = 300.0
 # is sent within this long rather than at the next renewal, so a worker
 # that dies right after a create has most likely already sent it.
 LEDGER_CHECK_S = 1.0
-# After a failed renewal, how long a pending Sprite record waits before
-# the next early attempt (a due renewal still goes on time).
+# How long after a failed renewal the next one goes. Waiting RENEW_S again
+# could let the lease lapse after the store is back.
 RENEW_RETRY_S = 5.0
 # How long a queued run may wait for a worker before the coordinator
 # gives it up, on top of the review's own deadline.
@@ -1056,7 +1056,7 @@ def run_claimed(
     )
     thread.start()
     lost = False
-    renewed = clock()
+    renew_at = clock() + renew_s
     retry_at = 0.0
     while thread.is_alive():
         thread.join(min(LEDGER_CHECK_S, renew_s))
@@ -1066,12 +1066,12 @@ def run_claimed(
             break
         # A new Sprite record goes at once; the rest waits for the
         # renewal it rides on.
-        # After a failed renewal a pending record waits RENEW_RETRY_S, so
+        # After a failed renewal everything waits RENEW_RETRY_S, so
         # a store outage is not retried (and reconnected) every second.
         early = ledger.pending and clock() >= retry_at
-        if clock() - renewed < renew_s and not early:
+        if clock() < renew_at and not early:
             continue
-        renewed = clock()
+        renew_at = clock() + renew_s
         try:
             if store.renew(claim, take_chunks(tails), lease_s):
                 cancel.set()
@@ -1084,6 +1084,7 @@ def run_claimed(
             # sent are read again next time from the same offsets.
             log(f"atlas-reviewer worker: {exc}")
             retry_at = clock() + RENEW_RETRY_S
+            renew_at = min(renew_at, retry_at)
             for tail in tails:
                 tail.rewind()
     thread.join()

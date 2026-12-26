@@ -187,8 +187,8 @@ because its queue re-runs those jobs; that assumes one service Machine,
 as the deploy keeps it. A cancel that cannot be written is logged, and a
 row nothing has renewed for a day is purged at the next submit. A worker
 exits after 60 seconds with nothing to claim. While the database is down,
-both sides keep trying for 90 seconds, so an outage the worker's lease
-outlasts costs no review.
+both sides keep trying for 90 seconds, so an outage of up to
+about 70 seconds costs no review.
 
 A worker holds no per-run credentials of its own (D1232): no App key
 and no model key. It still needs `DATABASE_URL`, to claim runs, and the
