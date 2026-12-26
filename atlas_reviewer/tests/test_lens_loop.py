@@ -2850,6 +2850,58 @@ def test_the_fits_wait_ends_at_the_lens_deadline():
     assert stopped[0] is Cause.BUDGET
 
 
+def test_a_fit_waits_again_when_the_first_settle_makes_too_little_room():
+    """Two calls in flight: the first to settle frees three cents, and the
+    fit still has the second to wait for."""
+    spend = _near_the_cap()
+    assert spend.reserve(Decimal("0.04")) is None
+
+    def one_after_the_other():
+        spend.settle(Decimal("0.04"), Decimal("0.01"))
+        time.sleep(0.3)
+        assert spend.calls == 3
+        spend.settle(Decimal("0.50"), Decimal("0.02"))
+
+    placed, waited = _reserved_while(spend, one_after_the_other)
+    assert waited
+    assert placed.request.max_output_tokens == 520
+
+
+def test_a_fit_stops_waiting_once_no_settle_can_help():
+    """A call that costs its whole worst case frees nothing, and leaves
+    less for the one still in flight to free."""
+    spend = _near_the_cap()
+    assert spend.reserve(Decimal("0.04")) is None
+    stopped, waited = _reserved_while(
+        spend, lambda: spend.settle(Decimal("0.50"), Decimal("0.50"))
+    )
+    assert waited
+    assert stopped[0] is Cause.BUDGET
+    assert "under min_output_tokens 100" in stopped[1]
+
+
+@pytest.mark.parametrize(
+    ("settled", "in_flight"),
+    [("0.45", "0.50"), ("0.05", "0.90")],
+    ids=["for a fitted call", "for the whole call"],
+)
+def test_room_that_comes_at_the_deadline_places_no_call(settled, in_flight):
+    """The settle and the lens's deadline come together, and a paid call
+    must not start after it."""
+    spend, clock = _near_the_cap(settled, in_flight), FakeClock()
+
+    def together():
+        with spend._lock:  # what `settle` does, in one step with the clock
+            clock.advance(60)
+            spend.committed_usd -= Decimal(in_flight)
+            spend._settled.notify_all()
+
+    stopped, waited = _reserved_while(spend, together, clock=clock, wait_until=60)
+    assert waited
+    assert stopped[0] is Cause.BUDGET
+    assert spend.committed_usd == spend.settled_usd
+
+
 def test_a_priced_response_the_turn_rejected_settles_at_its_cost(tmp_path):
     """D92's fix round: a served call whose response priced and whose turn
     then failed settles at the parsed cost -- the real bill -- not at $0
@@ -6875,7 +6927,7 @@ def test_an_accepted_answer_is_reopened_only_while_a_turn_is_left(
     assert ("evidence-landed" in outcome.nudges) is revised
 
 
-def _slow_tests(monkeypatch, clock, seconds):
+def _slow_tests(monkeypatch, clock, seconds, status=Status.OK):
     """`run_tests` takes `seconds` on the lens's clock and runs nothing."""
     from atlas_reviewer import lens_loop
 
@@ -6887,7 +6939,7 @@ def _slow_tests(monkeypatch, clock, seconds):
             return real(job, bridge, call, p)
         ran.append(clock.monotonic())
         clock.advance(seconds)
-        p.tools.append(ToolUse(call.tool, "{}", Status.OK.name))
+        p.tools.append(ToolUse(call.tool, "{}", status.name))
         return "1 passed"
 
     monkeypatch.setattr(lens_loop, "_tool", slow)
@@ -6962,6 +7014,35 @@ def test_the_first_test_run_of_a_turn_runs_however_little_time_is_left(
         limits=replace(LIMITS, lens_wall_s=600, review_wall_s=800), deadline=800,
     )  # fmt: skip
     assert len(ran) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "seconds", "runs"),
+    [
+        (Status.REJECTED, 0.0, 2),
+        (Status.OVER_SESSION_LIMIT, 0.0, 2),
+        (Status.UNAVAILABLE, 0.0, 2),
+        # The runner was lost under the command: the time is gone.
+        (Status.UNAVAILABLE, 90.0, 1),
+        (Status.TIMED_OUT, 90.0, 1),
+    ],
+)
+def test_a_call_that_ran_nothing_is_not_the_turns_first_long_call(
+    tmp_path, monkeypatch, status, seconds, runs
+):
+    clock = FakeClock()
+    ran = _slow_tests(monkeypatch, clock, seconds, status)
+
+    def late(request):
+        clock.advance(450.0)
+        return tools(("run_tests", {}), ("run_tests", {}))
+
+    model = _TimedModel([READ_ALL, late, final()], timeout_s=60.0)
+    attempt(
+        tmp_path, [], model=model, clock=clock, tool_limits=SLOW_TOOLS,
+        limits=replace(LIMITS, lens_wall_s=600, review_wall_s=800), deadline=800,
+    )  # fmt: skip
+    assert len(ran) == runs
 
 
 def test_each_empty_pass_is_named_beside_one_with_evidence():

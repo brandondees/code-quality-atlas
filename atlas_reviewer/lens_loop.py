@@ -1897,50 +1897,51 @@ class Spend:
                 return self._reservation_stop(projected)
             if clock is None or wait_until is None:
                 return self._reservation_stop(projected)
-            self._wait_for_settle(
+            if not self._wait_for_settle(
                 lambda: (
                     self.committed_usd + worst_usd <= cap
                     or self.settled_usd + worst_usd > cap
                 ),
                 clock,
                 wait_until,
-            )
-            if self._halted.is_set():
-                # The wait ended on the halt, not on room: nothing commits
-                # (D92's fix round).
+            ):
+                # The wait ended on the halt or on the wall, not on room:
+                # nothing commits (D92's fix round).
                 return self._reservation_stop(projected)
             projected = self.committed_usd + worst_usd
             if projected > cap:
-                # Out of wait: either the wall ran out with settles still
-                # owing, or the review halted. Spend never passes the cap.
+                # The settles left no room for it. Spend never passes the cap.
                 return self._reservation_stop(projected)
         self.calls += 1
         self.committed_usd += worst_usd
         return None
 
-    def wait_for_more(self, left: Decimal, clock: Clock, wait_until: float) -> bool:
-        """Wait, as a reservation does, until more than ``left`` of the
-        reservation is free because a call in flight settled. False when
-        none did: nothing is in flight, the wait ran out, or the review
-        halted."""
+    def wait_for_room(
+        self, room: tuple[Decimal, Decimal], clock: Clock, wait_until: float
+    ) -> bool:
+        """Wait, as a reservation does, until a call in flight settled:
+        more is free than ``room`` says, or the calls still in flight can
+        free less (`room`'s two figures). False when the wait ran out or
+        the review halted."""
+        left, most = room
         cap = self.limits.reservation_usd
         with self._lock:
-            self._wait_for_settle(
+            return self._wait_for_settle(
                 lambda: (
-                    cap - self.committed_usd > left
-                    or self.committed_usd <= self.settled_usd
+                    cap - self.committed_usd > left or cap - self.settled_usd < most
                 ),
                 clock,
                 wait_until,
             )
-            return not self._halted.is_set() and cap - self.committed_usd > left
 
     def _wait_for_settle(
         self, done: Callable[[], bool], clock: Clock, wait_until: float
-    ) -> None:
-        """Wait for in-flight calls to settle until `done`, bounded by the review
+    ) -> bool:
+        """Wait for in-flight calls to settle until `done`, and say whether
+        it was, bounded by the review
         wall: `wait_until` is the caller's wall deadline on `clock`'s own
-        scale, and the wait ends when that wall passes. A settle (or a
+        scale, and the wait ends when that wall passes, `done` or not,
+        because no call may start after it. A settle (or a
         halt) wakes the wait; each wake re-checks the room under the held
         lock. The real-time backstop arms only when the review clock
         itself shows no progress across wakeups -- a stopped test clock,
@@ -1951,12 +1952,12 @@ class Spend:
         last_seen = clock.monotonic()
         while True:
             if self._halted.is_set():
-                return
-            if done():
-                return
+                return False
             now = clock.monotonic()
             if now >= wait_until:
-                return
+                return False
+            if done():
+                return True
             if now > last_seen:
                 # The clock is moving: the wall bounds this wait, and a
                 # stalled-clock backstop, if one was armed, disarms.
@@ -1965,7 +1966,7 @@ class Spend:
                 real_deadline = time.monotonic() + BACKPRESSURE_REAL_LIMIT_S
             last_seen = now
             if real_deadline is not None and time.monotonic() >= real_deadline:
-                return
+                return False
             self._settled.wait(BACKPRESSURE_SLICE_S)
 
     @property
@@ -2030,11 +2031,12 @@ class Spend:
         with self._lock:
             return self.limits.reservation_usd - self.committed_usd
 
-    def left_when_settled(self) -> Decimal:
-        """What the reservation has left at most once the calls in flight
-        settle."""
+    def room(self) -> tuple[Decimal, Decimal]:
+        """What the reservation has left now, and what it has left at most
+        once the calls in flight settle."""
         with self._lock:
-            return self.limits.reservation_usd - self.settled_usd
+            cap = self.limits.reservation_usd
+            return cap - self.committed_usd, cap - self.settled_usd
 
     def settle(self, worst_usd: Decimal, actual_usd: Any) -> None:
         """Settle a sent call: to its reported cost when that is a cost,
@@ -2673,22 +2675,22 @@ def _fit_to_reservation(
 
     What is left counts the worst cases of the calls in flight, many times
     what they cost. When the cap would reach the floor without them, the fit
-    waits for one to settle, until `wait_until` at most, and tries again
+    waits for one to settle, and tries again, until `wait_until` at most
     (#1511)."""
     floor = spend.limits.min_output_tokens
     while True:
-        left = spend.left()
+        if clock.monotonic() >= wait_until:
+            return refused
+        left, most = room = spend.room()
         try:
             cap = model.output_tokens_within(request, left)
-            if cap >= floor or (
-                model.output_tokens_within(request, spend.left_when_settled()) < floor
-            ):
+            if cap >= floor or model.output_tokens_within(request, most) < floor:
                 break
         except LimitRefused:
             return refused
         except BoundaryError as exc:
             return _fit_stopped(refused, left, f"could not be fitted ({exc})")
-        if not spend.wait_for_more(left, clock, wait_until):
+        if not spend.wait_for_room(room, clock, wait_until):
             break
     if cap < floor:
         # D68's stop text is kept: the derivation's configured value and
@@ -4224,9 +4226,10 @@ def _run_turn_tools(
                 results.append(DEFERRED_PAGE_NOTE)
                 continue
             placed = len(p.turn_pages)
+            began = clock.monotonic()
             results.append(_tool(job, bridge, call, p))
             if turn_clock is not None:
-                turn_clock.ran(p.tools[-1])
+                turn_clock.ran(p.tools[-1], clock.monotonic() - began)
             for slot in p.turn_pages[placed:]:
                 slot.index = len(results) - 1
     except DeadlineExceededError as exc:
@@ -4262,8 +4265,14 @@ class _TurnClock:
         needs = self.bridge.call_time_s(tool)
         return needs > 0 and self.clock.monotonic() + needs > self.until
 
-    def ran(self, use: ToolUse) -> None:
-        if use.status != Status.REJECTED.name and self.bridge.call_time_s(use.tool):
+    def ran(self, use: ToolUse, seconds: float) -> None:
+        """Count a long call that started a command. A refused one did not;
+        `UNAVAILABLE` is either a refusal, which is immediate, or a command
+        whose runner was lost."""
+        refused = use.status in (Status.REJECTED.name, Status.OVER_SESSION_LIMIT.name)
+        if use.status == Status.UNAVAILABLE.name and seconds < 1:
+            refused = True
+        if not refused and self.bridge.call_time_s(use.tool):
             self.spent = True
 
 
