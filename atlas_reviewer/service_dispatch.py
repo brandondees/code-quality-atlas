@@ -94,6 +94,7 @@ from atlas_reviewer.service_run import (
     ReviewRun,
     RunConfig,
     RunSecrets,
+    RunTrace,
     make_runner,
     round_log_path,
     run_dir,
@@ -824,6 +825,7 @@ class RemoteRunner:
     def __call__(self, event: PrEvent, cancel: threading.Event) -> ReviewRun:
         mirror = RunMirror(self._state_root, event)
         make_private_dirs(run_dir(self._state_root, event))
+        trace = RunTrace(run_dir(self._state_root, event))
         try:
             round_log = mirror.path(ROUND_LOG).read_bytes()
         except FileNotFoundError:
@@ -848,7 +850,12 @@ class RemoteRunner:
             self._registry.put(token, inputs, refresh)
         try:
             lens_ledger = _lens_ledger(mirror.path(LENS_LEDGER))
-            return self._dispatch(event, cancel, mirror, round_log, token, lens_ledger)
+            run = self._dispatch(event, cancel, mirror, round_log, token, lens_ledger)
+            if run.ok or run.stderr_tail or run.events_trail:
+                return run
+            # The worker's own account is lost with the worker: what it sent
+            # before that is in the copy here (#1378).
+            return trace.explain(run)
         finally:
             if self._registry is not None:
                 self._registry.drop(token)

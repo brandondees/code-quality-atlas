@@ -57,7 +57,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +78,7 @@ from atlas_reviewer.funding import (
     FundingChoice,
     active_choice,
 )
+from atlas_reviewer.head_change import PROGRESS_PHASE
 from atlas_reviewer.installation_store import InstallationStoreError
 from atlas_reviewer.ledger import make_private_dirs
 from atlas_reviewer.lens_contract import Attribution, Route, Severity, Valence
@@ -743,17 +744,18 @@ class ReviewRun:
     into the service JSONL and stderr, on the volume -- is what makes an
     incident reconstructible after the fact."""
     stderr_tail: str = ""
-    """The end of the review child's stderr, set only when the child
+    """The end of what this run's child wrote to stderr, set when a child
+    was started and nothing of its review is posted (#1378), and when it
     exited cleanly and wrote a draft in which no lens ran. Such a review
-    posts as incomplete with nothing in the draft saying why, and the
-    child's stderr sits on the volume where only a shell reads it; the
-    worker relays this tail into the service log so the operator reads
-    the cause there."""
+    posts as incomplete with nothing in the draft saying why. Either way the
+    run directory is dropped, and the worker relays this tail into the
+    service log so the operator reads the cause there."""
     events_trail: tuple[dict[str, Any], ...] = ()
     """The tail of the review child's own event trail for this run, set
-    on the same case as `stderr_tail`: a child that finishes clean and
+    on the same cases as `stderr_tail`: a child that finishes clean and
     silent with no lens run says why only in its events file. Each entry
-    is one event cut to its scalar fields, oldest first."""
+    is one event cut to its scalar fields, oldest first, the last progress
+    record among them, so the log says how far a stopped review was."""
 
 
 def run_dir(root: Path, event: PrEvent) -> Path:
@@ -999,6 +1001,7 @@ def make_runner(
         # failures after this offset are this run's own; everything
         # before it belongs to an earlier attempt of the same head.
         offsets = launch_offsets(*event_files)
+        trace = RunTrace(directory)
         argv = review_argv(config, directory, event, tenant=tenant)
         token, mint_error = mint(env, event)
         if mint_error:
@@ -1028,72 +1031,54 @@ def make_runner(
                 clock=clock,
             )
         failures = sprites_failures(*event_files, start_offsets=offsets)
-        if code == _DEADLINE_EXIT:
-            return ReviewRun(
-                False,
-                error="review deadline",
-                reason=DEADLINE,
-                sprites_failures=failures,
-            )
-        if code is None or cancel.is_set():
-            return ReviewRun(
-                False,
-                error="superseded",
-                reason=SUPERSEDED,
-                sprites_failures=failures,
-            )
-        if code not in POSTABLE_EXITS:
-            return ReviewRun(
-                False,
-                error=f"review exited {code}: {_tail(stderr_path)}",
-                reason=_EXIT_REASONS.get(code, INTERNAL_ERROR),
-                sprites_failures=failures,
-            )
-        if not draft_path.is_file():
-            return ReviewRun(
-                False,
-                error=f"review exited {code} without a draft: {_tail(stderr_path)}",
-                reason=INTERNAL_ERROR,
-                sprites_failures=failures,
-            )
-        try:
-            draft = draft_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            return ReviewRun(
-                False,
-                error=f"could not read the draft: {type(exc).__name__}",
-                reason=INTERNAL_ERROR,
-                sprites_failures=failures,
-            )
-        try:
-            report = summarize_draft(draft, expect=config.mode)
-        except Exception as exc:  # noqa: BLE001 -- a draft this service cannot read must not post
-            return ReviewRun(
-                False,
-                error=(
-                    f"draft parse failed: {type(exc).__name__}: {exc}; "
-                    f"stderr: {_tail(stderr_path)}"
-                ),
-                reason=INTERNAL_ERROR,
-                sprites_failures=failures,
-            )
-        return ReviewRun(
-            True,
-            report,
-            sprites_failures=failures,
-            stderr_tail=(
-                _tail(stderr_path, _NO_LENS_STDERR_KEPT)
-                if not report.lenses_run
-                else ""
-            ),
-            events_trail=(
-                events_trail(*event_files, start_offsets=offsets)
-                if not report.lenses_run
-                else ()
-            ),
-        )
+        return _outcome(code, cancel.is_set(), draft_path, config.mode, trace, failures)
 
     return run
+
+
+def _outcome(
+    code: int | None,
+    cancelled: bool,
+    draft_path: Path,
+    mode: str,
+    trace: RunTrace,
+    failures: tuple[dict[str, Any], ...],
+) -> ReviewRun:
+    """What the ended child's exit code and draft come to."""
+
+    def stopped(error: str, reason: str) -> ReviewRun:
+        run = ReviewRun(False, error=error, reason=reason, sprites_failures=failures)
+        return trace.explain(run)
+
+    if code == _DEADLINE_EXIT:
+        return stopped("review deadline", DEADLINE)
+    if code is None or cancelled:
+        return stopped("superseded", SUPERSEDED)
+    if code not in POSTABLE_EXITS:
+        return stopped(
+            f"review exited {code}: {trace.stderr_tail()}",
+            _EXIT_REASONS.get(code, INTERNAL_ERROR),
+        )
+    if not draft_path.is_file():
+        return stopped(
+            f"review exited {code} without a draft: {trace.stderr_tail()}",
+            INTERNAL_ERROR,
+        )
+    try:
+        draft = draft_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return stopped(
+            f"could not read the draft: {type(exc).__name__}", INTERNAL_ERROR
+        )
+    try:
+        report = summarize_draft(draft, expect=mode)
+    except Exception as exc:  # noqa: BLE001 -- a draft this service cannot read must not post
+        return stopped(
+            f"draft parse failed: {type(exc).__name__}: {exc}; "
+            f"stderr: {trace.stderr_tail()}",
+            INTERNAL_ERROR,
+        )
+    return trace.explain(ReviewRun(True, report, sprites_failures=failures))
 
 
 @contextmanager
@@ -2045,18 +2030,48 @@ def _write_event(path: Path, event: PrEvent) -> None:
         handle.write(json.dumps(payload))
 
 
-# How much of the child's stderr a review in which no lens ran carries
-# into the service log: enough for a traceback or a stop reason, bounded
-# so a noisy child cannot balloon the log.
-_NO_LENS_STDERR_KEPT = 4000
+# How much of the child's stderr a review that ends with no lens result
+# carries into the service log: enough for a traceback or a stop reason,
+# bounded so a noisy child cannot balloon the log.
+_STDERR_KEPT = 4000
 
 
-def _tail(path: Path, limit: int = 500) -> str:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return text[-limit:]
+class RunTrace:
+    """What one run leaves in its directory of what it was doing. Made
+    before the run starts: `stderr.txt` and the events files are appended to
+    across a head's runs, and what they hold by then is an earlier one's."""
+
+    def __init__(self, directory: Path) -> None:
+        self._stderr = directory / "stderr.txt"
+        events = directory / "events.jsonl"
+        self._events = (events.with_name(events.name + ".1"), events)
+        (self._stderr_at,) = launch_offsets(self._stderr)
+        self._events_at = launch_offsets(*self._events)
+
+    def stderr_tail(self, limit: int = 500) -> str:
+        try:
+            with self._stderr.open("rb") as handle:
+                handle.seek(self._stderr_at)
+                text = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+        return text[-limit:]
+
+    def explain(self, run: ReviewRun) -> ReviewRun:
+        """``run`` with the end of its stderr and of its events (#1378), unless
+        lenses ran and its draft speaks for it. One a newer push stopped needs
+        little explaining, so its trail is short."""
+        if run.report is not None and run.report.lenses_run:
+            return run
+        superseded = run.reason == SUPERSEDED
+        kept = _SUPERSEDED_TRAIL_KEPT if superseded else _EVENTS_TRAIL_KEPT
+        return replace(
+            run,
+            stderr_tail=self.stderr_tail(_STDERR_KEPT),
+            events_trail=events_trail(
+                *self._events, start_offsets=self._events_at, kept=kept
+            ),
+        )
 
 
 # How many of one run's Sprites failure events the relay carries into the
@@ -2120,22 +2135,27 @@ def sprites_failures(
     return tuple(failures)
 
 
-# How many of one run's events the no-lens relay carries, and how much
-# of any one text value: enough to read the child's last steps, bounded
-# so a noisy child cannot balloon the service log.
+# How many of one run's events the relay of a review with no result
+# carries, and how much of any one text value: enough to read the child's
+# last steps, bounded so a noisy child cannot balloon the service log.
 _EVENTS_TRAIL_KEPT = 40
+_SUPERSEDED_TRAIL_KEPT = 5
 _EVENTS_TEXT_KEPT = 300
 
 
 def events_trail(
-    *paths: Path, start_offsets: Sequence[int] | None = None
+    *paths: Path,
+    start_offsets: Sequence[int] | None = None,
+    kept: int = _EVENTS_TRAIL_KEPT,
 ) -> tuple[dict[str, Any], ...]:
-    """The last `_EVENTS_TRAIL_KEPT` events of this run's span of the
-    child's events files, oldest first, each cut to its scalar fields
-    with text trimmed. The span is anchored at the launch offsets like
+    """The last ``kept`` events of this run's span of the child's events
+    files, oldest first, each cut to its scalar fields with text trimmed.
+    The last progress record (lenses done, calls, dollars) stands before
+    them when it is older than they are. The span is anchored at the launch offsets like
     `sprites_failures`. A file or line that cannot be read contributes
     nothing: evidence, not a gate."""
-    trail: deque[dict[str, Any]] = deque(maxlen=_EVENTS_TRAIL_KEPT)
+    trail: deque[dict[str, Any]] = deque(maxlen=kept)
+    progress: dict[str, Any] | None = None
     offsets = (0,) * len(paths) if start_offsets is None else tuple(start_offsets)
     for path, offset in zip(paths, offsets, strict=True):
         try:
@@ -2151,16 +2171,17 @@ def events_trail(
                 continue
             if not isinstance(data, dict):
                 continue
-            trail.append(
-                {
-                    str(key): value[:_EVENTS_TEXT_KEPT]
-                    if isinstance(value, str)
-                    else value
-                    for key, value in data.items()
-                    if isinstance(value, (str, int, float, bool))
-                }
-            )
-    return tuple(trail)
+            entry = {
+                str(key): value[:_EVENTS_TEXT_KEPT] if isinstance(value, str) else value
+                for key, value in data.items()
+                if isinstance(value, (str, int, float, bool))
+            }
+            trail.append(entry)
+            if entry.get("phase") == PROGRESS_PHASE:
+                progress = entry
+    if progress is None or any(entry is progress for entry in trail):
+        return tuple(trail)
+    return (progress, *trail)
 
 
 def launch_offsets(*paths: Path) -> tuple[int, ...]:

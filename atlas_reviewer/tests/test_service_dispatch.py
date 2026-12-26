@@ -840,6 +840,44 @@ def test_a_lapsed_lease_fails_the_review(tmp_path):
     )
 
 
+def test_a_run_whose_worker_is_lost_says_what_it_was_doing(tmp_path):
+    """#1378: the worker's own account goes with the worker, and what it had
+    sent is in the run directory, which is dropped."""
+    store = FakeDispatch()
+    directory = run_dir(tmp_path, EVENT)
+    directory.mkdir(parents=True)
+    (directory / "stderr.txt").write_bytes(b"an earlier run\n")
+
+    def sleeper(seconds):
+        if store.rows[1]["state"] == sd.QUEUED:
+            claim = store.claim("w1", lease_s=10)
+            sent = [
+                sd.Chunk("events.jsonl", 0, b'{"step": "lens settled"}\n'),
+                sd.Chunk("stderr.txt", 0, b"out of memory\n"),
+            ]
+            store.renew(claim, sent, 10)
+        store.now += 30
+
+    runner = sd.RemoteRunner(store, tmp_path, deadline_s=600, poll_s=1, sleeper=sleeper)
+    run = runner(EVENT, threading.Event())
+    assert run.reason == service_status.WORKER_LOST
+    assert run.events_trail == ({"step": "lens settled"},)
+    assert run.stderr_tail == "out of memory\n"
+
+
+def test_the_workers_own_account_is_not_replaced(tmp_path):
+    store = FakeDispatch()
+
+    def sleeper(seconds):
+        claim = store.claim("w1")
+        told = ReviewRun(False, error="x", stderr_tail="the worker's")
+        chunk = sd.Chunk("stderr.txt", 0, b"the copy's")
+        store.finish(claim, sd.run_to_json(told), [chunk])
+
+    runner = sd.RemoteRunner(store, tmp_path, deadline_s=60, poll_s=1, sleeper=sleeper)
+    assert runner(EVENT, threading.Event()).stderr_tail == "the worker's"
+
+
 def test_the_deadline_cancels_a_claimed_run(tmp_path):
     store = FakeDispatch()
     ticks = iter(range(0, 100_000, 50))

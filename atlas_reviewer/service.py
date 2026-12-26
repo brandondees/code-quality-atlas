@@ -2613,9 +2613,10 @@ class Worker:
         )
 
     def _relay_stderr(self, run: ReviewRun, fields: dict[str, str | int]) -> None:
-        """A review that finished with no lens run posts as incomplete
-        and its draft names no cause; the child's stderr tail, scrubbed
-        on the way in, is the cause. Evidence, not a gate: a sink that
+        """A review that posts nothing, or finished with no lens run and
+        posts as incomplete, names no cause; the child's stderr tail and its
+        last events, scrubbed on the way in, do, and the run directory that
+        holds them is dropped. Evidence, not a gate: a sink that
         cannot take the record must not cost the review its outcome."""
         try:
             if run.stderr_tail:

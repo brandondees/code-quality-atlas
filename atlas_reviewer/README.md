@@ -685,7 +685,10 @@ offset each events file stood at when the child launched, so a retry
 attempt's own failures are relayed and an earlier attempt's are not,
 whatever the run wrote in between; a relayed failure is per-call
 evidence and is recorded even when a later retry of the same call
-succeeded.
+succeeded. A review that posts nothing (killed, past its deadline, no
+usable draft, superseded), or in which no lens ran, also relays the end of
+its child's stderr and its last events, `review stderr` and `review event`
+in the same log, with the last progress record among them (#1378).
 
 The follow-up review of a kept head is a **delta review** (`delta.py`).
 Its subject is still the whole pull request at the new head — the
