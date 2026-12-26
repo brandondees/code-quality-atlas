@@ -2923,3 +2923,149 @@ def test_sh_shell_is_the_default_shell_and_an_if_that_cannot_skip_is_ignored():
     assert shapes["python3 -m pytest tests_always/ -q"] is False
     assert shapes["python3 -m pytest tests_success/ -q"] is False
     assert shapes["python3 -m pytest tests_cond/ -q"] is True
+
+
+# ------------------------- the directory and environment CI ran in (#1534)
+
+
+def _planned(workflow: str):
+    return grounding_plan({".github/workflows/ci.yml": workflow.encode()})
+
+
+def _runs(run: str, **levels: str) -> tuple[list[str], list[str]]:
+    """The commands a one-step workflow declares, those that run and those
+    the sandbox cannot reproduce."""
+    plan = _planned(
+        f"{levels.get('workflow', '')}\n"
+        f"jobs:\n  test:\n{levels.get('job', '')}\n    steps:\n"
+        f"      - run: |\n"
+        + "".join(f"          {line}\n" for line in run.splitlines())
+        + f"{levels.get('step', '')}\n"
+    )
+    assert plan.unparseable == ()
+    return [c.command for c in plan.commands], [c.command for c in plan.unreproducible]
+
+
+WORKFLOW_DIR = "defaults: {run: {working-directory: backend}}"
+JOB_DIR = "    defaults: {run: {working-directory: web}}"
+
+
+@pytest.mark.parametrize(
+    ("levels", "directory"),
+    [
+        ({"workflow": WORKFLOW_DIR}, "backend"),
+        ({"workflow": WORKFLOW_DIR, "job": JOB_DIR}, "web"),
+        (
+            {
+                "workflow": WORKFLOW_DIR,
+                "job": JOB_DIR,
+                "step": "        working-directory: docs",
+            },
+            "docs",
+        ),
+    ],
+)
+def test_a_command_runs_in_the_directory_ci_resolves_for_it(levels, directory):
+    assert _runs("pytest", **levels) == ([f"cd {directory} && pytest"], [])
+    plan = _planned(
+        "defaults: {run: {working-directory: backend}}\n"
+        "jobs:\n  lint:\n    steps:\n      - run: ruff check .\n"
+    )
+    (scoped,) = scope_commands(plan.commands, {"backend/a.py", "web/b.py"})
+    assert scoped.command.command == (
+        "cd backend && ruff check --force-exclude -- a.py"
+    )
+
+
+def test_a_command_gets_the_env_of_its_workflow_job_and_step():
+    ran, _ = _runs(
+        "pytest",
+        workflow="env: {A: workflow, B: workflow, C: workflow, D: '${{ github.sha }}'}",
+        job="    env: {B: job, C: job, D2: '${{ secrets.X }}', A-B: x, L: [1]}",
+        step="        env: {C: step}",
+    )
+    assert ran == ["export A=workflow B=job C=step; pytest"]
+
+
+def test_a_job_expression_hides_the_value_it_replaces():
+    ran, _ = _runs(
+        "pytest", workflow="env: {A: old}", job="    env: {A: '${{ matrix.a }}'}"
+    )
+    assert ran == ["pytest"]
+
+
+@pytest.mark.parametrize(
+    ("written", "exported"),
+    [
+        ("0", "0"), ("1.50", "1.50"), ("0755", "0755"), ("12:30", "12:30"),
+        ("true", "true"), ("False", "false"), ("yes", "yes"), ("on", "on"),
+        ("", "''"), ("null", "''"), ("'0'", "0"),
+    ],
+)  # fmt: skip
+def test_an_env_value_is_exported_as_github_writes_it(written, exported):
+    ran, _ = _runs("pytest", step=f"        env:\n          V: {written}")
+    assert ran == [f"export V={exported}; pytest"]
+
+
+@pytest.mark.parametrize(
+    ("run", "command"),
+    [
+        ("cd backend\npytest -q", "cd backend && pytest -q"),
+        ("cd backend || exit 1\npytest -q", "cd backend && pytest -q"),
+        ("set -e; cd a\ncd b\npytest", "cd a && cd b && pytest"),
+        ("export X='a b' Y=2\npytest", "export X='a b' Y=2 && pytest"),
+        ("(cd web && true)\npytest", "pytest"),
+        ("echo hi\nmkdir out\npytest", "pytest"),
+        (". .venv/bin/activate\npytest", "pytest"),
+    ],
+)
+def test_a_check_keeps_what_the_steps_earlier_lines_changed(run, command):
+    assert _runs(run) == ([command], [])
+
+
+def test_a_check_after_another_checks_cd_runs_there_too():
+    ran, _ = _runs("cd backend && ruff check .\npytest")
+    assert ran == ["cd backend && ruff check .", "cd backend && pytest"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cd $DIR", "cd `pwd`/x", "cd /opt/x", "cd ~", "cd -", "pushd web",
+        "export PATH=$HOME/bin:$PATH", "export X", "mkdir b && cd b", "cd a | true",
+        "cd a || cd b",
+        "if [ -d a ]; then cd a; fi", "if [ -d a ]\nthen\ncd a\nfi",
+    ],
+)  # fmt: skip
+def test_a_check_after_a_change_the_parse_cannot_carry_is_named(line):
+    """A red result from the wrong directory reads as the change's fault."""
+    assert _runs(f"{line}\npytest") == ([], ["pytest"])
+    assert _runs(f"pytest\n{line}") == (["pytest"], [])
+
+
+def test_a_step_after_that_one_starts_afresh():
+    plan = _planned(
+        "jobs:\n  test:\n    steps:\n"
+        "      - run: |\n          cd backend\n          pushd x\n"
+        "      - run: pytest\n"
+    )
+    assert [c.command for c in plan.commands] == ["pytest"]
+
+
+@pytest.mark.parametrize("word", ["$RUFF_ARGS", "`cat args`", "--exclude=*.pyi"])
+def test_a_command_the_shell_still_fills_in_is_not_rewritten(word):
+    line = f"ruff check {word} ."
+    (scoped,) = scope_commands(_planned(_one(line)).commands, {"a.py"})
+    assert scoped.command.command == line and scoped.scope is Scope.TREE
+
+
+def test_a_line_with_another_check_runs_when_its_linter_has_nothing_to_check():
+    line = "ruff check . && pytest"
+    (scoped,) = scope_commands(_planned(_one(line)).commands, {"a.yaml"})
+    assert scoped.command.command == line and scoped.scope is Scope.TREE
+    (alone,) = scope_commands(_planned(_one("ruff check .")).commands, {"a.yaml"})
+    assert alone.scope is None
+
+
+def _one(line: str) -> str:
+    return f"jobs:\n  test:\n    steps:\n      - run: |\n          {line}\n"

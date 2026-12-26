@@ -491,6 +491,10 @@ def skip_slow(
     return skipped, tuple(command for command in remaining if command not in skipped)
 
 
+_UNREPRODUCIBLE_NOTE = (
+    "the chain provisions or fetches first, or its directory or environment "
+    "comes from the CI run: not reproducible here"
+)
 OWN_ENVIRONMENT_NOTE = "needs its own environment, not reproducible here"
 
 
@@ -738,8 +742,10 @@ def grounding_plan(contents: Mapping[str, bytes]) -> GroundingPlan:
     `run:` steps are read as shell lines -- backslash and operator
     continuations joined first, then each line's `&&`/`||`/`;` segments
     classified, so a `cd package && pytest` step classifies by the check
-    it chains to and runs whole -- with the step's `working-directory` and
-    `env` carried into the command that runs. Identical commands across
+    it chains to and runs whole -- with the step's working directory and
+    `env`, its job's and workflow's included, and what earlier lines of the
+    step changed of them (`_Carried`) carried into the command that runs.
+    Identical commands across
     jobs run once, the first occurrence's. A file that does not parse as
     YAML -- or whose shape the parser cannot read -- is named in the plan,
     not silently skipped, and so is every distinct command past the
@@ -779,18 +785,33 @@ def grounding_plan(contents: Mapping[str, bytes]) -> GroundingPlan:
 
 
 class _WorkflowLoader(yaml.SafeLoader):
-    """`yaml.SafeLoader` without dates. GitHub's workflows have no date
-    type, and PyYAML raises on a value that only looks like one, such as
-    `2024-02-30` (issue #1535)."""
+    """`yaml.SafeLoader` as GitHub reads a workflow. It has no date type,
+    and PyYAML raises on a value that only looks like one, such as
+    `2024-02-30` (issue #1535). `yes` and `on` are plain words, and a number
+    keeps its own text, since a step's `env` exports that text (#1534)."""
 
     yaml_implicit_resolvers = {  # noqa: RUF012 -- PyYAML's own class attribute
         first: [
             (tag, pattern)
             for tag, pattern in resolvers
-            if tag != "tag:yaml.org,2002:timestamp"
+            if tag not in ("tag:yaml.org,2002:timestamp", "tag:yaml.org,2002:bool")
         ]
         for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
     }
+
+    def number_text(self, node: yaml.ScalarNode) -> str:
+        read = self.construct_yaml_float
+        if node.tag == "tag:yaml.org,2002:int":
+            read = self.construct_yaml_int
+        read(node)  # raises on a number that is none
+        return str(node.value)
+
+
+_WorkflowLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool", re.compile("^(?i:true|false)$"), list("tTfF")
+)
+for _number in ("tag:yaml.org,2002:int", "tag:yaml.org,2002:float"):
+    _WorkflowLoader.add_constructor(_number, _WorkflowLoader.number_text)
 
 
 def _workflow_commands(
@@ -838,7 +859,7 @@ def _workflow_commands(
     # `defaults.run.shell`, then the workflow's -- the pipeline rule reads
     # the effective shell, and an override the parse cannot know marks
     # the step.
-    workflow_shell = _defaults_shell(parsed)
+    workflow_shell = _run_default(parsed, "shell")
     commands: list[GroundingCommand] = []
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
@@ -853,7 +874,7 @@ def _workflow_commands(
         # else the job's green conclusion may describe a tree that is not
         # the reviewed head.
         checkout_unproven = not _checkout_tests_the_trigger(job)
-        job_shell = _defaults_shell(job)
+        job_shell = _run_default(job, "shell")
         # A job whose own `continue-on-error` swallows its steps'
         # failures ends green over a red command, so its green conclusion
         # is no command's exit. An unreadable value -- an expression the
@@ -893,7 +914,8 @@ def _workflow_commands(
             # `sh` runs as `sh -e {0}`: errexit on, no pipefail -- the
             # default shell's semantics, so it needs no mark.
             shell_marked = shell is not None and shell not in ("bash", "sh")
-            prefix = _step_prefix(step)
+            prefix = _step_prefix(parsed, job, step)
+            carried = _Carried()
             # Shell control flow (`if`/`for`/`while`/`until`/`case`/
             # `select`) around a check can end the step green without the
             # check having run, so a command on a line inside one is
@@ -916,6 +938,7 @@ def _workflow_commands(
                 chain = _CHAIN_SPLIT.split(line)
                 segments = chain[0::2]
                 separators = chain[1::2]
+                before, carried = carried, carried.after(chain, in_control)
                 classified = next(
                     (
                         (index, found)
@@ -945,7 +968,10 @@ def _workflow_commands(
                 # `CI_EVENT_NAME='${{ github.event_name }}'`, which a
                 # run-line-only check ran as a live command and reported
                 # as a real exit 1.
-                unreproducible = provisions or "${{" in prefix + line
+                # So does an earlier line of the step that changed the
+                # directory or the environment in a way the parse cannot
+                # carry over (#1534).
+                unreproducible = provisions or before.unknown or "${{" in prefix + line
                 # The construct rule, not a literal list: a `||` after the
                 # classified segment runs whatever arm the check's failure
                 # would take, a `;`-chained later segment makes the step's
@@ -979,7 +1005,7 @@ def _workflow_commands(
                 commands.append(
                     GroundingCommand(
                         family,
-                        prefix + line,
+                        prefix + before.prefix + line,
                         tool,
                         path,
                         unreproducible=unreproducible,
@@ -1044,17 +1070,76 @@ def _if_cannot_skip(value: object) -> bool:
     return text.lower() in ("always()", "success()")
 
 
-def _defaults_shell(mapping: Mapping[str, object]) -> str | None:
-    """A mapping's `defaults.run.shell` when it names a string -- the
-    workflow's or a job's own default for its steps' shells."""
+_CHANGES = ("cd", "export", "pushd", "popd")
+# Words that change nothing for the lines after them.
+_CHANGES_NOTHING = frozenset({"echo", "printf", "set", "true", ":"})
+_EXPORT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class _Carried:
+    """What the lines of one `run:` block have done so far to the shell the
+    next one runs in: the block is one shell, and each check runs in a shell
+    of its own. `unknown` once a line did it in a way that cannot be written
+    in front of a later command: a variable, `pushd`, a directory another
+    command of the line had to make."""
+
+    prefix: str = ""
+    unknown: bool = False
+
+    def after(self, chain: Sequence[str], in_control: bool) -> _Carried:
+        segments = [segment.strip() for segment in chain[0::2]]
+        changing = [
+            segment for segment in segments if _change_head(segment) in _CHANGES
+        ]
+        if not changing:
+            return self
+        simple = all(
+            _is_simple_change(segment)
+            or _segment_head(segment) in _CHANGES_NOTHING
+            or _classify(segment) is not None
+            # `cd app || exit 1`
+            or (_segment_head(segment) == "exit" and index > 0)
+            for index, segment in enumerate(segments)
+        )
+        maybe = "|" in chain[1::2] or any(
+            separator == "||" and _change_head(segments[index + 1]) in _CHANGES
+            for index, separator in enumerate(chain[1::2])
+        )
+        if in_control or maybe or not simple:
+            return replace(self, unknown=True)
+        return replace(self, prefix=self.prefix + "".join(f"{c} && " for c in changing))
+
+
+def _change_head(segment: str) -> str:
+    """The segment's command, behind `then`, `do` and the like."""
+    words = segment.split()
+    while words and words[0] in _CONTROL_PREFIXES:
+        words = words[1:]
+    return words[0] if words else ""
+
+
+def _is_simple_change(segment: str) -> bool:
+    """`cd <path>` or `export NAME=value`, with every word plain text."""
+    words = _tokens(segment)
+    if words is None or len(words) < 2 or set("$`#") & set(segment):
+        return False
+    if words[0] == "cd":
+        return len(words) == 2 and not words[1].startswith(("/", "~", "-"))
+    return words[0] == "export" and all(map(_EXPORT_WORD.fullmatch, words[1:]))
+
+
+def _run_default(mapping: Mapping[str, object], name: str) -> str | None:
+    """A mapping's `defaults.run.<name>` when it is a string -- the
+    workflow's or a job's own default for its steps."""
     defaults = mapping.get("defaults")
     if not isinstance(defaults, Mapping):
         return None
     run = defaults.get("run")
     if not isinstance(run, Mapping):
         return None
-    shell = run.get("shell")
-    return shell if isinstance(shell, str) else None
+    value = run.get(name)
+    return value if isinstance(value, str) else None
 
 
 def _pipefail_after(pipefail_on: bool, line: str) -> bool:
@@ -1136,27 +1221,52 @@ def _disables_errexit(run_text: str) -> bool:
     return False
 
 
-def _step_prefix(step: Mapping[str, object]) -> str:
-    """The step's own environment as a shell prefix: a `working-directory`
-    becomes the `cd` the step's runner would have run, and an `env` map
-    becomes the exports its runner would have set, so the command text in
-    the evidence is the command that actually ran. Values are shell-
-    quoted as data; a GitHub expression an uninterpolated workflow still
-    carries runs literally and fails named, never guessed at."""
+def _step_prefix(
+    workflow: Mapping[str, object],
+    job: Mapping[str, object],
+    step: Mapping[str, object],
+) -> str:
+    """The step's environment as a shell prefix: its `working-directory`,
+    or the job's or the workflow's default for it, becomes the `cd` the
+    step's runner would have run, and the three `env` maps, the step's
+    winning, become the exports its runner would have set, so the command
+    text in the evidence is the command that actually ran. Values are
+    shell-quoted as data. A GitHub expression in the step's own values stays
+    in the text, which names the command as not reproducible; one in the
+    job's or the workflow's `env` may have nothing to do with the command, so
+    that name is left out."""
     parts: list[str] = []
     directory = step.get("working-directory")
-    if isinstance(directory, str) and directory.strip():
-        parts.append(f"cd {shlex.quote(directory)} && ")
-    env = step.get("env")
-    if isinstance(env, Mapping):
-        exports = " ".join(
-            f"{key}={shlex.quote(value)}"
-            for key, value in env.items()
-            if isinstance(key, str) and isinstance(value, str)
+    if not (isinstance(directory, str) and directory.strip()):
+        directory = _run_default(job, "working-directory") or _run_default(
+            workflow, "working-directory"
         )
-        if exports:
-            parts.append(f"export {exports}; ")
+    if directory and directory.strip():
+        parts.append(f"cd {shlex.quote(directory)} && ")
+    env: dict[str, str] = {}
+    for level in (workflow, job, step):
+        given = level.get("env")
+        for key, value in given.items() if isinstance(given, Mapping) else ():
+            text = _scalar_text(value)
+            if text is None or not _EXPORT_WORD.fullmatch(f"{key}="):
+                continue
+            env.pop(key, None)
+            if level is step or "${{" not in text:
+                env[key] = text
+    if env:
+        exports = " ".join(f"{key}={shlex.quote(text)}" for key, text in env.items())
+        parts.append(f"export {exports}; ")
     return "".join(parts)
+
+
+def _scalar_text(value: object) -> str | None:
+    """A workflow scalar as the text GitHub sets a variable to; None for a
+    list or a map, which it refuses."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value if isinstance(value, str) else None
 
 
 _SEGMENT_SPLIT = re.compile(r"&&|\|\||;")
@@ -1344,7 +1454,8 @@ def _scoped(
     over its own exclude config, carrying the flag that keeps the repo's
     exclusions the authority. The whole command runs as written when no
     segment is one; a tabled tool with no changed file of its types to
-    check is named as not run; and a file list too long for the exec
+    check is named as not run, unless the line holds another check, and then
+    it runs whole; and a file list too long for the exec
     request falls back to the tree run, named. A segment that does not
     tokenize (unbalanced quoting the shell would also reject) leaves the
     whole command unscoped."""
@@ -1360,6 +1471,10 @@ def _scoped(
         and (not cwd or path.startswith(cwd))
         and _suffix(path) in _TOOL_TYPES.get(tool, frozenset())
     )
+    others = (part for i, part in enumerate(parts) if i % 2 == 0 and i != index)
+    if not files and any(_classify(part) is not None for part in others):
+        # Skipping the line would skip the other check with it.
+        return ScopedCommand(command, Scope.TREE)
     if not files:
         types = ", ".join(sorted(_TOOL_TYPES.get(tool, frozenset())))
         return ScopedCommand(command, None, note=f"no changed {types} file to check")
@@ -1368,6 +1483,9 @@ def _scoped(
     segment = parts[index]
     tokens = _tokens(segment[start:])
     assert tokens is not None
+    if any(set("$`*?[") & set(token) for token in tokens):
+        # The shell fills these in, and the rewrite would quote them (#1534).
+        return ScopedCommand(command, Scope.TREE)
     # A workflow that already writes the end-of-options separator keeps one:
     # the separator is stripped from the pre-file tokens and re-placed once,
     # ahead of the file list -- a second separator behind the flag would
@@ -1707,7 +1825,8 @@ def _plan_gaps(plan: GroundingPlan) -> list[str]:
     if plan.unreproducible:
         lines.append(
             "Checks the sandbox cannot reproduce (their chain provisions or "
-            "fetches first, under deny-all egress), not run: "
+            "fetches first, under deny-all egress, or their directory or "
+            "environment comes from the CI run), not run: "
             + "; ".join(command.command for command in plan.unreproducible)
         )
     if plan.unrecognised:
@@ -1958,10 +2077,7 @@ def grounding_coverage_lines(
     notes = [
         *[(r.command, r.note) for r in not_run],
         *[(c, "past the pass's command cap") for c in outcome.plan.dropped],
-        *[
-            (c, "the chain provisions or fetches first, not reproducible here")
-            for c in outcome.plan.unreproducible
-        ],
+        *[(c, _UNREPRODUCIBLE_NOTE) for c in outcome.plan.unreproducible],
     ]
     if notes:
         lines.append(

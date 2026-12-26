@@ -1566,7 +1566,11 @@ be the truncation of a run a wider bound passes — is shown to no lens
 as the tool's failing result. The commands run with the
 setup-provisioned tools' own bin directory on PATH, so a repo whose
 setup spec installs its linters resolves them the way CI's environment
-does.
+does. Each runs in the directory and with the `env` CI gives it: the
+step's, its job's and its workflow's, and what earlier lines of the same
+step changed with `cd` or `export`. A check whose directory or environment
+the pass cannot work out from the workflow (`cd "$DIR"`, `pushd`) is named
+as not reproducible, not run.
 
 Each command is scoped to what is under review where the tool's own CLI
 takes the file list: a command whose whole-tree form ends in the tree
