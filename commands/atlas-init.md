@@ -209,7 +209,7 @@ exemptions for frozen/legacy/generated paths, or dialing up improvement-nit
 suggestions — there are two ways in, both optional, and neither auto-triggered
 by this command:
 
-- **Template** — copying `templates/preferences-template.md` from the plugin to
+- **Template** — copying `${CLAUDE_PLUGIN_ROOT}/templates/preferences-template.md` to
   `.code-quality-atlas/preferences.md` in the repo root bootstraps a blank,
   hand-authored skeleton (see `docs/team-preferences-overlay.md`).
 - **Inference** — running `/code-quality-atlas:atlas-propose-preferences`

@@ -255,8 +255,9 @@ the default branch, which is usually but not always the base, and reading the
 working tree instead reads whatever the session checked out, which in a
 PR-triggered routine session can be the PR head. If that read **confirms** no
 `REVIEW.md` exists at the base ref (a not-found response), fall back
-to the canonical template at `templates/REVIEW.md` — read it from the plugin
-clone if you can locate it, otherwise fetch it from the source repo with
+to the canonical template — read
+`${CLAUDE_PLUGIN_ROOT}/templates/REVIEW.md` from the installed plugin when that
+path opens (it is a file of the plugin, not of the reviewed repo), otherwise fetch it from the source repo with
 `mcp__github__get_file_contents` (`owner: brandondees`, `repo:
 code-quality-atlas`, `path: templates/REVIEW.md`, `ref:` the commit noted in
 the reviewed repo's own `.claude/skills/.atlas-vendored` at the base ref
@@ -266,7 +267,7 @@ when a repo vendors the suite into itself, otherwise `refs/heads/main`
 (issue #388: prefer the commit the reviewed repo already vetted by
 vendoring over always trusting whatever is at `main`'s HEAD right now) —
 which is a fixed, locatable path that works in web/routine sessions where
-the plugin clone location is unknown. It defines the severity floor per
+no plugin is installed. It defines the severity floor per
 round, the round cap, the approve-on-clean behavior, and what happens to
 findings still open at merge (`unresolved_findings` /
 `unresolved_threshold`, default `note` at `Major`). The repo's own

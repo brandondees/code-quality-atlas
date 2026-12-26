@@ -273,9 +273,19 @@ mean live contention, not staleness this pass already missed.
   reviewed**: re-review — spawn a review subagent (below).
 - **HEAD matches the last head you reviewed**: nothing to do.
 
+**Find the review command first, once per sweep, in this session.** It is a
+file of the plugin, not of the repo under review. Use
+`${CLAUDE_PLUGIN_ROOT}/commands/atlas-review-pr.md` when that path opens. When
+it does not (a web or routine session with no plugin), fetch
+`commands/atlas-review-pr.md` with `mcp__github__get_file_contents` (`owner:
+brandondees`, `repo: code-quality-atlas`, `ref: refs/heads/main`). If neither
+works, spawn no review subagent and report the actual error in step 5: a
+review written from the command's name alone is not that review.
+
 **Review subagent** (`Task` tool, the strongest model your platform offers,
-one per PR): tell it to read and follow
-`commands/atlas-review-pr.md` exactly for that specific PR, and — critically —
+one per PR): give it the absolute path that opened, or the fetched text, since
+a subagent may not have `${CLAUDE_PLUGIN_ROOT}`. Tell it to read and follow
+that command exactly for that specific PR, and — critically —
 to **re-derive the round and ack status itself from GitHub**, not trust
 anything the calling session reports, since the triage pass may be stale by
 the time it runs. It follows that command, including the restack-only
