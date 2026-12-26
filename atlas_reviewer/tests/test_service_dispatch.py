@@ -1038,6 +1038,31 @@ def test_a_finished_review_is_handed_in_after_its_lease_lapsed(tmp_path, monkeyp
     assert b"".join(c.data for _, _, c in store.chunks) == b"0123456789"
 
 
+def test_a_result_refused_on_the_last_try_still_ends_the_run(tmp_path, monkeypatch):
+    """The refusal's own failed result gets a try of its own."""
+    store = FakeDispatch()
+    claim = _claimed(store, tmp_path)
+    store.fail = ["finish"] * (sd.FINISH_ATTEMPTS - 1)
+    finish, refusals = store.finish, [sd.DataRefused("22P05")]
+
+    def refusing(claim, result, chunks):
+        if not store.fail and refusals:
+            raise refusals.pop()
+        finish(claim, result, chunks)
+
+    monkeypatch.setattr(store, "finish", refusing)
+    sd._finish(
+        store,
+        claim,
+        ReviewRun(True, _report()),
+        [],
+        sleeper=lambda s: None,
+        log=lambda line: None,
+    )
+    assert store.rows[claim.run_id]["state"] == sd.DONE
+    assert "22P05" in store.rows[claim.run_id]["result"]["error"]
+
+
 def test_a_finish_that_never_lands_is_named(tmp_path):
     store = FakeDispatch()
     claim = _claimed(store, tmp_path)

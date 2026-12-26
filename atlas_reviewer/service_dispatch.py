@@ -1124,7 +1124,8 @@ def _finish(
     that names the cause, before its lease lapses."""
     result = run_to_json(run)
     refused = False
-    for attempt in range(FINISH_ATTEMPTS):
+    failed_calls = 0
+    while failed_calls < FINISH_ATTEMPTS:
         try:
             while True:
                 chunks = take_chunks(tails)
@@ -1155,8 +1156,9 @@ def _finish(
             log(f"atlas-reviewer worker: {exc}")
             for tail in tails:
                 tail.rewind()
-            if attempt < FINISH_ATTEMPTS - 1:
-                sleeper(min(RENEW_RETRY_S, 2.0 * (2**attempt)))
+            failed_calls += 1
+            if failed_calls < FINISH_ATTEMPTS:
+                sleeper(min(RENEW_RETRY_S, 2.0**failed_calls))
     log(f"atlas-reviewer worker: could not finish run {claim.run_id}")
 
 

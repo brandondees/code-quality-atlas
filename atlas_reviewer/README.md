@@ -188,7 +188,8 @@ as the deploy keeps it. A cancel that cannot be written is logged, and a
 row nothing has renewed for a day is purged at the next submit. A worker
 exits after 60 seconds with nothing to claim. While the database is down,
 both sides keep trying for 90 seconds, so an outage of up to
-about 70 seconds costs no review.
+about 70 seconds costs no review that was already handed to a worker.
+Handing one over is tried once: a failure there ends that review as failed.
 
 A worker holds no per-run credentials of its own (D1232): no App key
 and no model key. It still needs `DATABASE_URL`, to claim runs, and the
