@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from atlas_reviewer import budget
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.ledger import FileLedger
@@ -114,6 +115,63 @@ def test_a_review_superseded_before_the_crash_is_cleared_at_boot(tmp_path):
     assert not left.exists()
     # Its check run would stay in progress for good.
     assert (MINE.head_sha, "superseded") in statuses.told
+
+
+def _full_volume(path, data):
+    raise OSError("disk full")
+
+
+@pytest.mark.parametrize("ledger", ["full volume", "unreadable"])
+def test_a_directory_whose_spend_is_not_booked_stays_for_the_next_boot(
+    tmp_path, monkeypatch, ledger
+):
+    """The directory is the only record of the bill, so it goes only once
+    the bill is in the ledger."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+    assert board.claim() is not None
+    left = _left_run(tmp_path, MINE)
+    board.enqueue(NEXT, at=at(2))
+    spent = _spend(tmp_path).file("o/a")
+    with monkeypatch.context() as patch:
+        if ledger == "unreadable":
+            spent.parent.mkdir()
+            spent.write_text("half a li", encoding="utf-8")
+        else:
+            patch.setattr(budget, "_append_line", _full_volume)
+        _booted(tmp_path, Board(tmp_path / "queue.json"), [])
+    assert left.exists()
+    spent.unlink(missing_ok=True)
+    _booted(tmp_path, Board(tmp_path / "queue.json"), [])
+    assert not left.exists()
+    assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")
+
+
+def test_a_failed_review_keeps_its_directory_while_its_spend_is_not_booked(
+    tmp_path, monkeypatch
+):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+
+    def runner(event, cancel):
+        _left_run(tmp_path, event)
+        return ReviewRun(False, error="no")
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        state_root=tmp_path,
+        spend=_spend(tmp_path),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(budget, "_append_line", _full_volume)
+        worker.run_one()
+    assert board.states() == ((MINE.head_sha, JobState.FAILED),)
+    assert run_dir(tmp_path, MINE).exists()
+    _booted(tmp_path, Board(tmp_path / "queue.json"), [])
+    assert not run_dir(tmp_path, MINE).exists()
+    assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")
 
 
 def test_a_directory_left_between_the_settle_and_its_removal_goes_at_boot(tmp_path):

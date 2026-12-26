@@ -1115,7 +1115,10 @@ and the gap is named on the recovery's telemetry.
 A review that a newer push had superseded when the process died, or one
 that died between its settle and the removal of its run directory, is not
 run again. At boot its spend is booked, once, whatever day it is, its
-runner records go to the ledger `sweep` reads, and the directory goes. A
+runner records go to the ledger `sweep` reads, and the directory goes.
+Every removal of a run directory books the spend first, and a directory
+whose spend the ledger did not take is kept, so that the next claim of the
+head or the next boot books it. A
 service that posts nothing keeps the directory of a finished review.
 
 **Where the total lives.** One append-only

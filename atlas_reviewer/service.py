@@ -1858,11 +1858,12 @@ def _backfill_crashed_spend(
     telemetry: Telemetry | None,
     *,
     maybe_booked: bool = False,
-) -> None:
+) -> bool:
     """Backfill one crashed attempt's committed spend onto the day's
     ledger (r1 review of #773, M1). ``maybe_booked`` says the attempt may
     have settled in the ordinary way, so a record that is already there,
-    or no figure, is no news.
+    or no figure, is no news. False when a figure is there and the ledger
+    did not take it.
 
     A review whose process died before the worker could settle it never
     reached the settle-time spend recording, so its committed spend --
@@ -1887,15 +1888,15 @@ def _backfill_crashed_spend(
     boundary backfills into the recovery day's ledger -- the day the
     retry is admitted under -- which is the same safe direction."""
     if spend is None:
-        return
+        return True
     paths = _progress_paths(state_root, event)
     if not run_dir(state_root, event).is_dir():
-        return
+        return True
     evidence = last_run_progress(*paths)
     fields: dict[str, str | int] = dict(_fields(event))
     if evidence is None:
         if maybe_booked:
-            return
+            return True
         _record(
             telemetry,
             "crashed spend",
@@ -1906,7 +1907,7 @@ def _backfill_crashed_spend(
                 "(the overshoot bound carries it)"
             ),
         )
-        return
+        return True
     progress, key = evidence
     fields.update(
         {
@@ -1940,7 +1941,7 @@ def _backfill_crashed_spend(
                 fields,
                 error=f"{type(exc).__name__}: {exc}",
             )
-            return
+            return False
         note = (
             f"funding source {source_name!r} is not a source name; "
             "the bill was recorded without it"
@@ -1952,16 +1953,17 @@ def _backfill_crashed_spend(
             fields,
             error=f"{type(exc).__name__}: {exc}",
         )
-        return
+        return False
     if gap:
         fields["measured"] = "unknown"
         _record(telemetry, "crashed spend", fields, error=gap)
-        return
+        return False
     if not appended:
         if maybe_booked:
-            return
+            return True
         fields["measured"] = "already recorded"
     _record(telemetry, "crashed spend", fields, error=note)
+    return True
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:
@@ -2142,7 +2144,7 @@ class Worker:
                 continue
             if not run_dir(self._state_root, job.event).is_dir():
                 continue
-            self._book_and_drop(job)
+            self._drop_run_dir(job)
             if job.state is JobState.SUPERSEDED:
                 superseded.append(job)
         return tuple(superseded)
@@ -3466,25 +3468,25 @@ class Worker:
         if stored is not JobState.SUPERSEDED:
             return
         self._forget_head_cause(job)
-        self._book_and_drop(job)
+        self._drop_run_dir(job)
         self._note(job, stored, _fields(job.event))
 
-    def _book_and_drop(self, job: Job) -> None:
-        """Remove the run directory of a job that may have ended without
-        `_cost_event`: its spend is booked first, once, because the
-        directory is the only record of it."""
-        _backfill_crashed_spend(
+    def _drop_run_dir(self, job: Job) -> None:
+        """Remove the run directory of an ended job. It is the only record
+        of a bill the ledger does not hold yet -- the job may have ended
+        without `_cost_event`, or that append may have failed -- so the
+        spend is booked first, once, and a directory whose bill cannot be
+        booked is kept for the next claim or boot to try again."""
+        path = run_dir(self._state_root, job.event)
+        if not path.is_dir():
+            return
+        if not _backfill_crashed_spend(
             self._spend,
             self._state_root,
             job.event,
             self._telemetry,
             maybe_booked=True,
-        )
-        self._drop_run_dir(job)
-
-    def _drop_run_dir(self, job: Job) -> None:
-        path = run_dir(self._state_root, job.event)
-        if not path.is_dir():
+        ):
             return
         try:
             left = carry_runner_ledger(
