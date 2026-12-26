@@ -564,7 +564,9 @@ class RepoAdmission:
     policy and falls back to the default when the line is unusable.
     ``notes`` names the unusable lines, non-empty only when some
     line was seen and ignored, so "line present but unusable" can be
-    told apart from "no line"."""
+    told apart from "no line". ``unread`` says the file could not be read
+    this time and may be on a later try: the defaults stand, and a request
+    they refuse is not yet refused for good (#1383)."""
 
     base_include: tuple[str, ...] = ()
     base_exclude: tuple[str, ...] = ()
@@ -573,6 +575,7 @@ class RepoAdmission:
     request_actions: frozenset[str] = frozenset()
     request_teams: tuple[tuple[str, str], ...] = ()
     notes: tuple[str, ...] = ()
+    unread: bool = False
 
 
 NO_NARROWING = RepoAdmission()

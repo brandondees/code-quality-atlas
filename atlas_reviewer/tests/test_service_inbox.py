@@ -13,6 +13,13 @@ from http.client import HTTPConnection
 import pytest
 
 from atlas_reviewer import service as service_module
+from atlas_reviewer.github_auth import MintError
+from atlas_reviewer.http import HttpResponse
+from atlas_reviewer.ports import (
+    BoundaryError,
+    RateLimitedError,
+    TransportTimeoutError,
+)
 from atlas_reviewer.service import (
     INTAKE_READ_BUDGET_S,
     CommentHead,
@@ -359,6 +366,108 @@ def test_a_failed_head_read_is_retried_not_dropped(tmp_path):
     assert outcome.retry is True
     assert "ignored:head" in outcome.line
     assert tuple(board.states()) == ()
+
+
+POLICY = b"review_requesters: permission:write\n"
+
+
+def _status(code: int) -> BoundaryError:
+    error = BoundaryError(f"GitHub HTTP {code}")
+    error.http_status = code
+    return error
+
+
+def _lost() -> BoundaryError:
+    error = BoundaryError("GET https://api.github.com/x failed: reset")
+    error.__cause__ = ConnectionResetError("reset")
+    return error
+
+
+def _failing_once(answer, error):
+    calls: list[int] = []
+
+    def read(*_args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise error
+        return answer
+
+    return read
+
+
+@pytest.mark.parametrize("which", ["permission", "admission"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        TransportTimeoutError("timed out"),
+        _lost(),
+        _status(502),
+        RateLimitedError("GitHub HTTP 403: rate limited", retry_after=60.0),
+        MintError("GitHub App token mint: HTTP 503", HttpResponse(503, {}, b"")),
+    ],
+    ids=["timeout", "lost", "502", "rate limit", "mint 503"],
+)
+def test_a_requester_read_that_failed_for_now_is_tried_again(tmp_path, which, error):
+    """#1383: the person may ask, and was refused for good as if they might
+    not, because the read that would have said so had failed."""
+    body = _comment_body(login="maintainer-1", association="MEMBER")
+    board = Board(tmp_path / "queue.json")
+    entry = _entry(tmp_path, body)
+    readers = {
+        "admission_reader": lambda repo, branch: POLICY,
+        "permission_reader": lambda repo, login: "write",
+        "comment_head_reader": _slow_reader(0),
+    }
+    readers[f"{which}_reader"] = _failing_once(
+        POLICY if which == "admission" else "write", error
+    )
+    first = admit_entry(entry, _config(tmp_path), board, **readers)
+    assert first.retry is True
+    assert f"ignored:{which}-read" in first.line
+    assert board.states() == ()
+    again = admit_entry(entry, _config(tmp_path), board, **readers)
+    assert again.retry is False
+    assert board.states() == ((SHA_A, JobState.QUEUED),)
+
+
+@pytest.mark.parametrize(
+    ("permission", "admission"),
+    [
+        (lambda repo, login: "triage", lambda repo, branch: POLICY),
+        (_failing_once("write", _status(403)), lambda repo, branch: POLICY),
+        (_failing_once("write", _status(404)), lambda repo, branch: POLICY),
+        # A permission lookup is not asked for by the default policy.
+        (lambda repo, login: "write", lambda repo, branch: None),
+        (lambda repo, login: "write", _failing_once(POLICY, _status(403))),
+    ],
+    ids=["below", "refused", "missing", "no policy", "policy refused"],
+)
+def test_a_requester_who_may_not_ask_is_refused_for_good(
+    tmp_path, permission, admission
+):
+    outcome = admit_entry(
+        _entry(tmp_path, _comment_body(login="someone-else", association="NONE")),
+        _config(tmp_path),
+        Board(tmp_path / "queue.json"),
+        admission_reader=admission,
+        permission_reader=permission,
+        comment_head_reader=_slow_reader(0),
+    )
+    assert outcome.retry is False
+    assert "ignored:commenter" in outcome.line
+
+
+def test_the_owner_is_let_through_while_the_policy_cannot_be_read(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    outcome = admit_entry(
+        _entry(tmp_path, _comment_body()),
+        _config(tmp_path),
+        board,
+        admission_reader=_failing_once(POLICY, TransportTimeoutError("timed out")),
+        comment_head_reader=_slow_reader(0),
+    )
+    assert outcome.retry is False
+    assert board.states() == ((SHA_A, JobState.QUEUED),)
 
 
 def test_an_ignored_delivery_is_final(tmp_path):

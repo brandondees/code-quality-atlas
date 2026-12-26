@@ -473,11 +473,11 @@ def test_a_permission_read_past_the_budget_is_given_up_on_and_denies(
             permission_reader=slow_permission,
             telemetry=telemetry,
         )
-        assert result.detail == "ignored:commenter"
+        assert result.detail == "ignored:permission-read"
         assert board.states() == ()
         assert head_seen == []
         skips = [e for e in telemetry.events if e.step == "review skipped"]
-        assert [e.fields["reason"] for e in skips] == ["commenter"]
+        assert [e.fields["reason"] for e in skips] == ["permission-read"]
         assert skips[0].fields.get("timed_out") == "1"
         assert "collaborator permission read" in skips[0].error
     finally:

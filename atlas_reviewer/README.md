@@ -85,7 +85,11 @@ this section and the ones below. Its GitHub reads get
 `INTAKE_READ_BUDGET_S` (30 seconds) instead of the handler's 8, since no
 delivery is held open. An entry whose pull request head could not be
 read, or that met a full queue or an unusable store, is retried after
-30 s, 2 min, 10 min and 20 min, then dropped with the drop logged. Any
+30 s, 2 min, 10 min and 20 min, then dropped with the drop logged. So is
+an `/atlas review` comment or a review request that was refused only
+because the requester's permission (`ignored:permission-read`) or the
+repository's `REVIEW.md` (`ignored:admission-read`) could not be read for
+now: no answer, a 5xx or a rate limit. Any
 other outcome is final and deletes the entry. Entries a stop left behind
 are admitted at the next boot; the queue's own dedupe makes a replayed
 entry a duplicate. More than 1,000 waiting entries answers 503, and an

@@ -120,6 +120,7 @@ from atlas_reviewer.repo_config import (
     PostConfigRead,
     parse_post_config,
 )
+from atlas_reviewer.retry import may_pass
 from atlas_reviewer.review_mode import operator_mode_cap
 from atlas_reviewer.review_wide import (
     InstallationLimits,
@@ -556,6 +557,15 @@ class CommentHead:
 
 # The fixed reason a comment trigger's head resolution failed under.
 HEAD_READ_REASON = "head"
+# A request refused only because a read behind the decision failed in a
+# way that may pass (#1383): who the requester is on the repository, and
+# the repository's own policy. Both stay refusals once the retries end.
+PERMISSION_READ_REASON = "permission-read"
+ADMISSION_READ_REASON = "admission-read"
+_READ_REASONS = frozenset(
+    f"ignored:{reason}"
+    for reason in (HEAD_READ_REASON, PERMISSION_READ_REASON, ADMISSION_READ_REASON)
+)
 STATUS_ROUTE = "/status"
 
 
@@ -631,9 +641,10 @@ def accept_delivery(
 
 def retryable(result: HttpResult) -> bool:
     """True when an admission outcome may change on a later attempt: a
-    full queue or a store it could not use (5xx), or a pull request
-    head that could not be read. Every other outcome is final."""
-    return result.status >= 500 or result.detail == f"ignored:{HEAD_READ_REASON}"
+    full queue or a store it could not use (5xx), a pull request head
+    that could not be read, or a requester refused because a read behind
+    that decision failed. Every other outcome is final."""
+    return result.status >= 500 or result.detail in _READ_REASONS
 
 
 def admit_entry(
@@ -1183,7 +1194,8 @@ def _native_request(
             blocked_logins=_bot_logins(config),
         )
         if isinstance(second, Ignored):
-            return HttpResult(202, b"ignored\n", f"ignored:{second.reason}")
+            reason = ADMISSION_READ_REASON if admission.unread else second.reason
+            return HttpResult(202, b"ignored\n", f"ignored:{reason}")
         return _queue_native(
             second,
             payload,
@@ -1334,24 +1346,25 @@ def _repo_admission(
     if reader is None:
         return NO_NARROWING
     started = telemetry.elapsed() if telemetry is not None else 0.0
-    raw, gap, timed_out = _call_bounded(
+    read = _bounded_read(
         reader,
         repo,
         branch,
         budget_s=_read_budget(),
         what="admission read",
     )
-    if raw is None:
-        if gap:
+    if read.result is None:
+        if read.gap:
             _record(
                 telemetry,
                 "repo admission",
                 fields,
                 start_s=started,
-                error=gap,
-                timed_out=timed_out,
+                error=read.gap,
+                timed_out=read.timed_out,
             )
-        return NO_NARROWING
+        return replace(NO_NARROWING, unread=read.may_pass)
+    raw = read.result
     admission = parse_repo_admission(raw.decode("utf-8", errors="replace"))
     if admission.notes:
         _record(
@@ -1418,7 +1431,9 @@ def _requester_gate(
     and only after the payload's own facts have not already admitted
     the requester; a lookup that fails, times out or is refused counts
     as "doesn't match". A denial is the fixed ``commenter`` reason, with
-    the gap that caused it recorded and nothing posted to GitHub."""
+    the gap that caused it recorded and nothing posted to GitHub. One that
+    rests on a read that failed for now has that read's own reason, which
+    the intake tries again (`retryable`)."""
     started = telemetry.elapsed() if telemetry is not None else 0.0
     policy = requester_policy(admission, config.review_command_login)
     facts = _requester_facts(payload)
@@ -1428,8 +1443,10 @@ def _requester_gate(
         # -- so no lookup runs: the gate costs no read for a requester
         # the policy decides without one.
         return None
+    # A policy that could not be read may name the requester.
+    denied = Ignored(ADMISSION_READ_REASON if admission.unread else "commenter")
     if not policy.permissions:
-        return Ignored("commenter")
+        return denied
     if permission_reader is None:
         gap = (
             "no collaborator-permission reader is configured; the App"
@@ -1444,24 +1461,26 @@ def _requester_gate(
             error=gap,
         )
         return Ignored("commenter")
-    permission, gap, timed_out = _call_bounded(
+    read = _bounded_read(
         permission_reader,
         repo,
         requester,
         budget_s=_budget_left(read_started),
         what="collaborator permission read",
     )
-    if gap:
+    if read.gap:
+        if read.may_pass:
+            denied = Ignored(PERMISSION_READ_REASON)
         _record(
             telemetry,
             "review skipped",
-            {**fields, "reason": "commenter"},
+            {**fields, "reason": denied.reason},
             start_s=started,
-            error=gap,
-            timed_out=timed_out,
+            error=read.gap,
+            timed_out=read.timed_out,
         )
-        return Ignored("commenter")
-    facts = replace(facts, permission=permission)
+        return denied
+    facts = replace(facts, permission=read.result)
     if not requester_allowed(policy, requester, facts):
         return Ignored("commenter")
     return None
@@ -4807,12 +4826,33 @@ def _read_budget() -> float:
     return _READ_BUDGET_S if override is None else override
 
 
+@dataclass(frozen=True)
+class _Read:
+    result: Any = None
+    gap: str = ""
+    timed_out: bool = False
+    # Whether the same read may work later; only ever set beside a gap.
+    may_pass: bool = False
+
+
 def _call_bounded(
     call: Callable[..., Any],
     *args: Any,
     budget_s: float,
     what: str = "read",
 ) -> tuple[Any, str, bool]:
+    """`_bounded_read` for a caller that treats every failure alike, as
+    ``(result, gap, timed_out)``."""
+    read = _bounded_read(call, *args, budget_s=budget_s, what=what)
+    return read.result, read.gap, read.timed_out
+
+
+def _bounded_read(
+    call: Callable[..., Any],
+    *args: Any,
+    budget_s: float,
+    what: str = "read",
+) -> _Read:
     """One parent-side GitHub read under an overall deadline (round-2
     review of #747, R2-F8): the call runs in a helper thread and the
     caller waits at most ``budget_s``; past it the read has no result,
@@ -4823,8 +4863,8 @@ def _call_bounded(
     text stays what it was before the helper was generalized (round-1
     review of #756, Nit 6).
 
-    Returns ``(result, gap, timed_out)``. ``result`` is None on a gap or
-    a timeout; a None with an empty gap is the call's own None -- the
+    ``result`` is None on a gap or a timeout; a None with an empty gap is
+    the call's own None -- the
     shared budget cannot tell those apart, so a caller whose None is a
     legitimate answer distinguishes them by the gap. A budget of zero
     or less is the timeout outcome without a worker started: the read
@@ -4832,10 +4872,10 @@ def _call_bounded(
     the worker before a zero-length join would let a fast reader land
     its result inside the wait it was refused."""
     if budget_s <= 0:
-        return (
-            None,
-            f"the {what} exceeded its {budget_s:.0f}-second budget",
-            True,
+        return _Read(
+            gap=f"the {what} exceeded its {budget_s:.0f}-second budget",
+            timed_out=True,
+            may_pass=True,
         )
     outcome: dict[str, object] = {}
 
@@ -4849,19 +4889,19 @@ def _call_bounded(
     worker.start()
     worker.join(budget_s)
     if worker.is_alive():
-        return (
-            None,
-            f"the {what} exceeded its {budget_s:.0f}-second budget",
-            True,
+        return _Read(
+            gap=f"the {what} exceeded its {budget_s:.0f}-second budget",
+            timed_out=True,
+            may_pass=True,
         )
     error = outcome.get("error")
-    if error is not None:
-        return (
-            None,
-            f"{type(error).__name__}: {error}",
-            isinstance(error, TransportTimeoutError),
+    if isinstance(error, Exception):
+        return _Read(
+            gap=f"{type(error).__name__}: {error}",
+            timed_out=isinstance(error, TransportTimeoutError),
+            may_pass=may_pass(error),
         )
-    return outcome.get("result"), "", False
+    return _Read(outcome.get("result"))
 
 
 def _read_client(
