@@ -162,8 +162,8 @@ def _progress(
     )
 
 
-def _code() -> PushClass:
-    return PushClass(PushKind.CODE, ("src/x.py",))
+def _code(path: str = "src/x.py") -> PushClass:
+    return PushClass(PushKind.CODE, (path,))
 
 
 def test_a_merge_of_the_base_branch_keeps_a_running_review():
@@ -316,8 +316,12 @@ def test_the_decision_carries_the_fractions_it_was_made_from():
 
 def _event(**fields: object) -> str:
     return json.dumps(
-        {"seq": 1, "phase": "progress", "step": "lens settled", "status": "ok"} | fields
+        {"seq": 2, "phase": "progress", "step": "lens settled", "status": "ok"} | fields
     )
+
+
+RUN_START = json.dumps({"seq": 1, "phase": "review", "step": "review started"})
+"""A run's own first event: `seq` starts at 1 in every run."""
 
 
 def _write(path: Path, *lines: str) -> Path:
@@ -401,14 +405,21 @@ def test_progress_fields_that_cannot_be_read_contribute_nothing(tmp_path):
 
 def test_a_reading_list_over_its_cap_is_truncated_not_failed():
     """The cap is real: a reading list too long to carry is cut at the
-    cap, never dropped wholesale. Mutant: the cap removed -- the JSON
-    text runs past `READING_CHARS` (round-1 review of #747, F12; the
-    old test's input parsed to one path and pinned nothing)."""
+    cap, between two paths, never dropped wholesale. Mutant: the cap
+    removed -- the JSON text runs past `READING_CHARS` (round-1 review of
+    #747, F12; the old test's input parsed to one path and pinned
+    nothing)."""
     reading = [f"src/file{n}.py" for n in range(500)]
-    text = cap_reading(reading)
+    text, cut = cap_reading(reading)
+    assert cut
     assert len(text) <= READING_CHARS
     assert len(text) > READING_CHARS - 20
-    assert text == json.dumps(sorted(reading))[:READING_CHARS]
+    kept = json.loads(text)
+    assert kept == sorted(reading)[: len(kept)]
+    # At the cap exactly nothing is cut, and one more character is.
+    fits = ["a" * (READING_CHARS - 4)]
+    assert cap_reading(fits) == (json.dumps(fits), False)
+    assert cap_reading(["a" + fits[0]]) == ("[]", True)
 
 
 def test_a_reading_set_with_spaces_round_trips(tmp_path):
@@ -418,8 +429,8 @@ def test_a_reading_set_with_spaces_round_trips(tmp_path):
     nothing. Mutant: the encoding reverted to the space join, which
     mangles the path."""
     reading = ["my file.py", "src/x.py"]
-    text = cap_reading(reading)
-    assert text == '["my file.py", "src/x.py"]'
+    text, cut = cap_reading(reading)
+    assert (text, cut) == ('["my file.py", "src/x.py"]', False)
     path = _write(
         tmp_path / "events.jsonl", _event(lens="l", lenses_total=1, reading=text)
     )
@@ -428,19 +439,84 @@ def test_a_reading_set_with_spaces_round_trips(tmp_path):
     assert progress.reading == frozenset({"my file.py", "src/x.py"})
 
 
-def test_a_truncated_reading_value_falls_back_and_fails_safe(tmp_path):
-    """A cap-truncated JSON value is not valid JSON: the reader falls
-    back to the legacy space split, whose fragments match no pushed path
-    -- the keep direction -- instead of failing the read (round-2
-    R2-F12's truncation half)."""
+def test_a_reading_value_an_older_release_cut_in_its_text_fails_safe(tmp_path):
+    """Such a value is not valid JSON: the reader falls back to the legacy
+    space split, whose fragments match no pushed path -- the keep
+    direction -- instead of failing the read (round-2 R2-F12's truncation
+    half), and calls it cut."""
     reading = [f"src/file{n}.py" for n in range(500)]
-    text = cap_reading(reading)
+    text = json.dumps(reading)[:READING_CHARS]
     path = _write(
         tmp_path / "events.jsonl", _event(lens="l", lenses_total=1, reading=text)
     )
     progress = read_progress(path)
     assert progress is not None
     assert progress.reading  # fragments survive as tokens; nothing crashes
+    verdict = decide(_code("src/file1.py"), progress, 0.5)
+    assert verdict.cancel is False
+    assert "not known" in verdict.reason
+
+
+def test_a_cut_reading_list_still_matches_the_paths_it_kept(tmp_path):
+    """#1478: a review of 150 files was never cancelled once it had a
+    progress record, and the reason said that the push touched none."""
+    reading = [f"src/package/module_{n:03}/file.py" for n in range(150)]
+    text, cut = cap_reading(reading)
+    assert cut
+    path = _write(
+        tmp_path / "events.jsonl",
+        _event(lenses_total=10, reading=text, reading_truncated=1),
+    )
+    progress = read_progress(path)
+    assert progress is not None and progress.reading_truncated
+    assert decide(_code(reading[0]), progress, 0.5).cancel is True
+    unlisted = decide(_code(reading[-1]), progress, 0.5)
+    assert unlisted.cancel is False
+    assert "not known" in unlisted.reason
+    # A later record with the whole list is the state.
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(_event(reading='["src/x.py"]') + "\n")
+    progress = read_progress(path)
+    assert progress is not None and not progress.reading_truncated
+    assert "touched no file" in decide(_code(reading[-1]), progress, 0.5).reason
+
+
+def test_a_reading_list_cut_to_nothing_keeps_the_review(tmp_path):
+    """One path can be longer than the whole cap once it is JSON."""
+    text, cut = cap_reading(["/".join(["\u00e9" * 100] * 7 + ["x.py"])])
+    assert (text, cut) == ("[]", True)
+    record = _event(lenses_total=10, reading=text, reading_truncated=1)
+    progress = read_progress(_write(tmp_path / "events.jsonl", record))
+    verdict = decide(_code(), progress, 0.5)
+    assert verdict.cancel is False
+    assert "not known" in verdict.reason
+    # Nothing left to read, and no record at all, are not a cut list.
+    done = read_progress(_write(tmp_path / "events.jsonl", _event(reading="[]")))
+    assert decide(_code(), done, 0.5).cancel is True
+    assert decide(_code(), None, 0.5).cancel is True
+
+
+def test_a_dead_attempts_progress_is_not_the_running_ones(tmp_path):
+    """#1478: the events file is append-only across a head's attempts."""
+    path = _write(
+        tmp_path / "events.jsonl",
+        RUN_START,
+        _event(lenses_done=9, lenses_total=10, settled_usd="8", reservation_usd="10"),
+        RUN_START,
+    )
+    assert read_progress(path) is None
+    assert decide(_code(), read_progress(path), 0.5).cancel is True
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(_event(lenses_done=1, lenses_total=10) + "\n")
+    progress = read_progress(path)
+    assert progress is not None
+    assert (progress.lenses_done, progress.settled_usd) == (1, Decimal(0))
+    # The start of a long run is in the rotated file.
+    path.rename(tmp_path / "events.jsonl.1")
+    newer = _write(path, _event(lenses_done=6))
+    progress = read_progress(tmp_path / "events.jsonl.1", newer)
+    assert progress is not None
+    assert (progress.lenses_done, progress.lenses_total) == (6, 10)
 
 
 def test_a_progress_source_survives_a_later_record_that_omits_it(tmp_path):
@@ -639,6 +715,24 @@ def test_a_diverged_history_reads_as_code_without_the_base_read():
     push = classify_delivery(github, PrEvent("o/r", 7, OLD), PrEvent("o/r", 7, NEW))
     assert push.kind is PushKind.CODE
     assert len(github.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "kind"),
+    [
+        ("src/auth.py", "tests/auth.py", PushKind.CODE),
+        ("docs/a.md", "docs/b.md", PushKind.DOCS_TESTS),
+    ],
+)
+def test_a_rename_touches_both_its_names(old, new, kind):
+    """#1478: source moved into the tests read as "tests only", and a file
+    a lens was reading under its old name as untouched."""
+    compare = _compare([_commit(NEW)], [], OLD)
+    compare["files"] = [{"filename": new, "previous_filename": old}]
+    github = _FakeGitHub(_pull(), compare, _compare([_commit(NEW)], [], BASE))
+    push = classify_delivery(github, PrEvent("o/r", 7, OLD), PrEvent("o/r", 7, NEW))
+    assert push.kind is kind
+    assert set(push.paths) == {old, new}
 
 
 def test_a_comparison_without_a_merge_base_reads_as_diverged():

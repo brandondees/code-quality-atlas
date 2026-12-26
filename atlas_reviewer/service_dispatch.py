@@ -65,6 +65,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from atlas_reviewer import service_status
 from atlas_reviewer.domain import InvalidEventError, PrEvent
 from atlas_reviewer.funding import active_choice
 from atlas_reviewer.ledger import RUNNER_LEDGER, make_private_dirs
@@ -98,6 +99,12 @@ from atlas_reviewer.service_run import (
     run_dir,
     service_deadline,
     service_mode,
+)
+from atlas_reviewer.service_status import (
+    DEADLINE,
+    INTERNAL_ERROR,
+    SUPERSEDED,
+    reason_class,
 )
 
 DISPATCH_ENV = "ATLAS_REVIEW_DISPATCH"
@@ -259,6 +266,7 @@ def run_to_json(run: ReviewRun) -> dict[str, object]:
         "ok": run.ok,
         "report": report,
         "error": run.error,
+        "reason": run.reason,
         "sprites_failures": [dict(item) for item in run.sprites_failures],
         "stderr_tail": run.stderr_tail,
         "events_trail": [dict(item) for item in run.events_trail],
@@ -274,7 +282,11 @@ def run_from_json(raw: object) -> ReviewRun:
     """The worker's result. Anything that does not decode is a failed
     review, never a post."""
     if not isinstance(raw, dict):
-        return ReviewRun(False, error="the review worker's result is not an object")
+        return ReviewRun(
+            False,
+            error="the review worker's result is not an object",
+            reason=INTERNAL_ERROR,
+        )
     try:
         report_raw = raw.get("report")
         report = None
@@ -295,13 +307,16 @@ def run_from_json(raw: object) -> ReviewRun:
             ok,
             report,
             error=str(raw.get("error", "")),
+            reason=str(raw.get("reason", "")),
             sprites_failures=tuple(raw.get("sprites_failures") or ()),
             stderr_tail=str(raw.get("stderr_tail", "")),
             events_trail=tuple(raw.get("events_trail") or ()),
         )
     except (TypeError, ValueError) as exc:
         return ReviewRun(
-            False, error=f"the review worker's result did not decode: {exc}"
+            False,
+            error=f"the review worker's result did not decode: {exc}",
+            reason=INTERNAL_ERROR,
         )
 
 
@@ -375,15 +390,17 @@ class PgDispatch:
                 (QUEUED, ABANDONED, run_id),
             )
 
-    def cancel_token(self, token: str) -> None:
-        """`cancel` for a run known only by its submit token."""
+    def cancel_token(self, token: str) -> bool:
+        """`cancel` for a run known only by its submit token. True when no
+        worker had claimed it, or there is no such run."""
         with self._session("cancel a review run") as cur:
             cur.execute(
                 "UPDATE atlas_runs SET cancel = true, updated_at = now(),"
                 " state = CASE WHEN state = %s THEN %s ELSE state END"
-                " WHERE token = %s",
+                " WHERE token = %s RETURNING state",
                 (QUEUED, ABANDONED, token),
             )
+            return all(state == ABANDONED for (state,) in cur.fetchall())
 
     def demand(self) -> int:
         """How many runs need a worker now: queued and not cancelled, or
@@ -774,7 +791,9 @@ class RemoteRunner:
             round_log = b""
         except OSError as exc:
             return ReviewRun(
-                False, error=f"could not read the round log: {type(exc).__name__}"
+                False,
+                error=f"could not read the round log: {type(exc).__name__}",
+                reason=INTERNAL_ERROR,
             )
         token = uuid.uuid4().hex
         if self._resolver is not None and self._registry is not None:
@@ -783,7 +802,8 @@ class RemoteRunner:
             # claim time lives in this thread's context (D1232).
             inputs = self._resolver(event, active_choice.get())
             if isinstance(inputs, str):
-                return ReviewRun(False, error=inputs)
+                # The resolver's own fixed texts, as a local run words them.
+                return ReviewRun(False, error=inputs, reason=reason_class(inputs))
             source = self._token_source
             refresh = None if source is None else partial(source, event)
             self._registry.put(token, inputs, refresh)
@@ -801,17 +821,25 @@ class RemoteRunner:
         round_log: bytes,
         token: str,
     ) -> ReviewRun:
+        submitted = False
         try:
             if not self._recovered:
                 self.recover()
+            submitted = True
             run_id = self._store.submit(event, round_log, token)
             if self._wake is not None:
                 self._wake()
         except DispatchError as exc:
             # The insert may have committed with its reply lost: cancel it
             # by its token, so no worker runs a review nobody waits for.
-            self._stop_worker(token=token)
-            return ReviewRun(False, error=f"could not dispatch the review: {exc}")
+            # A worker may have claimed it already, and only `NO_WORKER`
+            # tells the pull request that no review ran.
+            never_ran = not submitted or self._stop_worker(token=token)
+            return ReviewRun(
+                False,
+                error=f"could not dispatch the review: {exc}",
+                reason=service_status.NO_WORKER if never_ran else INTERNAL_ERROR,
+            )
         try:
             return self._wait(run_id, mirror, cancel)
         except (DispatchError, OSError) as exc:
@@ -824,25 +852,31 @@ class RemoteRunner:
                 return ReviewRun(
                     False,
                     error=f"could not write the review's files: {type(exc).__name__}",
+                    reason=INTERNAL_ERROR,
                 )
-            return ReviewRun(False, error=f"the review run was lost: {exc}")
+            return ReviewRun(
+                False,
+                error=f"the review run was lost: {exc}",
+                reason=service_status.WORKER_LOST,
+            )
 
-    def _stop_worker(self, run_id: int | None = None, *, token: str = "") -> None:
+    def _stop_worker(self, run_id: int | None = None, *, token: str = "") -> bool:
         """Ask a run's worker to stop, once more, after this thread gave
         the run up. A cancel that does not land is logged: that worker
         runs to the end of its review, and its row is purged by the first
-        submit made a day or more after its last renewal."""
+        submit made a day or more after its last renewal. True only when a
+        cancel by token found that no worker had the run."""
         try:
             if run_id is None:
-                self._store.cancel_token(token)
-            else:
-                self._store.cancel(run_id)
+                return self._store.cancel_token(token)
+            self._store.cancel(run_id)
         except DispatchError as exc:
             name = f"review run {run_id}" if run_id is not None else "a review run"
             self._log(
                 f"atlas-reviewer: the cancel of {name} did not"
                 f" land ({exc}); its worker may run the review to the end"
             )
+        return False
 
     def _wait(
         self, run_id: int, mirror: RunMirror, cancel: threading.Event
@@ -872,21 +906,30 @@ class RemoteRunner:
                     self._log(f"atlas-reviewer: review run {run_id} not dropped: {exc}")
                 if cancelled and not run.ok:
                     return ReviewRun(
-                        False, error="superseded", sprites_failures=run.sprites_failures
+                        False,
+                        error="superseded",
+                        reason=SUPERSEDED,
+                        sprites_failures=run.sprites_failures,
                     )
                 return run
             if state.state == ABANDONED:
                 return ReviewRun(
-                    False, error="superseded" if cancelled else WORKER_LOST
+                    False,
+                    error="superseded" if cancelled else WORKER_LOST,
+                    reason=SUPERSEDED if cancelled else service_status.WORKER_LOST,
                 )
             waited = self._clock() - started
             if state.state == CLAIMED and state.lapsed:
                 if self._store.abandon(run_id):
-                    return ReviewRun(False, error=WORKER_LOST)
+                    return ReviewRun(
+                        False, error=WORKER_LOST, reason=service_status.WORKER_LOST
+                    )
                 continue
             if state.state == QUEUED and waited >= self._claim_wait_s:
                 if self._store.abandon(run_id):
-                    return ReviewRun(False, error=NO_WORKER)
+                    return ReviewRun(
+                        False, error=NO_WORKER, reason=service_status.NO_WORKER
+                    )
                 continue
             if state.state == QUEUED and self._wake is not None:
                 # A start that failed, or a worker that exited idle just
@@ -894,7 +937,7 @@ class RemoteRunner:
                 self._wake()
             if waited >= self._wait_s:
                 self._stop_worker(run_id)
-                return ReviewRun(False, error="review deadline")
+                return ReviewRun(False, error="review deadline", reason=DEADLINE)
             # The last poll falls at the deadline, never after it.
             self._sleep(min(self._poll_s, max(0.0, until - self._clock())))
 
@@ -1033,7 +1076,9 @@ def run_claimed(
             handle.write(claim.round_log)
     except OSError as exc:
         failed = ReviewRun(
-            False, error=f"the worker could not set up the run: {type(exc).__name__}"
+            False,
+            error=f"the worker could not set up the run: {type(exc).__name__}",
+            reason=service_status.NO_WORKER,
         )
         _finish(store, claim, failed, [], sleeper=sleeper, log=log)
         _clean(directory, round_log)
@@ -1051,7 +1096,13 @@ def run_claimed(
         try:
             outcome.append(runner(event, cancel))
         except Exception as exc:  # noqa: BLE001 - a runner bug is a failed review
-            outcome.append(ReviewRun(False, error=f"{type(exc).__name__}: {exc}"))
+            outcome.append(
+                ReviewRun(
+                    False,
+                    error=f"{type(exc).__name__}: {exc}",
+                    reason=INTERNAL_ERROR,
+                )
+            )
 
     thread = threading.Thread(
         target=child, name=f"atlas-run-{claim.run_id}", daemon=True
@@ -1090,9 +1141,15 @@ def run_claimed(
             for tail in tails:
                 tail.rewind()
     thread.join()
-    run = outcome[0] if outcome else ReviewRun(False, error="the review did not return")
+    run = (
+        outcome[0]
+        if outcome
+        else ReviewRun(False, error="the review did not return", reason=INTERNAL_ERROR)
+    )
     if stop.is_set() and not run.ok:
-        run = dataclasses.replace(run, error=WORKER_STOPPED)
+        run = dataclasses.replace(
+            run, error=WORKER_STOPPED, reason=service_status.WORKER_LOST
+        )
     if not lost:
         _finish(store, claim, run, tails, sleeper=sleeper, log=log)
     _clean(directory, round_log)
@@ -1149,7 +1206,11 @@ def _finish(
                 break
             refused = True
             result = run_to_json(
-                ReviewRun(False, error=f"the review's result was refused: {exc}")
+                ReviewRun(
+                    False,
+                    error=f"the review's result was refused: {exc}",
+                    reason=INTERNAL_ERROR,
+                )
             )
             for tail in tails:
                 tail.rewind()
@@ -1204,9 +1265,15 @@ def worker_runner(
                 if attempt < attempts - 1:
                     wait(2.0 * (attempt + 1))
         if cancel.is_set():
-            return ReviewRun(False, error="cancelled before the review started")
+            return ReviewRun(
+                False, error="cancelled before the review started", reason=SUPERSEDED
+            )
         if inputs is None:
-            return ReviewRun(False, error=f"the worker has no run inputs: {error}")
+            return ReviewRun(
+                False,
+                error=f"the worker has no run inputs: {error}",
+                reason=service_status.NO_WORKER,
+            )
         got = inputs
         # Only names this release knows as settings: never this Machine's
         # own paths, nor a credential.

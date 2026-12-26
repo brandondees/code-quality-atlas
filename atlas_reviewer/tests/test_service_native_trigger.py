@@ -23,12 +23,14 @@ from pathlib import Path
 import pytest
 
 from atlas_reviewer.budget import DailySpend, no_installation_cap
+from atlas_reviewer.ports import TransportTimeoutError
 from atlas_reviewer.service import (
     CommentHead,
     ServiceConfig,
     ServiceError,
     config_from_env,
     handle_delivery,
+    retryable,
 )
 from atlas_reviewer.service_admit import (
     ASSIGNED_ACTION,
@@ -636,6 +638,34 @@ def test_the_request_identity_survives_to_the_admitted_decision():
     )
     assert team_decision.requester == "brandondees"
     assert team_decision.cleanup == "team:my-org/atlas-review"
+
+
+def test_a_team_request_whose_policy_cannot_be_read_is_tried_again(tmp_path):
+    """#1383: only the repository's file says which teams may be asked for,
+    so a read that timed out left the request without its answer."""
+
+    def timed_out(repo: str, branch: str) -> bytes | None:
+        raise TransportTimeoutError("timed out")
+
+    board = Board(tmp_path / "queue.json")
+    result = _deliver(
+        _config(tmp_path, allowlist=frozenset({ORG_REPO})),
+        board,
+        _pr_body(
+            reviewer=None,
+            team={"slug": "atlas-review", "name": "Atlas Review"},
+            sender="maintainer-1",
+            repo=ORG_REPO,
+            owner_login="my-org",
+            owner_type="Organization",
+        ),
+        head_reader=_head_reader(),
+        admission_reader=timed_out,
+        permission_reader=_permissions(),
+    )
+    assert result.detail == "ignored:admission-read"
+    assert retryable(result)
+    assert board.states() == ()
 
 
 def test_a_team_request_from_another_org_matches_nothing():

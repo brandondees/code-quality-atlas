@@ -11,10 +11,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from http.client import HTTPException
 
 from atlas_reviewer.http import HttpResponse, Transport
 from atlas_reviewer.ports import (
     BoundaryError,
+    RateLimitedError,
     ResponseTooLargeError,
     TransportError,
 )
@@ -110,6 +112,23 @@ def rate_limit_wait(
     ):
         return max(float(reset) - now(), 0.0)
     return _UNNAMED_LIMIT_WAIT_S
+
+
+def may_pass(exc: BaseException) -> bool:
+    """Whether a failed GitHub read may succeed later (#1383): no answer
+    arrived, or GitHub answered with a 5xx or a rate limit. Any other
+    refusal, and an answer this service cannot use, stay as they are."""
+    refused = getattr(exc, "response", None)
+    if isinstance(refused, HttpResponse):
+        # A token mint names its answer, not its status.
+        return refused.status >= 500 or rate_limited(refused)
+    if isinstance(exc, (OSError, TransportError, RateLimitedError)):
+        return True
+    status = exc.http_status if isinstance(exc, BoundaryError) else None
+    if status is not None:
+        return status >= 500
+    # `http.transport_error` names a lost connection by its cause.
+    return isinstance(exc.__cause__, (OSError, HTTPException))
 
 
 class RetryingTransport:

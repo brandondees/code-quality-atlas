@@ -20,9 +20,11 @@ from atlas_reviewer.attestation import (
     body_digest,
 )
 from atlas_reviewer.bridge import (
+    DEFAULT_LIMITS,
     BridgeResult,
     SessionLimits,
     Status,
+    ToolLimits,
     run_bridge,
 )
 from atlas_reviewer.bridge_args import TOOLS, RejectedError, Rev, validate
@@ -42,6 +44,7 @@ from atlas_reviewer.lens_loop import (
     GROUNDING_WAIT_EXPIRED,
     HALTED_CALL,
     INSTRUCTIONS,
+    NO_TIME_NOTE,
     PREFIX_INSTRUCTIONS,
     SWEEP_LENSES_ENV,
     SYNTHESIS,
@@ -2759,6 +2762,144 @@ def test_a_fitted_reservation_that_committed_before_the_halt_is_released(
     # back down.
     assert spend.calls == 1
     assert spend.committed_usd == Decimal("0.00")
+
+
+class _PennyATenth:
+    """A tenth of a cent a token, and 600 tokens when nothing caps them."""
+
+    name = "penny"
+
+    def worst_case_usd(self, req):
+        return Decimal(req.max_output_tokens or 600) / 1000
+
+    def output_tokens_within(self, req, budget):
+        return int(budget * 1000)
+
+
+def _near_the_cap(settled="0.45", in_flight="0.50"):
+    spend = Spend(
+        replace(
+            LIMITS, reservation_usd=Decimal("1.00"), min_output_tokens=100
+        ).resolve()
+    )
+    assert spend.reserve(Decimal(settled)) is None
+    spend.settle(Decimal(settled), Decimal(settled))
+    if in_flight:
+        assert spend.reserve(Decimal(in_flight)) is None
+    return spend
+
+
+def _reserved_while(spend, then, *, clock=None, wait_until=10**6):
+    """`_reserve_call`, with `then` run once it waits."""
+    results: list[object] = []
+    ask = TurnRequest("system", (UserText("Review the change."),), ())
+    waiting = threading.Thread(
+        target=lambda: results.append(
+            _reserve_call(_PennyATenth(), ask, spend, clock or FakeClock(), wait_until)
+        ),
+        daemon=True,
+    )
+    waiting.start()
+    waiting.join(timeout=0.3)
+    waited = waiting.is_alive()
+    then()
+    waiting.join(timeout=5)
+    assert not waiting.is_alive()
+    return results[0], waited
+
+
+def test_a_call_near_the_cap_waits_for_the_one_in_flight():
+    """#1511: five cents were left beside a call that held fifty and cost
+    two, and the lens was cut at once with a dollar stop."""
+    spend = _near_the_cap()
+    placed, waited = _reserved_while(
+        spend, lambda: spend.settle(Decimal("0.50"), Decimal("0.02"))
+    )
+    assert waited
+    assert placed.request.max_output_tokens == 530
+    assert placed.worst == Decimal("0.53")
+    assert spend.committed_usd == Decimal("1.00")
+
+
+@pytest.mark.parametrize(
+    ("settled", "in_flight"),
+    [("0.95", ""), ("0.95", "0.02")],
+    ids=["nothing in flight", "too little even then"],
+)
+def test_a_fit_that_no_settle_can_help_stops_at_once(settled, in_flight):
+    spend = _near_the_cap(settled, in_flight)
+    stopped, waited = _reserved_while(spend, lambda: None)
+    assert not waited
+    assert stopped[0] is Cause.BUDGET
+    assert "under min_output_tokens 100" in stopped[1]
+
+
+def test_a_halt_while_the_fit_waits_is_the_halts_outcome():
+    spend = _near_the_cap()
+    stopped, waited = _reserved_while(spend, lambda: spend.halt("model key refused"))
+    assert waited
+    assert stopped == (Cause.MODEL_ERROR, HALTED_CALL)
+
+
+def test_the_fits_wait_ends_at_the_lens_deadline():
+    spend, clock = _near_the_cap(), FakeClock()
+    stopped, waited = _reserved_while(
+        spend, lambda: clock.advance(60), clock=clock, wait_until=60
+    )
+    assert waited
+    assert stopped[0] is Cause.BUDGET
+
+
+def test_a_fit_waits_again_when_the_first_settle_makes_too_little_room():
+    """Two calls in flight: the first to settle frees three cents, and the
+    fit still has the second to wait for."""
+    spend = _near_the_cap()
+    assert spend.reserve(Decimal("0.04")) is None
+
+    def one_after_the_other():
+        spend.settle(Decimal("0.04"), Decimal("0.01"))
+        time.sleep(0.3)
+        assert spend.calls == 3
+        spend.settle(Decimal("0.50"), Decimal("0.02"))
+
+    placed, waited = _reserved_while(spend, one_after_the_other)
+    assert waited
+    assert placed.request.max_output_tokens == 520
+
+
+def test_a_fit_stops_waiting_once_no_settle_can_help():
+    """A call that costs its whole worst case frees nothing, and leaves
+    less for the one still in flight to free."""
+    spend = _near_the_cap()
+    assert spend.reserve(Decimal("0.04")) is None
+    stopped, waited = _reserved_while(
+        spend, lambda: spend.settle(Decimal("0.50"), Decimal("0.50"))
+    )
+    assert waited
+    assert stopped[0] is Cause.BUDGET
+    assert "under min_output_tokens 100" in stopped[1]
+
+
+@pytest.mark.parametrize(
+    ("settled", "in_flight"),
+    [("0.45", "0.50"), ("0.05", "0.90")],
+    ids=["for a fitted call", "for the whole call"],
+)
+def test_room_that_comes_at_the_deadline_places_no_call(settled, in_flight):
+    """The settle and the lens's deadline come together, and a paid call
+    must not start after it."""
+    spend, clock = _near_the_cap(settled, in_flight), FakeClock()
+
+    def together():
+        with spend._lock:  # what `settle` does, in one step with the clock
+            clock.advance(60)
+            spend.committed_usd -= Decimal(in_flight)
+            spend._settled.notify_all()
+
+    stopped, waited = _reserved_while(spend, together, clock=clock, wait_until=60)
+    assert waited
+    assert stopped[0] is Cause.BUDGET
+    assert spend.committed_usd == spend.settled_usd
 
 
 def test_a_priced_response_the_turn_rejected_settles_at_its_cost(tmp_path):
@@ -6744,10 +6885,164 @@ def test_no_revision_is_queued_without_a_call_left():
     p = _Progress(changed=CHANGED)
     waited, revising = _revise_with_evidence(
         AttemptOutcome(Attestation.ATTESTED), set(), "{}", pending, p, messages,
-        600.0, FakeClock(), spent, ScriptedLensModel([]), NONCE,
+        LIMITS.resolve(), (600.0, 600.0), FakeClock(), spent, ScriptedLensModel([]), NONCE,
     )  # fmt: skip
     assert (waited, revising) == (0.0, False)
     assert pending == [] and messages == []
+
+
+@pytest.mark.parametrize(
+    ("answered_at", "max_turns", "revised"),
+    [(0.0, 6, True), (0.0, 3, False), (290.0, 6, False), (301.0, 6, False)],
+    ids=["room left", "last turn", "no time for a turn", "past the lens clock"],
+)
+def test_an_accepted_answer_is_reopened_only_while_a_turn_is_left(
+    tmp_path, answered_at, max_turns, revised
+):
+    """#1510: evidence that landed after the last turn, or past the lens's
+    clock, reopened a clean answer, and the next pass cut the lens."""
+    clock = FakeClock()
+    share = SharedGrounding()
+    assert share.claim_background()
+    timer = threading.Timer(0.2, share.complete, args=(_background_outcome(),))
+
+    def answer_while_the_pass_runs(request):
+        clock.advance(answered_at)
+        timer.start()
+        return final()
+
+    # The reply that is no review earns a repair turn, which the turn cap's
+    # own reserve leaves alone, so the good answer can come on the last turn.
+    script = [READ_ALL, final(text="no"), answer_while_the_pass_runs, final()]
+    model = _TimedModel(script, timeout_s=60.0)
+    try:
+        outcome, *_ = attempt(
+            tmp_path, [], model=model, clock=clock, shared_grounding=share,
+            limits=replace(LIMITS, max_turns=max_turns),
+        )  # fmt: skip
+    finally:
+        timer.cancel()
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.causes == frozenset()
+    assert ("evidence-landed" in outcome.nudges) is revised
+
+
+def _slow_tests(monkeypatch, clock, seconds, status=Status.OK):
+    """`run_tests` takes `seconds` on the lens's clock and runs nothing."""
+    from atlas_reviewer import lens_loop
+
+    real = lens_loop._tool
+    ran: list[float] = []
+
+    def slow(job, bridge, call, p):
+        if call.tool != "run_tests":
+            return real(job, bridge, call, p)
+        ran.append(clock.monotonic())
+        clock.advance(seconds)
+        p.tools.append(ToolUse(call.tool, "{}", status.name))
+        return "1 passed"
+
+    monkeypatch.setattr(lens_loop, "_tool", slow)
+    return ran
+
+
+SLOW_TOOLS = {**DEFAULT_LIMITS, "run_tests": ToolLimits(16 * 1024, 100)}
+
+
+@pytest.mark.parametrize("asks_again", [False, True])
+def test_a_long_tool_batch_leaves_the_lens_time_to_report(
+    tmp_path, monkeypatch, asks_again
+):
+    """#1510: sixteen calls of 100 s in one turn ran to the end of the
+    batch, 1,000 s past the lens's 600, and the lens reported nothing."""
+    clock = FakeClock()
+    ran = _slow_tests(monkeypatch, clock, 100.0)
+    batch = tools(*[("run_tests", {})] * 16)
+    script = [READ_ALL, batch, final(finding())]
+    if asks_again:
+        # Told there is no time, it asks once more, for one call.
+        script.insert(2, tools(("run_tests", {})))
+    model = _TimedModel(script, timeout_s=60.0, clock=clock)
+    outcome, *_ = attempt(
+        tmp_path, [], model=model, clock=clock, tool_limits=SLOW_TOOLS,
+        limits=replace(LIMITS, lens_wall_s=600, review_wall_s=800), deadline=800,
+    )  # fmt: skip
+    assert len(ran) == 5
+
+    def answered(request):
+        (*_, last) = [m for m in request.messages if isinstance(m, ToolResults)]
+        return last.results
+
+    results = answered(model.requests[2])
+    assert results[:5] == ("1 passed",) * 5
+    assert len(results) == 16 and set(results[5:]) == {NO_TIME_NOTE}
+    if asks_again:
+        assert answered(model.requests[3]) == (NO_TIME_NOTE,)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert [c.finding.finding for c in outcome.findings] == [finding()["finding"]]
+    assert "tool call(s) were not run" in outcome.page_masks
+
+
+def test_a_tool_batch_that_fits_the_clock_runs_whole(tmp_path, monkeypatch):
+    clock = FakeClock()
+    ran = _slow_tests(monkeypatch, clock, 40.0)
+    model = _TimedModel(
+        [READ_ALL, tools(*[("run_tests", {})] * 5), final()], timeout_s=60.0
+    )
+    outcome, *_ = attempt(
+        tmp_path, [], model=model, clock=clock, tool_limits=SLOW_TOOLS,
+        limits=replace(LIMITS, lens_wall_s=600, review_wall_s=800), deadline=800,
+    )  # fmt: skip
+    assert len(ran) == 5
+    assert outcome.causes == frozenset()
+    assert outcome.page_masks == ""
+
+
+def test_the_first_test_run_of_a_turn_runs_however_little_time_is_left(
+    tmp_path, monkeypatch
+):
+    clock = FakeClock()
+    ran = _slow_tests(monkeypatch, clock, 1.0)
+
+    def late(request):
+        clock.advance(500.0)
+        return tools(("run_tests", {}), ("run_tests", {}))
+
+    model = _TimedModel([READ_ALL, late, final()], timeout_s=60.0)
+    attempt(
+        tmp_path, [], model=model, clock=clock, tool_limits=SLOW_TOOLS,
+        limits=replace(LIMITS, lens_wall_s=600, review_wall_s=800), deadline=800,
+    )  # fmt: skip
+    assert len(ran) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "seconds", "runs"),
+    [
+        (Status.REJECTED, 0.0, 2),
+        (Status.OVER_SESSION_LIMIT, 0.0, 2),
+        (Status.UNAVAILABLE, 0.0, 2),
+        # The runner was lost under the command: the time is gone.
+        (Status.UNAVAILABLE, 90.0, 1),
+        (Status.TIMED_OUT, 90.0, 1),
+    ],
+)
+def test_a_call_that_ran_nothing_is_not_the_turns_first_long_call(
+    tmp_path, monkeypatch, status, seconds, runs
+):
+    clock = FakeClock()
+    ran = _slow_tests(monkeypatch, clock, seconds, status)
+
+    def late(request):
+        clock.advance(450.0)
+        return tools(("run_tests", {}), ("run_tests", {}))
+
+    model = _TimedModel([READ_ALL, late, final()], timeout_s=60.0)
+    attempt(
+        tmp_path, [], model=model, clock=clock, tool_limits=SLOW_TOOLS,
+        limits=replace(LIMITS, lens_wall_s=600, review_wall_s=800), deadline=800,
+    )  # fmt: skip
+    assert len(ran) == runs
 
 
 def test_each_empty_pass_is_named_beside_one_with_evidence():
@@ -6777,9 +7072,10 @@ def test_no_revision_is_queued_when_it_cannot_fit_before_the_deadline():
     messages: list = []
     p = _Progress(changed=CHANGED)
     clock = FakeClock()
+    deadline = clock.monotonic() + EVIDENCE_REVISE_MARGIN_S / 2
     _waited, revising = _revise_with_evidence(
         AttemptOutcome(Attestation.ATTESTED), set(), "{}", pending, p, messages,
-        clock.monotonic() + EVIDENCE_REVISE_MARGIN_S / 2, clock, room,
+        LIMITS.resolve(), (deadline, deadline), clock, room,
         ScriptedLensModel([]), NONCE,
     )  # fmt: skip
     assert revising is False
@@ -7225,7 +7521,8 @@ def test_the_evidence_landed_revision_names_the_survivors_no_finding_cites(tmp_p
     messages: list = []
     _, revising = _revise_with_evidence(
         done, set(), "answer", pending, _Progress(), messages,
-        10**12, FakeClock(), Spend(LIMITS.resolve()), ScriptedLensModel([]), NONCE,
+        LIMITS.resolve(), (10**12, 10**12), FakeClock(), Spend(LIMITS.resolve()),
+        ScriptedLensModel([]), NONCE,
     )  # fmt: skip
     assert revising
     assert isinstance(messages[0], AssistantText)
@@ -7239,8 +7536,8 @@ def test_the_evidence_landed_revision_names_the_survivors_no_finding_cites(tmp_p
     _revise_with_evidence(
         done, set(), "answer",
         [_DeferredEvidence("sweep", lambda: True, lambda wait: none)],
-        _Progress(), quiet, 10**12, FakeClock(), Spend(LIMITS.resolve()),
-        ScriptedLensModel([]), NONCE,
+        _Progress(), quiet, LIMITS.resolve(), (10**12, 10**12), FakeClock(),
+        Spend(LIMITS.resolve()), ScriptedLensModel([]), NONCE,
     )  # fmt: skip
     assert "left these survivors" not in quiet[-1].text
 

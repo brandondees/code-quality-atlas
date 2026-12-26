@@ -763,6 +763,27 @@ def test_record_once_appends_once_per_key(tmp_path):
     assert gap == ""
 
 
+def test_record_once_knows_a_key_from_an_earlier_day(tmp_path):
+    """A settle before midnight and a recovery after it are one bill; a
+    repository whose name starts the same has its own."""
+    first = DailySpend(tmp_path, today=lambda: date(2026, 12, 1))
+    later = DailySpend(tmp_path, today=lambda: date(2026, 12, 3))
+    assert first.record_once("o/r", Decimal("1.00"), 1, "attempt-1") == (True, "")
+    assert later.record_once("o/r", Decimal("1.00"), 1, "attempt-1") == (False, "")
+    assert later.committed("o/r") == (Decimal(0), "")
+    assert later.record_once("o/r-2", Decimal("1.00"), 1, "attempt-1") == (True, "")
+
+
+@pytest.mark.parametrize("reads", range(5))
+def test_record_once_knows_a_key_when_midnight_falls_in_the_lookup(tmp_path, reads):
+    before, after = date(2026, 12, 1), date(2026, 12, 2)
+    first = DailySpend(tmp_path, today=lambda: before)
+    assert first.record_once("o/r", Decimal("1.00"), 1, "attempt-1") == (True, "")
+    days = iter([before] * reads)
+    later = DailySpend(tmp_path, today=lambda: next(days, after))
+    assert later.record_once("o/r", Decimal("1.00"), 1, "attempt-1") == (False, "")
+
+
 def test_record_once_does_not_append_to_an_unreadable_ledger(tmp_path):
     path = spend_file(tmp_path, "o/r", DAY)
     path.parent.mkdir(parents=True)

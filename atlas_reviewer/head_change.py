@@ -30,9 +30,9 @@ Three inputs drive the decision, each degraded safely:
   telemetry event per settled lens in the run directory's events file
   (`progress` / `lens settled`), carrying the lens count, the spend so
   far and the paths the lenses without a clean run are still reading.
-  `read_progress` reads those events back, and `last_run_progress` reads
-  the same events scoped to the file's last run, with the attempt-scoped
-  key the service's crash backfill deduplicates on (r2 review of #773).
+  `read_progress` reads the file's last run back, and `last_run_progress`
+  does so with the attempt-scoped key the service's crash backfill
+  deduplicates on (r2 review of #773).
   A push that touches no file
   the review is still reading is benign however late it lands.
 - **How early the review is.** `decide` compares the fraction of lenses
@@ -50,10 +50,12 @@ when the kept review settles can be read against it.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import json
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -78,14 +80,15 @@ FIELD_SETTLED_USD = "settled_usd"
 FIELD_HELD_USD = "held_usd"
 FIELD_RESERVATION_USD = "reservation_usd"
 FIELD_READING = "reading"
+FIELD_READING_CUT = "reading_truncated"
 FIELD_SOURCE = "source"
 LENS_SETTLED_STEP = "lens settled"
 PROGRESS_REVIEW_STEP = "review progress"
 
 # The reading set one progress event carries is capped so a pull request
-# with a very large diff cannot balloon the events file. Truncation reads
-# as a shorter reading set, which classifies a push as benign more
-# readily -- the owner's default direction -- never as a cancel.
+# with a very large diff cannot balloon the events file. A record whose set
+# was cut says so (`FIELD_READING_CUT`): a push that touches a listed path
+# overlaps, and one that touches none of them proves nothing.
 READING_CHARS = 4_096
 
 # The events file the child appends to is read back with a byte cap: it is
@@ -242,6 +245,8 @@ class Progress:
     """The operator funding source the review was pinned to (D94).
     Empty when the record names none, including every record from
     before the field existed."""
+    reading_truncated: bool = False
+    """`reading` is only a part of what the review was still reading."""
 
     @property
     def billed_usd(self) -> Decimal:
@@ -252,8 +257,13 @@ class Progress:
 
 
 def read_progress(*paths: Path, max_bytes: int = PROGRESS_MAX_BYTES) -> Progress | None:
-    """The newest progress the run's events files hold, or None when none
-    of them holds a progress event.
+    """The running review's newest progress in its events files, or None
+    when it has recorded none.
+
+    The files keep every attempt of the head, so only the last run's
+    records count: a dead attempt at nine of ten lenses is not how far its
+    retry is (#1478). A run whose start has left the bytes read here is
+    longer than they are, and every record in them is its own.
 
     The events files are the child's own JSONL telemetry. A line that
     does not parse, or a read that fails, contributes nothing rather
@@ -273,10 +283,11 @@ def read_progress(*paths: Path, max_bytes: int = PROGRESS_MAX_BYTES) -> Progress
         if text is None:
             continue
         for line in text.splitlines():
+            if _is_run_start(line):
+                records.clear()
             fields = _progress_fields(line)
-            if fields is None:
-                continue
-            records.append(fields)
+            if fields is not None:
+                records.append(fields)
     if not records:
         return None
     return _merge_progress(records)
@@ -292,7 +303,7 @@ def _merge_progress(records: list[Mapping[str, object]]) -> Progress:
     committed = Decimal(0)
     settled = Decimal(0)
     reservation = Decimal(0)
-    reading: frozenset[str] = frozenset()
+    reading: tuple[frozenset[str], bool] = (frozenset(), False)
     held = Decimal(0)
     source = ""
     for fields in records:
@@ -306,8 +317,9 @@ def _merge_progress(records: list[Mapping[str, object]]) -> Progress:
         held = _decimal(fields.get(FIELD_HELD_USD), held)
         source = _funding_source(fields, source)
     return Progress(
-        done, total, calls, committed, settled, reservation, reading, held, source
-    )
+        done, total, calls, committed, settled, reservation, reading[0], held, source,
+        reading_truncated=reading[1],
+    )  # fmt: skip
 
 
 def _funding_source(fields: Mapping[str, object], previous: str) -> str:
@@ -335,6 +347,51 @@ def _is_run_start(line: str) -> bool:
         return False
     seq = data.get("seq") if isinstance(data, dict) else None
     return isinstance(seq, int) and not isinstance(seq, bool) and seq == 1
+
+
+def mark_run_start(events: Path) -> None:
+    """End the span of an earlier attempt in a head's events file, when it
+    has one, before the next attempt starts. The attempt's own first line
+    can be minutes away, and until then the dead one's progress would read
+    as its own (#1478). A line that cannot be written leaves just that, so
+    it costs the review nothing."""
+    line = json.dumps({"seq": 1, "phase": "service", "step": "attempt started"})
+    with contextlib.suppress(OSError):
+        if events.is_file():
+            with events.open("a", encoding="utf-8") as handle:
+                # The dead attempt may have stopped inside a line.
+                handle.write(f"\n{line}\n")
+
+
+def set_aside_unbooked(events: Path) -> None:
+    """Move a dead attempt's events files out of the next attempt's way,
+    for a bill the spend ledger did not take. They are the only record of
+    it, and `last_run_progress` reads only the last run of a file, so the
+    next attempt's first line would hide it. A rename asks a full volume
+    for nothing."""
+    kept = _unbooked_pair(events, 1 + sum(1 for _ in unbooked_attempts(events)))
+    with contextlib.suppress(OSError):
+        for path, to in zip(_event_pair(events), kept, strict=True):
+            if path.exists():
+                path.rename(to)
+
+
+def unbooked_attempts(events: Path) -> Iterator[tuple[Path, Path]]:
+    """The events files `set_aside_unbooked` kept, oldest attempt first."""
+    for number in itertools.count(1):
+        kept = _unbooked_pair(events, number)
+        if not any(path.exists() for path in kept):
+            return
+        yield kept
+
+
+def _unbooked_pair(events: Path, number: int) -> tuple[Path, Path]:
+    return _event_pair(events.with_name(f"unbooked-{number}.jsonl"))
+
+
+def _event_pair(events: Path) -> tuple[Path, Path]:
+    """An events file with its rotated part, the older one first."""
+    return events.with_name(events.name + ".1"), events
 
 
 def last_run_progress(
@@ -382,20 +439,21 @@ def last_run_progress(
     return _merge_progress(records), hasher.hexdigest()
 
 
-def cap_reading(reading: Sequence[str]) -> str:
-    """The reading set as one progress record carries it: a JSON array
-    (paths can contain spaces, which a space-join mangled into
-    fragments -- round-2 review of #747, R2-F12), capped at
-    `READING_CHARS`, so a pull request with a very large diff cannot
-    balloon the events file. A truncation can cut the JSON mid-escape;
-    the reader then falls back to the legacy space split, whose
-    fragments match no pushed path -- the same shorter-reading-set
-    direction, which keeps a push rather than cancels, never the
-    reverse."""
-    text = json.dumps(sorted(reading))
-    if len(text) > READING_CHARS:
-        return text[:READING_CHARS]
-    return text
+def cap_reading(reading: Sequence[str]) -> tuple[str, bool]:
+    """The reading set as one progress record carries it, and whether it was
+    cut: a JSON array (paths can contain spaces, which a space-join mangled
+    into fragments -- round-2 review of #747, R2-F12) of as many whole paths
+    as fit in `READING_CHARS`, so a pull request with a very large diff
+    cannot balloon the events file. A cut inside the text lost every path,
+    because what was left did not decode (#1478)."""
+    paths = sorted(reading)
+    kept, used = 0, len("[]")
+    for path in paths:
+        used += len(json.dumps(path)) + (len(", ") if kept else 0)
+        if used > READING_CHARS:
+            break
+        kept += 1
+    return json.dumps(paths[:kept]), kept < len(paths)
 
 
 def _tail(path: Path, max_bytes: int) -> str | None:
@@ -444,11 +502,13 @@ def _decimal(raw: object, current: Decimal) -> Decimal:
     return value if value >= 0 else current
 
 
-def _reading(fields: Mapping[str, object], current: frozenset[str]) -> frozenset[str]:
-    """The newest record's reading set: a JSON array (the writer's own
-    form), or the legacy space-joined form of a record written before
-    the encoding -- and of a cap-truncated value, whose fragments match
-    no pushed path and so keep a push, never cancel one. An absent
+def _reading(
+    fields: Mapping[str, object], current: tuple[frozenset[str], bool]
+) -> tuple[frozenset[str], bool]:
+    """The newest record's reading set, and whether it was cut: a JSON array
+    (the writer's own form), or the legacy space-joined form of a record
+    written before the encoding. An array that does not decode was cut in
+    its text, as older records were: its fragments match no path. An absent
     field leaves the previous set; an empty one is a real value -- the
     review reported nothing left reading -- and resets."""
     raw = fields.get(FIELD_READING)
@@ -459,8 +519,9 @@ def _reading(fields: Mapping[str, object], current: frozenset[str]) -> frozenset
     except (json.JSONDecodeError, UnicodeDecodeError):
         decoded = None
     if isinstance(decoded, list) and all(isinstance(item, str) for item in decoded):
-        return frozenset(item for item in decoded if item)
-    return frozenset(part for part in raw.split(" ") if part)
+        cut = fields.get(FIELD_READING_CUT) == 1
+        return frozenset(item for item in decoded if item), cut
+    return frozenset(part for part in raw.split(" ") if part), raw.startswith("[")
 
 
 @dataclass(frozen=True)
@@ -520,6 +581,7 @@ def decide(
             spend_fraction,
         )
     reading = progress.reading if progress else frozenset()
+    cut = progress is not None and progress.reading_truncated
     if push.kind is PushKind.MERGE_ONLY:
         return Decision(
             False, f"the push was a {push.kind.value}", lens_fraction, spend_fraction
@@ -528,10 +590,13 @@ def decide(
         return Decision(
             False, f"the push was {push.kind.value}", lens_fraction, spend_fraction
         )
-    if reading and not (set(push.paths) & reading):
+    if (reading or cut) and not (set(push.paths) & reading):
         return Decision(
             False,
-            "the push touched no file the review was still reading",
+            "it is not known whether the push touched a file the review was "
+            "still reading: the recorded list of them is cut"
+            if cut
+            else "the push touched no file the review was still reading",
             lens_fraction,
             spend_fraction,
         )
@@ -598,8 +663,8 @@ def classify_delivery(
         raise BoundaryError("the pull request has no base ref")
     compare = github.get_compare(running.repo, running.head_sha, new_event.head_sha)
     commits, truncated = _commits(compare)
-    paths, files_complete = _paths(compare)
-    if _diverged(compare, running.head_sha):
+    paths, files_complete = range_paths(compare)
+    if diverged(compare, running.head_sha):
         # No rule about commits "between" the heads holds once the
         # histories diverge, and the base-side read would classify
         # nothing useful; the code kind is the honest answer.
@@ -625,47 +690,55 @@ def _commits(compare: Json) -> tuple[tuple[Mapping[str, object], ...], bool]:
     return tuple(shaped), truncated
 
 
-_COMPARE_FILES_CAP = 300
+COMPARE_FILES_CAP = 300
 """GitHub's comparison response caps its `files` array; a list at the cap
-may be cut, and a cut list cannot prove what the range's commits
-changed -- a docs-or-tests kind claimed from a partial list is a benign
-kind claimed without full evidence."""
+may be cut, and a cut list cannot prove what the range changed."""
 
 
-def _paths(compare: Json) -> tuple[tuple[str, ...], bool]:
-    """The comparison's changed paths, and whether the list is complete.
+def range_paths(
+    compare: Json, *, cut_is_complete: bool = False
+) -> tuple[tuple[str, ...], bool]:
+    """The comparison's changed paths, and whether the list is complete,
+    for the keep-or-cancel decision and the delta review alike.
 
     A missing or non-array `files` raises: a comparison reply without a
     files array is not a reply this reader can trust, and an absent array
     read as empty would claim docs-or-tests vacuously -- a benign kind
-    with no path evidence, the shape the classification forbids (round-1
-    review of #747, F17). An entry that is not an object, or that names
-    no path, makes the list incomplete; so does a list at the cap."""
+    with no path evidence (round-1 review of #747, F17). An entry that is
+    not an object, or that names no path, makes the list incomplete; so
+    does a list at the cap, unless the caller has proved that a cut loses
+    nothing it needs (`cut_is_complete`).
+
+    A rename touches both its names: a source file moved into the tests is
+    not a tests-only change, a lens may be reading the old name (#1478),
+    and prior findings cite it (round-5 review of #748)."""
     files = compare.get("files")
     if not isinstance(files, list):
         raise BoundaryError("the comparison has no files array")
     paths: list[str] = []
-    complete = len(files) < _COMPARE_FILES_CAP
+    complete = cut_is_complete or len(files) < COMPARE_FILES_CAP
     for item in files:
         name = item.get("filename") if isinstance(item, dict) else None
-        if isinstance(name, str) and name:
-            paths.append(name)
-        else:
+        if not isinstance(name, str) or not name:
             complete = False
+            continue
+        paths.append(name)
+        previous = item.get("previous_filename")
+        if isinstance(previous, str) and previous:
+            paths.append(previous)
     return tuple(paths), complete
 
 
-def _diverged(compare: Json, running_sha: str) -> bool:
+def diverged(compare: Json, base_sha: str) -> bool:
     """True unless the comparison proves its own base: a merge base that
-    is missing, malformed, or not the reviewed head all read as diverged
-    -- a force-push or a garbled reply must not have its commit list
-    trusted as the range's, the same fail-closed rule every other
-    unusable shape in this module follows (round-2 review of #747,
-    R2-F5). Mutant: the missing-sha case read as not-diverged, which
-    would classify a garbled reply's commits as the range's."""
+    is missing, malformed, or not `base_sha` all read as diverged -- a
+    force-push or a garbled reply must not have its commit or file list
+    trusted as the range's (round-2 reviews of #747, R2-F5, and #748, a1).
+    Mutant: the missing-sha case read as not-diverged, which would classify
+    a garbled reply's commits as the range's."""
     base = compare.get("merge_base_commit")
     sha = base.get("sha") if isinstance(base, dict) else None
-    return not (isinstance(sha, str) and sha == running_sha)
+    return not (isinstance(sha, str) and sha == base_sha)
 
 
 def _own_commits(compare: Json) -> frozenset[str] | None:

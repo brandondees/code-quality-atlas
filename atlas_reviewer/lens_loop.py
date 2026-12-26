@@ -1897,26 +1897,51 @@ class Spend:
                 return self._reservation_stop(projected)
             if clock is None or wait_until is None:
                 return self._reservation_stop(projected)
-            self._wait_for_settle(worst_usd, clock, wait_until)
-            if self._halted.is_set():
-                # The wait ended on the halt, not on room: nothing commits
-                # (D92's fix round).
+            if not self._wait_for_settle(
+                lambda: (
+                    self.committed_usd + worst_usd <= cap
+                    or self.settled_usd + worst_usd > cap
+                ),
+                clock,
+                wait_until,
+            ):
+                # The wait ended on the halt or on the wall, not on room:
+                # nothing commits (D92's fix round).
                 return self._reservation_stop(projected)
             projected = self.committed_usd + worst_usd
             if projected > cap:
-                # Out of wait: either the wall ran out with settles still
-                # owing, or the review halted. Spend never passes the cap.
+                # The settles left no room for it. Spend never passes the cap.
                 return self._reservation_stop(projected)
         self.calls += 1
         self.committed_usd += worst_usd
         return None
 
+    def wait_for_room(
+        self, room: tuple[Decimal, Decimal], clock: Clock, wait_until: float
+    ) -> bool:
+        """Wait, as a reservation does, until a call in flight settled:
+        more is free than ``room`` says, or the calls still in flight can
+        free less (`room`'s two figures). False when the wait ran out or
+        the review halted."""
+        left, most = room
+        cap = self.limits.reservation_usd
+        with self._lock:
+            return self._wait_for_settle(
+                lambda: (
+                    cap - self.committed_usd > left or cap - self.settled_usd < most
+                ),
+                clock,
+                wait_until,
+            )
+
     def _wait_for_settle(
-        self, worst_usd: Decimal, clock: Clock, wait_until: float
-    ) -> None:
-        """Wait for an in-flight call to settle, bounded by the review
+        self, done: Callable[[], bool], clock: Clock, wait_until: float
+    ) -> bool:
+        """Wait for in-flight calls to settle until `done`, and say whether
+        it was, bounded by the review
         wall: `wait_until` is the caller's wall deadline on `clock`'s own
-        scale, and the wait ends when that wall passes. A settle (or a
+        scale, and the wait ends when that wall passes, `done` or not,
+        because no call may start after it. A settle (or a
         halt) wakes the wait; each wake re-checks the room under the held
         lock. The real-time backstop arms only when the review clock
         itself shows no progress across wakeups -- a stopped test clock,
@@ -1927,14 +1952,12 @@ class Spend:
         last_seen = clock.monotonic()
         while True:
             if self._halted.is_set():
-                return
-            if self.committed_usd + worst_usd <= self.limits.reservation_usd:
-                return
-            if self.settled_usd + worst_usd > self.limits.reservation_usd:
-                return
+                return False
             now = clock.monotonic()
             if now >= wait_until:
-                return
+                return False
+            if done():
+                return True
             if now > last_seen:
                 # The clock is moving: the wall bounds this wait, and a
                 # stalled-clock backstop, if one was armed, disarms.
@@ -1943,7 +1966,7 @@ class Spend:
                 real_deadline = time.monotonic() + BACKPRESSURE_REAL_LIMIT_S
             last_seen = now
             if real_deadline is not None and time.monotonic() >= real_deadline:
-                return
+                return False
             self._settled.wait(BACKPRESSURE_SLICE_S)
 
     @property
@@ -2007,6 +2030,13 @@ class Spend:
     def left(self) -> Decimal:
         with self._lock:
             return self.limits.reservation_usd - self.committed_usd
+
+    def room(self) -> tuple[Decimal, Decimal]:
+        """What the reservation has left now, and what it has left at most
+        once the calls in flight settle."""
+        with self._lock:
+            cap = self.limits.reservation_usd
+            return cap - self.committed_usd, cap - self.settled_usd
 
     def settle(self, worst_usd: Decimal, actual_usd: Any) -> None:
         """Settle a sent call: to its reported cost when that is a cost,
@@ -2337,10 +2367,12 @@ class _Progress:
     # such turn left: those turns are not counted against the turn cap.
     # `deferred_pages` counts the `diff_file` calls answered with a note
     # instead of a page, because the turn's earlier results left the
-    # next request no room.
+    # next request no room, and `untimely_calls` the calls answered with
+    # one because the lens's clock left them no time.
     later_pages_seen: int = 0
     read_turns: int = 0
     deferred_pages: int = 0
+    untimely_calls: int = 0
     sent_messages: int = 0
     reread_credit: dict[tuple[str, str], int] = field(default_factory=dict)
     masked_pages: int = 0
@@ -2639,15 +2671,27 @@ def _fit_to_reservation(
     """Fit the call's output cap to what the reservation has left, when
     that leaves at least `min_output_tokens`. The fitted cap is the one
     sent as `max_tokens`, so its worst case is still a bound. Otherwise
-    the refusal stands and names the cap the reservation could cover."""
+    the refusal stands and names the cap the reservation could cover.
+
+    What is left counts the worst cases of the calls in flight, many times
+    what they cost. When the cap would reach the floor without them, the fit
+    waits for one to settle, and tries again, until `wait_until` at most
+    (#1511)."""
     floor = spend.limits.min_output_tokens
-    left = spend.left()
-    try:
-        cap = model.output_tokens_within(request, left)
-    except LimitRefused:
-        return refused
-    except BoundaryError as exc:
-        return _fit_stopped(refused, left, f"could not be fitted ({exc})")
+    while True:
+        if clock.monotonic() >= wait_until:
+            return refused
+        left, most = room = spend.room()
+        try:
+            cap = model.output_tokens_within(request, left)
+            if cap >= floor or model.output_tokens_within(request, most) < floor:
+                break
+        except LimitRefused:
+            return refused
+        except BoundaryError as exc:
+            return _fit_stopped(refused, left, f"could not be fitted ({exc})")
+        if not spend.wait_for_room(room, clock, wait_until):
+            break
     if cap < floor:
         # D68's stop text is kept: the derivation's configured value and
         # setting name the formula and the knobs, and the observed value
@@ -3765,7 +3809,8 @@ def _revise_with_evidence(
     deferred: list[_DeferredEvidence],
     p: _Progress,
     messages: list[Message],
-    review_deadline: float,
+    limits: Limits,
+    deadlines: tuple[float, float],
     clock: Clock,
     spend: Spend,
     model: LensModel,
@@ -3775,23 +3820,25 @@ def _revise_with_evidence(
     landed (D1242): wait for it, then hand it over with one turn to revise
     the answer. The wait leaves one revision turn's room before the
     review's deadline, so the lens can still return and settle inside its
-    runner's wall; when the evidence misses that bound, or the review's
-    call cap has no call left for the revision, the accepted answer
-    stands. The judged answer is held -- for a stop before the revision,
+    runner's wall; when the evidence misses that bound, or no turn is left
+    for the revision (`_turn_fits`: by then the lens's own wall has the
+    waited seconds back), the accepted answer stands. `deadlines` is the
+    lens's deadline and the review's. The judged answer is held -- for a stop before the revision,
     and as the fallback when the revision itself is refused -- so the
     revision can only replace it with an answer that passes judgment.
     Returns the seconds waited, which the caller gives back to the lens's
     own wall (the lens sat idle), and whether a revision turn was
     queued."""
-    if not _calls_left(spend):
+    lens_deadline, review_deadline = deadlines
+    if not _turn_fits(p, limits, spend, clock, lens_deadline, model):
         deferred.clear()
         return 0.0, False
     waited_from = clock.monotonic()
     room = review_deadline - waited_from - _revise_room(model)
     landed = _await_evidence(deferred, max(room, 0.0), clock)
     waited = clock.monotonic() - waited_from
-    fits = review_deadline - clock.monotonic() >= _revise_room(model)
-    if landed is None or not fits or not _calls_left(spend):
+    lens_deadline = min(review_deadline, lens_deadline + waited)
+    if landed is None or not _turn_fits(p, limits, spend, clock, lens_deadline, model):
         deferred.clear()
         return waited, False
     p.causes.clear()
@@ -3833,7 +3880,7 @@ def _judge_final(
     Returns the outcome -- None while a follow-up turn is queued -- and
     the seconds spent waiting for the evidence. `deadlines` is the lens's
     deadline and the review's."""
-    lens_deadline, review_deadline = deadlines
+    lens_deadline, _review_deadline = deadlines
     before = set(p.causes)
     done = _accept_or_repair(job, text, p, messages, limits)
     if done is not None and p.evidence_hold is not None:
@@ -3853,14 +3900,14 @@ def _judge_final(
     if (
         done is not None
         and _earns_second_look(done, p, limits)
-        and _second_look_fits(p, limits, spend, clock, lens_deadline, model)
+        and _turn_fits(p, limits, spend, clock, lens_deadline, model)
     ):
         _queue_second_look(done, text, p, before, messages, job.nonce)
         return None, 0.0
     if done is None or not deferred or not _may_revise(p):
         return done, 0.0
     waited, revising = _revise_with_evidence(
-        done, before, text, deferred, p, messages, review_deadline, clock,
+        done, before, text, deferred, p, messages, limits, deadlines, clock,
         spend, model, job.nonce,
     )  # fmt: skip
     return (None if revising else done), waited
@@ -4068,6 +4115,10 @@ def run_attempt(
         turn_tools = _run_turn_tools(
             job, bridge, reply, p, clock, limits, review_started,
             _page_room(p, model, frame, messages, reply),
+            _TurnClock(
+                bridge, clock, lens_deadline - _revise_room(model),
+                spent=p.untimely_calls > 0,
+            ),
         )  # fmt: skip
         if isinstance(turn_tools, AttemptOutcome):
             return _finish(turn_tools, p)
@@ -4141,6 +4192,7 @@ def _run_turn_tools(
     limits: Limits,
     review_started: float,
     page_room: Callable[[list[str]], bool] | None = None,
+    turn_clock: _TurnClock | None = None,
 ) -> tuple[str, ...] | AttemptOutcome:
     """Run a tool turn's calls in order, every one of them answered, so
     the conversation the next request carries stays call-for-result whole
@@ -4151,11 +4203,19 @@ def _run_turn_tools(
     Once the turn has fetched a diff page, a further `diff_file` call
     runs only while `page_room` says the next request still has room for
     a whole page (D1091); otherwise it is answered with a note asking for
-    the page next turn, and the bridge is not called."""
+    the page next turn, and the bridge is not called.
+
+    A call `turn_clock` has no time for is answered with a note too
+    (#1510): the lens's clock is read between turns only, and one turn's
+    calls can run for longer than the whole lens has."""
     results: list[str] = []
     p.turn_pages = []
     try:
         for call in reply.calls:
+            if turn_clock is not None and turn_clock.refuses(call.tool):
+                p.untimely_calls += 1
+                results.append(NO_TIME_NOTE)
+                continue
             if (
                 page_room is not None
                 and call.tool == "diff_file"
@@ -4166,7 +4226,10 @@ def _run_turn_tools(
                 results.append(DEFERRED_PAGE_NOTE)
                 continue
             placed = len(p.turn_pages)
+            began = clock.monotonic()
             results.append(_tool(job, bridge, call, p))
+            if turn_clock is not None:
+                turn_clock.ran(p.tools[-1], clock.monotonic() - began)
             for slot in p.turn_pages[placed:]:
                 slot.index = len(results) - 1
     except DeadlineExceededError as exc:
@@ -4174,6 +4237,43 @@ def _run_turn_tools(
         found = hit("review_wall_s", limits.review_wall_s, f"{elapsed:.3f}s")
         return p.cut(_cause_for(found), f"{found.message()} ({exc})", found)
     return tuple(results)
+
+
+NO_TIME_NOTE = (
+    "[controller] This call was not run: it can take longer than the time "
+    "you have left, less one reply. Nothing was read or tested. Make only "
+    "quick calls you still need, or give your final answer now."
+)
+
+
+@dataclass
+class _TurnClock:
+    """Whether a turn still has time for a call: that tool's own time limit
+    has to end before `until`, the lens's deadline less one model request.
+    A read always has: refusing one saves no time. So does the first long
+    call of a turn, as long as no note has told the lens that its time is
+    `spent`, or a limit longer than the lens has could never run."""
+
+    bridge: Bridge
+    clock: Clock
+    until: float
+    spent: bool
+
+    def refuses(self, tool: str) -> bool:
+        if not self.spent:
+            return False
+        needs = self.bridge.call_time_s(tool)
+        return needs > 0 and self.clock.monotonic() + needs > self.until
+
+    def ran(self, use: ToolUse, seconds: float) -> None:
+        """Count a long call that started a command. A refused one did not;
+        `UNAVAILABLE` is either a refusal, which is immediate, or a command
+        whose runner was lost."""
+        refused = use.status in (Status.REJECTED.name, Status.OVER_SESSION_LIMIT.name)
+        if use.status == Status.UNAVAILABLE.name and seconds < 1:
+            refused = True
+        if not refused and self.bridge.call_time_s(use.tool):
+            self.spent = True
 
 
 DEFERRED_PAGE_NOTE = (
@@ -4348,6 +4448,7 @@ def _finish(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
         for part in (
             _page_mask_record(p) if p.mask_passes else "",
             _deferred_record(p) if p.deferred_pages else "",
+            _untimely_record(p) if p.untimely_calls else "",
             _held_back_record(p) if p.held_back_results else "",
         )
         if part
@@ -4360,6 +4461,13 @@ def _deferred_record(p: _Progress) -> str:
         f"{p.deferred_pages} diff_file call(s) were answered with a note "
         "asking for the page next turn, because the turn's earlier pages "
         "left the next request no room for another"
+    )
+
+
+def _untimely_record(p: _Progress) -> str:
+    return (
+        f"{p.untimely_calls} tool call(s) were not run, because they could "
+        "take longer than the lens had left"
     )
 
 
@@ -4650,11 +4758,12 @@ def _reserve_call(
         request, model, spend, refused, clock, wait_until
     )  # fmt: skip
     if isinstance(fitted_call, LimitHit):
-        return _stopped(fitted_call)
+        fitted_call = request, worst, fitted_call
     fitted_request, worst, refused_again = fitted_call
     if spend.halted:
-        # The fitted reservation committed before the halt showed: the
-        # same release (D92's fix round).
+        # The fit can wait for a settle too, and end on the halt. A fitted
+        # reservation that committed before the halt showed: the same
+        # release (D92's fix round).
         if refused_again is None:
             spend.settle_failure(worst, None)
         return Cause.MODEL_ERROR, HALTED_CALL
@@ -5586,7 +5695,7 @@ def _earns_second_look(outcome: AttemptOutcome, p: _Progress, limits: Limits) ->
     )
 
 
-def _second_look_fits(
+def _turn_fits(
     p: _Progress,
     limits: Limits,
     spend: Spend,
@@ -5594,12 +5703,12 @@ def _second_look_fits(
     deadline: float,
     model: LensModel,
 ) -> bool:
-    """Whether the attempt still has room for the second-look turn
-    (D1252): a turn under `max_turns`, a call under the review's call cap,
-    and one request's room before `deadline` (the lens's, which is never
-    past the review's). The turn is optional, so when it would not fit
-    the accepted answer stands, as D1242's revision turn does, instead of
-    being cut with a cap's cause on the next pass."""
+    """Whether the attempt still has room for an optional turn after an
+    accepted answer, the second look (D1252) or the revision with landed
+    evidence (D1242): a turn under `max_turns`, a call under the review's
+    call cap, and one request's room before `deadline` (the lens's, which
+    is never past the review's). When it would not fit the accepted answer
+    stands, instead of being cut with a cap's cause on the next pass."""
     return (
         p.turns - p.read_turns < limits.max_turns
         and _calls_left(spend)

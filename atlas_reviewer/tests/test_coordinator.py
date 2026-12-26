@@ -6061,6 +6061,23 @@ def test_a_lens_that_settles_after_a_fatal_error_is_still_collected(tmp_path):
     assert settled[0].fields[FIELD_LENSES_TOTAL] == 2
 
 
+@pytest.mark.parametrize(("files", "cut"), [(3, False), (300, True)])
+def test_a_progress_record_says_when_its_reading_list_is_cut(files, cut):
+    """#1478: the decision on a push reads the list back."""
+    from atlas_reviewer.coordinator import _record_progress
+    from atlas_reviewer.lens_loop import Spend
+    from atlas_reviewer.telemetry import Telemetry
+
+    changed = frozenset(f"src/module_{n:03}/file.py" for n in range(files))
+    telemetry = Telemetry(FakeClock())
+    _record_progress(telemetry, (LENS,), [], Spend(LIMITS.resolve()), changed)
+    (record,) = telemetry.events
+    listed = json.loads(record.fields["reading"])
+    assert set(listed) <= changed
+    assert (len(listed) < files) is cut
+    assert ("reading_truncated" in record.fields) is cut
+
+
 def test_a_second_lens_error_is_named_on_the_one_that_is_raised(tmp_path):
     """Two lenses raise in one pool (#668): the barrier holds each
     model call until both lenses are in theirs, so neither is stopped
@@ -6279,6 +6296,83 @@ def test_a_trimmed_round_keeps_the_higher_ranked_continuation():
     assert [lens for lens, _, _ in kept] == ["z-lens"]
     (skipped,) = telemetry.events
     assert skipped.fields["lenses"] == "a-lens"
+
+
+def _continued(first_wave, *, reads, limits, telemetry=None, calls=0):
+    """`_continuation_rounds` over lenses that each left `x.py` unread. A
+    continuation settles its one call at $0.05, and reads the file only
+    when its lens is in `reads`. The lenses in the order they started."""
+    from atlas_reviewer.coordinator import _continuation_rounds, _LensRun
+    from atlas_reviewer.lens_loop import Spend
+
+    spend = Spend(limits.resolve())
+    spend.calls = calls
+    spend.note_first_worst(Decimal("3.00"))
+    started = []
+
+    def run(lens, paths, index, resume=()):
+        started.append(lens)
+        assert spend.reserve(Decimal("3.00")) is None
+        spend.settle(Decimal("3.00"), Decimal("0.05"))
+        unread = () if lens in reads else ("x.py",)
+        result = scoped(lens, {"x.py"}, unread=unread, index=index)
+        return _LensRun(result, [], None, spend, ())
+
+    _continuation_rounds(
+        [
+            _LensRun(
+                scoped(lens, {"x.py"}, unread=("x.py",), index=at),
+                [], None, spend, (),
+            )
+            for at, lens in enumerate(first_wave, start=1)
+        ],
+        run, frozenset({"x.py"}), SimpleNamespace(body=lambda lens: "body"), spend,
+        limits.resolve(), FakeClock(), 600.0, telemetry, first_wave,
+    )  # fmt: skip
+    return started
+
+
+ROOM_FOR_ONE = replace(
+    LIMITS,
+    reservation_usd=Decimal("5.00"),
+    max_calls=50,
+    explicit=frozenset({"reservation_usd", "max_calls"}),
+)
+
+
+def test_a_stuck_lens_does_not_end_the_rounds_for_the_ones_left_out():
+    """#1508: the room of $5 starts one $3 worst case a round. The first
+    lens read nothing, and the two that had not had a turn never got one,
+    with $4.95 left."""
+    started = _continued(("a", "b", "c"), reads={"b", "c"}, limits=ROOM_FOR_ONE)
+    assert started == ["a", "b", "c"]
+
+
+def test_the_rounds_end_once_every_lens_left_out_has_had_its_turn():
+    started = _continued(("a", "b", "c"), reads=(), limits=ROOM_FOR_ONE)
+    assert started == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("priced", [True, False])
+def test_a_round_starts_no_more_continuations_than_calls_are_left(priced, monkeypatch):
+    """#1508: with one call left, 16 lenses each got a runner and 15 had
+    their first call refused."""
+    from atlas_reviewer.lens_loop import Spend
+    from atlas_reviewer.telemetry import Telemetry
+
+    if not priced:
+        monkeypatch.setattr(Spend, "note_first_worst", lambda self, worst: None)
+    telemetry = Telemetry(FakeClock())
+    lenses = tuple(f"lens-{n:02d}" for n in range(16))
+    started = _continued(
+        lenses, reads=lenses, calls=49, telemetry=telemetry,
+        limits=replace(ROOM_FOR_ONE, reservation_usd=Decimal("60.00")),
+    )  # fmt: skip
+    assert started == ["lens-00"]
+    (skipped,) = [e for e in telemetry.events if e.step.startswith("skipped")]
+    assert skipped.step == "skipped: the review's calls are spent"
+    assert skipped.fields["limit"] == "max_calls"
+    assert skipped.fields["lenses"] == ",".join(lenses[1:])
 
 
 def test_a_continuation_the_reservation_deferred_runs_in_a_later_round(tmp_path):

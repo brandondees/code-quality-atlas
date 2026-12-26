@@ -15,9 +15,9 @@ Two mechanisms, in preference order:
 **A check run** at the head SHA -- ``in_progress`` at the acknowledgement,
 then one completed run with the conclusion the outcome maps to (``success``
 when the COMMENT review is posted, ``neutral`` for a refusal or a
-superseded head, ``failure`` for a deadline, a comment that never
-landed, or an internal error) and a short summary naming the reason
-class. The run is found by name and App at the head before it is
+superseded head, ``failure`` for a review worker that stopped, a
+deadline, a comment that never landed, or an internal error) and a short
+summary naming the reason class. The run is found by name and App at the head before it is
 created, so a retry or a redelivered webhook updates the same run
 instead of creating a second one. Creating or updating one needs the
 App's ``checks: write`` permission, which the deployed App's
@@ -63,10 +63,10 @@ that a review is running, and one that has ended must not go on saying so.
 
 Every body is fixed controller text plus the head SHA's first twelve hex
 characters. No pull-request content, no model output, and no child log
-text is ever echoed: a failure's cause reaches this layer only as one
-reason class from `reason_class`, matched against the child's stderr tail
-by fixed patterns, and the posted text for each class is written here,
-never derived. A status failure is an error string the worker logs and
+text is ever echoed: a failure's cause reaches this layer only as one of
+the reason classes below, set where the failure was made (`ReviewRun.reason`,
+#1382), and the posted text for each class is written here, never derived.
+`reason_class` reads the class off an error text that came without one. A status failure is an error string the worker logs and
 nothing more -- it never fails, blocks or retries the review itself.
 """
 
@@ -146,6 +146,11 @@ CREDENTIALS_REFUSED = "credentials-refused"
 # says nothing about the App's grant.
 GITHUB_UNAVAILABLE = "github-unavailable"
 FUNDING_UNAVAILABLE = "funding-unavailable"
+LIMITS_UNREADABLE = "limits-unreadable"
+# With reviews handed to worker Machines (D1230): none took this one, or it
+# could not be given what it needs to start; and one that did stopped.
+NO_WORKER = "no-worker"
+WORKER_LOST = "worker-lost"
 POST_FAILED = "post-failed"
 # The review finished and the App may not post it: the posting token was
 # refused `pull_requests: write` (D1262). The fallback channels' outcome
@@ -169,6 +174,8 @@ _REFUSAL_CLASSES = frozenset(
         CREDENTIALS_REFUSED,
         GITHUB_UNAVAILABLE,
         FUNDING_UNAVAILABLE,
+        LIMITS_UNREADABLE,
+        NO_WORKER,
     }
 )
 # The refusal classes decide the phase a caller that knows only the error
@@ -259,6 +266,8 @@ def reason_class(error: str) -> str:
         return GITHUB_UNAVAILABLE
     if error.startswith("no funding source is available"):
         return FUNDING_UNAVAILABLE
+    if error.startswith("the installation's review limits could not be read"):
+        return LIMITS_UNREADABLE
     return INTERNAL_ERROR
 
 
@@ -267,11 +276,14 @@ def is_refusal(reason: str) -> bool:
     return reason in _REFUSAL_CLASSES
 
 
-def phase_for_error(error: str) -> tuple[str, str]:
+def phase_for_error(error: str, reason: str = "") -> tuple[str, str]:
     """The (phase, reason class) one run error publishes as. ``superseded``
     is its own phase; a refusal class is the refused phase (the code was
-    not judged); everything else is the failed phase."""
-    reason = reason_class(error)
+    not judged); everything else is the failed phase. ``reason`` is the
+    class the run itself carries; without one this release knows, as from
+    an older worker, the error's text decides."""
+    if reason != SUPERSEDED and reason not in _REASON_SENTENCES:
+        reason = reason_class(error)
     if reason == SUPERSEDED:
         return SUPERSEDED, ""
     return (REFUSED if is_refusal(reason) else FAILED), reason
@@ -284,8 +296,8 @@ def conclusion_for(phase: str) -> str:
     judged -- a refusal phase (the review never ran), a superseded head,
     or an ``incomplete`` review that posted with lenses left unrun, so
     the pull request was only partially judged; ``failure`` means the
-    service's own failure -- a deadline, a comment that never landed, an
-    internal error, or a ``no-lens`` review whose every lens failed to
+    service's own failure -- a review worker that stopped, a deadline, a
+    comment that never landed, an internal error, or a ``no-lens`` review whose every lens failed to
     run -- never a judgment of the pull request, which the summary says
     in the same breath. ``success`` is a completed review that ran and
     covered the pull request. A repository that marks this check
@@ -382,6 +394,22 @@ _REASON_SENTENCES = {
         "The review of head `{sha12}` was refused: no funding source "
         "could serve the review's model call, so no review ran. Nothing "
         "here is a judgment of this pull request."
+    ),
+    LIMITS_UNREADABLE: (
+        "The review of head `{sha12}` was refused: the installation's own "
+        "review limits could not be read, so no review ran. Nothing here is "
+        "a judgment of this pull request."
+    ),
+    NO_WORKER: (
+        "The review of head `{sha12}` could not start: no review worker was "
+        "available to run it, so no review ran. Comment `/atlas review` to "
+        "start it again. Nothing here is a judgment of this pull request."
+    ),
+    WORKER_LOST: (
+        "The review of head `{sha12}` did not finish: the worker that ran it "
+        "stopped or stopped answering. Comment `/atlas review` to start it "
+        "again. It posted no findings; nothing here is a judgment of this "
+        "pull request."
     ),
     DEADLINE: (
         "The review of head `{sha12}` ran past its wall-clock deadline and "

@@ -27,6 +27,8 @@ from atlas_reviewer.service_pg import (
 )
 from atlas_reviewer.service_queue import Board, FileStore, JobState, QueueError
 
+from . import crowded_board
+
 DSN = os.environ.get("ATLAS_TEST_DATABASE_URL", "")
 needs_db = pytest.mark.skipif(not DSN, reason="ATLAS_TEST_DATABASE_URL is not set")
 SECRET_DSN = "postgresql://atlas:hunter2-secret@db.internal:5432/atlas"
@@ -341,6 +343,22 @@ def test_a_board_on_the_store_survives_a_restart():
     assert restarted.states() == (("a" * 40, JobState.QUEUED),)
 
 
+ISOLATED = pytest.mark.parametrize(
+    ("call", "start"),
+    [pytest.param(call, start, id=name) for name, call, start in crowded_board.cases()],
+)
+
+
+@ISOLATED
+def test_a_call_for_one_pull_request_leaves_the_others_alone(call, start):
+    """`test_service_queue_isolation.py`, on this store (#1470)."""
+    crowded_board.check(
+        lambda: PgStore("postgresql://x", connector=_connector(_FakeConn())),
+        call,
+        start,
+    )
+
+
 def test_a_migration_that_fails_on_a_new_connection_closes_it():
     conn = _FakeConn()
     conn.fail_next = True
@@ -501,6 +519,23 @@ def test_a_real_server_refuses_a_second_writer_and_round_trips():
     with pytest.raises(QueueConflict):
         first.write({"jobs": [], "n": 3})
     assert PgStore(DSN, name=name).read() == {"jobs": [], "n": 2}
+
+
+@needs_db
+def test_calls_for_one_pull_request_leave_the_others_alone_on_a_real_server():
+    # One connection for every queue: a store keeps its own open.
+    conn = connect(DSN)
+    try:
+        for _name, call, start in crowded_board.cases():
+            crowded_board.check(
+                lambda: PgStore(
+                    DSN, name=f"test-{uuid.uuid4()}", connector=lambda _dsn: conn
+                ),
+                call,
+                start,
+            )
+    finally:
+        conn.close()
 
 
 def test_connect_sets_the_statement_bound_and_closes_on_failure(monkeypatch):
