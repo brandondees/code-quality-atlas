@@ -22,7 +22,7 @@ from .harness import build_world
 
 
 def _serve(world, tmp_path: Path):
-    server = serve(world.app, "127.0.0.1", 0, lambda line: world.logs.append(line))
+    server = serve(world.app, "127.0.0.1", 0, world.logs.append)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread
@@ -269,7 +269,7 @@ def test_a_connection_that_never_finishes_its_request_is_closed(
         world.app,
         "127.0.0.1",
         0,
-        lambda line: world.logs.append(line),
+        world.logs.append,
         request_timeout_s=0.5,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -306,7 +306,7 @@ def test_an_overflow_request_is_refused_not_queued(tmp_path: Path) -> None:
         world.app,
         "127.0.0.1",
         0,
-        lambda line: world.logs.append(line),
+        world.logs.append,
         max_concurrent=1,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -520,7 +520,7 @@ def test_a_slow_drip_cannot_hold_a_slot_past_the_deadline(tmp_path: Path) -> Non
         world.app,
         "127.0.0.1",
         0,
-        lambda line: world.logs.append(line),
+        world.logs.append,
         request_timeout_s=100.0,
         request_deadline_s=5.0,
         deadline_clock=clock,
@@ -600,7 +600,7 @@ def test_a_body_that_drips_past_the_deadline_is_cut_off(tmp_path: Path) -> None:
         world.app,
         "127.0.0.1",
         0,
-        lambda line: world.logs.append(line),
+        world.logs.append,
         request_timeout_s=100.0,
         request_deadline_s=5.0,
         deadline_clock=clock,

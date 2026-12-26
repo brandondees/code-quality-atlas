@@ -3024,7 +3024,7 @@ def test_the_probe_fails_when_an_upload_lands_short(monkeypatch):
     The whole file is rewritten and verified again, bounded, before the
     failure is declared."""
     clock = FakeClock()
-    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(s))
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
     api = TruncatingWrite()
     outcome = probe_runner(
         api, MemoryLedger(), TOOLS, name=NAME, deadline_s=600, clock=clock
@@ -3048,7 +3048,7 @@ def test_a_failed_write_is_retried_whole_and_then_fails_closed(monkeypatch):
     evidence, the rewrites are bounded, and an upload that still cannot be
     verified fails the run closed -- which still destroys the runner."""
     clock = FakeClock()
-    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(s))
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
 
     class WriteDies(FakeSprites):
         def write_file(self, name, path, data, timeout_s=None):
@@ -4198,10 +4198,8 @@ def test_a_lagging_delete_settle_is_rechecked_and_verified(monkeypatch):
     out on the bounded schedule -- each attempt its own recorded span --
     and a check that clears verifies the destroy with the ledger
     cleared."""
-    monkeypatch.setattr(
-        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
-    )
     clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
 
     class LaggyDelete(FakeSprites):
         delete_settle_rechecks = 3
@@ -4244,10 +4242,8 @@ def test_a_destroy_still_present_after_the_rechecks_stays_unverified(
     """A Sprite the re-checks never see gone is the honest NOT verified:
     the verdict stands, the ledger record stays for the sweep, and the
     sweep clears it once the org lists the runner gone."""
-    monkeypatch.setattr(
-        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
-    )
     clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
     gone = False
 
     class StillPresent(FakeSprites):
@@ -5513,7 +5509,7 @@ def test_a_silent_upload_fails_inside_the_first_frame_window(monkeypatch):
     fails at its first-frame window, not at the upload budget: the hung
     part used to sit silent for the whole 300s and only then fail."""
     clock = FakeClock()
-    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(s))
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
     api = chunked_only(_SilentUpload(clock))
     telemetry = Telemetry(clock, scrub=_no_secrets)
     outcome = run_disposable(
@@ -6556,9 +6552,7 @@ def test_a_fork_retry_stays_inside_the_run_deadline(tmp_path, monkeypatch):
     DEADLINE_EXCEEDED, never a hang -- with the waits bounded by what the
     wall has left."""
     clock = FakeClock()
-    monkeypatch.setattr(
-        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
-    )
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
 
     class AlwaysLimited(FakeSprites):
         def fork(self, name, checkpoint_id, new_name, timeout_s):

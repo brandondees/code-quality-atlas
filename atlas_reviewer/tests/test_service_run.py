@@ -2440,7 +2440,7 @@ def test_a_tenant_run_starts_the_child_with_the_credentials(tmp_path):
         {"ATLAS_OPENROUTER_API_KEY": "sk-operator-secret"},
         popen=popen,
         read_token=lambda _env, _event: ("", ""),
-        tenant_source=lambda: _tenant_credentials(),
+        tenant_source=_tenant_credentials,
     )
     result = runner(PrEvent(REPO, 7, SHA), threading.Event())
     assert result.ok is False  # the child exited 3; the wiring is what is pinned
@@ -2543,7 +2543,7 @@ def test_a_run_registers_the_tenant_key_for_the_parents_scrubber(tmp_path):
         {"ATLAS_OPENROUTER_API_KEY": "sk-operator-secret"},
         popen=popen,
         read_token=lambda _env, _event: ("", ""),
-        tenant_source=lambda: _tenant_credentials(),
+        tenant_source=_tenant_credentials,
         tenant_secrets=holder,
     )
     result = runner(PrEvent(REPO, 7, SHA), threading.Event())

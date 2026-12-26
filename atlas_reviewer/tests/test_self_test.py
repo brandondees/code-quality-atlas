@@ -568,7 +568,7 @@ def test_an_unreadable_go_usage_body_is_unreachable_not_refused(tmp_path, monkey
 
             return HttpResponse(200, {}, b"<html>not json</html>")
 
-    monkeypatch.setattr(funding, "UrllibTransport", lambda: _Transport())
+    monkeypatch.setattr(funding, "UrllibTransport", _Transport)
     env = {
         "ATLAS_SELF_TEST_MODEL_KEYS": json.dumps(
             [_entry("go", "k", kind="opencode-go")]

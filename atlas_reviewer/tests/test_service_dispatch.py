@@ -1632,9 +1632,7 @@ def test_a_lapse_raced_by_the_finish_keeps_the_result(tmp_path):
 
 def test_the_signal_handler_stops_the_worker(monkeypatch, tmp_path):
     handlers = {}
-    monkeypatch.setattr(
-        sd.signal, "signal", lambda sig, fn: handlers.setdefault(sig, fn)
-    )
+    monkeypatch.setattr(sd.signal, "signal", handlers.setdefault)
 
     def serve(store, runner, state, *, worker, stop):
         handlers[sd.signal.SIGTERM](sd.signal.SIGTERM, None)
