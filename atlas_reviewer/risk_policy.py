@@ -89,24 +89,33 @@ _MANIFESTS = (
 )
 
 # Security and legal signals, from the path alone. Each is one reason in
-# the note. The security words are matched against the path's whole words
-# (#1450): anywhere in the text, `sso` is in "processor" and `auth` in
-# "author". A joined lower-case name that matters is listed as a word.
-_SECURITY_WORDS = frozenset({
-    "auth", "authn", "authz", "secret", "secrets", "token", "tokens", "acl",
-    "acls", "rbac", "jwt", "sso", "saml", "cors", "signing", "escape",
-    "authservice", "authmiddleware", "authcontroller", "authprovider",
-    "authhandler", "authclient", "authguard", "userauth", "accesstoken",
-    "refreshtoken",
-})  # fmt: skip
-# Words that start this way are security words however they go on; none of
-# these begins an ordinary word the way `auth` begins "author".
-_SECURITY_PREFIXES = (
-    "authent", "authoriz", "oauth", "login", "logout", "session", "password",
-    "passwd", "credential", "permission", "csrf", "crypt", "encrypt", "decrypt",
-    "sanitiz", "payment", "billing", "checkout", "invoice", "webhook",
-)  # fmt: skip
-_PATH_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+# the note. A security stem counts anywhere in a word of the path, so a
+# joined name (`webauthn`, `authtoken`, `signingkey`) needs no list of its
+# own; `_ORDINARY` is taken out first, so a name that no list knows is
+# flagged rather than missed (#1450). The two shortest stems are in too many
+# ordinary words for that: `sso` counts at an end of a word or before a usual
+# joined ending ("processor", "lesson"), `acl` not before a vowel inside a
+# word ("oracle", "dataclass").
+_SECURITY = re.compile(
+    r"auth|login|logout|session|passw|credential|secret|token|crypt|signing|"
+    r"permission|rbac|jwt|saml|csrf|cors|saniti[sz]|escap|payment|billing|"
+    r"checkout|invoice|webhook|"
+    r"^sso|sso(?=$|client|config|controller|handler|manager|middleware|"
+    r"provider|service)|"
+    r"^acl|acl(?![aeiou])"
+)
+# Ordinary words that hold a stem. A shape that a joined security name can
+# also have stays out of these: `authorization`, `authority`, `authorigin`,
+# `loginform`, `jobsession`, `secretarn`, `tokenissuer`, `codesigning`.
+_ORDINARY = re.compile(
+    r"author(?!g(?:s?$|an)|i[gstz])|login(?:fo$|dex|put)|^(?:ob|(?:re|dis)?pos)session|"
+    r"secretar(?:y|ies|ia)|tokeni(?:z|s(?:er|ed|es|ing|ation|e$))|"
+    r"^(?:de|rede|as|reas|unas|con)signing|^(?:espre|la|pica)sso|corsair|corset"
+)
+_PATH_WORD = re.compile(r"[A-Z]+s?(?![a-z])|[A-Z]?[a-z]+")
+# `JWThelper` splits as `JW` and `Thelper`, so a run of capitals is read whole
+# as well.
+_CAPITALS = re.compile(r"[A-Z]{3,}")
 # The other signals' patterns match the lower-cased path anywhere in it.
 _LEGAL_PATH = re.compile(
     r"(^|/)(license|licence|copying|notice|patents|privacy|gdpr|consent|"
@@ -129,7 +138,9 @@ _BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)", re.MULTILINE
 _INTENT_WORDS = {
     "hotfix": re.compile(r"\b(hot-?fix|security fix|cve-\d|vulnerab)", re.IGNORECASE),
     "breaking": re.compile(
-        r"\bbreaking[ -]change\b|\bbreaking:|^\w+(?:\([^)\n]*\))?!:",
+        # A squash commit's body lists its commits as bullets.
+        r"\bbreaking[ -]change\b|\bbreaking:|"
+        r"^[ \t]*(?:[-*+][ \t]+)?\w+(?:\([^)\n]*\))?!:",
         re.IGNORECASE | re.MULTILINE,
     ),
 }
@@ -214,17 +225,15 @@ def _is_policy(path: str) -> bool:
 def path_words(path: str) -> tuple[str, ...]:
     """The path's words, lower-cased: split at everything that is not a
     letter and at case changes (`AuthService` is auth and service,
-    `SSOLogin` is sso and login)."""
+    `SSOLogin` is sso and login, `JWTs` is jwts)."""
     return tuple(word.lower() for word in _PATH_WORD.findall(path))
 
 
 def is_security_path(path: str) -> bool:
     """Whether a word of the path names security, access or payment code.
     The one list both the risk score and the audit's ranking read."""
-    return any(
-        word in _SECURITY_WORDS or word.startswith(_SECURITY_PREFIXES)
-        for word in path_words(path)
-    )
+    words = (*path_words(path), *map(str.lower, _CAPITALS.findall(path)))
+    return any(_SECURITY.search(_ORDINARY.sub(" ", word)) for word in words)
 
 
 def _is_doc(path: str) -> bool:
