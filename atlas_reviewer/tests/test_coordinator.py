@@ -11319,6 +11319,31 @@ def test_a_merge_reply_the_contract_refuses_gets_one_repair_turn(tmp_path):
     assert "refused" in repair.messages[2].text
 
 
+def test_a_refused_repair_turn_still_names_the_first_refusal(tmp_path):
+    """The key running out on the repair turn used to drop the cause of the
+    repair, so the note read as if the merge never got a reply."""
+
+    class ProseThenRefused(ToolMergeModel):
+        def turn(self, request):
+            turn = super().turn(request)
+            if isinstance(turn, FinalReply) and self.merge_turns:
+                return FinalReply("prose, not JSON", turn.cost_usd)
+            return turn
+
+    model = ProseThenRefused(
+        [READ_ALL, final(finding())],
+        merge={},
+        fail_after=2,
+        failure=KeyRefusedError(
+            "the key is spent", review_error="model key out of credit"
+        ),
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and not result.merge.applied
+    note = section(render_draft(result, Redactor()), "Synthesis merge")
+    assert "did not reconcile" in note and "repair was refused" in note
+
+
 @pytest.mark.parametrize("ends", ["raises", "does not reconcile"])
 def test_a_merge_that_fails_twice_names_the_tools_fault_too(tmp_path, ends):
     class Twice(ToolMergeModel):

@@ -1572,7 +1572,8 @@ def review_lenses(
     verifying each finding's line-numbered evidence. Every downgrade or
     drop it proposes is an annotation -- the verdict is computed over
     the findings as the controller verified them -- and a call the
-    limits refuse, or a reply that does not reconcile, fails the review
+    limits refuse, or a reply the contract refuses twice (it gets one
+    repair turn), fails the review
     closed with the findings standing unmerged."""
     funding = noted_funding_source()
     # The ceiling read holds the run's configured limits: a big
@@ -5474,7 +5475,7 @@ def _merge_head(
 
 def _reconciled_or_repaired(
     text: str,
-    findings: Sequence[Any],
+    findings: Sequence[MintedFinding],
     first_turn: UserText,
     system: str,
     model: LensModel,
@@ -5482,7 +5483,7 @@ def _reconciled_or_repaired(
     clock: Clock,
     deadline: float,
     scrubber: Redactor,
-) -> tuple[Any, Any] | str:
+) -> tuple[tuple[MintedFinding, ...], MergeResult] | str:
     """The merge reply reconciled, or a string saying why it could not be.
     A reply the contract refuses earns one repair turn, as a lens's does:
     the model's own reply goes back with what was refused, so prose or
@@ -5519,7 +5520,10 @@ def _reconciled_or_repaired(
             )
             return reconcile(parse_merge_reply(repaired.text), findings)
         except (KeyRefusedError, ByokRefusedError, BoundedCallRefused) as exc:
-            return str(exc)
+            return (
+                f"{unreconciled}; the repair was refused "
+                f"({scrubber(str(exc)).text}); the findings stand unmerged"
+            )
         except ContractError as exc:
             return f"{unreconciled}; the repair also failed ({scrubber(str(exc)).text}); the findings stand unmerged"
         except Exception as exc:  # noqa: BLE001 -- a failed repair leaves the findings standing
@@ -5555,7 +5559,8 @@ def _with_merge(
     A review with no minted findings runs no merge call: there is
     nothing to merge, verify or reconcile, and its draft is exactly what
     the mechanical synthesis wrote. A call the review's limits refuse,
-    one that fails, or a reply that does not reconcile leaves the
+    one that fails, or a reply the contract refuses even after one
+    repair turn leaves the
     findings unmerged and fails the review closed -- `coverage_complete`
     False, REVIEW INCOMPLETE, the cause named -- never a silent pass."""
     findings = review.findings
