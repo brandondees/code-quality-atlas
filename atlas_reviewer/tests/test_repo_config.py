@@ -84,13 +84,23 @@ def test_an_unusable_ceiling_value_is_ignored_not_refused():
 def test_only_a_plain_dollar_amount_is_a_ceiling():
     """#1449: `1E+999999` parsed, and the clamp's note was a million
     characters long. `1_000` and full-width digits parsed as well."""
-    for raw in ("1E+999999", "1_000", "\uff12\uff15", "-1", "+5", "0", "0.00", "NaN"):
+    for raw in (
+        "1E+999999",
+        "1_000",
+        "\uff12\uff15",
+        "-1",
+        "+5",
+        "0",
+        "0.00",
+        ".",
+        "NaN",
+    ):
         read = review_md_ceiling(
             _tarball({"REVIEW.md": f"review_ceiling_usd: {raw}\n".encode()})
         )
         assert read.value is None, raw
         assert "not a positive dollar amount" in read.note, raw
-    for raw in ("25", "25.5", "0.50"):
+    for raw in ("25", "25.5", "0.50", ".50", ".5", "5.", "10.000"):
         read = review_md_ceiling(
             _tarball({"REVIEW.md": f"review_ceiling_usd: {raw}\n".encode()})
         )
@@ -972,10 +982,12 @@ def test_repeated_patterns_deduplicate_in_file_order():
 _DEPTH_KEYS = ("review_strong_paths", "review_deep_paths", "review_risk_paths")
 
 
-def _pattern_read(key: str, value: str) -> tuple[tuple[str, ...], str]:
+def _pattern_read(
+    key: str, value: str, path: str = "src/payments/x.py"
+) -> tuple[tuple[str, ...], str]:
     """One path-list key's usable patterns and its note, read against a tree
-    that holds `src/payments/x.py`."""
-    files = {"REVIEW.md": f"{key}: {value}\n".encode(), "src/payments/x.py": b""}
+    that holds `path`."""
+    files = {"REVIEW.md": f"{key}: {value}\n".encode(), path: b""}
     config = read_repo_config(_tarball(files))
     if key == "review_risk_paths":
         return config.risk.paths, config.risk.note
@@ -1017,10 +1029,43 @@ def test_framework_path_characters_stand_for_themselves():
         ("packages/@acme/**", "packages/@acme/a.ts"),
         ("src/+page.svelte", "src/+page.svelte"),
     ):
-        patterns, note = _pattern_read("review_risk_paths", shape)
+        patterns, note = _pattern_read("review_risk_paths", shape, path)
         assert note == "", shape
         assert matching_paths([path], patterns) == 1, shape
         assert matching_paths(["app/s/page.tsx"], patterns) == 0, shape
+
+
+def test_a_bracket_that_names_nothing_in_the_tree_is_named():
+    """A class such as `*.[ch]` was taken as literal text, matched nothing
+    and drew no note, so the path the owner thought sensitive was not."""
+    keys = (*_DEPTH_KEYS, "review_fast_paths", "review_path_include")
+    for key in keys:
+        for shape in ("src/*.[ch]", "lib/*.[abc]", "x/[a-z0-9_]*.py"):
+            _, note = _pattern_read(key, f"docs/**, {shape}", "src/a.c")
+            assert f"entry 2 of its {key}: line is" in note, (key, shape)
+            assert shape not in note
+        for shape, path in (
+            ("app/[slug]/**", "app/[Slug]/page.tsx"),
+            ("app/[slug]*page.tsx", "app/[slug]/deep/page.tsx"),
+            ("**[id]/x.ts", "app/[id]/y.ts"),
+            ("app/[*]/**", "app/[id]/y.ts"),
+            ("a/foo]b.py", "a/foo]b.py"),
+        ):
+            assert _pattern_read(key, shape, path)[1] == "", (key, shape)
+    # The entry still applies to a folder that the change itself adds.
+    patterns, note = _pattern_read("review_risk_paths", "app/[slug]/**")
+    assert patterns == ("app/[[]slug]/**",) and "names no file or directory" in note
+
+
+def test_the_notes_of_one_line_and_of_several_do_not_run_together():
+    text = b"review_fast_paths: app/[a-z]/**\nreview_deep_paths: {x}\nreview_mode: no\n"
+    note = read_repo_config(_tarball({"REVIEW.md": text})).model_tier.note
+    assert note.count("the reviewed repo's") == 5
+    assert note.count("; the reviewed repo's") == 4
+    text = b"review_risk_paths: {x}\nreview_ci_bypass: maybe\n"
+    note = read_repo_config(_tarball({"REVIEW.md": text})).risk.note
+    assert note.count("the reviewed repo's") == 3
+    assert note.count("; the reviewed repo's") == 2
 
 
 def test_a_bad_entry_keeps_the_good_ones_only_where_a_match_adds_depth():

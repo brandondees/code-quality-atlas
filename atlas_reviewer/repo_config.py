@@ -225,6 +225,7 @@ windows over it.
 
 from __future__ import annotations
 
+import fnmatch
 import io
 import re
 import tarfile
@@ -259,9 +260,9 @@ CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)
 # The `REVIEW.md` line the reviewed repo sets its review's wall time
 # with (D1165): whole seconds, the ceiling line's value grammar.
 WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-# A dollar amount below a million, to the cent. A bare `Decimal` also read
-# `1E+999999`, whose clamp note was a million characters long (#1449).
-_CEILING_VALUE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,2})?")
+# A dollar amount below a million, `.50` and `5.` included. A bare `Decimal`
+# also read `1E+999999`, whose clamp note was a million characters long (#1449).
+_CEILING_VALUE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{0,6})?|\.[0-9]{1,6}")
 _WALL_VALUE = re.compile(r"[0-9]{1,6}")
 # The `REVIEW.md` line the reviewed repo sets the grounding pre-pass's
 # wall budget with (issue #1012): whole seconds, the wall line's grammar,
@@ -1369,7 +1370,7 @@ class _PathList:
         notes = [_entry_notes(self.key, self._read, tree)]
         if self.bad or (self._read.refused and not self.keep_good):
             notes.insert(0, unusable)
-        return " ".join(note for note in notes if note)
+        return "; ".join(note for note in notes if note)
 
 
 class _Choice:
@@ -1460,7 +1461,7 @@ def _model_tier(text: str, tree: _BaseTree) -> ModelTierRead:
         dependency_advisories=advisories.on,
         suggestions=suggestions.on,
         issue_requirements=issues.value,
-        note=" ".join(note for note in notes if note),
+        note="; ".join(note for note in notes if note),
     )
 
 
@@ -1574,8 +1575,8 @@ def _risk(text: str, tree: _BaseTree | None = None) -> RiskRead:
     return RiskRead(
         paths=paths.paths,
         ci_bypass=bypass,
-        note=" ".join(note for note in notes if note),
-        merge_note=" ".join(merge_notes),
+        note="; ".join(note for note in notes if note),
+        merge_note="; ".join(merge_notes),
         merge_verdict=verdict,
         merge_max_lines=cap,
     )
@@ -1638,7 +1639,10 @@ def _lens_names(raw: str | None) -> list[str] | None:
 # such paths, so `@ + ( ) [ ]` stand for themselves (#1448). Bracket
 # classes stay outside the grammar: fnmatch would honor them, so a `[`
 # is escaped, and an entry that can only mean a class (`[a-z]`) is
-# refused with a note. `*` and `?` cover the shapes repos actually
+# refused with a note. Any other bracket (`*.[ch]`, `[id]`) can be a
+# class or a name, so the merge-base tree decides: one that names nothing
+# there draws a note, and still applies to a folder a change adds. `*`
+# and `?` cover the shapes repos actually
 # write (`src/**`, `*.min.js`, `dist/**` -- a pattern with no wildcard
 # must match the whole path exactly, so a bare directory prefix matches
 # nothing, and a note says so). A pattern never reaches a model or a
@@ -1656,13 +1660,15 @@ class _Patterns:
     """One path-list line's entries. `usable` is ready for fnmatch,
     deduplicated in file order. The positions count from 1 in the line:
     `refused` are outside the grammar, `anchored` start or end with a slash
-    or start with `./`, which no repo path does, and `plain` are the ones
-    with no wildcard, lowercased, for the directory check."""
+    or start with `./`, which no repo path does, `plain` are the ones with
+    no wildcard, lowercased, for the directory check, and `bracketed` are
+    the path segments that hold a bracket, for the name check."""
 
     usable: tuple[str, ...] = ()
     refused: tuple[int, ...] = ()
     anchored: tuple[int, ...] = ()
     plain: tuple[tuple[int, str], ...] = ()
+    bracketed: tuple[tuple[int, str], ...] = ()
 
 
 def _path_patterns(raw: str | None) -> _Patterns | None:
@@ -1675,6 +1681,7 @@ def _path_patterns(raw: str | None) -> _Patterns | None:
     refused: list[int] = []
     anchored: list[int] = []
     plain: list[tuple[int, str]] = []
+    bracketed: list[tuple[int, str]] = []
     for position, piece in enumerate(raw.split(","), start=1):
         pattern = piece.strip()
         if not _PATH_PATTERN.fullmatch(pattern) or _BRACKET_CLASS.search(pattern):
@@ -1684,37 +1691,62 @@ def _path_patterns(raw: str | None) -> _Patterns | None:
             anchored.append(position)
         elif not {"*", "?"} & set(pattern):
             plain.append((position, pattern.lower()))
-        usable[pattern.replace("[", "[[]")] = None
+        escaped = pattern.replace("[", "[[]")
+        bracketed += [
+            (position, part)
+            for part in escaped.lower().split("/")
+            if {"[", "]"} & set(part)
+        ]
+        usable[escaped] = None
     if len(usable) > _MAX_PATH_PATTERNS:
         return None
-    return _Patterns(tuple(usable), tuple(refused), tuple(anchored), tuple(plain))
+    return _Patterns(
+        tuple(usable),
+        tuple(refused),
+        tuple(anchored),
+        tuple(plain),
+        tuple(bracketed),
+    )
 
 
 class _BaseTree:
-    """The merge-base tree's directories, read from the tarball only when a
-    pattern with no wildcard asks for them. The archive check has passed by
-    the time there is a pattern to ask about."""
+    """The merge-base tree's paths, read from the tarball only when a
+    pattern asks about them. The archive check has passed by the time there
+    is a pattern to ask about."""
 
     def __init__(self, tarball: bytes) -> None:
         self._tarball = tarball
 
     @cached_property
-    def directories(self) -> frozenset[str]:
+    def _paths(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Every path of the tree, lowercased, and those of directories."""
         found: set[str] = set()
+        directories: set[str] = set()
         try:
             with tarfile.open(
                 fileobj=io.BytesIO(self._tarball), mode="r:gz"
             ) as archive:
                 for member in archive:
                     path = member.name.partition("/")[2].rstrip("/").lower()
+                    found.add(path)
                     if not member.isdir():
                         path = path.rpartition("/")[0]
-                    while path and path not in found:
-                        found.add(path)
+                    while path and path not in directories:
+                        directories.add(path)
                         path = path.rpartition("/")[0]
         except (tarfile.TarError, OSError, EOFError):
-            return frozenset()
-        return frozenset(found)
+            return frozenset(), frozenset()
+        return frozenset(found), frozenset(directories)
+
+    @property
+    def directories(self) -> frozenset[str]:
+        return self._paths[1]
+
+    def names(self, part: str) -> bool:
+        """Whether a path of the tree has a name that `part` matches, `part`
+        being one segment of a pattern, lowercased and escaped."""
+        match = re.compile(fnmatch.translate(f"*/{part}/*")).match
+        return any(match(f"/{path}/") for path in self._paths[0])
 
 
 def _entry_notes(key: str, read: _Patterns, tree: _BaseTree) -> str:
@@ -1726,6 +1758,7 @@ def _entry_notes(key: str, read: _Patterns, tree: _BaseTree) -> str:
             *(at for at, path in read.plain if path in tree.directories),
         }
     )
+    unnamed = sorted({at for at, part in read.bracketed if not tree.names(part)})
     notes = []
     for positions, says in (
         (
@@ -1740,6 +1773,14 @@ def _entry_notes(key: str, read: _Patterns, tree: _BaseTree) -> str:
             (
                 "a pattern that can match no file: a directory is written "
                 "dir/**, with no leading / or ./ and no trailing /"
+            ),
+        ),
+        (
+            unnamed,
+            (
+                "a pattern whose [ ] names no file or directory of the merge "
+                "base: brackets stand for themselves, and a class such as "
+                "[ch] is not supported"
             ),
         ),
     ):
