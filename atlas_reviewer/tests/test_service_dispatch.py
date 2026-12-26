@@ -651,7 +651,6 @@ def test_a_lens_ledger_that_cannot_be_sent_costs_only_its_lenses(
         path = run_dir(coordinator, EVENT) / sd.LENS_LEDGER
         path.unlink()
         path.symlink_to(path)  # as root, a mode would not refuse the read
-        monkeypatch.setattr(sd.RunMirror, "apply", lambda self, chunk: None)
     assert _run_again(tmp_path, store, coordinator).ran == ["a", "b"]
 
 
@@ -788,9 +787,9 @@ def test_the_wait_for_a_worker_counts_from_when_none_is_left(tmp_path):
 
 
 def test_the_wait_behind_busy_workers_has_an_end(tmp_path):
-    pool = _BusyPool(tmp_path, free_at=10**9, queue_wait_s=2000, claim_wait_s=100)
+    pool = _BusyPool(tmp_path, free_at=10**9, queue_wait_s=2000)
     assert pool.run().reason == service_status.NO_WORKER
-    assert 2000 <= pool.store.now <= 2100
+    assert 2000 <= pool.store.now <= 2000 + sd.POLL_S
 
 
 def test_a_cancel_ends_the_wait_behind_a_busy_worker_at_once(tmp_path):

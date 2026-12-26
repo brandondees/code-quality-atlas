@@ -59,7 +59,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -740,12 +740,15 @@ class RunMirror:
 
 def _lens_ledger(path: Path) -> bytes:
     """What an interrupted run of the same head left finished, or nothing:
-    a file that cannot be read or sent costs those lenses, not the review."""
+    a file that cannot be read or sent costs those lenses, not the review.
+    One that cannot be read is removed: the worker's own goes there."""
     try:
         if os.stat(path).st_size > LENS_LEDGER_BYTES:
             return b""
         return path.read_bytes()
     except OSError:
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
         return b""
 
 
@@ -961,7 +964,8 @@ class RemoteRunner:
                     reason=SUPERSEDED if cancelled else service_status.WORKER_LOST,
                 )
             now = self._clock()
-            may_wait = state.state == QUEUED and now - submitted < self._queue_wait_s
+            overdue = now - submitted >= self._queue_wait_s
+            may_wait = state.state == QUEUED and not overdue
             if may_wait and self._retrying(self._store.busy, until, cancel):
                 # The workers are alive and on other reviews (#1522): neither
                 # the wait for one nor the review's own time has begun.
@@ -974,7 +978,7 @@ class RemoteRunner:
                         False, error=WORKER_LOST, reason=service_status.WORKER_LOST
                     )
                 continue
-            if state.state == QUEUED and waited >= self._claim_wait_s:
+            if state.state == QUEUED and (overdue or waited >= self._claim_wait_s):
                 if self._store.abandon(run_id):
                     return ReviewRun(
                         False, error=NO_WORKER, reason=service_status.NO_WORKER
