@@ -3248,7 +3248,7 @@ this rule: it is about files only.
   | 9 | `agentic-review` only: the source tree is outside the archive limits |
   | 10 | `agentic-review` only: a source archive is over the upload cap |
 
-  No other exit is a review result. An error no command expected exits 8
+  No other exit is a review result. An error no command expected exits 11
   with one scrubbed line on stderr that names where it was raised, a
   malformed command line exits 2 from `argparse` itself, the same code as
   the usage errors above, and a stop ends the process on SIGINT (130 in a

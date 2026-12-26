@@ -525,7 +525,8 @@ EXIT_OFF_ROUTE = 6
 EXIT_DRAFT_NOT_WRITTEN = 7
 # An error no command maps: a fault of the reviewer, or of the machine under
 # it. Never 1, which `eval --gate` and `eval-parity` use for a failed gate.
-EXIT_CRASHED = 8
+# 8 to 10 are in `ports`: a review that could not start.
+EXIT_CRASHED = 11
 
 
 class UsageError(Exception):

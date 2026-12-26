@@ -46,7 +46,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     lens_runner_name,
 )
-from atlas_reviewer.service_run import POSTABLE_EXITS
+from atlas_reviewer.service_run import _EXIT_REASONS, POSTABLE_EXITS
 from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.sprites2 import Sprites2Client
 from atlas_reviewer.sprites_api import SpritesClient
@@ -6858,6 +6858,15 @@ def test_an_unexpected_error_is_one_scrubbed_line_with_its_own_exit(
     assert line.startswith("atlas_reviewer: internal error: OSError: no space left")
     assert "(test_cli.py:" in line and " in crash)" in line
     assert secret not in line
+
+
+def test_a_crash_exits_with_a_code_no_other_outcome_uses():
+    """The service reads the cause from the code alone, so a crash that shared
+    one would be shown as a review replaced by a newer head."""
+    exits = {n: v for n, v in vars(cli).items() if n.startswith("EXIT_")}
+    assert [n for n, v in exits.items() if v == cli.EXIT_CRASHED] == ["EXIT_CRASHED"]
+    assert cli.EXIT_CRASHED not in _EXIT_REASONS
+    assert cli.EXIT_CRASHED not in POSTABLE_EXITS
 
 
 def test_the_tool_log_appends_parseable_jsonl_lines(tmp_path):
