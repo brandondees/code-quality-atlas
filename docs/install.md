@@ -171,8 +171,8 @@ how it reaches your copy, and the known limit below applies to both:
 > **Known limit (issue #1490).** `plugin.json` carries a fixed `version` (`0.1.0`), and
 > `claude plugin update` compares that string, not the commit. While it stays fixed, an
 > update refreshes the marketplace copy but reports `already at the latest version` and
-> leaves the installed plugin as it was; `keep-plugin-current.sh` prints `Done.` over the
-> same result. Auto-update is expected to make the same comparison; that was not tested.
+> leaves the installed plugin as it was; `keep-plugin-current.sh` names such a copy as
+> `Still behind`. Auto-update is expected to make the same comparison; that was not tested.
 > To move an installed copy to the current commit, refresh the marketplace
 > and then reinstall, with the same `--scope` in both commands (`user` if you gave none):
 > `claude plugin marketplace update code-quality-atlas`, then
@@ -205,15 +205,16 @@ the collapsed form by re-enabling its account skills or re-running
 
 If you stay on an interactive install and don't want to enable auto-update,
 [`../tooling/keep-plugin-current.sh`](../tooling/keep-plugin-current.sh) refreshes
-the marketplace clone and runs the plugin update for **every** scope (user + each
-project). While the known limit above stands, that leaves an installed copy of this
-plugin as it was, and the reinstall there is what moves it. It reads the scopes from `~/.claude/plugins/installed_plugins.json`,
-so new projects are picked up automatically. A Claude restart still applies the
+the marketplace clone and updates **every** recorded install at its own scope (user,
+project, local), saying for each whether it moved. With no install it does nothing.
+While the known limit above stands, that leaves an installed copy of this plugin as it
+was, and the reinstall there is what moves it. It reads the installs from
+`~/.claude/plugins/installed_plugins.json`, so new projects are picked up automatically. A Claude restart still applies the
 staged update — the script only stages it for the next session.
 
 ```bash
-tooling/keep-plugin-current.sh                       # this plugin, all scopes
-tooling/keep-plugin-current.sh --user-only           # skip project scopes
+tooling/keep-plugin-current.sh                       # this plugin, every install
+tooling/keep-plugin-current.sh --user-only           # only the user-scope install
 tooling/keep-plugin-current.sh other@some-marketplace # any plugin
 ```
 

@@ -10,12 +10,14 @@
 # new session does not refresh it. This script is for a cached install you want to
 # keep current without auto-update and without remembering to run
 # `/plugin marketplace update` by hand. It refreshes the marketplace clone, then
-# runs the plugin update for the user scope and every project scope.
+# updates each install recorded there at its own scope (user, project, local),
+# and says for each whether it moved.
 #
 # Known limit (#1490): the update compares plugin.json's `version`, not the
-# commit. For a plugin whose version stays fixed, this one included, it prints
-# `Done.` and leaves the installed copy as it was. docs/install.md, "How updates
-# reach you", has the reinstall that does move it.
+# commit. For a plugin whose version stays fixed, this one included, the
+# installed copy stays as it was; this script then names it as behind instead of
+# printing `Done.`. docs/install.md, "How updates reach you", has the reinstall
+# that does move it.
 #
 # A Claude restart is still required to APPLY an update — this only stages the
 # new version so the NEXT session is current.
@@ -23,7 +25,7 @@
 # Usage:
 #   tooling/keep-plugin-current.sh                       # default: this plugin
 #   tooling/keep-plugin-current.sh <plugin@marketplace>  # any plugin
-#   tooling/keep-plugin-current.sh --user-only [<p@m>]   # skip project scopes
+#   tooling/keep-plugin-current.sh --user-only [<p@m>]   # only the user-scope install
 #
 # Wire it up yourself (NOT shipped as an auto-running plugin hook — it runs
 # update commands and so is deliberately left to the operator). Example: throttle
@@ -110,49 +112,84 @@ trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 # `set -e`: one failing project scope must not abort the remaining updates.
 fail=0
 
+# One line per install to update: scope, project path (empty at user scope) and
+# commit, split by a character no path holds. Capture jq's output (and, on
+# failure, its stderr) first so its exit status is known: a malformed file must
+# fail the run, never read as "no installs" (#389).
+SEP=$'\x1f'
+read_installs() {
+  jq -r --arg k "$plugin" --argjson user_only "$user_only" --arg sep "$SEP" '
+    .plugins[$k][]? | select($user_only == 0 or .scope == "user")
+    | [.scope, .projectPath // "", .gitCommitSha // ""] | join($sep)
+  ' "$INSTALLED" 2>&1
+}
+
+installs=""
+if [ -f "$INSTALLED" ] && ! installs="$(read_installs)"; then
+  printf 'Error: could not read the installs from %s: %s\n' "$INSTALLED" "$installs" >&2
+  exit 1
+fi
+if [ -z "$installs" ]; then
+  printf 'Nothing to update: %s is not installed%s.\n' "$plugin" \
+    "$([ "$user_only" -eq 0 ] || printf ' at user scope')"
+  exit 0
+fi
+
 printf 'Refreshing marketplace %s…\n' "$marketplace"
 claude plugin marketplace update "$marketplace" \
   || { printf '  Error: marketplace refresh failed\n' >&2; fail=1; }
 
-printf 'Updating %s (user scope)…\n' "$plugin"
-claude plugin update "$plugin" --scope user \
-  || { printf '  Error: user-scope update failed\n' >&2; fail=1; }
-
-# Every project-scope install, enumerated from installed_plugins.json, so new
-# projects are picked up automatically without editing this script. A missing
-# file (no project-scope installs yet — the [ -f ] guard above) is fine and
-# silent; a malformed/unreadable one is not (#389: this used to silence jq's
-# stderr unconditionally via process substitution, so a bad file produced
-# zero loop iterations with jq's own exit status nowhere to check, and still
-# printed "Done" — a false all-clear with zero project scopes actually
-# checked). Capture jq's output (and, on failure, its stderr) into a variable
-# first so `$?` right after is jq's own status, then feed the captured text
-# to the loop via a herestring — same "loop runs in THIS shell" property
-# process substitution gave, without losing jq's exit status to it.
-if [ "$user_only" -eq 0 ] && [ -f "$INSTALLED" ]; then
-  project_paths="$(jq -r --arg k "$plugin" \
-      '.plugins[$k][]? | select(.scope == "project") | .projectPath // empty' \
-      "$INSTALLED" 2>&1)"
-  jq_status=$?
-  if [ "$jq_status" -ne 0 ]; then
-    printf '  Error: could not read project-scope installs from %s: %s\n' "$INSTALLED" "$project_paths" >&2
-    fail=1
-  else
-    while IFS= read -r proj; do
-      [ -z "$proj" ] && continue
-      if [ -d "$proj" ]; then
-        printf 'Updating %s (project scope: %s)…\n' "$plugin" "$proj"
-        ( cd "$proj" && claude plugin update "$plugin" --scope project ) \
-          || { printf '  Error: project-scope update failed: %s\n' "$proj" >&2; fail=1; }
-      else
-        printf 'skipped (project path missing): %s\n' "$proj" >&2
-      fi
-    done <<< "$project_paths"
-  fi
+# The commit an up-to-date install is at. Empty when it cannot be told (no git,
+# or a marketplace that is not a clone); the check below is then left out.
+marketplace_head=""
+clone="$(jq -r --arg m "$marketplace" '.[$m].installLocation // empty' \
+  "$CLAUDE_DIR/plugins/known_marketplaces.json" 2>/dev/null)"
+[ -n "$clone" ] || clone="$CLAUDE_DIR/plugins/marketplaces/$marketplace"
+if [ -e "$clone/.git" ]; then
+  marketplace_head="$(git -C "$clone" rev-parse HEAD 2>/dev/null)"
 fi
+
+changed=0
+unchanged=0
+behind=0
+while IFS="$SEP" read -r scope proj old_sha; do
+  where="$scope scope${proj:+: $proj}"
+  if [ -n "$proj" ] && [ ! -d "$proj" ]; then
+    printf 'skipped (project path missing): %s\n' "$proj" >&2
+    continue
+  fi
+  printf 'Updating %s (%s)…\n' "$plugin" "$where"
+  # </dev/null: the loop's own input must not be read by claude.
+  if ! ( cd "${proj:-.}" && claude plugin update "$plugin" --scope "$scope" </dev/null ); then
+    printf '  Error: update failed (%s)\n' "$where" >&2
+    fail=1
+    continue
+  fi
+  new_sha="$(read_installs | while IFS="$SEP" read -r s p sha; do
+    if [ "$s" = "$scope" ] && [ "$p" = "$proj" ]; then printf '%s' "$sha"; break; fi
+  done)"
+  if [ -n "$marketplace_head" ] && [ -n "$new_sha" ] && [ "$new_sha" != "$marketplace_head" ]; then
+    printf '  Still behind (%s): installed %.12s, marketplace %.12s.\n' "$where" "$new_sha" "$marketplace_head" >&2
+    behind=$((behind + 1))
+  elif [ -n "$new_sha" ] && [ "$new_sha" = "$old_sha" ]; then
+    printf '  Already current (%.12s).\n' "$new_sha"
+    unchanged=$((unchanged + 1))
+  else
+    [ -z "$new_sha" ] || printf '  Updated: %.12s -> %.12s\n' "${old_sha:-unknown}" "$new_sha"
+    changed=$((changed + 1))
+  fi
+done <<< "$installs"
 
 if [ "$fail" -ne 0 ]; then
   printf 'Error: one or more updates failed -- you may still be on the old version (see errors above).\n' >&2
   exit 1
 fi
-printf 'Done. Restart Claude to apply staged updates.\n'
+if [ "$behind" -ne 0 ]; then
+  # Not a failure: running this again would not move it, so the documented
+  # once-a-day wrapper may write its stamp.
+  printf 'Not current: %s install(s) above did not move. Uninstall and reinstall them; see docs/install.md, "How updates reach you".\n' "$behind" >&2
+elif [ "$changed" -ne 0 ]; then
+  printf 'Done. Restart Claude to apply staged updates.\n'
+elif [ "$unchanged" -ne 0 ]; then
+  printf 'Already current; nothing to apply.\n'
+fi
