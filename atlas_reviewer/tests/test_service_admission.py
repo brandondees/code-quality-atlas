@@ -20,9 +20,11 @@ from atlas_reviewer.service_admit import (
     SKIPPABLE_EVENTS,
     Admitted,
     Ignored,
+    RequesterPolicy,
     admit,
     narrow,
     parse_repo_admission,
+    requester_policy,
 )
 
 from .helpers import source_tarball
@@ -225,6 +227,16 @@ def test_the_fixed_words_are_read_without_regard_to_case():
     assert admission.skip_events == {"opened", "synchronize"}
     assert admission.request_actions == {"review_requested"}
     assert admission.notes == ()
+    admission = parse_repo_admission(
+        "review_requesters: Owner, User:Alice, Permission:Write, Team:Acme/Core\n"
+    )
+    assert admission.notes == ()
+    assert requester_policy(admission, "") == RequesterPolicy(
+        owner=True,
+        users=frozenset({"alice"}),
+        permissions=("write",),
+        teams=(("acme", "core"),),
+    )
 
 
 def test_base_include_limits_review_to_the_named_branches():
