@@ -15,6 +15,7 @@ import pytest
 
 from atlas_reviewer.bridge import (
     DEFAULT_LIMITS,
+    MutationRecord,
     SessionLimits,
     Status,
     ToolLimits,
@@ -1173,7 +1174,32 @@ def test_a_listing_cut_inside_a_links_record_never_shows_the_link_as_a_file(tmp_
 
 def test_the_source_readers_never_get_a_link(tmp_path):
     source = linked_source(HEAD_FILES, {"link.py": "calc.py"})
-    assert "link.py" not in tree_files(source.head)
+    assert "link.py" not in tree_files(source, Rev.HEAD)
+
+
+def test_the_bridges_of_a_review_share_one_read_only_copy_of_each_tree(tmp_path):
+    """Issue #1371: each lens's bridge unpacked its own copy, so memory grew
+    with the lenses running at once. A mutation stays the one bridge's."""
+    guarded = b"def total(xs):\n    if not xs:\n        return 0\n    return sum(xs)\n"
+    source = SourceTrees(
+        tarball(BASE_FILES), tarball({**HEAD_FILES, "calc.py": guarded}), OLD, HEAD
+    )
+    bridges = []
+    for name in ("one", "two"):
+        bridge_run(
+            tmp_path / name, lambda b: bridges.append(b) or "done", source=source
+        )
+    one_, two = bridges
+    for rev in (Rev.BASE, Rev.HEAD):
+        assert one_._contents[rev] is two._contents[rev]
+        assert one_._links[rev] is two._links[rev]
+        with pytest.raises(TypeError):
+            one_._contents[rev]["calc.py"] = b""
+    one_._mutation = MutationRecord("remove-guard", "calc.py", 2, "", "", "c" * 40)
+    one_._contents[Rev.MUTANT] = one_._mutant_contents()
+    assert one_._contents[Rev.MUTANT]["calc.py"] != guarded
+    assert two._contents[Rev.HEAD]["calc.py"] == guarded
+    assert Rev.MUTANT not in two._contents
 
 
 def test_grep_and_read_file_number_lines_alike_past_a_lone_carriage_return(tmp_path):

@@ -296,9 +296,14 @@ def test_the_worker_reaches_the_services_private_inputs_port():
     assert url == f"http://{service['app']}.internal:8081"
     # The inputs port is never one the service publishes (D1232).
     assert service["http_service"]["internal_port"] != 8081
-    # The model route matches the service's, which does not reach a worker.
-    for key in ("ATLAS_MODEL_STRONG", "ATLAS_MODEL_STRONG_WALL_FACTOR"):
-        assert WORKERS["env"][key] == service["env"][key]
+    # Every other setting both files carry has one value (#1473): the
+    # service's is what a worker's review runs on.
+    own = {"ATLAS_REVIEWER_STATE_DIR"}
+    shared = (WORKERS["env"].keys() & service["env"].keys()) - own
+    assert {"ATLAS_MODEL_STRONG", "ATLAS_MODEL_STRONG_WALL_FACTOR"} <= shared
+    assert {k: WORKERS["env"][k] for k in shared} == {
+        k: service["env"][k] for k in shared
+    }
 
 
 def test_the_worker_vm_size():

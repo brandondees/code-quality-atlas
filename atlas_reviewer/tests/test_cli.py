@@ -5001,7 +5001,7 @@ def test_select_provider_builds_the_tenant_client_from_the_environment(
     # replaces only the read of the public catalog behind it.
     asked = []
 
-    def catalog(path):
+    def catalog(path, _sleep):
         asked.append(path)
         return _catalog_doc()
 

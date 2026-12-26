@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import io
 import tarfile
+import threading
 import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -146,6 +147,37 @@ def read_sources(
     except (tarfile.TarError, OSError, EOFError) as exc:
         return SourceText({}, removed, diffed, f"the head tree is unreadable: {exc}")
     return SourceText(head, removed, diffed)
+
+
+class SourceReader:
+    """`read_sources` for the many calls of one review: each head file's
+    lines are read once and shared, and so are a diff's removed lines, where
+    every lens read the archive again and kept its own copy (issue #1371)."""
+
+    def __init__(self, head_tarball: bytes, limits: UnpackLimits) -> None:
+        self._tarball, self._limits = head_tarball, limits
+        self._lock = threading.Lock()
+        self._asked: set[str] = set()
+        self._head: dict[str, tuple[str, ...]] = {}
+        self._unreadable = ""
+        self._diffs: dict[str, SourceText] = {}
+
+    def read(self, diff: str, paths: Iterable[str]) -> SourceText:
+        wanted = frozenset(paths)
+        with self._lock:
+            of_diff = self._diffs.get(diff)
+            if of_diff is None:
+                of_diff = SourceText({}, *_removed_runs(diff))
+                self._diffs[diff] = of_diff
+            # The diff's files together: another lens will ask for the rest.
+            new = (wanted | of_diff.diffed) - self._asked
+            if new and not self._unreadable:
+                found = read_sources(self._tarball, "", new, self._limits)
+                self._head.update(found.head)
+                self._unreadable = found.unreadable
+                self._asked |= new
+            head = {path: self._head[path] for path in wanted & self._head.keys()}
+            return replace(of_diff, head=head, unreadable=self._unreadable)
 
 
 def with_head_files(

@@ -85,6 +85,7 @@ from atlas_reviewer.service_pg import (
     migrate,
 )
 from atlas_reviewer.service_run import (
+    CHILD_SETTINGS,
     MODEL_KEY_ENV,
     ReviewReport,
     ReviewRun,
@@ -1091,7 +1092,9 @@ def worker_runner(
     """The worker's runner: the ordinary child, with the run's token,
     tenant credentials, limits and funding choice as the coordinator
     resolved them for this run (D1232), never from this Machine's own
-    environment. A run whose inputs cannot be had is a failed review."""
+    environment. The service's review settings win over this Machine's
+    (#1473), so a review is the same wherever it runs. A run whose inputs
+    cannot be had is a failed review."""
     secrets = RunSecrets()
 
     def run(event: PrEvent, cancel: threading.Event) -> ReviewRun:
@@ -1116,11 +1119,16 @@ def worker_runner(
         if inputs is None:
             return ReviewRun(False, error=f"the worker has no run inputs: {error}")
         got = inputs
-        run_env = env
+        # Only names this release knows as settings: never this Machine's
+        # own paths, nor a credential.
+        run_env = {
+            **env,
+            **{k: v for k, v in got.settings.items() if k in CHILD_SETTINGS},
+        }
         if got.operator_key:
             # The coordinator's own key for an operator run with no named
             # source, as a local child would inherit it.
-            run_env = {**env, MODEL_KEY_ENV: got.operator_key}
+            run_env[MODEL_KEY_ENV] = got.operator_key
 
         def renewed(_env: Mapping[str, str], _event: PrEvent) -> tuple[str, str]:
             """The coordinator mints a new token at each ask. When it could

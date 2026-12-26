@@ -62,6 +62,11 @@ from atlas_reviewer.budget import (
 )
 from atlas_reviewer.cache_stats import CacheLedger
 from atlas_reviewer.completions import (
+    RETRYABLE,
+    named_wait,
+    read_again,
+)
+from atlas_reviewer.completions import (
     completion_message as _message,
 )
 from atlas_reviewer.completions import (
@@ -70,7 +75,11 @@ from atlas_reviewer.completions import (
 from atlas_reviewer.completions import (
     retry_wait as _retry_wait,
 )
-from atlas_reviewer.egress import TenantEndpointTransport
+from atlas_reviewer.egress import (
+    EgressRefused,
+    RequestNotSent,
+    TenantEndpointTransport,
+)
 from atlas_reviewer.funding import FundingChoice
 from atlas_reviewer.http import HttpResponse, UrllibTransport, answered, safe_url
 from atlas_reviewer.installation_store import TenantCredentials
@@ -131,7 +140,6 @@ ENV_TENANT_SESSION_HEADER = "ATLAS_TENANT_SESSION_HEADER"
 # read goes out without any credential.
 CATALOG_API_URL = "https://openrouter.ai/api/v1"
 CATALOG_TIMEOUT_S = 30.0
-RETRYABLE = frozenset({408, 429, 500, 502, 503, 504})
 # 401 only (D92's fix round 3): a 403 from an arbitrary OpenAI-compatible
 # endpoint can be a per-request refusal of the request or its content, not
 # a key problem, so it stays a plain per-call BoundaryError and the review
@@ -227,7 +235,9 @@ def terms_from_catalog(data: Json, model_id: str) -> ModelTerms:
             "top_provider.max_completion_tokens",
         ),
         cache_read_rate=optional_rate(priced, "input_cache_read"),
-        cache_write_rate=cache_write,
+        cache_write_rate=optional_rate(
+            priced, "input_cache_write", "input_cache_write_1h"
+        ),
     )
 
 
@@ -262,7 +272,11 @@ class TenantEndpointProvider:
         self._credentials = credentials
         self._timeout_s = timeout_s
         self._sleep = sleep
-        self._catalog = catalog if catalog is not None else _catalog_document
+        self._catalog = (
+            catalog
+            if catalog is not None
+            else lambda path: _catalog_document(path, sleep)
+        )
         self.budget = ReviewBudget(limits or CallLimits())
         self._terms: ModelTerms | None = None
         self.name = f"tenant-endpoint:{credentials.model}"
@@ -397,6 +411,15 @@ class TenantEndpointProvider:
             # adapter applies. It is not a hold.
             ReviewBudget.settle(record, f"response too large: {exc}")
             return exc, None
+        except EgressRefused as exc:
+            # Refused before a socket existed: nothing was sent, so nothing
+            # is owed, and a second try would be refused the same way.
+            ReviewBudget.release(record, f"not sent: {exc}")
+            raise
+        except RequestNotSent as exc:
+            # Nothing is owed here either, but the next try may get through.
+            ReviewBudget.release(record, f"not sent: {exc}")
+            return exc, None
         except BoundaryError as exc:
             # Written and never answered: the reservation stays, and it
             # is a hold, not a bill (D58 item 5, D93).
@@ -490,6 +513,12 @@ class TenantLensModel:
     @property
     def name(self) -> str:
         return self.provider.name
+
+    @property
+    def timeout_s(self) -> float:
+        """The per-request timeout this adapter sends with: the time the
+        review keeps for its merge call and one more turn (D1215)."""
+        return self.provider._timeout_s
 
     @property
     def bound_note(self) -> str:
@@ -597,7 +626,9 @@ class TenantLensModel:
                     self.provider._timeout_s,
                 )
             )
-        except TransportTimeoutError:
+        except (TransportTimeoutError, EgressRefused, RequestNotSent):
+            # The last two stay what they are: the request was never sent, so
+            # the loop owes nothing for it. It sends only the second again.
             raise
         except ResponseTooLargeError as exc:
             # The response arrived and may have been billed: served but
@@ -674,12 +705,11 @@ def _refuse_status(resp: HttpResponse, model_id: str) -> None:
             ),
             body_excerpt(resp.body),
         )
-    raise with_body_excerpt(
-        BoundaryError(
-            f"the tenant endpoint failed: HTTP {resp.status} for model {model_id}"
-        ),
-        body_excerpt(resp.body),
+    failed = BoundaryError(
+        f"the tenant endpoint failed: HTTP {resp.status} for model {model_id}"
     )
+    failed.retry_after_s = named_wait(resp.header("Retry-After"))
+    raise with_body_excerpt(failed, body_excerpt(resp.body))
 
 
 def _tenant_turn(
@@ -953,20 +983,26 @@ def _per_million(rate: Decimal) -> str:
     return f"{rate * _PER_MILLION:.2f}"
 
 
-def _catalog_document(path: str) -> Json:
-    """The operator's price table document: one unauthenticated GET to
-    the OpenRouter public catalog. A transport failure or a non-200 is
-    the unknown-price refusal it is."""
+def _catalog_document(path: str, sleep: Callable[[float], None]) -> Json:
+    """The operator's price table document: an unauthenticated GET to the
+    OpenRouter public catalog, repeated by `read_again`. A passing error is
+    a plain `BoundaryError`; any other non-200 is the unknown-price refusal
+    it is."""
     transport = UrllibTransport()
-    resp = answered(
+    resp = read_again(
         lambda: transport.request(
             "GET",
             f"{CATALOG_API_URL}{path}",
             {"User-Agent": "code-quality-atlas-reviewer", "Accept": "application/json"},
             None,
             CATALOG_TIMEOUT_S,
-        )
+        ),
+        sleep,
     )
+    if resp.status >= 500 or resp.status in RETRYABLE:
+        raise BoundaryError(
+            f"the operator's price table could not be read (HTTP {resp.status})"
+        )
     if resp.status != 200:
         raise PricingUnknownError(
             f"the operator's price table has no readable entry for this model "
