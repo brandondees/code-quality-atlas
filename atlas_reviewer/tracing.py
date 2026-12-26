@@ -51,7 +51,7 @@ from contextvars import ContextVar, Token, copy_context
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 from opentelemetry import trace as otel_trace
@@ -391,7 +391,7 @@ class ReviewTrace:
     def wrap_model(self, model: LensModel) -> LensModel:
         if self._tracer is None:
             return model
-        return cast("LensModel", _TracedModel(model, self))
+        return _TracedModel(model, self)
 
     def wrap_bridge(self, bridge: Bridge) -> Bridge:
         if self._tracer is None:
@@ -625,7 +625,7 @@ class _TracedModel:
         return self._model.name
 
     @property
-    def timeout_s(self) -> Any:
+    def timeout_s(self) -> float | None:
         """The wrapped model's per-request timeout, when it names one, for
         the loop's retry gate. Every production lens model is wrapped, so
         the gate must see the timeout through this wrapper, not around it

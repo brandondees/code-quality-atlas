@@ -53,6 +53,20 @@ def test_a_name_is_not_both_passed_and_withheld() -> None:
     assert not both
 
 
+def test_a_passed_name_is_the_machines_a_secret_or_a_setting() -> None:
+    """A worker is sent the settings alone (#1473), so each passed name says
+    which of the three it is, and one named like a credential is a secret."""
+    groups = (
+        service_run._CHILD_MACHINE,
+        service_run._CHILD_SECRETS,
+        service_run.CHILD_SETTINGS,
+    )
+    assert frozenset().union(*groups) == service_run._CHILD_ALLOWED
+    assert sum(map(len, groups)) == len(service_run._CHILD_ALLOWED)
+    secret = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|HEADERS?|CREDENTIALS?)$")
+    assert not [name for name in service_run.CHILD_SETTINGS if secret.search(name)]
+
+
 def test_every_withheld_name_is_still_read_somewhere() -> None:
     stale = set(service_run.CHILD_WITHHELD) - set(_names_in_package())
     assert not stale, f"withheld but no longer read; drop them: {sorted(stale)}"

@@ -8,6 +8,7 @@ against a real server too."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import threading
@@ -192,10 +193,10 @@ class FakeDispatch:
             self.chunks.append((run_id, self.next_seq, chunk))
             self.next_seq += 1
 
-    def renew(self, claim, chunks, lease_s=sd.LEASE_S):
+    def renew(self, claim, chunks, lease_s=sd.LEASE_S, *, finishing=False):
         with self.lock:
             self._maybe_fail("renew")
-            row = self._held(claim, live=True)
+            row = self._held(claim, live=not finishing)
             row["lease_until"] = self.now + lease_s
             self._store(claim.run_id, chunks)
             self.calls.append(("renew", tuple((c.name, c.offset) for c in chunks)))
@@ -279,6 +280,66 @@ def test_run_round_trips_through_json():
     )
     back = sd.run_from_json(json.loads(json.dumps(sd.run_to_json(run))))
     assert back == run
+
+
+def _unstorable() -> ReviewRun:
+    """A finished review that carries what `jsonb` refuses."""
+    return ReviewRun(
+        True,
+        _report(lens_summaries=({"lens": "a\ud800b", "seconds": float("nan")},)),
+        sprites_failures=({"error": "HTTP 502: bad\x00gateway", "n": float("inf")},),
+        stderr_tail="tail \ud83d\ude00",
+        events_trail=({"ke\x00y": -float("inf"), "s": 1.5},),
+    )
+
+
+def test_a_result_holds_nothing_jsonb_refuses():
+    raw = sd.run_to_json(_unstorable())
+    text = json.dumps(raw, allow_nan=False)
+    assert "\\u0000" not in text
+    assert "\\ud800" not in text
+    # A whole pair is one character, and is kept.
+    assert raw["stderr_tail"] == "tail \U0001f600"
+    run = sd.run_from_json(json.loads(text))
+    assert run.sprites_failures == ({"error": "HTTP 502: bad\ufffdgateway", "n": None},)
+    assert run.events_trail == ({"ke\ufffdy": None, "s": 1.5},)
+    assert run.report is not None
+    assert run.report.lens_summaries == ({"lens": "a\ufffdb", "seconds": None},)
+
+
+@needs_db
+def test_only_a_finished_run_renews_a_lapsed_lease_on_the_server(tmp_path):
+    store = PgTestDispatch()
+    store.submit(EVENT, b"", _token())
+    claim = store.claim("w1", lease_s=-1)
+    with pytest.raises(sd.LeaseLost):
+        store.renew(claim, [])
+    assert store.renew(claim, [], finishing=True) is False
+    store.renew(claim, [], lease_s=-1)
+    assert store.abandon(claim.run_id)
+    with pytest.raises(sd.LeaseLost):
+        store.renew(claim, [], finishing=True)
+    store.close()
+
+
+@needs_db
+def test_the_server_takes_a_result_with_raw_text_in_it(tmp_path):
+    store = PgTestDispatch()
+    claim = _claimed(store, tmp_path)
+    store.finish(claim, sd.run_to_json(_unstorable()), [])
+    state = store.poll(claim.run_id, 0)
+    assert state.state == sd.DONE
+    assert sd.run_from_json(state.result).ok
+    store.close()
+
+
+@needs_db
+def test_the_server_refusing_data_is_told_from_an_outage(tmp_path):
+    store = PgTestDispatch()
+    claim = _claimed(store, tmp_path)
+    with pytest.raises(sd.DataRefused, match="22P05"):
+        store.finish(claim, {"error": "a\x00b"}, [])
+    store.close()
 
 
 def test_failed_run_round_trips():
@@ -548,7 +609,7 @@ def test_a_store_outage_is_retried_then_named(tmp_path):
     store = FakeDispatch()
     store.fail = ["submit"]
     runner = sd.RemoteRunner(
-        store, tmp_path, deadline_s=60, poll_s=0, sleeper=lambda s: None
+        store, tmp_path, deadline_s=60, poll_s=0, outage_s=0, sleeper=lambda s: None
     )
     run = runner(EVENT, threading.Event())
     assert run.error.startswith("could not dispatch the review")
@@ -566,6 +627,7 @@ def test_a_lost_run_still_tells_its_worker_to_stop(tmp_path):
         tmp_path,
         deadline_s=60,
         poll_s=0,
+        outage_s=0,
         sleeper=lambda s: None,
         log=lines.append,
     )
@@ -588,6 +650,7 @@ def test_a_cancel_that_does_not_land_is_logged(tmp_path):
         tmp_path,
         deadline_s=60,
         poll_s=0,
+        outage_s=0,
         sleeper=lambda s: None,
         log=lines.append,
     )
@@ -637,6 +700,118 @@ def test_a_brief_outage_does_not_lose_the_run(tmp_path):
         store, tmp_path / "c", deadline_s=60, poll_s=1, sleeper=sleeper
     )
     assert runner(EVENT, threading.Event()).ok
+
+
+class _Outage:
+    """A coordinator waiting on run 1 with a fake clock, its store down
+    from 10 seconds in for ``seconds``. The worker renews its lease every
+    `RENEW_S` it can reach the store, and is done at ``done``."""
+
+    def __init__(self, root: Path, seconds: float, done: float = 10**9) -> None:
+        self.store = FakeDispatch()
+        self.end, self.done = 10 + seconds, done
+        self.cancel = threading.Event()
+        self.claim: sd.Claim | None = None
+        self.renewed = 0.0
+        self.runner = sd.RemoteRunner(
+            self.store,
+            root,
+            deadline_s=3600,
+            clock=lambda: self.store.now,
+            sleeper=self._sleep,
+            log=lambda line: None,
+        )
+        poll = self.store.poll
+
+        def down(run_id, after):
+            if self._down():
+                raise sd.DispatchError("down")
+            return poll(run_id, after)
+
+        self.store.poll = down
+
+    def _down(self) -> bool:
+        return 10 <= self.store.now < self.end
+
+    def _sleep(self, seconds: float) -> None:
+        store = self.store
+        for _ in range(max(1, round(seconds))):
+            store.now += 1
+            if self._down():
+                continue
+            if self.claim is None:
+                self.claim = store.claim("w1")
+            row = store.rows[1]
+            if row["state"] != sd.CLAIMED or row["lease_until"] < store.now:
+                continue
+            if store.now >= self.done:
+                store.finish(self.claim, sd.run_to_json(ReviewRun(True, _report())), [])
+            elif store.now - self.renewed >= sd.RENEW_S:
+                self.renewed = store.now
+                store.renew(self.claim, [])
+
+    def run(self) -> ReviewRun:
+        return self.runner(EVENT, self.cancel)
+
+
+def test_an_outage_the_workers_lease_outlasts_does_not_lose_the_run(tmp_path):
+    """#1523: the coordinator gave up after 30 seconds, while the worker,
+    whose lease lasts 90, ran the review to its end for nobody."""
+    assert _Outage(tmp_path, 60, done=80).run().ok
+
+
+def test_a_failed_renewal_is_tried_again_before_the_lease_lapses(tmp_path, monkeypatch):
+    """The store is down for 70 seconds, from 14 seconds after the last
+    renewal. Waiting a whole `RENEW_S` after each failure let the lease
+    lapse with the store back."""
+    monkeypatch.setattr(sd, "LEDGER_CHECK_S", 0.001)
+    sd_state["worker"] = tmp_path
+    store, finished = FakeDispatch(), threading.Event()
+    store.submit(EVENT, b"", _token())
+    claim = store.claim("w1")
+    assert claim is not None
+    renewals: list[float] = []
+    renew = store.renew
+
+    def flaky(claim, chunks, lease_s=sd.LEASE_S, **kwargs):
+        if 29 <= store.now < 99:
+            raise sd.DispatchError("down")
+        stop = renew(claim, chunks, lease_s, **kwargs)
+        renewals.append(store.now)
+        if store.now >= 99:
+            finished.set()
+        return stop
+
+    store.renew = flaky
+
+    def clock() -> float:
+        store.now += 0.5
+        return store.now
+
+    sd.run_claimed(
+        store,
+        _writing_runner(block=lambda cancel: finished.wait(20)),
+        tmp_path,
+        claim,
+        stop=threading.Event(),
+        clock=clock,
+        log=lambda line: None,
+    )
+    assert store.rows[1]["state"] == sd.DONE
+    assert max(b - a for a, b in itertools.pairwise(renewals)) < sd.LEASE_S
+
+
+def test_an_outage_longer_than_the_lease_ends_the_review(tmp_path):
+    outage = _Outage(tmp_path, 10**6)
+    assert outage.run().error == "the review run was lost: down"
+    assert sd.LEASE_S <= outage.store.now - 10 <= sd.LEASE_S + 30
+
+
+def test_an_outage_after_a_cancel_is_not_waited_out(tmp_path):
+    outage = _Outage(tmp_path, 10**6)
+    outage.cancel.set()
+    outage.run()
+    assert outage.store.now - 10 < sd.LEASE_S
 
 
 def test_an_abandoned_run_without_a_cancel_reads_as_a_lost_worker(tmp_path):
@@ -832,10 +1007,66 @@ def test_a_finish_after_the_run_was_given_up_is_dropped(tmp_path):
     assert any("dropped" in line for line in lines)
 
 
+def test_a_finished_review_is_handed_in_after_its_lease_lapsed(tmp_path, monkeypatch):
+    """What is left of its files goes ahead of the result as a renewal,
+    which the lapsed lease refused, though the result itself was not."""
+    monkeypatch.setattr(sd, "CHUNK_BYTES", 4)
+    store = FakeDispatch()
+    claim = _claimed(store, tmp_path)
+    draft = tmp_path / "draft.md"
+    draft.write_bytes(b"0123456789")
+    slept: list[float] = []
+
+    def sleeper(seconds):
+        slept.append(seconds)
+        store.now += seconds
+
+    store.fail = ["renew"] * (sd.FINISH_ATTEMPTS - 1)
+    store.now = 1.0
+    sd._finish(
+        store,
+        claim,
+        ReviewRun(True, _report()),
+        [sd.FileTail(draft, "draft.md")],
+        sleeper=sleeper,
+        log=lambda line: None,
+    )
+    assert sd.LEASE_S <= sum(slept) < sd.LEASE_S + sd.RENEW_RETRY_S
+    assert max(slept) == sd.RENEW_RETRY_S
+    assert store.rows[claim.run_id]["lease_until"] is not None
+    assert store.rows[claim.run_id]["state"] == sd.DONE
+    assert b"".join(c.data for _, _, c in store.chunks) == b"0123456789"
+
+
+def test_a_result_refused_on_the_last_try_still_ends_the_run(tmp_path, monkeypatch):
+    """The refusal's own failed result gets a try of its own."""
+    store = FakeDispatch()
+    claim = _claimed(store, tmp_path)
+    store.fail = ["finish"] * (sd.FINISH_ATTEMPTS - 1)
+    finish, refusals = store.finish, [sd.DataRefused("22P05")]
+
+    def refusing(claim, result, chunks):
+        if not store.fail and refusals:
+            raise refusals.pop()
+        finish(claim, result, chunks)
+
+    monkeypatch.setattr(store, "finish", refusing)
+    sd._finish(
+        store,
+        claim,
+        ReviewRun(True, _report()),
+        [],
+        sleeper=lambda s: None,
+        log=lambda line: None,
+    )
+    assert store.rows[claim.run_id]["state"] == sd.DONE
+    assert "22P05" in store.rows[claim.run_id]["result"]["error"]
+
+
 def test_a_finish_that_never_lands_is_named(tmp_path):
     store = FakeDispatch()
     claim = _claimed(store, tmp_path)
-    store.fail = ["finish"] * 6
+    store.fail = ["finish"] * sd.FINISH_ATTEMPTS
     lines: list[str] = []
     sd.run_claimed(
         store,
@@ -1016,8 +1247,13 @@ def _remote(service, tmp_path, env, log=print, store=None):
     )
 
 
+def _no_token(env, event, retry=True):
+    return "", ""
+
+
 def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
     from atlas_reviewer import service, service_jobinputs
+    from atlas_reviewer.review_wide import InstallationLimits
 
     started = []
     monkeypatch.setattr(sd.RemoteRunner, "recover", lambda self: 0)
@@ -1026,7 +1262,7 @@ def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
         "start_inputs_server",
         lambda registry, port: started.append((registry, port)),
     )
-    env = {"DATABASE_URL": "postgresql://u@db/x"}
+    env = {"DATABASE_URL": "postgresql://u@db/x", "ATLAS_REVIEW_CEILING_USD": "3"}
     lines: list[str] = []
     # An installation store and funding sources no longer refuse (D1232).
     runner = _remote(service, tmp_path, env, lines.append, _Store(True))
@@ -1035,6 +1271,14 @@ def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
     assert runner._registry is started[0][0]
     # The listener answers only while the run's lease is live (D1232).
     assert runner._registry._held == runner._store.held
+    # A run carries the settings that are set on the service (#1473).
+    monkeypatch.setattr("atlas_reviewer.service_run._read_token", _no_token)
+    monkeypatch.setattr(
+        service, "_installation_limits_source", lambda *_a: InstallationLimits
+    )
+    assert _remote(service, tmp_path, env)._resolver(EVENT, None).settings == {
+        "ATLAS_REVIEW_CEILING_USD": "3"
+    }
     assert "run inputs served on port 8081" in lines[0]
     assert "worker pool scaler is off" in lines[1]
     assert runner._wake is None
@@ -1111,6 +1355,68 @@ def test_the_default_runner_follows_the_switch(tmp_path, monkeypatch):
     )
     assert callable(runner)
     assert made == ["remote"]
+
+
+def _refusing(state: str, times: int) -> tuple[sd.PgDispatch, list[str]]:
+    """A store whose server refuses the first ``times`` results with
+    ``state``, and the results it was sent."""
+    sent: list[str] = []
+
+    class _Cursor(_ScriptedCursor):
+        def execute(self, query, params=()):
+            super().execute(query, params)
+            if "SET state = %s, result" in " ".join(query.split()):
+                sent.append(params[1])
+                if len(sent) <= times:
+                    raise _ServerError({"S": "ERROR", "C": state, "M": "secret text"})
+                self._one = (1,)
+
+    conn = _ScriptedConn([])
+    conn.cursor = lambda: _Cursor(conn)
+    return sd.PgDispatch("postgresql://u@db/x", connector=lambda dsn: conn), sent
+
+
+class _ServerError(Exception):
+    """pg8000's shape: the error's fields as the one argument."""
+
+
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_result_refused_as_data_is_not_sent_again(times):
+    """#1520: it was retried like an outage until the lease lapsed, and the
+    review ended as `the review worker stopped answering`."""
+    store, sent = _refusing("22P05", times)
+    lines: list[str] = []
+    slept: list[float] = []
+    sd._finish(
+        store,
+        sd.Claim(1, "lease", EVENT, b""),
+        ReviewRun(True, _report()),
+        [],
+        sleeper=slept.append,
+        log=lines.append,
+    )
+    assert slept == []
+    assert len(sent) == 2
+    failed = sd.run_from_json(json.loads(sent[1]))
+    assert not failed.ok
+    assert "SQLSTATE 22P05" in failed.error
+    assert not any("secret text" in text for text in [*lines, failed.error])
+    assert any("could not finish run 1" in line for line in lines) is (times == 2)
+
+
+def test_a_server_error_that_is_not_the_data_is_retried():
+    store, sent = _refusing("57P01", 1)
+    slept: list[float] = []
+    sd._finish(
+        store,
+        sd.Claim(1, "lease", EVENT, b""),
+        ReviewRun(True, _report()),
+        [],
+        sleeper=slept.append,
+        log=lambda line: None,
+    )
+    assert slept == [2.0]
+    assert len(sent) == 2 and json.loads(sent[1])["ok"] is True
 
 
 # -- the SQL, against a scripted connection ---------------------------------------------
@@ -1563,6 +1869,7 @@ def test_retries_stop_at_the_deadline_and_never_sleep_after_the_last(tmp_path):
         tmp_path,
         deadline_s=10**6,
         poll_s=1,
+        outage_s=0,
         clock=lambda: now[0],
         sleeper=sleeper,
     )
@@ -1921,6 +2228,132 @@ def test_an_operator_run_carries_the_coordinators_default_key(monkeypatch):
         assert envs[-1].get("ATLAS_OPENROUTER_API_KEY") == key
         assert envs[-1]["ATLAS_SPRITES2_TOKEN"] == "s2"
     assert "ATLAS_OPENROUTER_API_KEY" not in worker_env
+
+
+def _worker_child_env(service_env, worker_env, monkeypatch, tmp_path):
+    """The environment a worker's review child starts with: the service's
+    resolver, the JSON the listener sends, the worker's own runner, and a
+    process that is only recorded. Also returns what was sent."""
+    from atlas_reviewer import service_jobinputs as ji
+    from atlas_reviewer import service_run as sr
+    from atlas_reviewer.service_run import RunConfig
+
+    resolve = ji.make_resolver(
+        service_env,
+        read_token=lambda env, event: ("ghs_run", ""),
+        settings=sr.sent_settings(service_env),
+    )
+    sent = json.dumps(ji.inputs_to_json(resolve(EVENT, None)))
+    started = {}
+
+    def run_process(argv, env, *_args, **_kw):
+        started.update(env)
+        return 1
+
+    monkeypatch.setattr(sr, "run_process", run_process)
+    runner = sd.worker_runner(
+        RunConfig("openrouter", False, tmp_path, "agentic"),
+        worker_env,
+        "http://c",
+        deadline_s=60,
+        fetch=lambda _url, _token: ji.inputs_from_json(json.loads(sent)),
+    )
+    sd.current_token.set("t" * 32)
+    runner(EVENT, threading.Event())
+    return started, sent
+
+
+def test_every_setting_on_the_service_reaches_a_workers_child(monkeypatch, tmp_path):
+    """Issue #1473: only the credentials and limits were sent, so a worker's
+    review ran on the default ceiling, model and lookups whatever the
+    service was set to."""
+    from atlas_reviewer.service_run import _CHILD_ALLOWED, CHILD_SETTINGS
+
+    service = {name: f"service-{name}" for name in _CHILD_ALLOWED}
+    worker = {name: f"worker-{name}" for name in _CHILD_ALLOWED}
+    for own in ({}, worker):
+        child, _sent = _worker_child_env(service, own, monkeypatch, tmp_path)
+        assert {name: child.get(name) for name in CHILD_SETTINGS} == {
+            name: service[name] for name in CHILD_SETTINGS
+        }
+    # The worker keeps what describes its Machine, and its own credentials.
+    for name in ("PATH", "HOME", "FLY_APP_NAME", "ATLAS_SPRITES_TOKEN"):
+        assert child[name] == worker[name]
+    # Off is a value too, and a name set only on the worker still counts.
+    child, _sent = _worker_child_env(
+        {"ATLAS_SWEEP_LENSES": "", "ATLAS_DEPENDENCY_ADVISORIES": "0"},
+        {"ATLAS_SWEEP_LENSES": "x", "ATLAS_MAX_TURNS": "9"},
+        monkeypatch,
+        tmp_path,
+    )
+    assert child["ATLAS_SWEEP_LENSES"] == ""
+    assert child["ATLAS_DEPENDENCY_ADVISORIES"] == "0"
+    assert child["ATLAS_MAX_TURNS"] == "9"
+
+
+def test_the_settings_sent_to_a_worker_hold_no_credential(monkeypatch, tmp_path):
+    from atlas_reviewer.service_run import (
+        _CHILD_ALLOWED,
+        CHILD_WITHHELD,
+        sent_settings,
+    )
+
+    service = {name: f"service-{name}" for name in (*_CHILD_ALLOWED, *CHILD_WITHHELD)}
+    service["ATLAS_OTEL_ENDPOINT"] = "https://collector.example/v1?api_key=k-secret"
+    _child, sent = _worker_child_env(service, {}, monkeypatch, tmp_path)
+    for name in (
+        "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
+        "ATLAS_OTEL_HEADERS",
+        "ATLAS_TENANT_MODEL_KEY",
+        "ATLAS_GITHUB_INSTALLATION_TOKEN",
+        "ATLAS_GITHUB_APP_PRIVATE_KEY",
+        "ATLAS_INSTALLATION_STORE_KEY",
+        "ATLAS_WORKER_FLY_TOKEN",
+    ):
+        assert service[name] not in sent
+    assert "k-secret" not in sent
+    assert "ATLAS_OPENROUTER_API_KEY" not in sent_settings(service)
+    # A path is the Machine's own: the worker may hold the file, or not.
+    assert "ATLAS_TOOLCHAIN_ARCHIVE" not in sent_settings(service)
+
+
+@pytest.mark.parametrize("url", ["https://h/v1?k=s", "https://u:s@h/v1", "https://s@h"])
+def test_a_trace_endpoint_that_can_hold_a_key_is_not_sent(url):
+    from atlas_reviewer.service_run import sent_settings
+
+    assert sent_settings({"ATLAS_OTEL_ENDPOINT": url}) == {}
+    plain = {"ATLAS_OTEL_ENDPOINT": "https://h/v1"}
+    assert sent_settings(plain) == plain
+
+
+def test_a_worker_takes_only_settings_from_the_service(monkeypatch):
+    """The answer names no path, loader or credential of the worker's."""
+    from atlas_reviewer.service_jobinputs import JobInputs
+
+    envs = []
+
+    def make_runner(config, env, **kwargs):
+        envs.append(dict(env))
+        return lambda event, cancel: ReviewRun(False, error="x")
+
+    monkeypatch.setattr(sd, "make_runner", make_runner)
+    sd.current_token.set("t" * 32)
+    odd = {"PYTHONPATH": "/x", "ATLAS_SPRITES_TOKEN": "x", "ATLAS_NEWER": "x"}
+    inputs = JobInputs("ghs", settings={**odd, "ATLAS_MODEL": "v/m"})
+    runner = sd.worker_runner(
+        None, {}, "http://c", deadline_s=60, fetch=lambda _u, _t: inputs
+    )
+    runner(EVENT, threading.Event())
+    assert envs == [{"ATLAS_MODEL": "v/m"}]
+
+
+def test_a_shorter_deadline_on_the_service_still_caps_a_workers_wall():
+    """A local child gets this cap from the service's deadline (D1163)."""
+    from atlas_reviewer.service_run import WALL_CAP_HEADROOM_S, sent_settings
+
+    sent = sent_settings({"ATLAS_SERVICE_DEADLINE_S": "1200"})
+    assert sent == {"ATLAS_REVIEW_WALL_MAX_S": f"{1200 - WALL_CAP_HEADROOM_S:.0f}"}
 
 
 def test_the_runner_closes_its_inputs_listener():

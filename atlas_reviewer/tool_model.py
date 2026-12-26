@@ -76,6 +76,7 @@ from atlas_reviewer.budget import (
 )
 from atlas_reviewer.cache_stats import CacheLedger, CacheSession
 from atlas_reviewer.call_facts import CallFacts, note_call
+from atlas_reviewer.completions import named_wait
 from atlas_reviewer.http import answered, safe_url
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
@@ -458,12 +459,14 @@ class OpenRouterLensModel:
             self.provider._timeout_s,
         )
         if resp.status != 200:
-            raise key_refusal_or_boundary(
+            refused = key_refusal_or_boundary(
                 resp.status,
                 f"OpenRouter HTTP {resp.status} for {safe_url(url)}",
                 body=resp.body,
                 byok=self.provider.byok_source,
             )
+            refused.retry_after_s = named_wait(resp.header("Retry-After"))
+            raise refused
         try:
             data = _json_object(resp.body, "OpenRouter chat completion", BoundaryError)
         except BoundaryError as exc:

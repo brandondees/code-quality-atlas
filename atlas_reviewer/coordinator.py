@@ -123,6 +123,7 @@ from atlas_reviewer.bridge import (
     sweep_specs,
     tree_files,
 )
+from atlas_reviewer.bridge_args import Rev
 from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
@@ -282,7 +283,7 @@ from atlas_reviewer.ports import (
     readable_detail,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
-from atlas_reviewer.quotes import QuoteSource, drift_label, read_sources
+from atlas_reviewer.quotes import QuoteSource, drift_label
 from atlas_reviewer.reassess import (
     REASSESS_SUFFIX,
     Withdrawn,
@@ -1140,14 +1141,14 @@ class _CountedModel:
     name: str = ""
 
     def __post_init__(self) -> None:
-        # The protocol's `name` is a settable member, not a read-only
-        # property; the wrapper carries the wrapped model's name.
+        # The wrapper carries the wrapped model's name.
         self.name = self.model.name
 
     def __getattr__(self, name: str) -> Any:
-        # The loop asks the model beyond the protocol's four members (the
-        # prefix room, the per-call limits); a counting wrapper delegates
-        # whatever it does not carry itself. Dunder lookups stop here --
+        # The loop asks the model beyond the members below (the request
+        # timeout, the prefix room, the per-call limits); a counting
+        # wrapper delegates whatever it does not carry itself. Dunder
+        # lookups stop here --
         # a copy or a pickle asking this wrapper for the model's own
         # protocol must not receive it.
         if name.startswith("__"):
@@ -1982,7 +1983,7 @@ def _start_background_sweep(
     if not selected:
         return None
     try:
-        files = tree_files(trees.head)
+        files = tree_files(trees, Rev.HEAD)
     except (tarfile.TarError, OSError, EOFError):
         return None
     specs = sweep_specs(diff, files, SWEEP_CAP)
@@ -2176,8 +2177,8 @@ def _grounding_preflight(
     bridge parses -- and a diff that touches a workflow backs nothing, as
     the pass itself rules."""
     try:
-        plan = grounding_plan(tree_files(trees.base))
-        head = tree_files(trees.head)
+        plan = grounding_plan(tree_files(trees, Rev.BASE))
+        head = tree_files(trees, Rev.HEAD)
     except (tarfile.TarError, OSError, EOFError):
         return None
     backing = {} if workflows_touched_in_diff(diff) else (ci_backing or {})
@@ -3692,7 +3693,7 @@ def _review_one(
         contract,
         first_turn_from(shared_context, files_listing),
         scope,
-        read_sources(trees.head, diff, scope, unpack),
+        trees.sources(diff, scope, unpack),
         fence_nonce,
         trees.head,
         diff,
@@ -4309,7 +4310,7 @@ def _reassess_call(
     spend the way one in the loop does. The settled call is reported to
     the eval run's usage sink under `reassess`, like the other
     controller calls, so the run's log carries it beside the lenses'."""
-    sources = read_sources(trees.head, diff, scope, unpack)
+    sources = trees.sources(diff, scope, unpack)
     request = TurnRequest(
         reassess_system(lens, body, contract, fence_nonce),
         (
@@ -5269,7 +5270,7 @@ def _carry_call(
     # the payload: a re-statement quoting the payload's added lines
     # verifies against the head tree (they are head content), and its
     # removed runs are the range's deletions.
-    sources = read_sources(trees.head, payload, changed, unpack)
+    sources = trees.sources(payload, changed, unpack)
     checked_prior = [
         CheckedFinding(finding, QuoteSource.HEAD) for _id, finding in prior
     ]
@@ -5451,7 +5452,7 @@ def _merge_head(
     if not paths or not trees.head:
         return None
     try:
-        sources = read_sources(trees.head, diff, paths, unpack)
+        sources = trees.sources(diff, paths, unpack)
     except Exception:  # noqa: BLE001 -- excerpts are an extra, never a reason to fail
         return None
     return None if sources.unreadable else sources.head
@@ -6173,7 +6174,6 @@ def _attempts(
 ) -> str:
     step = next_step(ledger.attempts(key), limits.retries)
     while isinstance(step, RunAttempt):
-        attempts = ledger.attempts(key)
         ledger.start(key, step.number)
         # The bridge session budget is per attempt (#693): each attempt,
         # a retry included, begins with the full call and output budget,
@@ -6185,7 +6185,7 @@ def _attempts(
                 job, bridge, model, spend, clock,
                 review_deadline=review_deadline,
                 review_started=review_started,
-                retry_of=attempts[-1].outcome if step.forced and attempts else None,
+                retry_of=step.retry_of,
                 attempt=step.number,
                 secrets=secrets_seen,
                 shared_sweep=shared_sweep,

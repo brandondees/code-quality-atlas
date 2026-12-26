@@ -1,8 +1,9 @@
 """Per-job inputs a review worker gets from the coordinator (D1232).
 
-A review run needs four things only the coordinator can give it: a
+A review run needs five things only the coordinator can give it: a
 read-only installation token, the installation's tenant credentials,
-its review limits, and the operator funding choice made at claim time.
+its review limits, the operator funding choice made at claim time, and
+the settings the operator put on the service (#1473).
 The local runner (`service_run.make_runner`) resolves them in the
 coordinator's worker thread just before the child starts. A remote run
 (D1230) resolves them at the same point, in `RemoteRunner.__call__`,
@@ -81,6 +82,9 @@ class JobInputs:
     # True when `token` was minted for this very answer. A renewal mid-run
     # (issue #1391) must not take the submit-time token for a new one.
     token_is_new: bool = False
+    # The service's own review settings (`service_run.CHILD_SETTINGS`), which
+    # win over the worker's: names and values, never a credential (#1473).
+    settings: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
 def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
@@ -119,6 +123,7 @@ def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
         },
         "operator_key": inputs.operator_key,
         "token_is_new": inputs.token_is_new,
+        "settings": dict(inputs.settings),
     }
 
 
@@ -137,6 +142,12 @@ def inputs_from_json(raw: object) -> JobInputs:
         tenant = _tenant(raw.get("tenant"))
         funding = _funding(raw.get("funding"))
         installation = _limits(raw.get("installation"))
+        # Absent from a coordinator older than the field.
+        settings = raw.get("settings", {})
+        if not isinstance(settings, dict) or not all(
+            isinstance(value, str) for value in settings.values()
+        ):
+            raise TypeError("settings")
     except TypeError as exc:
         # Every TypeError raised above names its field, never a value.
         raise JobInputsError(
@@ -148,7 +159,9 @@ def inputs_from_json(raw: object) -> JobInputs:
         ) from None
     # Absent from a coordinator older than the field: not known to be new.
     is_new = raw.get("token_is_new") is True
-    return JobInputs(token, tenant, funding, installation, operator_key, is_new)
+    return JobInputs(
+        token, tenant, funding, installation, operator_key, is_new, settings
+    )
 
 
 def _text(raw: dict[str, Any], name: str) -> str:
@@ -253,6 +266,7 @@ def make_resolver(
     limits_source: Callable[[], InstallationLimits] | None = None,
     register_secret: Callable[[str], None] | None = None,
     operator_key_env: str = "ATLAS_OPENROUTER_API_KEY",
+    settings: Mapping[str, str] | None = None,
 ) -> Resolver:
     """Resolve a run's inputs the way `make_runner` does at run start:
     a store that cannot be read, or a token that cannot be minted, is
@@ -261,7 +275,9 @@ def make_resolver(
 
     An operator run with no funding choice carries the coordinator's
     own model key (``operator_key_env``), which a local child inherits;
-    a tenant run and a funded run never do."""
+    a tenant run and a funded run never do. Every run carries
+    ``settings``, the service's own (`service_run.sent_settings`)."""
+    sent = dict(settings or {})
 
     def resolve(event: PrEvent, funding: FundingChoice | None) -> JobInputs | str:
         tenant: TenantCredentials | None = None
@@ -289,11 +305,11 @@ def make_resolver(
             if tenant is not None:
                 if register_secret is not None:
                     register_secret(tenant.key)
-                return JobInputs(token, tenant, funding, limits)
+                return JobInputs(token, tenant, funding, limits, settings=sent)
         if tenant is not None:
-            return JobInputs(token, tenant, None, limits)
+            return JobInputs(token, tenant, None, limits, settings=sent)
         operator_key = "" if funding is not None else env.get(operator_key_env, "")
-        return JobInputs(token, None, funding, limits, operator_key)
+        return JobInputs(token, None, funding, limits, operator_key, settings=sent)
 
     return resolve
 

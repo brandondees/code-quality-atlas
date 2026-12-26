@@ -671,6 +671,7 @@ class ScriptedLensModel:
     wants one: None answers the merge turn with an empty reply -- every
     finding stands -- so a script's entries stay aligned with the lens
     loop's own turns, the way the decision turn is answered."""
+    timeout_s: float | None = None
 
     def worst_case_usd(self, request: TurnRequest) -> Decimal:
         return self.worst_usd

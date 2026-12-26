@@ -58,13 +58,19 @@ def build(config: SettingsConfig, env: Mapping[str, str]) -> SettingsApp:
     )
 
 
+def _port(raw: str) -> int:
+    if not raw.isascii() or not raw.isdigit() or int(raw) > 65535:
+        raise argparse.ArgumentTypeError("a port is a number from 0 to 65535")
+    return int(raw)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="atlas_settings",
         description="Run the BYOK settings page (config slice S10, part B1).",
     )
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8090)
+    parser.add_argument("--port", type=_port, default=8090)
     args = parser.parse_args(argv)
     try:
         config = settings_config()
@@ -80,8 +86,9 @@ def main(argv: list[str] | None = None) -> int:
         # misconfigured environment instead of a raw traceback.
         print(f"atlas_settings: {exc}", file=sys.stderr)
         return 2
+    host = f"[{args.host}]" if ":" in args.host else args.host
     print(
-        f"atlas_settings: serving on http://{args.host}:{args.port} "
+        f"atlas_settings: serving on http://{host}:{args.port} "
         f"(state dir {config.state_dir}, audit {AUDIT_FILE_NAME})",
         flush=True,
     )

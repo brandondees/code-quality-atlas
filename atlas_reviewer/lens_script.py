@@ -490,6 +490,7 @@ class LensScriptModel:
     live model's."""
 
     name = "lens-script"
+    timeout_s: float | None = None
 
     def __init__(self, script: LensScript, cost_usd: Decimal = COST_PER_TURN) -> None:
         self._script = script

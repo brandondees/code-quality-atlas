@@ -111,9 +111,14 @@ def test_a_billed_but_unusable_answer_reports_its_cost():
     with pytest.raises(BoundaryError) as refused:
         parse_noul_decision(answer(kind="refusal", cost=0.002), "typesafe")
     assert refused.value.reported_cost == Decimal("0.002")
-    with pytest.raises(BoundaryError) as off_route:
-        parse_noul_decision(answer(provider="OpenAI"), "typesafe")
-    assert off_route.value.reported_cost is None
+    # Issue #1393: refused before its cost was read, it counted as free.
+    for body in (
+        answer(provider="OpenAI", cost=0.002),
+        {**answer(), "usage": {"cost": 0.002}},
+    ):
+        with pytest.raises(BoundaryError) as refused:
+            parse_noul_decision(body, "typesafe")
+        assert refused.value.reported_cost == Decimal("0.002")
 
 
 def test_the_decisions_url_sits_beside_v1():

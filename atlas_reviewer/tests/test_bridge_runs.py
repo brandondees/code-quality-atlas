@@ -18,7 +18,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -36,13 +36,13 @@ from atlas_reviewer.bridge import (
     SWEEP_RUN_BOUND_S,
     SWEEP_SPEC_CHUNK_BUDGET_S,
     MutantOutcome,
+    RunRecord,
     SessionLimits,
     Status,
     SweepGroup,
     SweepSpec,
     ToolLimits,
     _aim_refusal,
-    _imports_module,
     _MutBlock,
     _pytest_argv,
     _run_status,
@@ -57,7 +57,6 @@ from atlas_reviewer.bridge import (
     parse_run_blocks,
     parse_summary,
     parse_sweep_baseline,
-    parse_sweep_baseline_failed,
     parse_sweep_spec,
     render,
     run_bridge,
@@ -69,7 +68,7 @@ from atlas_reviewer.bridge import (
     sweep_spec_script,
     sweep_specs,
 )
-from atlas_reviewer.bridge_args import MAX_BASH_CHARS, Rev, validate
+from atlas_reviewer.bridge_args import MAX_BASH_CHARS, TOOLS, Rev, validate
 from atlas_reviewer.bridge_staging import (
     COLLECTION_BOUND_S,
     DROP_SHIM,
@@ -636,6 +635,41 @@ def test_an_all_skipping_baseline_is_inconclusive(tmp_path):
     )  # fmt: skip
     assert result.outcome is MutantOutcome.INCONCLUSIVE
     assert result.outcome_reason == "no test ran in the baseline run"
+
+
+def test_a_suite_with_subtests_gets_a_verdict(tmp_path):
+    """Issue #1461: pytest 9 counts subtests in two words on its summary
+    line ("1 passed, 2 subtests passed"), and that line is still the
+    summary a verdict reads."""
+    source = trees(
+        {
+            "calc.py": (
+                b"def total(xs):\n"
+                b"    if not xs:\n"
+                b"        return 0\n"
+                b"    if xs is None:\n"
+                b"        return -1\n"
+                b"    return sum(xs)\n"
+            ),
+            "test_calc.py": (
+                b"import unittest\n\nfrom calc import total\n\n\n"
+                b"class TestTotal(unittest.TestCase):\n"
+                b"    def test_totals(self):\n"
+                b"        for xs in ([1, 2], [3]):\n"
+                b"            with self.subTest(xs=xs):\n"
+                b"                self.assertEqual(total(xs), sum(xs))\n"
+            ),
+        }
+    )
+    (pinned, unpinned), _ = calls(
+        tmp_path,
+        ("mutate", {"path": "calc.py", "line": 2, "operator": "negate-condition"}),
+        ("mutate", {"path": "calc.py", "line": 4, "operator": "remove-guard"}),
+        source=source,
+    )
+    assert pinned.outcome is MutantOutcome.KILLED, pinned.outcome_reason
+    assert unpinned.outcome is MutantOutcome.SURVIVED, unpinned.outcome_reason
+    assert "1 passed" in render(unpinned)
 
 
 def test_a_baseline_with_nothing_collected_is_inconclusive(tmp_path):
@@ -1268,6 +1302,58 @@ class TestParseSummary:
         summary = parse_summary("1 failed, 2 passed, 3 skipped, 1 warning in 1s")
         assert summary.render() == "2 passed, 1 failed, 3 skipped, 1 warnings"
 
+    @pytest.mark.parametrize(
+        ("line", "counts", "failures"),
+        [
+            # pytest 8
+            ("1 passed in 0.01s", {"passed": 1}, 0),
+            ("2 passed, 1 warning in 0.02s", {"passed": 2, "warnings": 1}, 0),
+            (
+                "1 failed, 3 passed, 2 errors in 1.50s",
+                {"failed": 1, "passed": 3, "errors": 2},
+                3,
+            ),
+            ("9 passed in 75.04s (0:01:15)", {"passed": 9}, 0),
+            ("===== 1 failed, 1 passed in 75.04s (0:01:15) =====",
+             {"failed": 1, "passed": 1}, 1),
+            # pytest 9, whose subtests are counted in two words
+            (
+                "1 passed, 2 subtests passed in 0.01s",
+                {"passed": 1, "subtests passed": 2},
+                0,
+            ),
+            (
+                "1 failed, 3 passed, 1 subtests failed in 0.1s",
+                {"failed": 1, "passed": 3, "subtests failed": 1},
+                2,
+            ),
+            (
+                "1 passed, 1 skipped, 1 subtests skipped in 0.1s",
+                {"passed": 1, "skipped": 1, "subtests skipped": 1},
+                0,
+            ),
+            (
+                "4 passed, 1 warning, 6 subtests passed in 75.04s (0:01:15)",
+                {"passed": 4, "warnings": 1, "subtests passed": 6},
+                0,
+            ),
+        ],
+    )  # fmt: skip
+    def test_the_shapes_pytest_8_and_9_print(self, line, counts, failures):
+        summary = parse_summary(line)
+        assert summary is not None
+        assert dict(summary.counts) == counts
+        assert summary.failures == failures
+        assert summary.ran_any
+
+    def test_a_sentence_with_a_time_in_it_is_no_summary(self):
+        text = "1 passed in 0.01s\n3 rows were written in 0.2s\n"
+        assert parse_summary(text).count("passed") == 1
+
+    def test_subtests_alone_are_not_a_test_that_ran(self):
+        summary = parse_summary("1 skipped, 2 subtests passed in 0.01s")
+        assert summary is not None and not summary.ran_any
+
     def test_an_empty_summary_renders_as_no_counts(self):
         assert parse_summary("no tests ran in 0.01s").render() == "no test ran"
 
@@ -1338,6 +1424,17 @@ class TestMutantOutcome:
         assert (outcome, reason) == (
             MutantOutcome.KILLED,
             "the mutated run failed 7 tests against the baseline's 1",
+        )
+
+    def test_one_more_failing_subtest_kills_against_a_failing_baseline(self):
+        outcome, reason = self.judged(
+            baseline_code=1, baseline_text=b"1 failed, 2 subtests passed in 0.5s\n",
+            mutated_code=1,
+            mutated_text=b"1 failed, 1 subtests failed, 1 subtests passed in 0.5s\n",
+        )  # fmt: skip
+        assert (outcome, reason) == (
+            MutantOutcome.KILLED,
+            "the mutated run failed 2 tests against the baseline's 1",
         )
 
     def test_a_mutant_that_passes_against_a_failing_baseline_survives(self):
@@ -1544,7 +1641,7 @@ def test_the_built_argv_is_pytest_module_mode_isolated_and_fixed():
     )
     argv = _pytest_argv(staged, "test_calc.py::test_two_values")
     assert argv == (
-        f"{PYTEST} -I -B -m pytest -q --color=no -p no:cacheprovider "
+        f"{PYTEST} -I -B -m pytest --verbosity=-1 --color=no -p no:cacheprovider "
         "test_calc.py::test_two_values"
     )
     assert _pytest_argv(staged, "").endswith("-p no:cacheprovider")
@@ -3607,30 +3704,107 @@ def test_sweep_groups_group_by_module_and_require_an_importer():
     assert groups == ()  # the test file that imports it is not staged
 
 
+PASSING = RunRecord(0, parse_summary("1 passed in 0.01s"))
+
+
 def test_parse_sweep_spec_maps_the_verdicts():
     spec = SweepSpec("clamp.py", 2, "negate-condition")
-    survived = parse_sweep_spec("atlas-sweep:0:0:\n", spec)
+    survived = parse_sweep_spec(_tagged("atlas-sweep:0:0"), spec, PASSING)
     assert survived.outcome == "survived" and survived.exit == 0
-    killed = parse_sweep_spec("atlas-sweep:0:1:\n", spec)
+    killed = parse_sweep_spec(
+        _tagged("atlas-sweep:0:1", "1 failed in 0.01s"), spec, PASSING
+    )
     assert killed.outcome == "killed" and killed.exit == 1
-    timed = parse_sweep_spec("atlas-sweep:0:124:\n", spec)
+    timed = parse_sweep_spec("atlas-sweep:0:124:\n", spec, PASSING)
     assert timed.outcome == "inconclusive" and "wall clock" in timed.note
-    empty = parse_sweep_spec("atlas-sweep:0:5:\n", spec)
+    empty = parse_sweep_spec("atlas-sweep:0:5:\n", spec, PASSING)
     assert empty.outcome == "inconclusive" and "no test" in empty.note
-    silent = parse_sweep_spec("atlas-baseline:clamp.py:0:\n", spec)
+    silent = parse_sweep_spec("atlas-baseline:clamp.py:0:\n", spec, PASSING)
     assert silent is None
+
+
+PASSED = "1 passed in 0.01s"
+FAILED = "1 failed in 0.01s"
+
+
+@pytest.mark.parametrize(
+    ("baseline", "mutated", "expected"),
+    [
+        ((0, PASSED), (0, PASSED), "survived"),
+        ((0, PASSED), (1, FAILED), "killed"),
+        ((0, PASSED), (2, "1 error in 0.01s"), "killed"),
+        # Nothing ran, in either run.
+        ((0, "1 skipped in 0.01s"), (0, "1 skipped in 0.01s"), "inconclusive"),
+        ((0, "3 deselected in 0.01s"), (0, PASSED), "inconclusive"),
+        ((0, PASSED), (0, "1 skipped in 0.01s"), "inconclusive"),
+        ((5, "no tests ran in 0.01s"), (0, PASSED), "inconclusive"),
+        ((0, PASSED), (5, "no tests ran in 0.01s"), "inconclusive"),
+        # An exit with no summary behind it.
+        ((0, ""), (1, FAILED), "inconclusive"),
+        ((0, PASSED), (0, ""), "inconclusive"),
+        ((0, PASSED), (1, "Traceback"), "inconclusive"),
+        # An exit that is not a test result: pytest's internal and usage
+        # errors, a command that could not start, a crash, the wall clock.
+        *(((0, PASSED), (code, FAILED), "inconclusive")
+          for code in (3, 4, 124, 126, 127, 137, 139)),
+        *(((code, FAILED), (1, FAILED), "inconclusive")
+          for code in (2, 3, 4, 124, 126, 127, 137, 139)),
+        # A failing baseline, read by its count (D1295, D1315).
+        ((1, FAILED), (1, FAILED), "survived"),
+        ((1, FAILED), (0, PASSED), "survived"),
+        ((1, FAILED), (1, "2 failed in 0.01s"), "killed"),
+        ((1, FAILED), (1, "1 failed, 1 subtests failed in 0.01s"), "killed"),
+        ((1, "Traceback"), (1, FAILED), "inconclusive"),
+    ],
+)  # fmt: skip
+def test_the_sweep_and_mutate_read_the_same_runs_alike(
+    tmp_path, baseline, mutated, expected
+):
+    """Issue #1465: the sweep had its own copy of the verdict, which read
+    an all-skipped suite as a survivor and a command that could not start
+    as a kill."""
+
+    def answer(script):
+        return (
+            staged()
+            + framed(baseline[0], baseline[1].encode())
+            + staged()
+            + mutation_block(0, "a" * 40, ok_payload(b"not xs", b"not (not xs):"))
+            + framed(mutated[0], mutated[1].encode())
+        )
+
+    (call,), _ = fake_bridge(tmp_path / "mutate", answer, (MUTATE_REQUEST,))
+    sprites = _sweep_sprites(
+        _tagged(f"atlas-baseline:calc.py:{baseline[0]}", baseline[1]),
+        _tagged(f"atlas-sweep:0:{mutated[0]}", mutated[1]),
+    )
+    results = []
+
+    def body(bridge):
+        spec = SweepSpec("calc.py", 2, "negate-condition")
+        results.append(bridge.sweep((spec,), clock=FakeClock()))
+        return "done"
+
+    bridge_run(
+        tmp_path / "sweep", body, sprites=sprites, pytest_candidates=(PYENV_PYTHON,)
+    )
+    ((verdict,),) = results
+    assert (call.outcome.value, verdict.outcome) == (expected, expected)
+    if expected == "inconclusive":
+        # And for the same reason, which the sweep's note may add to.
+        assert call.outcome_reason in verdict.note
 
 
 def test_parse_sweep_baseline_reads_the_group_s_own_tag():
     group = SweepGroup(
         "clamp.py", ("test_clamp.py",), (SweepSpec("clamp.py", 2, "negate-condition"),)
     )
-    assert parse_sweep_baseline("atlas-baseline:clamp.py:0:\n", group) == 0
+    assert parse_sweep_baseline("atlas-baseline:clamp.py:0:\n", group).record.exit == 0
     failed = parse_sweep_baseline(
         "atlas-baseline:clamp.py:1:" + base64.b64encode(b"1 failed").decode() + "\n",
         group,
     )
-    assert failed == 1
+    assert failed.record.exit == 1
     # Another module's baseline tag is not this group's answer.
     assert parse_sweep_baseline("atlas-baseline:other.py:0:\n", group) is None
     assert parse_sweep_baseline("atlas-sweep:0:0:\n", group) is None
@@ -3645,29 +3819,36 @@ def test_a_failing_baseline_is_the_bar_a_mutant_must_beat():
     def tail(summary: str) -> str:
         return base64.b64encode(summary.encode()).decode()
 
-    base = "atlas-baseline:clamp.py:1:" + tail("2 failed, 40 passed in 1s") + "\n"
-    assert parse_sweep_baseline_failed(base, group) == 2
-    assert parse_sweep_baseline_failed("atlas-baseline:clamp.py:1:\n", group) is None
-    assert parse_sweep_baseline_failed("atlas-baseline:x.py:1:\n", group) is None
+    text = "atlas-baseline:clamp.py:1:" + tail("2 failed, 40 passed in 1s") + "\n"
+    base = parse_sweep_baseline(text, group).record
+    assert base.summary.failures == 2
+    unread = parse_sweep_baseline("atlas-baseline:clamp.py:1:\n", group).record
+    assert unread.summary is None
+    assert parse_sweep_baseline("atlas-baseline:x.py:1:\n", group) is None
     same = "atlas-sweep:0:1:" + tail("2 failed, 40 passed in 1s") + "\n"
     more = "atlas-sweep:0:1:" + tail("3 failed, 39 passed in 1s") + "\n"
-    assert parse_sweep_spec(same, spec, 2).outcome == "survived"
-    assert parse_sweep_spec(more, spec, 2).outcome == "killed"
-    # Without a readable baseline count the old reading holds.
-    assert parse_sweep_spec(same, spec).outcome == "killed"
+    assert parse_sweep_spec(same, spec, base).outcome == "survived"
+    assert parse_sweep_spec(more, spec, base).outcome == "killed"
+    # Against a baseline that passed, any failure kills.
+    assert parse_sweep_spec(same, spec, PASSING).outcome == "killed"
     noisy = base64.b64encode(
         b"FAILED t.py::a - assert 3 errors\n2 failed in 1s"
     ).decode()
-    assert parse_sweep_spec("atlas-sweep:0:1:" + noisy + "\n", spec, 2).outcome == (
+    assert parse_sweep_spec("atlas-sweep:0:1:" + noisy + "\n", spec, base).outcome == (
         "survived"
     )
-    unreadable = "atlas-sweep:0:1:" + tail("collected nothing") + "\n"
-    assert parse_sweep_spec(unreadable, spec, 2).outcome == "inconclusive"
-    # The note names the line the count was read from.
+    # A failing subtest is a failure the baseline did not have (#1461).
+    subtest = "2 failed, 40 passed, 1 subtests failed in 1s"
     assert (
-        "last line: 'collected nothing'" in parse_sweep_spec(unreadable, spec, 2).note
+        parse_sweep_spec("atlas-sweep:0:1:" + tail(subtest) + "\n", spec, base).outcome
+        == "killed"
     )
-    assert parse_sweep_spec(unreadable, spec).outcome == "killed"
+    unreadable = "atlas-sweep:0:1:" + tail("collected nothing") + "\n"
+    for baseline in (base, PASSING):
+        verdict = parse_sweep_spec(unreadable, spec, baseline)
+        assert verdict.outcome == "inconclusive"
+        # The note names the line the count was read from.
+        assert "last line: 'collected nothing'" in verdict.note
 
 
 def test_a_refused_edit_is_the_refusal_verdict():
@@ -3677,6 +3858,7 @@ def test_a_refused_edit_is_the_refusal_verdict():
         + base64.b64encode(b"the operator does not apply").decode()
         + "\n",
         spec,
+        PASSING,
     )
     assert verdict.outcome == "refused"
     assert "the operator does not apply" in verdict.note
@@ -3809,16 +3991,303 @@ def test_added_lines_counts_a_line_whose_content_starts_with_plus():
     assert added_lines(diff) == frozenset({2, 3})
 
 
+def _matched(module, test, source, tree=None):
+    """The test files the sweep would run for `module`, in a tree of that
+    module, one test file with this source, and the files in `tree`."""
+    contents = {module: SWEEP_MODULE, test: source.encode(), **(tree or {})}
+    groups = sweep_groups((SweepSpec(module, 2, "negate-condition"),), contents)
+    return groups[0].selectors if groups else ()
+
+
 def test_imports_module_matches_the_from_package_form():
-    assert _imports_module(
-        "from atlas_reviewer import bridge\n", "atlas_reviewer.bridge"
+    module = "atlas_reviewer/bridge.py"
+    test = "tests/test_bridge.py"
+    assert _matched(module, test, "from atlas_reviewer import bridge\n")
+    assert _matched(module, test, "from atlas_reviewer.bridge import run_bridge\n")
+    assert not _matched(module, test, "from atlas_reviewer import other\n")
+
+
+@pytest.mark.parametrize(
+    ("module", "test", "source", "tree"),
+    [
+        # The src layout, with and without a package file.
+        ("src/pkg/calc.py", "tests/test_calc.py", "from pkg.calc import f",
+         ("src/pkg/__init__.py",)),
+        ("src/pkg/calc.py", "tests/test_calc.py", "from pkg import calc", ()),
+        ("src/pkg/calc.py", "tests/test_calc.py", "from pkg.calc import f",
+         ("src/__init__.py", "src/pkg/__init__.py")),
+        ("src/calc.py", "tests/test_calc.py", "import calc", ()),
+        # A service of its own inside a monorepo.
+        ("services/api/app/x.py", "services/api/tests/test_x.py",
+         "import app.x", ("services/api/app/__init__.py",)),
+        ("services/api/src/app/x.py", "services/api/tests/test_x.py",
+         "from app.x import f", ()),
+        # A package's own code.
+        ("pkg/__init__.py", "tests/test_pkg.py", "from pkg import g", ()),
+        ("src/pkg/__init__.py", "tests/test_pkg.py", "import pkg", ()),
+        # Relative imports, resolved from the test's own package.
+        ("pkg/calc.py", "pkg/test_calc.py", "from .calc import f", ()),
+        ("pkg/calc.py", "pkg/tests/test_calc.py", "from ..calc import f", ()),
+        ("src/pkg/calc.py", "src/pkg/tests/test_calc.py", "from .. import calc",
+         ("src/pkg/__init__.py",)),
+        ("pkg/__init__.py", "pkg/tests/test_pkg.py", "from .. import g", ()),
+        # A plain directory whose files import each other by bare name.
+        ("tools/calc.py", "tools/test_calc.py", "from calc import f", ()),
+        # A `conftest.py` puts its own directory on the import path.
+        ("services/api/calc.py", "services/api/tests/test_calc.py", "import calc",
+         ("services/api/conftest.py",)),
+        # A package comes before a module of the same name.
+        ("pkg/calc/__init__.py", "pkg/test_calc.py", "from . import calc",
+         ("pkg/__init__.py", "pkg/calc.py")),
+    ],
+)  # fmt: skip
+def test_the_sweep_matches_a_test_by_the_name_the_layout_gives(
+    module, test, source, tree
+):
+    """Issue #1464: a module was looked for by its whole repository path
+    only, so none of these layouts formed a group."""
+    others = dict.fromkeys(tree, b"")
+    assert _matched(module, test, source, tree=others) == (test,)
+
+
+@pytest.mark.parametrize(
+    ("module", "test", "source", "tree"),
+    [
+        # Another package's module of the same name.
+        ("src/pkg/calc.py", "tests/test_calc.py", "from other.calc import f", ()),
+        ("src/pkg/calc.py", "tests/test_calc.py", "from calc import f", ()),
+        # Relative to a package that is not this one. `level` used to be
+        # ignored, which read this as the root's own `calc.py`.
+        ("calc.py", "pkg/tests/test_calc.py", "from .calc import f", ()),
+        ("pkg/calc.py", "test_calc.py", "from ..calc import f", ()),
+        # The same name in another service, whose own tests these are.
+        ("services/web/app/x.py", "services/api/tests/test_x.py",
+         "from app.x import f", ("services/api/app/x.py",)),
+        # Two services, and a test that sits with neither.
+        ("services/web/app/x.py", "tests/test_x.py", "from app.x import f",
+         ("services/api/app/x.py",)),
+        # An installed package, and one of the standard library's.
+        ("app/clients/stripe.py", "tests/test_pay.py", "import stripe", ()),
+        ("src/platform/__init__.py", "tests/test_os.py", "import platform", ()),
+        ("tools/logging/config.py", "tests/test_log.py", "import logging.config", ()),
+        ("clients/google/auth.py", "tests/test_x.py", "from google import auth", ()),
+        # Above the test, but pytest puts only `clients/tests` on the path.
+        ("clients/stripe.py", "clients/tests/test_x.py", "import stripe", ()),
+        # Neither is nearer the test than the other.
+        ("examples/app/x.py", "tests/test_x.py", "from app import x",
+         ("services/api/app/x.py",)),
+        # A module that a package of the same name hides.
+        ("pkg/calc.py", "pkg/test_calc.py", "from . import calc",
+         ("pkg/__init__.py", "pkg/calc/__init__.py")),
+        # A package file means the directory is no root.
+        ("pkg/sub/calc.py", "pkg/sub/test_calc.py", "import calc",
+         ("pkg/__init__.py", "pkg/sub/__init__.py")),
+        ("pkg/calc.py", "test_broken.py", "from pkg.calc import (", ()),
+    ],
+)  # fmt: skip
+def test_the_sweep_matches_no_test_that_imports_another_module(
+    module, test, source, tree
+):
+    """A test matched to a module it does not import would pass and call
+    the module's guards unpinned."""
+    assert _matched(module, test, source, tree=dict.fromkeys(tree, b"")) == ()
+
+
+@pytest.mark.parametrize(
+    ("settings", "text"),
+    [
+        ("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = ["lib/py"]\n'),
+        ("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = "x lib/py"\n'),
+        ("pyproject.toml", '[tool.pytest]\npythonpath = ["lib/py"]\n'),
+        ("tests/pytest.toml", '[pytest]\npythonpath = ["../lib/py"]\n'),
+        ("pytest.ini", "[pytest]\npythonpath = x lib/py\n"),
+        ("setup.cfg", "[tool:pytest]\npythonpath =\n    x\n    lib/py\n"),
+    ],
+)
+def test_the_sweep_reads_the_roots_a_pythonpath_setting_names(settings, text):
+    module, test = "lib/py/pkg/calc.py", "tests/test_calc.py"
+    source = "from pkg.calc import f"
+    # `lib/py` holds a package file, so only the setting makes it a root.
+    package = {"lib/__init__.py": b"", "lib/py/__init__.py": b""}
+    assert _matched(module, test, source, tree=package) == ()
+    found = _matched(module, test, source, tree={**package, settings: text.encode()})
+    assert found == (test,)
+
+
+@pytest.mark.parametrize(
+    ("settings", "text"),
+    [
+        ("pyproject.toml", "[tool.pytest"),
+        ("pyproject.toml", "tool = 3\n"),
+        ("pyproject.toml", "[tool.pytest.ini_options]\npythonpath = 3\n"),
+        ("pytest.ini", "pythonpath = lib\n"),
+        ("pytest.ini", "[pytest]\npythonpath = 'lib\n"),
+        ("tox.ini", "[testenv]\ndeps = pytest\n"),
+    ],
+)
+def test_settings_that_name_no_pythonpath_do_not_stop_the_match(settings, text):
+    tree = {settings: text.encode()}
+    source = "from pkg.calc import f"
+    test = "tests/test_calc.py"
+    assert _matched("src/pkg/calc.py", test, source, tree=tree) == (test,)
+
+
+def test_only_the_settings_pytest_would_read_name_import_roots():
+    """pytest reads one settings file, the nearest above the tests, and in
+    one directory a `pytest.ini` before a `pyproject.toml`."""
+    names_lib = b'[tool.pytest.ini_options]\npythonpath = ["lib"]\n'
+    test, source = "tests/test_calc.py", "import calc"
+    lib = {"pyproject.toml": names_lib}
+    assert _matched("lib/calc.py", test, source, tree=lib) == (test,)
+    for nearer in ("pytest.ini", "tests/pytest.ini"):
+        tree = {**lib, nearer: b"[pytest]\n"}
+        assert _matched("lib/calc.py", test, source, tree=tree) == ()
+    tree = {**lib, "tox.ini": b"[testenv]\n", "tests/setup.cfg": b"[metadata]\n"}
+    assert _matched("lib/calc.py", test, source, tree=tree) == (test,)
+
+
+def test_a_root_on_the_import_path_comes_before_one_that_only_sits_nearer():
+    test = "services/api/tests/test_x.py"
+    tree = {
+        "pytest.ini": b"[pytest]\npythonpath = services/web\n",
+        "services/api/app/x.py": b"",
+        "services/web/app/x.py": b"",
+    }
+    source = "from app.x import f"
+    assert _matched("services/api/app/x.py", test, source, tree=tree) == ()
+    assert _matched("services/web/app/x.py", test, source, tree=tree) == (test,)
+
+
+def test_each_test_file_is_parsed_once_for_all_the_swept_modules(monkeypatch):
+    """Issue #1464: every test file was parsed again for each module."""
+    import ast
+
+    from atlas_reviewer import sweep_imports
+
+    parsed = []
+
+    def counted(source, *args, **kwargs):
+        parsed.append(source)
+        return ast.parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(sweep_imports, "ast", ast_with_parse(counted))
+    modules = [f"m{index}.py" for index in range(6)]
+    tests = {f"test_m{index}.py": f"import m{index}\n".encode() for index in range(6)}
+    groups = sweep_groups(
+        [SweepSpec(module, 2, "negate-condition") for module in modules],
+        {**dict.fromkeys(modules, SWEEP_MODULE), **tests},
     )
-    assert _imports_module(
-        "from atlas_reviewer.bridge import run_bridge\n", "atlas_reviewer.bridge"
+    assert [group.selectors for group in groups] == [(test,) for test in tests]
+    assert len(parsed) == len(tests)
+
+
+def test_matching_the_tests_spends_the_sweeps_own_budget(tmp_path, monkeypatch):
+    """The clock started after the tests were matched, so a slow match was
+    on top of the pass's budget (issue #1464)."""
+    import atlas_reviewer.bridge as bridge_module
+
+    clock = FakeClock()
+
+    def slow(*args):
+        clock.advance(SWEEP_BUDGET_S + 1.0)
+        return sweep_groups(*args)
+
+    monkeypatch.setattr(bridge_module, "sweep_groups", slow)
+    results = []
+
+    def body(bridge):
+        results.append(bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=clock))
+        return "done"
+
+    bridge_run(tmp_path, body, sprites=_sweep_sprites("", ""),
+               pytest_candidates=(PYENV_PYTHON,))  # fmt: skip
+    ((verdict,),) = results
+    assert "wall budget was spent before this mutant ran" in verdict.note
+
+
+def test_a_sweep_against_an_all_skipping_suite_is_inconclusive(tmp_path):
+    """Issue #1465, the sweep's twin of
+    `test_an_all_skipping_baseline_is_inconclusive`: pytest exits 0 when it
+    skipped every test, which read as a surviving mutant. No mutant is run
+    against such a baseline."""
+    source = trees(
+        {
+            "calc.py": TWO_GUARD_CALC,
+            "test_calc.py": (
+                "import pytest\n\npytestmark = pytest.mark.skip(reason='no db')\n"
+                + TEST_TOTAL
+            ).encode(),
+        }
     )
-    assert not _imports_module(
-        "from atlas_reviewer import other\n", "atlas_reviewer.bridge"
-    )
+    results, scripts = [], []
+
+    def body(bridge):
+        run = bridge.session.exec
+
+        def recorded(what, script, **kwargs):
+            scripts.append(what)
+            return run(what, script, **kwargs)
+
+        bridge.session = SimpleNamespace(exec=recorded, upload=bridge.session.upload)
+        results.append(
+            bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
+        )
+        return "done"
+
+    bridge_run(tmp_path, body, source=source)
+    (verdicts,) = results
+    assert len(verdicts) == 3
+    assert {v.outcome for v in verdicts} == {"inconclusive"}
+    assert {v.note for v in verdicts} == {"no test ran in the baseline run"}
+    assert "mutant sweep baseline" in scripts
+    assert "mutant sweep" not in scripts
+
+
+def test_a_repo_that_asks_for_quiet_output_still_gets_verdicts(tmp_path):
+    """pytest prints no summary line at `-qq`, and a `-q` of the bridge's
+    own added up to that with one in the repo's `addopts`. A verdict needs
+    the line, so the bridge fixes the verbosity instead."""
+    source = trees({**SUITE, "pytest.ini": b"[pytest]\naddopts = -q\n"})
+    results = []
+
+    def body(bridge):
+        spec = SweepSpec("calc.py", 2, "remove-guard")
+        results.append(bridge.sweep((spec,), clock=FakeClock())[0])
+        results.append(
+            bridge.call(
+                "mutate", {"path": "calc.py", "line": 2, "operator": "remove-guard"}
+            )
+        )
+        return "done"
+
+    bridge_run(tmp_path, body, source=source)
+    swept, call = results
+    assert swept.outcome == "survived", swept.note
+    assert call.outcome is MutantOutcome.SURVIVED, call.outcome_reason
+
+
+def test_a_src_layout_module_is_swept_against_its_tests(tmp_path):
+    """The whole path of issue #1464: the unpinned guard the sweep missed
+    in a src layout, run for real."""
+    files = {
+        "conftest.py": (
+            b"import pathlib, sys\n"
+            b"sys.path.insert(0, str(pathlib.Path(__file__).parent / 'src'))\n"
+        ),
+        "src/pkg/__init__.py": b"",
+        "src/pkg/calc.py": CALC.encode(),
+        "tests/test_calc.py": TEST_TOTAL.replace("calc", "pkg.calc", 1).encode(),
+    }
+    results = []
+
+    def body(bridge):
+        spec = SweepSpec("src/pkg/calc.py", 2, "remove-guard")
+        results.append(bridge.sweep((spec,), clock=FakeClock()))
+        return "done"
+
+    bridge_run(tmp_path, body, source=trees(files))
+    ((verdict,),) = results
+    assert verdict.outcome == "survived", verdict.note
 
 
 CALC_SWEEP_DIFF = """diff --git a/calc.py b/calc.py
@@ -4300,7 +4769,7 @@ def test_the_sweep_reports_what_no_test_imports(tmp_path):
     (verdicts,) = results
     assert verdicts
     assert all(v.outcome == "inconclusive" for v in verdicts)
-    assert all("no test file imports this module" in v.note for v in verdicts)
+    assert all("could not match a test file" in v.note for v in verdicts)
 
 
 def test_a_raise_within_the_hard_cap_writes_past_the_soft_limit(tmp_path):
@@ -4426,6 +4895,11 @@ def test_the_sweep_without_a_staged_pytest_is_inconclusive_by_name(tmp_path):
     assert run_tests.status is Status.UNAVAILABLE
 
 
+def _tagged(tag, summary="1 passed in 0.01s"):
+    """A sweep chunk's tag line, carrying the end of its run's output."""
+    return f"{tag}:{base64.b64encode(summary.encode()).decode()}\n"
+
+
 def _sweep_sprites(
     baseline_answer, spec_answer=None, spec_rule=None, baseline_rule=None
 ):
@@ -4461,7 +4935,9 @@ def test_the_sweep_group_budget_is_clamped_to_what_is_left(tmp_path):
     own exec: a chunk's budget is bounded at its own floor, and a chunk
     the remainder cannot even start is reported inconclusive -- named --
     instead of exec'd into its own clock."""
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", "atlas-sweep:0:0:\n")
+    sprites = _sweep_sprites(
+        _tagged("atlas-baseline:calc.py:0"), _tagged("atlas-sweep:0:0")
+    )
     results = []
 
     def body(bridge):
@@ -4502,7 +4978,9 @@ def test_the_sweep_runs_when_the_budget_fits_and_is_memoized(tmp_path):
     mutant -- and reports its verdicts; a second sweep of the same specs
     -- the retry attempt's -- reads the cached verdicts and dispatches no
     new exec."""
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", "atlas-sweep:0:0:\n")
+    sprites = _sweep_sprites(
+        _tagged("atlas-baseline:calc.py:0"), _tagged("atlas-sweep:0:0")
+    )
     results = []
 
     def body(bridge):
@@ -4582,19 +5060,21 @@ def test_the_sweep_reads_mutants_against_a_failing_baseline_and_forgets_it(tmp_p
 
     # A baseline that fails with no readable count is not read against a
     # count an earlier run left behind.
-    sprites = _sweep_sprites("atlas-baseline:calc.py:1:\n", "atlas-sweep:0:1:\n")
-    seen = []
-
-    def stale(bridge):
-        bridge._sweep_baseline_failed["calc.py"] = 2
-        seen.append(bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=FakeClock()))
-        return "done"
-
+    answers = iter(
+        (_tagged("atlas-baseline:calc.py:1", "2 failed in 1s"),
+         "atlas-baseline:calc.py:1:\n")
+    )  # fmt: skip
+    sprites = _sweep_sprites(
+        "",
+        _tagged("atlas-sweep:0:1", "2 failed in 1s"),
+        baseline_rule=ReplyRule("atlas-baseline", lambda _script: next(answers)),
+    )
+    results.clear()
     run_bridge(
         sprites,
         MemoryLedger(),
         trees(SUITE),
-        stale,
+        body,
         redactor=Redactor(),
         changed=frozenset(),
         name="cqa-sweep-stale-baseline",
@@ -4603,7 +5083,7 @@ def test_the_sweep_reads_mutants_against_a_failing_baseline_and_forgets_it(tmp_p
         root=str(tmp_path / "bridge2"),
         pytest_candidates=(PYENV_PYTHON,),
     )
-    assert seen[0][0].outcome == "inconclusive"
+    assert [verdicts[0].outcome for verdicts in results] == ["survived", "inconclusive"]
 
 
 class SilentFirstAttemptRule:
@@ -4624,7 +5104,7 @@ class SilentFirstAttemptRule:
                 received=b"atlas-baseline:calc.py:0:",
                 first_byte=False,
             )
-        return "atlas-sweep:0:0:\n", 0
+        return _tagged("atlas-sweep:0:0"), 0
 
 
 def test_a_silent_sweep_chunk_is_retried_once_and_the_other_mutants_still_run(
@@ -4640,7 +5120,7 @@ def test_a_silent_sweep_chunk_is_retried_once_and_the_other_mutants_still_run(
     their verdicts."""
     rule = SilentFirstAttemptRule()
     sprites = _sweep_sprites(
-        "atlas-baseline:calc.py:0:\n",
+        _tagged("atlas-baseline:calc.py:0"),
         spec_rule=rule,
     )
     results = []
@@ -4687,7 +5167,7 @@ def test_a_groups_mutant_chunks_run_at_once_and_keep_their_order(tmp_path, monke
 
     first = threading.Event()
 
-    def together(self, group, spec, limits, budget_s, started, clock):
+    def together(self, group, spec, baseline, limits, budget_s, started, clock):
         barrier.wait()
         # The group's first chunk finishes last: it waits until a later
         # one has returned, so order by completion would put it last.
@@ -4696,14 +5176,16 @@ def test_a_groups_mutant_chunks_run_at_once_and_keep_their_order(tmp_path, monke
             # The later chunk's future is marked done right after its
             # call returns; the pause keeps this one finishing after it.
             time.sleep(0.2)
-            return real(self, group, spec, limits, budget_s, started, clock)
-        verdict = real(self, group, spec, limits, budget_s, started, clock)
+            return real(self, group, spec, baseline, limits, budget_s, started, clock)
+        verdict = real(self, group, spec, baseline, limits, budget_s, started, clock)
         first.set()
         return verdict
 
     monkeypatch.setattr(bridge_module.Bridge, "_sweep_spec", together)
     assert bridge_module.SWEEP_PARALLEL >= 3
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", "atlas-sweep:0:0:\n")
+    sprites = _sweep_sprites(
+        _tagged("atlas-baseline:calc.py:0"), _tagged("atlas-sweep:0:0")
+    )
     results = []
 
     def body(bridge):
@@ -4734,13 +5216,12 @@ def test_a_raise_from_one_chunk_stops_the_queued_chunks(monkeypatch):
     -- the run's deadline -- cancels the chunks still queued behind the
     pool's workers, as the serial loop stopped at it, and surfaces."""
     import time
-    from types import SimpleNamespace
 
     from atlas_reviewer import bridge as bridge_module
 
     started: list[int] = []
 
-    def raising(group, spec, limits, budget_s, started_at, clock):
+    def raising(group, spec, baseline, limits, budget_s, started_at, clock):
         started.append(spec)
         time.sleep(0.05)
         raise RuntimeError("deadline")
@@ -4749,7 +5230,9 @@ def test_a_raise_from_one_chunk_stops_the_queued_chunks(monkeypatch):
     fake = SimpleNamespace(_sweep_spec=raising)
     group = SimpleNamespace(specs=list(range(40)))
     with pytest.raises(RuntimeError, match="deadline"):
-        bridge_module.Bridge._sweep_group(fake, group, None, 1e9, 0.0, FakeClock())
+        bridge_module.Bridge._sweep_group(
+            fake, group, PASSING, None, 1e9, 0.0, FakeClock()
+        )
     # Only the chunks the two workers had already taken ran; the rest of
     # the 40 were cancelled while queued.
     assert len(started) < 10
@@ -4772,7 +5255,7 @@ class AlwaysSilentForOneSpecRule:
                 received=b"atlas-baseline:calc.py:0:",
                 first_byte=False,
             )
-        return "atlas-sweep:0:0:\n", 0
+        return _tagged("atlas-sweep:0:0"), 0
 
 
 def test_a_chunk_that_fails_twice_names_its_mutant_and_the_rest_still_run(tmp_path):
@@ -4782,7 +5265,7 @@ def test_a_chunk_that_fails_twice_names_its_mutant_and_the_rest_still_run(tmp_pa
     failure lost every verdict in the plan (the #958 live shape), the
     chunks lose one."""
     silent = AlwaysSilentForOneSpecRule()
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=silent)
+    sprites = _sweep_sprites(_tagged("atlas-baseline:calc.py:0"), spec_rule=silent)
     results = []
 
     def body(bridge):
@@ -4846,7 +5329,7 @@ def test_every_sweep_exec_builds_under_its_own_scratch_root_and_index(tmp_path):
     failing chunk's two attempts differ but every chunk's first attempt
     stages the same `-a1` paths, and this fails."""
     silent = AlwaysSilentForOneSpecRule()
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=silent)
+    sprites = _sweep_sprites(_tagged("atlas-baseline:calc.py:0"), spec_rule=silent)
 
     def body(bridge):
         bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
@@ -4884,7 +5367,7 @@ def test_every_sweep_exec_names_its_capture_files_under_its_own_slot(tmp_path):
     launches name bare `base_out`/`mut_out` and the suffix assert
     fails."""
     silent = AlwaysSilentForOneSpecRule()
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=silent)
+    sprites = _sweep_sprites(_tagged("atlas-baseline:calc.py:0"), spec_rule=silent)
 
     def body(bridge):
         bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
@@ -4928,7 +5411,9 @@ def test_a_later_sweep_call_shares_no_scratch_with_an_earlier_one(tmp_path):
     its first chunk, and the two must not stage one shared copy either.
     A counter that started over in each call would hand the second
     call's baseline the first call's baseline's paths, and this fails."""
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", "atlas-sweep:0:0:\n")
+    sprites = _sweep_sprites(
+        _tagged("atlas-baseline:calc.py:0"), _tagged("atlas-sweep:0:0")
+    )
 
     def body(bridge):
         plan = bridge.sweep_plan(CALC_TWO_GUARD_DIFF)
@@ -4977,7 +5462,7 @@ def test_a_retry_the_wall_cannot_fit_starts_no_second_exec(tmp_path):
             )
 
     rule = FailingOnceRule()
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=rule)
+    sprites = _sweep_sprites(_tagged("atlas-baseline:calc.py:0"), spec_rule=rule)
     results = []
 
     def body(bridge):
@@ -5048,8 +5533,8 @@ def _one_mutant_sweep_note(tmp_path, chunk, rule, clock, budget_s=None):
     answering the `chunk` named (`baseline` or `spec`) and a passing
     answer for the other."""
     sprites = _sweep_sprites(
-        "atlas-baseline:calc.py:0:\n",
-        "atlas-sweep:0:0:\n",
+        _tagged("atlas-baseline:calc.py:0"),
+        _tagged("atlas-sweep:0:0"),
         spec_rule=rule if chunk == "spec" else None,
         baseline_rule=rule if chunk == "baseline" else None,
     )
@@ -5168,7 +5653,7 @@ def test_a_failed_baseline_runs_no_mutant_and_names_the_group(tmp_path):
     pass makes every mutant inconclusive with that named reason, and no
     mutant's chunk runs at all -- the one-exec sweep spent its wall
     running mutants a failed baseline had already doomed."""
-    sprites = _sweep_sprites("atlas-baseline:calc.py:1:\n", "atlas-sweep:0:0:\n")
+    sprites = _sweep_sprites("atlas-baseline:calc.py:1:\n", _tagged("atlas-sweep:0:0"))
     results = []
 
     def body(bridge):
@@ -5859,8 +6344,138 @@ def test_a_refetch_that_fails_after_a_restage_names_the_gap(tmp_path):
     assert log.status is Status.UNAVAILABLE
     assert "re-fetch failed" in log.error.text
     assert "the history bundle" in log.error.text
+    # The gap names its cause (issue #1463).
+    assert "could not be fetched into the staged repository" in log.error.text
     assert read.status is Status.OK
-    assert len(calls) == 2
+    # The staging's own fetch, the re-stage before `run_tests`, and the one
+    # more try a history call makes on a lost history (issue #1463).
+    assert len(calls) == 3
+
+
+HISTORY_SOURCE_FILES = {
+    "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+    "test_calc.py": (
+        b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("between", ["run_tests", "grep"])
+def test_a_refetch_that_fails_once_does_not_cost_the_session_its_history(
+    tmp_path, monkeypatch, between
+):
+    """Issue #1463: one failed re-fetch marked the history lost for good,
+    though every later re-stage fetched the bundle again. The next history
+    call tries once more, whether the runner is suspect (`run_tests` ran
+    code after the loss) or the re-stage that lost it was the last thing
+    to touch the repository (`grep`)."""
+    import atlas_reviewer.bridge as bridge_module
+
+    _repo, base, head, bundle = _seed_history(tmp_path)
+    tarball = source_tarball(HISTORY_SOURCE_FILES)
+    refetch = bridge_module.Bridge._refetch_history
+    attempts = []
+
+    def flaky(self, held):
+        attempts.append(held)
+        if len(attempts) == 1:
+            raise BoundaryError("the connection dropped mid-fetch")
+        refetch(self, held)
+
+    monkeypatch.setattr(bridge_module.Bridge, "_refetch_history", flaky)
+    results = []
+
+    def body(bridge):
+        bridge._suspect = True
+        args = {} if between == "run_tests" else {"pattern": "total", "regex": True}
+        results.append(bridge.call(between, args))
+        assert len(attempts) == 1, results[0].error
+        results.append(bridge.call("git_log", {}))
+        return "done"
+
+    report, *_ = bridge_run(
+        tmp_path,
+        body,
+        source=SourceTrees(tarball, tarball, base, head),
+        history_bundle=bundle,
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    first, log = results
+    assert first.status is Status.OK
+    assert log.status is Status.OK, log.error
+    assert "the change under review" in log.content.text
+    assert len(attempts) == 2
+
+
+EVERY_TOOL = {
+    "bash": {"command": "echo hi"},
+    "diff_file": {"path": "calc.py"},
+    "diff_stat": {},
+    "git_blame": {"path": "calc.py", "line": 2},
+    "git_log": {},
+    "git_show": {"rev": "c" * 40},
+    "grep": {"pattern": "total", "regex": True},
+    "list_files": {},
+    "mutate": {"path": "calc.py", "line": 2, "operator": "remove-guard"},
+    "read_file": {"path": "calc.py"},
+    "run_probe": {"content": "def test_p():\n    assert 1\n"},
+    "run_tests": {},
+}
+
+
+@pytest.mark.parametrize("error", [BoundaryError, StreamTimeoutError])
+def test_a_failed_restage_ends_a_call_and_never_the_lens(tmp_path, monkeypatch, error):
+    """Issue #1463: whichever tool is next after code ran in the runner
+    re-stages first, and a connection lost there is that call's result.
+    From the history tools it left `Bridge.call` and ended the lens."""
+    import atlas_reviewer.bridge as bridge_module
+
+    assert set(EVERY_TOOL) == set(TOOLS)
+    local = {"read_file", "list_files"}  # answered from the controller's copy
+    base, head = "b" * 40, "c" * 40
+    results = {}
+
+    def failing(self):
+        text = "the re-stage's connection dropped"
+        if error is StreamTimeoutError:
+            raise error(text, received=b"", first_byte=False)
+        raise error(text)
+
+    def body(bridge):
+        monkeypatch.setattr(bridge_module.Bridge, "_restage", failing)
+        for tool, args in EVERY_TOOL.items():
+            bridge._suspect = True
+            results[tool] = bridge.call(tool, args)
+        return "done"
+
+    sprites = _sweep_sprites("", "")
+    sprites.rules = (
+        ReplyRule("refs/atlas-history/head", lambda _script: "atlas-history:ok"),
+        *sprites.rules,
+    )
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        SourceTrees(source_tarball(SUITE), source_tarball(SUITE), base, head),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-restage-fails",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+        history_bundle=b"fake bundle bytes",
+        history_base="a" * 40,
+    )
+    assert set(results) == set(TOOLS)
+    for tool, result in results.items():
+        if tool in local:
+            assert result.status is Status.OK, tool
+            continue
+        assert result.status in (Status.UNAVAILABLE, Status.TIMED_OUT), tool
+        assert "the re-stage's connection dropped" in result.error.text, tool
 
 
 class _UploadCounter(LocalSprites):
@@ -6696,10 +7311,10 @@ def test_the_sweep_spends_its_wall_on_the_best_ranked_groups_first(tmp_path):
             # The low-ranked module's baseline chunk is slow: its exec
             # consumes more than the pass's whole wall.
             clock.advance(budget + 1.0)
-        return f"atlas-baseline:{module}.py:0:\n"
+        return _tagged(f"atlas-baseline:{module}.py:0")
 
     def spec_answer(script):
-        return "atlas-sweep:0:0:\n"
+        return _tagged("atlas-sweep:0:0")
 
     sprites = FakeSprites(
         rules=(
@@ -6747,6 +7362,150 @@ def test_the_sweep_spends_its_wall_on_the_best_ranked_groups_first(tmp_path):
     assert top.outcome == "survived", (
         f"the top-ranked spec's group was starved: {top.note}"
     )
+
+
+def test_a_failed_restage_between_groups_costs_the_sweep_one_group(
+    tmp_path, monkeypatch
+):
+    """Issue #1463: the sweep re-stages between groups, and a connection
+    lost there raised out of it, so the finished groups' verdicts went
+    too. It costs the group that needed it, by name, and the next group
+    tries again."""
+    import atlas_reviewer.bridge as bridge_module
+
+    files = {
+        name: source
+        for module in ("one", "two", "three")
+        for name, source in (
+            (f"{module}.py", SWEEP_MODULE),
+            (f"test_{module}.py", SWEEP_TEST.replace(b"clamp", module.encode(), 1)),
+        )
+    }
+    diff = "".join(
+        SWEEP_DIFF.replace("clamp.py", f"{module}.py")
+        for module in ("one", "two", "three")
+    )
+    restage = bridge_module.Bridge._restage
+    restages = []
+
+    def flaky(self):
+        restages.append(self)
+        if len(restages) == 2:
+            raise BoundaryError("the re-stage's connection dropped")
+        restage(self)
+
+    def baseline(script):
+        module = next(m for m in ("one", "two", "three") if f"test_{m}.py" in script)
+        return _tagged(f"atlas-baseline:{module}.py:0")
+
+    sprites = _sweep_sprites(
+        "",
+        _tagged("atlas-sweep:0:0"),
+        baseline_rule=ReplyRule("atlas-baseline", baseline),
+    )
+    results = []
+
+    def body(bridge):
+        monkeypatch.setattr(bridge_module.Bridge, "_restage", flaky)
+        bridge._suspect = True
+        results.append(bridge.sweep(bridge.sweep_plan(diff), clock=FakeClock()))
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        SourceTrees(source_tarball(files), source_tarball(files), OLD, HEAD),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-restage",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    (verdicts,) = results
+    assert len(restages) == 3
+    by_module = {}
+    for verdict in verdicts:
+        by_module.setdefault(verdict.spec.path, set()).add(verdict.outcome)
+    assert sorted(map(sorted, by_module.values())) == [
+        ["inconclusive"],
+        ["survived"],
+        ["survived"],
+    ]
+    lost = [v for v in verdicts if v.outcome == "inconclusive"]
+    assert all("the re-stage's connection dropped" in v.note for v in lost)
+
+
+@pytest.mark.parametrize("fault", ["restage", "reply"])
+def test_a_failed_grounding_command_keeps_the_other_commands_results(
+    tmp_path, monkeypatch, fault
+):
+    """Issue #1463: a re-stage that failed before the second command, or a
+    reply of the wrong shape to it, raised out of the pass and took the
+    first command's result along."""
+    import atlas_reviewer.bridge as bridge_module
+    from atlas_reviewer.grounding import GroundingCommand
+
+    restage = bridge_module.Bridge._restage
+    restages = []
+
+    def flaky(self):
+        restages.append(self)
+        if fault == "restage" and len(restages) == 2:
+            raise BoundaryError("the re-stage's connection dropped")
+        restage(self)
+
+    def answer(script):
+        if fault == "reply" and "second" in script:
+            return staged() + staged()
+        return staged() + framed(0, b"fine\n")
+
+    sprites = _sweep_sprites("", "")
+    sprites.rules = (*sprites.rules, ReplyRule("__ATLAS_RUN__", answer))
+    results = []
+
+    def body(bridge):
+        monkeypatch.setattr(bridge_module.Bridge, "_restage", flaky)
+        bridge._suspect = True
+        commands = [
+            GroundingCommand("lint", f"ruff check {name}.py", "ruff", "ci.yml")
+            for name in ("first", "second", "third")
+        ]
+        results.append(bridge.grounding(commands, clock=FakeClock()))
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees(SUITE),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-grounding-restage",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    ((first, second, third),) = results
+    assert first.ran and first.exit == 0
+    assert not second.ran
+    assert (
+        "connection dropped" if fault == "restage" else "not a staging step"
+    ) in second.note
+    assert third.ran and third.exit == 0
+
+
+def test_a_bash_reply_of_the_wrong_shape_is_unavailable(tmp_path):
+    (result,), _ = fake_bridge(
+        tmp_path,
+        lambda _script: staged() + staged(),
+        (("bash", {"command": "echo hi"}),),
+    )
+    assert result.status is Status.UNAVAILABLE
+    assert "not a staging step" in result.error.text
 
 
 def test_the_changed_spans_rank_only_the_innermost_changed_def():
@@ -6924,7 +7683,9 @@ def test_the_selector_cut_reaches_the_verdicts_notes(tmp_path):
         **{f"test_other_{index}.py": SWEEP_TEST for index in range(20)},
     }
     source = SourceTrees(source_tarball(files), source_tarball(files), OLD, HEAD)
-    sprites = _sweep_sprites("atlas-baseline:clamp.py:0:\n", "atlas-sweep:0:0:\n")
+    sprites = _sweep_sprites(
+        _tagged("atlas-baseline:clamp.py:0"), _tagged("atlas-sweep:0:0")
+    )
     results = []
 
     def body(bridge):
@@ -6987,7 +7748,9 @@ def test_the_cut_note_names_the_pull_request_s_own_changed_tests_cut(tmp_path):
     assert group.changed_cut == group.cut
 
     source = SourceTrees(source_tarball(files), source_tarball(files), OLD, HEAD)
-    sprites = _sweep_sprites("atlas-baseline:clamp.py:0:\n", "atlas-sweep:0:0:\n")
+    sprites = _sweep_sprites(
+        _tagged("atlas-baseline:clamp.py:0"), _tagged("atlas-sweep:0:0")
+    )
     results = []
 
     def body(bridge):

@@ -22,8 +22,9 @@ and all IPv4-mapped IPv6 `::ffff:0:0/96` -- and goes beyond it, on the
 owner's round-1 call: the IPv4-embedding IPv6 forms an HTTPS endpoint
 has no business on -- IPv4-compatible `::/96`, 6to4 `2002::/16`, NAT64
 `64:ff9b::/96` and `64:ff9b:1::/48`, Teredo `2001::/32` -- plus the
-discard-only `100::/64`, IPv6 multicast `ff00::/8`, and the IPv4
-multicast, benchmarking and reserved ranges. Redirects are refused
+discard-only `100::/64`, the retired site-local `fec0::/10`, IPv6
+multicast `ff00::/8`, and the IPv4 multicast, benchmarking and reserved
+ranges. Redirects are refused
 rather than re-checked: the transport never follows one, and the tenant
 provider refuses a 3xx answer by name.
 
@@ -45,6 +46,7 @@ from urllib.parse import SplitResult, urlsplit
 from atlas_reviewer.http import (
     HttpResponse,
     WallClock,
+    check_headers,
     read_body,
     transport_error,
 )
@@ -77,13 +79,28 @@ BLOCKED_V6 = (
     ipaddress.ip_network("2002::/16"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fec0::/10"),
     ipaddress.ip_network("ff00::/8"),
 )
+# The DNS label limit (RFC 1035): a longer label, or an empty one, is a
+# host no resolver can use.
+_MAX_DNS_LABEL_CHARS = 63
 
 
 class EgressRefused(BoundaryError):
     """The endpoint's address is in the blocked set, or the URL is not
     HTTPS. The review fails with this named; nothing falls back."""
+
+
+class LookupUnavailable(EgressRefused):
+    """The name lookup could not be made just now, which says nothing about
+    the address. The transport raises it as `RequestNotSent`."""
+
+
+class RequestNotSent(BoundaryError):
+    """No connection was opened, for a reason that can pass. A model call may
+    be tried again, and unlike a lost connection it owes nothing: its
+    reservation is released, not held."""
 
 
 @dataclass(frozen=True)
@@ -124,9 +141,15 @@ def resolve_and_check(host: str, port: int) -> Pinned:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        raise EgressRefused(
+        passing = exc.errno == socket.EAI_AGAIN
+        raise (LookupUnavailable if passing else EgressRefused)(
             f"egress refused: the endpoint's host does not resolve ({exc})"
         ) from exc
+    except ValueError:
+        # A name the resolver can't be asked for, `UnicodeError` among them.
+        raise EgressRefused(
+            "egress refused: the endpoint's host is not a usable name"
+        ) from None
     allowed: list[Pinned] = []
     for family, _type, _proto, _canonname, sockaddr in infos:
         address = ipaddress.ip_address(sockaddr[0])
@@ -141,11 +164,18 @@ def resolve_and_check(host: str, port: int) -> Pinned:
     return allowed[0]
 
 
-def check_url(url: str) -> None:
-    """The URL-level half of the guard: HTTPS only, a hostname, and no
-    userinfo. Run before anything resolves; the address-level half runs
-    per connection."""
-    parts = urlsplit(url)
+def check_url(url: str) -> SplitResult:
+    """The URL-level half of the guard: HTTPS only, a hostname of usable
+    DNS labels, a port in range, and no userinfo. Returns the parts it
+    judged, so no caller parses the URL again. Run before anything
+    resolves; the address-level half runs per connection."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # raises when it is not a number or out of range
+    except ValueError:
+        raise EgressRefused(
+            "egress refused: the endpoint's URL is not a usable host and port"
+        ) from None
     if parts.scheme != "https":
         raise EgressRefused(
             "egress refused: the tenant endpoint must be an https:// URL"
@@ -156,6 +186,19 @@ def check_url(url: str) -> None:
         raise EgressRefused(
             "egress refused: the tenant endpoint must not carry userinfo"
         )
+    # The C resolver would cut the name at a NUL and look up what is left.
+    if any(c.isspace() or not c.isprintable() for c in parts.hostname):
+        raise EgressRefused(
+            "egress refused: the endpoint's host holds a space or a control character"
+        )
+    if any(
+        not 0 < len(label) <= _MAX_DNS_LABEL_CHARS
+        for label in parts.hostname.split(".")
+    ):
+        raise EgressRefused(
+            "egress refused: the endpoint's host has an empty or over-long DNS label"
+        )
+    return parts
 
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -228,13 +271,16 @@ class TenantEndpointTransport:
         timeout_s: float,
         max_bytes: int | None = None,
     ) -> HttpResponse:
-        check_url(url)
-        parts = urlsplit(url)
+        parts = check_url(url)
+        check_headers(method, url, headers)
         host = parts.hostname or ""
         port = parts.port if parts.port is not None else 443
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)
         with WallClock(timeout_s) as clock:
-            pinned = resolve_and_check(host, port)
+            try:
+                pinned = resolve_and_check(host, port)
+            except LookupUnavailable as exc:
+                raise RequestNotSent(str(exc)) from exc
             conn = self._connect(host, port, timeout_s, pinned)
             clock.watch(conn)
             return self._exchange(

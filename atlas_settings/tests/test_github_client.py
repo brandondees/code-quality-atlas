@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from atlas_settings.github import (
+    GitHubLoginChanged,
     GitHubRefused,
     GitHubUser,
     code_challenge,
@@ -139,8 +140,25 @@ def test_an_org_installation_admins_by_active_membership_role(tmp_path: Path) ->
     fake.membership = {"role": "admin", "state": "pending"}
     admin, _account = client.admin_status(GitHubUser(ADMIN_ID, ADMIN_LOGIN))
     assert admin is False
+    # A name that is another account's by now says nothing about this user,
+    # whatever role that account has (issue #1402).
+    fake.membership = {
+        "role": "admin",
+        "state": "active",
+        "user": {"id": 999, "login": ADMIN_LOGIN},
+    }
+    with pytest.raises(GitHubLoginChanged):
+        client.admin_status(GitHubUser(ADMIN_ID, ADMIN_LOGIN))
+    # A reply that names no user establishes nothing.
+    fake.membership = {"role": "admin", "state": "active", "user": None}
+    with pytest.raises(GitHubRefused):
+        client.admin_status(GitHubUser(ADMIN_ID, ADMIN_LOGIN))
     # A non-member (404) is not an admin.
     fake.membership = None
+    admin, _account = client.admin_status(GitHubUser(ADMIN_ID, ADMIN_LOGIN))
+    assert admin is False
+    # A deleted account isn't one either.
+    fake.user_status = 404
     admin, _account = client.admin_status(GitHubUser(ADMIN_ID, ADMIN_LOGIN))
     assert admin is False
 

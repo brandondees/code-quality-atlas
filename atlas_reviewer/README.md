@@ -88,10 +88,14 @@ read, or that met a full queue or an unusable store, is retried after
 30 s, 2 min, 10 min and 20 min, then dropped with the drop logged. Any
 other outcome is final and deletes the entry. Entries a stop left behind
 are admitted at the next boot; the queue's own dedupe makes a replayed
-entry a duplicate. More than 1,000 waiting entries answers 503, and an
-inbox that cannot be written answers 500, so GitHub records a failed
-delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off` admits
-inside the handler, as before.
+entry a duplicate. An entry the volume would not hand over for a moment
+stays and is read again at the next pass, at most 30 seconds later; only
+one whose content does not decode is set aside as `.bad`, with a log line.
+`/status` counts both (`inbox`, `inbox_bad`), and `/health` answers 503
+when the intake thread is gone. More than 1,000 waiting entries answers
+503, and an inbox that cannot be written answers 500, so GitHub records a
+failed delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off`
+admits inside the handler, as before.
 
 ### Request limits
 
@@ -181,8 +185,11 @@ cancel (a newer head, a stop) reaches the worker at its next renewal. A
 service that starts tells every run an earlier process left open to stop,
 because its queue re-runs those jobs; that assumes one service Machine,
 as the deploy keeps it. A cancel that cannot be written is logged, and a
-row nothing has renewed for a day is purged at the next submit. A worker exits after 60 seconds
-with nothing to claim.
+row nothing has renewed for a day is purged at the next submit. A worker
+exits after 60 seconds with nothing to claim. While the database is down,
+both sides keep trying for 90 seconds, so an outage of up to
+about 70 seconds costs no review that was already handed to a worker.
+Handing one over is tried once: a failure there ends that review as failed.
 
 A worker holds no per-run credentials of its own (D1232): no App key
 and no model key. It still needs `DATABASE_URL`, to claim runs, and the
@@ -190,7 +197,9 @@ Sprites token its runner uses (`ATLAS_SPRITES_TOKEN` or
 `ATLAS_SPRITES2_TOKEN`). The service resolves each run's read token,
 tenant credentials, review limits and funding choice (or, with no named
 funding source, its own model key) in the worker thread, at the point a
-local run would, and serves them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
+local run would, adds the review settings set on itself
+(`service_run.CHILD_SETTINGS`, no credential among them, and no trace
+endpoint with a query string or a user name), which win over the worker's own, and serves them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
 8080). That port is not in `fly.service.toml`'s services, so on Fly
 only Machines on the organisation's private network can reach it. The
 worker reads the run's random submit token from its claim, asks
@@ -1020,8 +1029,8 @@ endpoint class served the review — the operator's, or the installation's
 own.
 
 **The egress guard.** A user-supplied base URL is user-controlled egress.
-The tenant transport is HTTPS-only and refuses a URL with userinfo. At
-connect time every address the hostname resolves to is checked against
+The tenant transport is HTTPS-only and refuses a URL with userinfo, or
+one whose host or port cannot be used, by name. At connect time every address the hostname resolves to is checked against
 the blocked set — the plan §4 list (the RFC 1918 ranges, `127.0.0.0/8`,
 `169.254.0.0/16`, `0.0.0.0/8`, `100.64.0.0/10`, ULA `fc00::/7`,
 link-local `fe80::/10`, `::1`, `::`, all IPv4-mapped IPv6
@@ -1029,7 +1038,7 @@ link-local `fe80::/10`, `::1`, `::`, all IPv4-mapped IPv6
 IPv4-embedding IPv6 forms an HTTPS model API has no business on —
 IPv4-compatible `::/96`, 6to4 `2002::/16`, NAT64 `64:ff9b::/96` and
 `64:ff9b:1::/48`, Teredo `2001::/32` — plus the discard-only `100::/64`,
-IPv6 multicast `ff00::/8`, and the IPv4 multicast, benchmarking and
+the retired site-local `fec0::/10`, IPv6 multicast `ff00::/8`, and the IPv4 multicast, benchmarking and
 reserved ranges. The check runs over IPv4 and IPv6 alike, and any blocked
 address refuses the whole host — the connection never races a round-robin
 resolver — then the socket connects to the checked address itself while
@@ -1046,8 +1055,8 @@ failure named plainly in fixed phrases — never a clean-looking
 
 **Retention.** The uninstall webhook (`X-GitHub-Event: installation`
 with `"action": "deleted"`) deletes the installation's stored state —
-credentials, cap and consent — and any temp file a crashed write of it
-left behind. No other `installation` action deletes anything. A delivery
+credentials, cap, review limits, tier floor, mode cap and consent — and
+any temp file a crashed write of it left behind. No other `installation` action deletes anything. A delivery
 the service cannot honor right now (a store it cannot read) is a 500,
 with the gap named on the telemetry. GitHub does not send it again by
 itself: with the intake inbox on (the default), the intake thread retries
@@ -1746,7 +1755,8 @@ no separate role):
 
 The admin check is re-verified on **every** write (and every settings
 page read), not only at login, and it fails closed: any API error,
-timeout, or unexpected shape refuses the request. **Operator setup
+timeout, or unexpected shape refuses the request. An org admin who
+renamed the GitHub account is signed out and asked to sign in again. **Operator setup
 step, not done:** if the App does not carry Organization "Members:
 read" today, the org-admin check refuses — the mint fails, the page
 refuses, and nothing works around the missing permission. Granting
@@ -1789,14 +1799,19 @@ no log.
 it was last saved (from the page's own audit log), the endpoint, and
 the chosen model — never the key, not even partly, after it is saved.
 Saving credentials validates the endpoint with part A's rules (HTTPS
-only, no userinfo, and the host must pass the egress guard's
-resolution check) and the model against the operator's price table
+only, no userinfo, query, fragment or space, and the host must pass the
+egress guard's resolution check) and the model against the operator's price table
 (the same public-catalog read part A's provider runs; no entry
 refuses, a zero-priced model is allowed) — and makes **no test model
-call**, which would spend the installation's money. Rotation is the
-same form again; revocation removes the key (the cap and the consent
-survive); deleting everything removes credentials, cap, and consent
-together behind a typed confirmation.
+call**, which would spend the installation's money. A key with a space,
+a line break or a non-ASCII character inside is refused, since no request
+could carry it; white space around a paste is dropped. Rotation is the
+same form again, opened with the stored endpoint and model, so only the
+key is typed. Revocation removes the key, the endpoint and the model;
+the other settings and the consent survive. Deleting everything removes
+all of them together behind a typed confirmation. Either way, reviews of
+the repositories on the operator's list then run on the operator's own
+key (D89), and the page says so beside both buttons.
 
 **Consent before use.** The settings page shows the plan §7 decision 3
 statement — "The PR diff is sent to the installation's own endpoint." —
@@ -1807,8 +1822,8 @@ why.
 **The daily cap.** The installation admin sets or clears it. The value
 is a positive dollar amount of at most two decimal places up to
 $10,000 (D90's sane upper bound); anything else is refused with one
-fixed phrase that never echoes the value. An unset cap means no
-installation cap applies, and the page says plainly that S9's
+fixed phrase, and the field shows the typed value again. An unset cap
+means no installation cap applies, and the page says plainly that S9's
 stricter-wins combination and the operator's max per review remain the
 outer bounds either way.
 
@@ -1816,9 +1831,9 @@ outer bounds either way.
 defaults for every repository the installation covers: a dollar ceiling
 per review, in the daily cap's grammar and bounds, and a time limit per
 review, a whole number of seconds from 1 to 999999. One submit writes
-both, the form is refilled with the stored values, and a refused value
-changes neither. Each default applies only where the reviewed repo's own
-`REVIEW.md` does not set that value. The store keeps what the admin
+both and the form is refilled with the stored values. A refused value
+changes neither, and the form then shows both as they were typed. Each
+default applies only where the reviewed repo's own `REVIEW.md` does not set that value. The store keeps what the admin
 typed; the review clamps it to the operator's bounds when it runs and
 names the clamp in the draft. The write is audited as
 `set-review-limits`.
@@ -1852,7 +1867,7 @@ is set, naming the missing ones:
 | `ATLAS_SETTINGS_GITHUB_CLIENT_ID` | yes | The App's OAuth client id (the "Client ID" on the App settings page, not the App id) |
 | `ATLAS_SETTINGS_GITHUB_CLIENT_SECRET` | yes | The App's client secret, for the server-side code exchange |
 | `ATLAS_SETTINGS_SESSION_KEY` | yes | The HMAC key the session cookie is signed under (generate: `python -c "import secrets; print(secrets.token_urlsafe(32))"`). Must be at least 32 characters — shorter is refused at startup |
-| `ATLAS_SETTINGS_BASE_URL` | yes | The page's own base URL; `redirect_uri` is `<base>/callback`. Must be https (a loopback http URL is accepted for local testing) |
+| `ATLAS_SETTINGS_BASE_URL` | yes | The page's own base URL; `redirect_uri` is `<base>/callback`. Must be https with nothing after the host but an optional `/` (a loopback http URL is accepted for local testing) |
 | `ATLAS_GITHUB_APP_ID` | no (part A) | The App's numeric id, for the App JWT the admin check reads with |
 | `ATLAS_GITHUB_APP_PRIVATE_KEY` | no (part A) | The App's PEM private key, for the App JWT and the installation-token mints |
 | `ATLAS_GITHUB_INSTALLATION_ID` | no (part A) | The installation this deployment reviews for — the page manages exactly it |
@@ -1861,8 +1876,9 @@ is set, naming the missing ones:
 | `ATLAS_REVIEWER_STATE_DIR` | no (part A) | The state directory the page shares with the review service. Set it to the **same absolute path** the service runs with: the default is cwd-relative (`.atlas-reviewer-state`), so two processes started from different working directories would silently open different stores and the per-installation `flock` would no longer serialize their writes |
 
 All of the above are documented here and set in no deployment yet.
-`--host` (default `127.0.0.1`) and `--port` (default 8090) are CLI
-arguments, not environment variables. A bind failure — the port
+`--host` (default `127.0.0.1`, or an IPv6 address such as `::1`) and
+`--port` (default 8090) are CLI arguments, not environment variables. A
+bind failure — the port
 already in use, the usual accident of a fixed default port — exits 2
 with `atlas_settings: <reason>` on stderr, the same shape a
 misconfigured environment gets. Ctrl-C stops the page cleanly; SIGTERM
@@ -3533,7 +3549,7 @@ a `Bridge` to the caller.
   quotes verify against controller-held head content, so a forged diff
   cannot mint a verified finding. The argv is built by the bridge and
   never by the model: `<trusted
-  interpreter> -I -B -m pytest -q --color=no -p no:cacheprovider
+  interpreter> -I -B -m pytest --verbosity=-1 --color=no -p no:cacheprovider
   <selector>` -- isolated (`-I`: no `PYTHON*` variables, no user site,
   cwd off `sys.path`, so a PR `pytest.py` cannot shadow the runner
   machinery; `-B` because isolated mode ignores
@@ -3635,7 +3651,8 @@ D41 records the 2026-11-12 probe that did.
   `LimitsUnsetError`, naming each unset field, before any model, runner or
   ledger work. `retries` is 1. `call_retries` is 0 to 3 and defaults
   to 1: a failed model call is sent again after a backoff of 2s times
-  the number of failed calls so far (2s, then 4s, then 6s), and each
+  the number of failed calls so far (2s, then 4s, then 6s), or the
+  longer wait the provider's `Retry-After` names, up to 8s, and each
   call reserves its own worst case (D49). Composed with the one timeout
   retry (D58), one logical turn's request can be sent up to
   2 × (`call_retries` + 1) times per attempt — 4 at the default. `pool_size` is 1 to 16. It defaults to
@@ -3944,9 +3961,8 @@ D41 records the 2026-11-12 probe that did.
 - **Ledger and retries** (`attestation.py`). Each attempt is fsynced to an
   append-only ledger when it starts and again when it ends, keyed by
   repository, PR, head SHA, lens and body digest. A failed attestation, an
-  unparsed reply, a failed quote, an abandoned attempt or a turn that spent its
-  whole output cap (`finish_reason=length`, D1585) is retried once
-  with the body injected again; a second one escalates. A settled lens
+  unparsed reply, a failed quote or a turn that spent its whole output cap
+  (`finish_reason=length`, D1585) is retried once with the body injected again; a second one escalates. A settled lens
   keeps what the earlier attempts verified (#691): the last attempt's
   outcome stands -- its attestation and causes, so a retry that still
   failed is still partial or failed -- with the earlier attested attempts'
@@ -3955,9 +3971,10 @@ D41 records the 2026-11-12 probe that did.
   the retry's unverified copy at the same citation, and one the retry does
   not restate is appended; the identity is the location, the severity,
   valence and attribution, and the normalized finding and evidence text).
-  A crash leaves an
-  abandoned attempt that counts as used. A lens already settled for this
-  head and body is reused without a runner, and (D73) the reused result
+  A crash or a stop leaves an abandoned attempt. It uses up no retry, and
+  the attempt after it is not told that an earlier one failed, but a lens
+  with three of them (`MAX_ABANDONED`) is settled as failed. A lens already
+  settled for this head and body is reused without a runner, and (D73) the reused result
   keeps its findings while a moved evidence-snapshot digest -- the
   gathered CI items and the PR's remarks, fetch times excluded,
   stored with the finished attempt -- earns it one bounded no-tools
@@ -4204,6 +4221,7 @@ D41 records the 2026-11-12 probe that did.
 | `bridge_args.py` | the closed tool set and its argument rules (`validate`, `arg_names`, `required_args`), the mutant operator set and the MUTANT revision | no |
 | `source_archive.py` | the unpacked-size and member caps a source tarball must pass before upload (`measure`) | no |
 | `guest_unpack.py` | the same caps held again in the runner: its tar measures bytes, members and implied directories before extracting, then `ulimit -f` while extracting, every tar run under `timeout` | no |
+| `sweep_imports.py` | which test files import a module the mutant sweep mutates: the import roots a module can have (flat, `src`, a nested service, a pytest `pythonpath`) and each test file's imports, read once | no |
 | `bridge_staging.py` | Option B staging: trusted git, the hardened git options, tarballs committed into a bare repository, `fetch_sources`; the pytest-capable interpreter probe and the execution tools' staged-copy and mutant-commit pieces (D80) | via `SpritesApi`, `GitHubReader` |
 | `lens_contract.py` | a lens's final reply under the finding contract, parsed strictly into typed findings (`parse_reply`); a finding whose severity is unknown is dropped and named with its raw severity, cut to 80 characters (the draft quotes and scrubs it, and the review cannot approve); any other problem refuses the whole reply, and a refusal never echoes model text | no |
 | `quotes.py` | check each finding's quoted evidence against the head file at the cited lines (the span is the quote's line count, with the ±`quote_tolerance`-line window D64 adds), or the diff's removed lines (`check_quote`) | no |

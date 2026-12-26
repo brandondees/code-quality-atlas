@@ -35,6 +35,7 @@ from atlas_reviewer.service_status import (
     BUDGET,
     CHECK_NAME,
     COMPLETED,
+    DEADLINE,
     FAILED,
     INCOMPLETE,
     INTERNAL_ERROR,
@@ -43,6 +44,7 @@ from atlas_reviewer.service_status import (
     LEDGER_UNREADABLE,
     NO_LENS,
     POST_FAILED,
+    POST_REFUSED,
     REFUSED,
     SIZE_CAP,
     STAGING_REFUSED,
@@ -331,6 +333,10 @@ def _check_calls(github: GitHub) -> list[tuple[str, str]]:
 
 def _review_calls(github: GitHub) -> list[tuple[str, str]]:
     return [(method, url) for method, url, _ in github.calls if "/reviews" in url]
+
+
+def _review_writes(github: GitHub) -> list[str]:
+    return [method for method, _url in _review_calls(github) if method != "GET"]
 
 
 def _review_bodies(github: GitHub, method: str) -> list[dict[str, object]]:
@@ -851,7 +857,7 @@ def test_a_covered_refusal_adds_no_conversation_entry(monkeypatch):
     github = GitHub()
     publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True) == ""
-    assert _review_calls(github) == []
+    assert _review_writes(github) == []
 
 
 # -------------------------------- the comment path (the status review)
@@ -1116,7 +1122,7 @@ def test_a_covered_refusal_with_the_tier_off_adds_no_entry(monkeypatch):
     github = GitHub()
     publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True) == ""
-    assert _review_calls(github) == []
+    assert _review_writes(github) == []
 
 
 # -------------------------------- the defensive reads
@@ -1188,7 +1194,7 @@ def test_a_degraded_tier_reports_itself_once_for_a_covered_refusal(monkeypatch):
     # The check tier cannot run and the conversation is already covered:
     # the degradation notice is the whole answer.
     assert "check-run status is off" in error
-    assert _review_calls(github) == []
+    assert _review_writes(github) == []
 
 
 def test_a_covered_refusal_after_degradation_adds_no_entry(monkeypatch):
@@ -1201,9 +1207,44 @@ def test_a_covered_refusal_after_degradation_adds_no_entry(monkeypatch):
     )
     # The acknowledgement lands on the comment path as the tier degrades.
     assert "check-run status is off" in publisher.publish(EVENT, STARTED)
-    before = len(github.calls)
     assert publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True) == ""
-    assert len(github.calls) == before
+    # The acknowledgement is updated, and nothing is posted beside it.
+    assert _review_writes(github) == ["POST", "PUT"]
+    assert len(github.reviews) == 1
+
+
+_MIDWAY = [
+    ("comment", REFUSED, KEY_REFUSED, True),
+    ("comment", FAILED, POST_REFUSED, True),
+    ("checks", FAILED, DEADLINE, False),
+    ("checks", REFUSED, KEY_REFUSED, True),
+    ("checks", SUPERSEDED, "", False),
+    ("checks", COMPLETED, "", False),
+]
+
+
+@pytest.mark.parametrize(("tier", "phase", "reason", "covered"), _MIDWAY)
+def test_no_ended_review_goes_on_saying_it_runs(
+    monkeypatch, tier, phase, reason, covered
+):
+    """#1525: the acknowledgement is a status review, because the App has no
+    `checks: write` or its first check write failed. The end was then shown
+    only by the check run or the post, and the entry said "is running" for
+    good."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier=tier)
+    github.overrides = {"/check-runs": TransportTimeoutError("timed out")}
+    publisher.publish(EVENT, STARTED)
+    assert "is running" in github.reviews[0]["body"]
+    github.overrides = {}
+    assert publisher.publish(EVENT, phase, reason, covered_by_post=covered) == ""
+    assert len(github.reviews) == 1
+    assert github.reviews[0]["body"] == status_body(EVENT, phase, reason)
+    assert "is running" not in github.reviews[0]["body"]
+    # One status, wherever it is: a refused update posts no second entry.
+    github.review_update_status = 422
+    assert "422" in publisher.publish(EVENT, phase, reason, covered_by_post=covered)
+    assert len(github.reviews) == 1
 
 
 def test_a_covered_refusal_after_a_failed_ack_create_posts_nothing(monkeypatch):

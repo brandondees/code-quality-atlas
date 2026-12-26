@@ -27,6 +27,7 @@ def test_inputs_round_trip_through_json():
         ji.JobInputs("ghs_x", TENANT, None, LIMITS),
         ji.JobInputs("", None, FUNDING, InstallationLimits()),
         ji.JobInputs("", None, None, LIMITS, "operator-env-key"),
+        ji.JobInputs("", settings={"ATLAS_REVIEW_CEILING_USD": "3"}),
     ):
         assert ji.inputs_from_json(ji.inputs_to_json(inputs)) == inputs
     assert ji.inputs_from_json({}) == ji.JobInputs()
@@ -58,6 +59,8 @@ def test_inputs_round_trip_through_json():
         ({"operator_key": 3}, "operator_key"),
         ({"installation": {"tier_floor": 2}}, "tier_floor"),
         ({"installation": {"mode_cap": 2}}, "mode_cap"),
+        ({"settings": "x"}, "settings"),
+        ({"settings": {"ATLAS_MODEL": 3}}, "settings"),
     ],
 )
 def test_malformed_inputs_name_the_field(raw, field):

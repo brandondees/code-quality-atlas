@@ -23,6 +23,7 @@ from atlas_settings.phrases import (
     DELETE_MISMATCH,
     GATE_REFUSED,
     GITHUB_CHECK_FAILED,
+    LOGIN_CHANGED,
     SESSION_EXPIRED,
 )
 from atlas_settings.server import serve
@@ -32,10 +33,8 @@ from .harness import (
     FAKE_INSTALL_TOKEN,
     FAKE_KEY,
     FAKE_USER_TOKEN,
-    GOOD_ENDPOINT,
-    GOOD_MODEL,
+    GOOD_VALUES,
     OTHER_REPO,
-    _credentials_form,
     build_world,
     sign_in,
 )
@@ -82,18 +81,11 @@ def test_an_expired_session_redirects_reads_and_refuses_writes(
 def test_a_csrf_failure_changes_nothing(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    for path, fields in (
-        ("/settings/consent", {"acknowledge": "1"}),
-        ("/settings/cap", {"cap_usd": "5"}),
-        ("/settings/revoke", {}),
-        ("/settings/delete", {"confirm": "DELETE"}),
-        (
-            "/settings/credentials",
-            {"base_url": GOOD_ENDPOINT, "key": FAKE_KEY, "model": GOOD_MODEL},
-        ),
-    ):
-        response = world.app.post(path, fields, world.cookie, "1.2.3.4")
-        assert response.status == 403, (path, response.status)
+    for action in world.app.actions():
+        response = world.app.post(
+            f"/settings/{action}", GOOD_VALUES[action], world.cookie, "1.2.3.4"
+        )
+        assert response.status == 403, (action, response.status)
         assert "cross-site request token" in response.body.decode()
     assert world.app.store.load("42") is None
     assert not (world.state_dir / "installations" / "42.json").exists()
@@ -164,6 +156,22 @@ def test_admin_rights_lost_mid_session_refuse_every_write(tmp_path: Path) -> Non
     assert reloaded.daily_cap_usd == Decimal(5)
 
 
+def test_an_admin_who_renamed_the_account_is_asked_to_sign_in_again(
+    tmp_path: Path,
+) -> None:
+    """Issue #1402: the membership is read by the name saved at sign-in, so
+    a rename read as "not an administrator" until the session ended."""
+    world = build_world(tmp_path)
+    sign_in(world, org=True)
+    world.github.user = {"id": ADMIN_ID, "login": "new-name"}
+    world.github.membership = None  # GitHub has no user of the old name
+    response = world.app.get("/settings", "", world.cookie, "1.2.3.4")
+    assert response.status == 403
+    assert LOGIN_CHANGED in response.body.decode()
+    assert response.set_cookie is not None and "Max-Age=0" in response.set_cookie
+    assert world.app.sessions.get(world.cookie) is None
+
+
 def test_the_gate_is_re_checked_on_every_write(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
@@ -183,22 +191,10 @@ def test_the_gate_is_re_checked_on_every_write(tmp_path: Path) -> None:
 def test_rotation_replaces_the_key(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    world.submit("consent", acknowledge="1")
+    world.save_credentials()
     rotated = "sk-rotated-key-9876543210-not-real-either"
-    world.app.post(
-        "/settings/credentials",
-        _credentials_form(world, key=rotated, endpoint="https://api2.example.com"),
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.save_credentials(key=rotated, endpoint="https://api2.example.com")
     record = world.app.store.load("42")
     assert record is not None
     assert record.base_url == "https://api2.example.com"
@@ -214,21 +210,10 @@ def test_revocation_removes_the_key_and_keeps_cap_and_consent(
 ) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
-    world.app.post(
-        "/settings/cap", {"csrf": world.csrf(), "cap_usd": "5"}, world.cookie, "1.2.3.4"
-    )
-    revoked = world.app.post(
-        "/settings/revoke", {"csrf": world.csrf()}, world.cookie, "1.2.3.4"
-    )
+    world.submit("consent", acknowledge="1")
+    world.save_credentials()
+    world.submit("cap", cap_usd="5")
+    revoked = world.submit("revoke")
     assert revoked.status == 303
     record = world.app.store.load("42")
     assert record is not None
@@ -243,25 +228,11 @@ def test_every_write_leaves_its_own_audit_line(tmp_path: Path) -> None:
     the action's fact and the acting user, never any value."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
-    world.app.post(
-        "/settings/cap", {"csrf": world.csrf(), "cap_usd": "5"}, world.cookie, "1.2.3.4"
-    )
-    world.app.post("/settings/revoke", {"csrf": world.csrf()}, world.cookie, "1.2.3.4")
-    deleted = world.app.post(
-        "/settings/delete",
-        {"csrf": world.csrf(), "confirm": "DELETE"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
+    world.save_credentials()
+    world.submit("cap", cap_usd="5")
+    world.submit("revoke")
+    deleted = world.submit("delete", confirm="DELETE")
     assert deleted.status == 303
     for action, count in (
         ("store-credentials", 1),
@@ -282,20 +253,13 @@ def test_every_write_leaves_its_own_audit_line(tmp_path: Path) -> None:
 def test_the_admin_sets_and_clears_the_cap(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    set_response = world.app.post(
-        "/settings/cap",
-        {"csrf": world.csrf(), "cap_usd": "5.25"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    set_response = world.submit("cap", cap_usd="5.25")
     assert set_response.status == 303
     record = world.app.store.load("42")
     assert record is not None
     assert record.daily_cap_usd == Decimal("5.25")
     assert "$5.25 per UTC day" in world.page_text()
-    cleared = world.app.post(
-        "/settings/cap", {"csrf": world.csrf(), "cap_usd": ""}, world.cookie, "1.2.3.4"
-    )
+    cleared = world.submit("cap", cap_usd="")
     assert cleared.status == 303
     record = world.app.store.load("42")
     assert record is not None
@@ -307,12 +271,7 @@ def test_an_unusable_cap_is_refused_with_the_fixed_phrase(tmp_path: Path) -> Non
     world = build_world(tmp_path)
     sign_in(world)
     for raw in ("abc", "-5", "0", "1.999", "100000"):
-        response = world.app.post(
-            "/settings/cap",
-            {"csrf": world.csrf(), "cap_usd": raw},
-            world.cookie,
-            "1.2.3.4",
-        )
+        response = world.submit("cap", cap_usd=raw)
         assert response.status == 400, (raw, response.status)
         assert "at most two decimal places" in response.body.decode()
         assert world.app.store.load("42") is None
@@ -324,30 +283,13 @@ def test_an_unusable_cap_is_refused_with_the_fixed_phrase(tmp_path: Path) -> Non
 def test_delete_requires_the_typed_confirmation(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
-    wrong = world.app.post(
-        "/settings/delete",
-        {"csrf": world.csrf(), "confirm": "delete"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
+    world.save_credentials()
+    wrong = world.submit("delete", confirm="delete")
     assert wrong.status == 400
     assert DELETE_MISMATCH in wrong.body.decode()
     assert world.app.store.load("42") is not None
-    gone = world.app.post(
-        "/settings/delete",
-        {"csrf": world.csrf(), "confirm": "DELETE"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    gone = world.submit("delete", confirm="DELETE")
     assert gone.status == 303
     assert world.app.store.load("42") is None
     # The session cookie is cleared.
@@ -366,21 +308,9 @@ def test_a_non_ascii_confirmation_is_a_mismatch_not_a_crash(
     compared as bytes and answered as the mismatch it is."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
-    response = world.app.post(
-        "/settings/delete",
-        {"csrf": world.csrf(), "confirm": "DËLETE"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
+    world.save_credentials()
+    response = world.submit("delete", confirm="DËLETE")
     assert response.status == 400
     assert DELETE_MISMATCH in response.body.decode()
     # The installation was not deleted.
@@ -395,15 +325,8 @@ def test_the_delete_audit_gap_still_ends_the_session(tmp_path: Path) -> None:
     over a deleted installation)."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    world.submit("consent", acknowledge="1")
+    world.save_credentials()
 
     class UnwritableAudit(AuditLog):
         def record(
@@ -418,12 +341,7 @@ def test_the_delete_audit_gap_still_ends_the_session(tmp_path: Path) -> None:
     world.app.audit = UnwritableAudit(
         world.state_dir / AUDIT_FILE_NAME, world.clock.now
     )
-    response = world.app.post(
-        "/settings/delete",
-        {"csrf": world.csrf(), "confirm": "DELETE"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    response = world.submit("delete", confirm="DELETE")
     assert response.status == 500
     assert "was applied but could not be recorded" in response.body.decode()
     assert world.app.store.load("42") is None
@@ -445,7 +363,8 @@ def test_writes_are_rate_limited_per_session(tmp_path: Path) -> None:
         world.app.post("/settings/cap", fields, world.cookie, "1.2.3.4")
     response = world.app.post("/settings/cap", fields, world.cookie, "1.2.3.4")
     assert response.status == 429
-    assert "too many requests" in response.body.decode()
+    assert "too many requests; wait 5 minutes" in response.body.decode()
+    assert response.headers == (("Retry-After", "300"),)
 
 
 # ---- the fake key and tokens never appear ---------------------------
@@ -473,12 +392,7 @@ def test_the_fake_key_and_tokens_appear_nowhere_across_every_flow(
         "1.2.3.4",
     )
     surfaces.append(_surface(consent))
-    saved = world.app.post(
-        "/settings/credentials",
-        _credentials_form(world),
-        world.cookie,
-        "1.2.3.4",
-    )
+    saved = world.save_credentials()
     surfaces.append(_surface(saved))
     capped = world.app.post(
         "/settings/cap", {"csrf": csrf, "cap_usd": "5"}, world.cookie, "1.2.3.4"
@@ -570,12 +484,7 @@ def test_the_admin_sets_and_clears_the_review_limits(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
     assert "Default ceiling: none set" in world.page_text()
-    response = world.app.post(
-        "/settings/limits",
-        {"csrf": world.csrf(), "ceiling_usd": "15.00", "wall_s": "5400"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    response = world.submit("limits", ceiling_usd="15.00", wall_s="5400")
     assert response.status == 303
     record = world.app.store.load("42")
     assert record is not None
@@ -587,12 +496,7 @@ def test_the_admin_sets_and_clears_the_review_limits(tmp_path: Path) -> None:
     assert 'value="15.00"' in page
     assert 'value="5400"' in page
     assert len(world.app.audit.entries("42", "set-review-limits")) == 1
-    cleared = world.app.post(
-        "/settings/limits",
-        {"csrf": world.csrf(), "ceiling_usd": "", "wall_s": ""},
-        world.cookie,
-        "1.2.3.4",
-    )
+    cleared = world.submit("limits", ceiling_usd="", wall_s="")
     assert cleared.status == 303
     record = world.app.store.load("42")
     assert record is not None
@@ -605,18 +509,8 @@ def test_a_refused_review_limit_changes_nothing(tmp_path: Path) -> None:
 
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/limits",
-        {"csrf": world.csrf(), "ceiling_usd": "12", "wall_s": "900"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    refused = world.app.post(
-        "/settings/limits",
-        {"csrf": world.csrf(), "ceiling_usd": "20", "wall_s": "soon"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("limits", ceiling_usd="12", wall_s="900")
+    refused = world.submit("limits", ceiling_usd="20", wall_s="soon")
     assert refused.status == 400
     assert LIMITS_REFUSED in refused.body.decode()
     record = world.app.store.load("42")
@@ -631,12 +525,7 @@ def test_the_admin_sets_and_clears_the_tier_floor(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
     assert "Current floor: none set" in world.page_text()
-    response = world.app.post(
-        "/settings/tier-floor",
-        {"csrf": world.csrf(), "tier_floor": "strong"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    response = world.submit("tier-floor", tier_floor="strong")
     assert response.status == 303
     record = world.app.store.load("42")
     assert record is not None
@@ -645,12 +534,7 @@ def test_the_admin_sets_and_clears_the_tier_floor(tmp_path: Path) -> None:
     assert "Current floor: strong" in page
     assert '<option value="strong" selected>' in page
     assert len(world.app.audit.entries("42", "set-tier-floor")) == 1
-    world.app.post(
-        "/settings/tier-floor",
-        {"csrf": world.csrf(), "tier_floor": ""},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("tier-floor", tier_floor="")
     record = world.app.store.load("42")
     assert record is not None
     assert record.model_tier_floor is None
@@ -678,12 +562,7 @@ def test_the_admin_sets_and_clears_the_mode_cap(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
     assert "Current cap: none set" in world.page_text()
-    response = world.app.post(
-        "/settings/mode-cap",
-        {"csrf": world.csrf(), "mode_cap": "quick"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    response = world.submit("mode-cap", mode_cap="quick")
     assert response.status == 303
     record = world.app.store.load("42")
     assert record is not None and record.review_mode_cap == "quick"
@@ -691,12 +570,7 @@ def test_the_admin_sets_and_clears_the_mode_cap(tmp_path: Path) -> None:
     assert "Current cap: quick" in page
     assert '<option value="quick" selected>' in page
     assert len(world.app.audit.entries("42", "set-review-mode-cap")) == 1
-    world.app.post(
-        "/settings/mode-cap",
-        {"csrf": world.csrf(), "mode_cap": ""},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("mode-cap", mode_cap="")
     record = world.app.store.load("42")
     assert record is not None and record.review_mode_cap is None
 
@@ -727,12 +601,7 @@ def test_the_page_warns_when_the_floor_names_a_tier_with_no_model(
 
     def floor_page(world: object) -> str:
         sign_in(world)
-        world.app.post(
-            "/settings/tier-floor",
-            {"csrf": world.csrf(), "tier_floor": "strong"},
-            world.cookie,
-            "1.2.3.4",
-        )
+        world.submit("tier-floor", tier_floor="strong")
         return world.page_text()
 
     bare = build_world(tmp_path / "bare")

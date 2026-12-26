@@ -57,6 +57,7 @@ from atlas_reviewer.domain import InvalidEventError, PrEvent
 from atlas_reviewer.funding import (
     ENV_SELF_TEST_KEYS,
     KIND_OPENROUTER,
+    PILOT_KEY_ENV,
     FundingChoice,
     FundingSelector,
     active_choice,
@@ -84,6 +85,7 @@ from atlas_reviewer.head_change import (
     last_run_progress,
     read_progress,
 )
+from atlas_reviewer.http import usable_key
 from atlas_reviewer.installation_store import (
     CONSENT_REQUIRED,
     DEFAULT_RETENTION_DAYS,
@@ -560,7 +562,10 @@ STATUS_ROUTE = "/status"
 
 
 def status_body(
-    board: Board, worker: Worker | None, self_test: SelfTest | None = None
+    board: Board,
+    worker: Worker | None,
+    self_test: SelfTest | None = None,
+    inbox: Inbox | None = None,
 ) -> bytes:
     """The ``/status`` reply (#1142): whether a deploy would throw work
     away right now. Counts only, by job state, with no repository, pull
@@ -570,7 +575,10 @@ def status_body(
     is the periodic self-test's last result (D1216): fixed labels
     and a UTC time, ``off`` when the schedule is off; absent when the
     service runs none. A self-test in flight makes the service not idle,
-    so a deploy waits for its Sprite to be destroyed."""
+    so a deploy waits for its Sprite to be destroyed. ``inbox`` and
+    ``inbox_bad`` count the deliveries waiting for admission and the ones
+    set aside because they do not decode; null when the directory cannot
+    be read, absent with the inbox off."""
     counts = {state.value: 0 for state in JobState}
     for _sha, state in board.states():
         counts[state.value] += 1
@@ -586,6 +594,11 @@ def status_body(
     }
     if self_test is not None:
         body["self_test"] = self_test.status()
+    if inbox is not None:
+        try:
+            body["inbox"], body["inbox_bad"] = inbox.counts()
+        except OSError:
+            body["inbox"] = body["inbox_bad"] = None
     return (json.dumps(body, sort_keys=True) + "\n").encode("utf-8")
 
 
@@ -678,6 +691,7 @@ def handle_delivery(
     spend: DailySpend | None = None,
     installations: InstallationStore | None = None,
     self_test: SelfTest | None = None,
+    inbox: Inbox | None = None,
 ) -> HttpResult:
     """One HTTP request. A bad signature is refused. Everything else that
     is not a queued review is acknowledged so GitHub does not keep the
@@ -689,7 +703,7 @@ def handle_delivery(
     if method == "GET" and route == "/health":
         return HttpResult(200, b"ok\n")
     if method == "GET" and route == STATUS_ROUTE:
-        return HttpResult(200, status_body(board, worker, self_test))
+        return HttpResult(200, status_body(board, worker, self_test, inbox))
     if method != "POST" or route != "/webhook":
         return HttpResult(404, b"not found\n")
     if len(body) > config.max_body_bytes:
@@ -3475,8 +3489,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         route = self.path.split("?", 1)[0]
         worker = getattr(self.server, "worker", None)
+        intake = getattr(self.server, "intake", None)
         if route == "/health" and (
             (worker is not None and not worker.healthy())
+            or (intake is not None and not intake.healthy())
             or not self.server.board.saves_ok()
         ):
             self._send(503, b"unhealthy\n")
@@ -3624,6 +3640,7 @@ class _Handler(BaseHTTPRequestHandler):
             spend=getattr(self.server, "spend", None),
             installations=getattr(self.server, "installations", None),
             self_test=getattr(self.server, "self_test", None),
+            inbox=inbox,
         )
         self._send(result.status, result.body)
         route = self._route()
@@ -3758,6 +3775,7 @@ class ReviewServer(ThreadingHTTPServer):
     installations: InstallationStore | None = None
     self_test: SelfTest | None = None
     inbox: Inbox | None = None
+    intake: IntakeLoop | None = None
 
     def __init__(
         self,
@@ -3846,6 +3864,12 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         self_test_interval = self_test_interval_from(env)
         self_test_delay = self_test_first_delay_from(env)
         sources = load_funding_sources(env)
+        operator_key = env.get(PILOT_KEY_ENV, "")
+        if sources is None and operator_key.strip():
+            try:
+                usable_key(operator_key)
+            except ValueError as exc:
+                raise ValueError(f"{PILOT_KEY_ENV}: {exc}") from None
         if sources is not None:
             standard = configured_model(env, MODEL_ID)
             sources_cover(sources, standard)
@@ -3954,7 +3978,7 @@ def _remote_runner(
         start_inputs_server,
     )
     from atlas_reviewer.service_pool import pool_from_env
-    from atlas_reviewer.service_run import _read_token
+    from atlas_reviewer.service_run import _read_token, sent_settings
 
     dispatch = PgDispatch(env.get(DATABASE_URL_ENV, "").strip())
     try:
@@ -3969,6 +3993,7 @@ def _remote_runner(
         tenant_source=tenant_source,
         limits_source=_installation_limits_source(store, env),
         register_secret=run_secrets.register,
+        settings=sent_settings(env),
     )
     runner = RemoteRunner(
         dispatch,
@@ -4552,34 +4577,37 @@ def serve(
                 f" default-branch {REVIEW_MD} will not be read"
                 f" ({post_config_reason})"
             )
-        worker.start()
-        _start_intake(intake, server, log)
-        # After the listener is built, so the redeliveries GitHub sends
-        # land on it (slice 2 of the scale-out plan, D1223).
-        start_redelivery(redeliverer, log)
-        _start_retention_sweep(store, config, log, uninstall_check)
-        _start_self_test(self_test, log)
-        log(
-            "atlas-reviewer: service listening"
-            f" on {config.host}:{config.port};"
-            f" concurrency {config.concurrency} (refuses above {MAX_CONCURRENCY});"
-            f" repos {', '.join(sorted(config.allowlist))};"
-            f" repo daily budget ${config.repo_daily_budget_usd}"
-            f" head-change policy {config.head_change_policy}"
-            f" (cancel fraction {config.cancel_fraction:.0%})"
-            + (
-                f"; comment trigger `{REVIEW_COMMAND}` by {config.review_command_login}"
-                if config.review_command_login
-                else f"; comment trigger `{REVIEW_COMMAND}` by the repo owner"
+
+        def boot() -> None:
+            worker.start()
+            _start_intake(intake, server, log)
+            # After the listener is built, so the redeliveries GitHub sends
+            # land on it (slice 2 of the scale-out plan, D1223).
+            start_redelivery(redeliverer, log)
+            _start_retention_sweep(store, config, log, uninstall_check)
+            _start_self_test(self_test, log)
+            log(
+                "atlas-reviewer: service listening"
+                f" on {config.host}:{config.port};"
+                f" concurrency {config.concurrency} (refuses above {MAX_CONCURRENCY});"
+                f" repos {', '.join(sorted(config.allowlist))};"
+                f" repo daily budget ${config.repo_daily_budget_usd}"
+                f" head-change policy {config.head_change_policy}"
+                f" (cancel fraction {config.cancel_fraction:.0%})"
+                + (
+                    f"; comment trigger `{REVIEW_COMMAND}` by {config.review_command_login}"
+                    if config.review_command_login
+                    else f"; comment trigger `{REVIEW_COMMAND}` by the repo owner"
+                )
+                + (
+                    f"; pending follow-ups {len(board.pending_heads())}"
+                    if board.pending_heads()
+                    else ""
+                )
             )
-            + (
-                f"; pending follow-ups {len(board.pending_heads())}"
-                if board.pending_heads()
-                else ""
-            )
-        )
+
         try:
-            _serve_until_stopped(server, worker, log)
+            _serve_until_stopped(server, worker, log, boot)
         finally:
             _stop_intake(intake)
             self_test.stop()
@@ -4604,9 +4632,9 @@ def _intake(
     operator turned the inbox off."""
     if not config.inbox:
         return None
-    inbox = Inbox(config.state_dir / "inbox")
+    inbox = Inbox(config.state_dir / "inbox", log=log)
     server.inbox = inbox
-    return IntakeLoop(
+    server.intake = IntakeLoop(
         inbox,
         lambda entry: admit_entry(
             entry,
@@ -4624,6 +4652,7 @@ def _intake(
         ),
         log,
     )
+    return server.intake
 
 
 def _start_intake(
@@ -4664,10 +4693,19 @@ def _start_self_test(self_test: SelfTest, log: Callable[[str], None]) -> None:
 
 
 def _serve_until_stopped(
-    server: ThreadingHTTPServer, worker: Worker, log: Callable[[str], None]
+    server: ThreadingHTTPServer,
+    worker: Worker,
+    log: Callable[[str], None],
+    boot: Callable[[], None] = lambda: None,
 ) -> None:
-    """Serve until the first stop signal, drain, then stop the worker."""
+    """Serve until the first stop signal, drain, then stop the worker.
+
+    ``boot`` starts the worker and what runs beside it. It runs in here so
+    that a failure or a stop signal in it stops the worker too: its threads
+    are not daemons, and left alone they kept the process, and the reviews
+    it pays for, going with no server (#1519)."""
     try:
+        boot()
         server.serve_forever()
     except KeyboardInterrupt:
         _drain_on_stop(server, worker, log)

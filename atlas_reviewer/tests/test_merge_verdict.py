@@ -269,9 +269,18 @@ def test_a_verdict_note_never_names_a_path():
 # -- the poster publishes it, best effort --
 
 import dataclasses
+import json
 
+from atlas_reviewer.clock import SystemClock
+from atlas_reviewer.http import HttpResponse
+from atlas_reviewer.ports import TransportTimeoutError
 from atlas_reviewer.service import before_send
-from atlas_reviewer.service_post import PostLedger, ReviewPoster
+from atlas_reviewer.service_post import (
+    PostLedger,
+    ReviewPoster,
+    post_key,
+    publisher_from_env,
+)
 
 from .test_service_post_refused import (
     EVENT,
@@ -321,6 +330,138 @@ def test_no_opt_in_means_no_status(tmp_path, _hook):
         EVENT, dataclasses.replace(REPORT, findings=())
     )
     assert github.writes("/statuses/") == []
+
+
+class _Answers(GitHub):
+    """GitHub whose status writes answer with these codes in turn, then 201.
+    ``None`` is a request that got no answer."""
+
+    def __init__(self, *codes: int | None) -> None:
+        super().__init__()
+        self.codes = list(codes)
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        answer = super().request(method, url, headers, body, timeout_s, max_bytes)
+        if "/statuses/" not in url or not self.codes:
+            return answer
+        code = self.codes.pop(0)
+        if code is None:
+            raise TransportTimeoutError("timed out")
+        return HttpResponse(code, {}, b"{}")
+
+
+@pytest.fixture
+def _slept(monkeypatch) -> list[float]:
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.retry.time.sleep", slept.append)
+    return slept
+
+
+def _states(github: GitHub) -> list[object]:
+    return [status["state"] for status in github.writes("/statuses/")]
+
+
+CHANGES_REPORT = dataclasses.replace(
+    REPORT, merge_verdict={"state": "changes_requested", "failed": [], "vetoed": True}
+)
+
+
+@pytest.mark.parametrize("answer", [502, 429, None])
+def test_a_status_write_that_fails_in_passing_is_sent_again(
+    tmp_path, _hook, _slept, answer
+):
+    """#1529: one bad answer lost the status for good, which blocks a merge
+    that requires it."""
+    github = _Answers(answer)
+    poster = _poster(tmp_path, github, Tokens())
+    assert poster.post(EVENT, CLEAN_REPORT) is False
+    assert _states(github) == ["success", "success"]
+    assert len(github.writes("/reviews")) == 1
+    assert len(_slept) == 1
+    # GitHub took it, so finding the review again sends nothing.
+    assert poster.post(EVENT, CLEAN_REPORT) is True
+    assert len(_states(github)) == 2
+
+
+def test_a_rerun_that_disagrees_replaces_the_old_status(tmp_path, _hook, _slept):
+    github = _Answers(201, 502)
+    poster = _poster(tmp_path, github, Tokens())
+    poster.post(EVENT, CLEAN_REPORT)
+    poster.post(dataclasses.replace(EVENT, rerun=9), CHANGES_REPORT)
+    assert _states(github) == ["success", "failure", "failure"]
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_review_posted_without_its_status_gets_it_on_the_next_post(
+    tmp_path, _hook, recorded
+):
+    """The service died between the two writes: before the status, or
+    before even the review was in the ledger."""
+    github = GitHub()
+    key = post_key(EVENT)
+    if recorded:
+        PostLedger(tmp_path / "posted.json").record(key, 9)
+    poster = _poster(tmp_path, github, Tokens())
+    if not recorded:
+        poster._find = lambda event, marker: 9
+    assert poster.post(EVENT, CLEAN_REPORT) is True
+    assert _states(github) == ["success"]
+    assert github.writes("/reviews") == []
+    assert poster.post(EVENT, CLEAN_REPORT) is True
+    assert len(_states(github)) == 1
+
+
+def test_a_status_the_ledger_cannot_record_does_not_fail_the_post(
+    tmp_path, _hook, capsys
+):
+    github = GitHub()
+    poster = _poster(tmp_path, github, Tokens())
+    record = poster._ledger.record
+
+    def full(key, value):
+        if key.endswith("verdict"):
+            raise OSError("No space left on device")
+        record(key, value)
+
+    poster._ledger.record = full
+    assert poster.post(EVENT, CLEAN_REPORT) is False
+    assert _states(github) == ["success"]
+    assert "status not recorded OSError" in capsys.readouterr().err
+
+
+def test_a_status_token_mint_that_fails_in_passing_is_repeated(tmp_path, _hook, _slept):
+    """The status is the first write that needs this token, so a mint that
+    fails for a moment lost it just as well."""
+    mints = [502, 201]
+
+    class Gateway(GitHub):
+        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+            if not url.endswith("/access_tokens"):
+                return super().request(method, url, headers, body, timeout_s, max_bytes)
+            token = {
+                "token": "ghs_x",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "permissions": {"statuses": "write"},
+            }
+            return HttpResponse(mints.pop(0), {}, json.dumps(token).encode())
+
+    github = Gateway()
+    poster = publisher_from_env(
+        {
+            "ATLAS_GITHUB_APP_ID": "1",
+            "ATLAS_GITHUB_APP_PRIVATE_KEY": "pem",
+            "ATLAS_GITHUB_INSTALLATION_ID": "1",
+            "ATLAS_GITHUB_APP_SLUG": "code-quality-atlas",
+        },
+        frozenset({EVENT.repo}),
+        tmp_path,
+        transport=github,
+        clock=SystemClock(),
+    )
+    poster._status_tokens._encode = lambda claims, key: "jwt"
+    poster._publish_verdict(EVENT, CLEAN_REPORT)
+    assert _states(github) == ["success"]
+    assert mints == []
 
 
 def test_a_refused_status_write_does_not_fail_the_post(tmp_path, _hook):

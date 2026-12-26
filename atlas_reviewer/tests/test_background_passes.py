@@ -33,6 +33,7 @@ from .test_coordinator import (
     EVENT,
     HEAD,
     OLD,
+    OTHER,
     _lenses,
     _sweep_diff_and_trees,
 )
@@ -47,8 +48,9 @@ def _both_passes():
     declares a command to run: the review starts both passes."""
     diff, trees = _sweep_diff_and_trees()
     from atlas_reviewer.bridge import tree_files
+    from atlas_reviewer.bridge_args import Rev
 
-    base, head = tree_files(trees.base), tree_files(trees.head)
+    base, head = tree_files(trees, Rev.BASE), tree_files(trees, Rev.HEAD)
     return diff, SourceTrees(
         source_tarball({**base, **_LINT_WORKFLOW}),
         source_tarball({**head, **_LINT_WORKFLOW}),
@@ -103,6 +105,31 @@ class _RefusedKey(ScriptedLensModel):
 _REFUSED = KeyRefusedError(
     "OpenRouter HTTP 402", review_error="model key out of credit"
 )
+
+
+def test_a_review_unpacks_each_tree_once(tmp_path, monkeypatch):
+    """Issue #1371: two lenses, both passes and the coordinator's own reads
+    each unpacked the trees they needed."""
+    from atlas_reviewer import bridge
+
+    unpacked = []
+    real = bridge.tree_entries
+    diff, trees = _both_passes()
+    monkeypatch.setattr(
+        bridge, "tree_entries", lambda data: unpacked.append(data) or real(data)
+    )
+    models = [ScriptedLensModel([final()] * 4) for _ in range(4)]
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS, OTHER],
+        models[0],
+        pool=2,
+        models=models,
+        diff=diff,
+        the_trees=trees,
+    )
+    assert {lens.lens for lens in result.lenses} == {LENS, OTHER}
+    assert sorted(unpacked) == sorted((trees.base, trees.head))
 
 
 def test_a_halted_review_deletes_both_runners_before_it_returns(tmp_path):

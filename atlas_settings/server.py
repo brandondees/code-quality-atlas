@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The settings page's HTTP server (D90): stdlib `http.server`, no web
-framework — the page's surface is six routes of server-rendered HTML
+framework — the page's surface is a few routes of server-rendered HTML
 with plain form posts, and adding a dependency for that buys nothing.
 
 The handler applies the decided security headers to every response,
@@ -132,6 +132,10 @@ class SettingsServer(ThreadingHTTPServer):
         max_concurrent: int | None = None,
         **kwargs: Any,
     ) -> None:
+        # Read by the base class as it opens the socket. Only an IPv6
+        # address has a colon.
+        if ":" in args[0][0]:
+            self.address_family = socket.AF_INET6
         super().__init__(*args, **kwargs)
         self._slots = threading.BoundedSemaphore(
             self.max_concurrent if max_concurrent is None else max_concurrent
@@ -212,6 +216,9 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
     def do_GET(self) -> None:
         self._handle("GET")
 
+    def do_HEAD(self) -> None:
+        self._handle("HEAD")
+
     def do_POST(self) -> None:
         self._handle("POST")
 
@@ -249,6 +256,8 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
         addr = remote_address(self.client_address)
         if method == "GET":
             return self.app.get(path, query, cookie, addr)
+        if method == "HEAD":
+            return self.app.head(path, query, cookie, addr)
         error = self._read_form_error()
         if error is not None:
             return error
@@ -319,10 +328,12 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
             self.send_header("Location", response.location)
         if response.set_cookie is not None:
             self.send_header("Set-Cookie", response.set_cookie)
+        for name, value in response.headers:
+            self.send_header(name, value)
         # `end_headers` adds the decided security headers, for this
         # response and for every other response the handler sends.
         self.end_headers()
-        if response.body:
+        if response.body and self.command != "HEAD":
             self.wfile.write(response.body)
 
     def end_headers(self) -> None:

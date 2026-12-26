@@ -19,13 +19,13 @@ from atlas_reviewer.installation_store import InstallationStore, InstallationSto
 from atlas_reviewer.tenant_provider import PricingUnknownError
 from atlas_settings.app import LOGIN_LIMIT, WRITE_SESSION_LIMIT
 from atlas_settings.audit import AUDIT_FILE_NAME, AuditLog
-from atlas_settings.checks import REDACTION_GUARD_TEXTS
 from atlas_settings.phrases import (
     ADMIN_REFUSED,
     CONSENT_REFUSED,
     CONSENT_STATEMENT,
     CONSENT_UNCHECKED,
     CSRF_REFUSED,
+    ENDPOINT_REFUSED_PREFIX,
     GATE_REFUSED,
     GITHUB_CHECK_FAILED,
     KEY_REFUSED,
@@ -33,6 +33,7 @@ from atlas_settings.phrases import (
     RATE_LIMITED,
     SESSION_EXPIRED,
     STORE_REFUSED_PREFIX,
+    STORE_UNREAD_PREFIX,
 )
 from atlas_settings.sessions import Session
 
@@ -43,13 +44,14 @@ from .harness import (
     FAKE_KEY,
     GOOD_ENDPOINT,
     GOOD_MODEL,
+    GOOD_VALUES,
     ORG_ACCOUNT_LOGIN,
     OTHER_REPO,
     UNKNOWN_MODEL,
     ZERO_MODEL,
-    _credentials_form,
     build_world,
     default_resolve,
+    form_on,
     sign_in,
 )
 
@@ -277,15 +279,8 @@ def test_a_login_whose_audit_line_cannot_be_written_signs_nobody_in(
 def test_the_settings_page_shows_the_state_without_the_key(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    world.submit("consent", acknowledge="1")
+    world.save_credentials()
     page = world.page_text()
     assert "A key is stored" in page
     # The key is write-only: it never appears again, not even partly.
@@ -356,12 +351,7 @@ def test_a_write_past_the_session_allowance_answers_429(tmp_path: Path) -> None:
     # before the CSRF check — so the allowance is spent either way.
     for _ in range(WRITE_SESSION_LIMIT):
         world.app.post("/settings/consent", {"csrf": "wrong"}, world.cookie, "1.2.3.4")
-    response = world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    response = world.submit("consent", acknowledge="1")
     assert response.status == 429
     assert RATE_LIMITED in response.body.decode()
 
@@ -419,28 +409,16 @@ def test_a_refused_write_shows_the_verified_allowlist_count(
     write)."""
     world = build_world(tmp_path)
     sign_in(world)
-    response = world.app.post(
-        "/settings/consent", {"csrf": world.csrf()}, world.cookie, "1.2.3.4"
-    )
+    response = world.submit("consent")
     assert response.status == 400
-    assert "1 repo(s) on the reviewer's allowlist" in response.body.decode()
+    assert "1 repository on the reviewer's allowlist" in response.body.decode()
 
 
 def test_credentials_missing_a_field_refuse_with_the_prefill(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    response = world.app.post(
-        "/settings/credentials",
-        {"csrf": world.csrf(), "base_url": GOOD_ENDPOINT, "key": FAKE_KEY},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
+    response = world.submit("credentials", base_url=GOOD_ENDPOINT, key=FAKE_KEY)
     assert response.status == 400
     assert "are all required" in response.body.decode()
     # The typed endpoint is kept in the form; the key is not echoed.
@@ -452,19 +430,14 @@ def test_an_unconfigured_store_refuses_the_consent_write(tmp_path: Path) -> None
     world = build_world(tmp_path)
     sign_in(world)
     world.app.store = InstallationStore.open(world.state_dir, {})
-    response = world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    response = world.submit("consent", acknowledge="1")
     assert response.status == 503
     assert STORE_REFUSED_PREFIX in response.body.decode()
     # The store refusal is a refusal render like the others: it shows
     # the coverage count the request's own gate check just verified,
     # not a hardcoded zero (kills the keep-the-zero mutant on the
     # store-refusal path).
-    assert "1 repo(s) on the reviewer's allowlist" in response.body.decode()
+    assert "1 repository on the reviewer's allowlist" in response.body.decode()
 
 
 def test_a_store_write_error_refuses_the_consent_write(tmp_path: Path) -> None:
@@ -475,12 +448,7 @@ def test_a_store_write_error_refuses_the_consent_write(tmp_path: Path) -> None:
         raise InstallationStoreError("the write did not land")
 
     world.app.store.record_consent = explode  # type: ignore[method-assign]
-    response = world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    response = world.submit("consent", acknowledge="1")
     assert response.status == 503
     assert STORE_REFUSED_PREFIX in response.body.decode()
 
@@ -554,15 +522,8 @@ def test_the_saved_time_falls_back_to_the_record(tmp_path: Path) -> None:
     claiming "not on record" (kills the drop-the-fallback mutant)."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    world.submit("consent", acknowledge="1")
+    world.save_credentials()
     world.app.audit = AuditLog(world.state_dir / "other-audit.jsonl", world.clock.now)
     assert "Credentials last saved: 2026-11-19 12:00:00 UTC." in world.page_text()
 
@@ -576,18 +537,8 @@ def test_a_key_colliding_with_the_controller_text_is_an_intake_refusal(
     form (kills the store-refusal-shape mutant)."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    response = world.app.post(
-        "/settings/credentials",
-        _credentials_form(world, key=REDACTION_GUARD_TEXTS[0][:12]),
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
+    response = world.save_credentials(key="installation")
     assert response.status == 400
     assert KEY_REFUSED in response.body.decode()
     assert "the installation store refused" not in response.body.decode()
@@ -599,11 +550,47 @@ def test_a_key_colliding_with_the_controller_text_is_an_intake_refusal(
 # ---- consent --------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "key", ["   ", "\u201csk-key\u201d", "sk\nkey-0123456789", "k" * 4097]
+)
+def test_a_key_no_review_could_use_is_refused_and_keeps_the_rest(
+    tmp_path: Path, key: str
+) -> None:
+    """Issue #1388: this is the only moment to catch a bad paste, since the
+    page makes no test call."""
+    world = build_world(tmp_path)
+    sign_in(world)
+    world.submit("consent", acknowledge="1")
+    response = world.save_credentials(key=key)
+    page = response.body.decode()
+    assert response.status == 400
+    assert STORE_REFUSED_PREFIX not in page
+    assert key not in page
+    fields = form_on(page, "credentials").fields
+    assert (fields["base_url"], fields["model"]) == (GOOD_ENDPOINT, GOOD_MODEL)
+    assert fields["key"] == ""
+    record = world.app.store.load("42")
+    assert record is not None and not record.has_credentials
+
+
+def test_a_key_is_stored_without_the_white_space_of_its_paste(tmp_path: Path) -> None:
+    world = build_world(tmp_path)
+    sign_in(world)
+    world.submit("consent", acknowledge="1")
+    assert world.save_credentials(key=f" {FAKE_KEY}\n").status == 303
+    record = world.app.store.load("42")
+    assert record is not None and record.key == FAKE_KEY
+
+
 def test_saving_credentials_without_consent_stores_nothing(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
+    # Forged: the page shows no credentials form before the consent.
     response = world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
+        "/settings/credentials",
+        {"csrf": world.csrf(), **GOOD_VALUES["credentials"]},
+        world.cookie,
+        "1.2.3.4",
     )
     assert response.status == 403
     assert CONSENT_REFUSED in response.body.decode()
@@ -613,9 +600,7 @@ def test_saving_credentials_without_consent_stores_nothing(tmp_path: Path) -> No
 def test_the_consent_checkbox_is_required(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    response = world.app.post(
-        "/settings/consent", {"csrf": world.csrf()}, world.cookie, "1.2.3.4"
-    )
+    response = world.submit("consent")
     assert response.status == 400
     assert CONSENT_UNCHECKED in response.body.decode()
     assert world.app.store.load("42") is None
@@ -624,12 +609,7 @@ def test_the_consent_checkbox_is_required(tmp_path: Path) -> None:
 def test_consent_is_recorded_before_credentials_are_usable(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    consented = world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    consented = world.submit("consent", acknowledge="1")
     assert consented.status == 303
     record = world.app.store.load("42")
     assert record is not None
@@ -645,15 +625,8 @@ def test_consent_is_recorded_before_credentials_are_usable(tmp_path: Path) -> No
 def test_credentials_save_end_to_end(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    saved = world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    world.submit("consent", acknowledge="1")
+    saved = world.save_credentials()
     assert saved.status == 303
     record = world.app.store.load("42")
     assert record is not None
@@ -679,12 +652,7 @@ def test_credentials_save_end_to_end(tmp_path: Path) -> None:
 def test_a_store_failure_names_itself_and_changes_nothing(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
     # The CSRF token was captured while the store still answered.
     csrf = world.csrf()
     # Break the store the way a missing key breaks it: a fresh store
@@ -704,7 +672,8 @@ def test_a_store_failure_names_itself_and_changes_nothing(tmp_path: Path) -> Non
         "1.2.3.4",
     )
     assert response.status == 503
-    assert "the installation store refused the change" in response.body.decode()
+    page = response.body.decode()
+    assert STORE_UNREAD_PREFIX in page and "nothing was changed" in page
     # The consent record stands; the refused credentials stored nothing.
     working = InstallationStore.open(
         world.state_dir, {"ATLAS_INSTALLATION_STORE_KEY": world.store_key}
@@ -723,12 +692,7 @@ def test_an_audit_failure_after_the_save_answers_the_audit_gap_page(
     reads as if the save failed, and never an unhandled crash."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
 
     class UnwritableAudit(AuditLog):
         def record(
@@ -743,9 +707,7 @@ def test_an_audit_failure_after_the_save_answers_the_audit_gap_page(
     world.app.audit = UnwritableAudit(
         world.state_dir / AUDIT_FILE_NAME, world.clock.now
     )
-    response = world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    response = world.save_credentials()
     assert response.status == 500
     assert "was applied but could not be recorded" in response.body.decode()
     # The key is in fact stored: the write landed before the audit gap.
@@ -765,12 +727,7 @@ def test_hostile_endpoints_are_refused_by_the_real_egress_check(
     every hostile host refuses before any connection."""
     world = build_world(tmp_path, resolve=None)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
     # The non-https and userinfo shapes are refused by the URL-level
     # half, deterministically, in test_checks (a resolver that would
     # allow anything still refuses them); this flow pins the
@@ -781,16 +738,25 @@ def test_hostile_endpoints_are_refused_by_the_real_egress_check(
         "https://169.254.169.254/latest",  # the metadata service
         "https://[::1]:8443/v1",  # IPv6 loopback
     ):
-        response = world.app.post(
-            "/settings/credentials",
-            _credentials_form(world, endpoint=endpoint),
-            world.cookie,
-            "1.2.3.4",
-        )
+        response = world.save_credentials(endpoint=endpoint)
         assert response.status == 400, (endpoint, response.status)
         assert "the endpoint was refused" in response.body.decode()
         record = world.app.store.load("42")
         assert record is None or not record.has_credentials
+
+
+def test_a_url_that_does_not_parse_is_a_refusal_the_admin_can_read(
+    tmp_path: Path,
+) -> None:
+    """Issue #1399: a mistyped IPv6 address was an internal error."""
+    world = build_world(tmp_path)
+    sign_in(world)
+    world.submit("consent", acknowledge="1")
+    response = world.save_credentials(endpoint="https://[::1/x")
+    assert response.status == 400
+    assert ENDPOINT_REFUSED_PREFIX in response.body.decode()
+    record = world.app.store.load("42")
+    assert record is not None and not record.has_credentials
 
 
 def test_an_allowlisted_shape_endpoint_passes_the_guard(tmp_path: Path) -> None:
@@ -800,33 +766,16 @@ def test_an_allowlisted_shape_endpoint_passes_the_guard(tmp_path: Path) -> None:
     resolution."""
     world = build_world(tmp_path, resolve=default_resolve)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    saved = world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    world.submit("consent", acknowledge="1")
+    saved = world.save_credentials()
     assert saved.status == 303
 
 
 def test_an_unknown_model_is_refused(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    response = world.app.post(
-        "/settings/credentials",
-        _credentials_form(world, model=UNKNOWN_MODEL),
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
+    response = world.save_credentials(model=UNKNOWN_MODEL)
     assert response.status == 400
     assert "the model was refused" in response.body.decode()
     record = world.app.store.load("42")
@@ -836,18 +785,8 @@ def test_an_unknown_model_is_refused(tmp_path: Path) -> None:
 def test_a_zero_priced_model_is_allowed(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    saved = world.app.post(
-        "/settings/credentials",
-        _credentials_form(world, model=ZERO_MODEL),
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
+    saved = world.save_credentials(model=ZERO_MODEL)
     assert saved.status == 303
     record = world.app.store.load("42")
     assert record is not None
@@ -862,15 +801,8 @@ def test_a_price_table_read_failure_refuses_the_model(tmp_path: Path) -> None:
 
     world = build_world(tmp_path, validate_model=broken_table)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    response = world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    world.submit("consent", acknowledge="1")
+    response = world.save_credentials()
     assert response.status == 400
     assert "the model was refused" in response.body.decode()
 
@@ -884,6 +816,7 @@ def test_sign_in_is_rate_limited_per_ip(tmp_path: Path) -> None:
         world.app.get("/login", "", "", "9.9.9.9")
     limited = world.app.get("/login", "", "", "9.9.9.9")
     assert limited.status == 429
+    assert limited.headers == (("Retry-After", "300"),)
     # A different IP still gets through.
     assert world.app.get("/login", "", "", "8.8.8.8").status == 302
 
@@ -896,12 +829,7 @@ def test_a_refused_credentials_submit_refills_the_typed_fields(
     the key itself is never echoed back (kills the blank-form mutant)."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
     csrf = world.csrf()
     response = world.app.post(
         "/settings/credentials",
@@ -929,12 +857,7 @@ def test_the_refusal_prefill_never_carries_url_userinfo(tmp_path: Path) -> None:
     returned the typed credential in the endpoint field)."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
     csrf = world.csrf()
     missing_model = world.app.post(
         "/settings/credentials",
@@ -1005,7 +928,7 @@ def test_a_read_only_state_volume_is_the_store_unavailable_refusal(
     monkeypatch.setattr(store_module, "make_private_dirs", no_dirs)
     refused = world.app.get("/settings", "", world.cookie, "1.2.3.4")
     assert refused.status == 503
-    assert STORE_REFUSED_PREFIX in refused.body.decode()
+    assert STORE_UNREAD_PREFIX in refused.body.decode()
     assert "cannot be locked" in refused.body.decode()
 
 
@@ -1018,20 +941,13 @@ def test_a_store_write_error_keeps_the_typed_endpoint_and_model(
     the form on the store-refusal path)."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
 
     def explode(*args: object, **kwargs: object) -> object:
         raise InstallationStoreError("the write did not land")
 
     world.app.store.store_credentials = explode  # type: ignore[method-assign]
-    response = world.app.post(
-        "/settings/credentials", _credentials_form(world), world.cookie, "1.2.3.4"
-    )
+    response = world.save_credentials()
     assert response.status == 503
     assert STORE_REFUSED_PREFIX in response.body.decode()
     assert 'value="https://api.example.com/v1"' in response.body.decode()

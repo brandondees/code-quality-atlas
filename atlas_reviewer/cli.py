@@ -40,7 +40,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import Any, TextIO
 
 from atlas_reviewer import audit_fixture, repo_audit, skip_causes
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
@@ -211,6 +211,7 @@ from atlas_reviewer.http import (
     DEFAULT_MAX_BYTES,
     UrllibStreamingTransport,
     UrllibTransport,
+    usable_key,
 )
 from atlas_reviewer.installation_store import TenantCredentials
 from atlas_reviewer.instrumented import InstrumentedGitHub
@@ -577,6 +578,13 @@ def _require_env(env: Mapping[str, str], name: str) -> str:
     return value
 
 
+def _model_key(env: Mapping[str, str]) -> str:
+    try:
+        return usable_key(_require_env(env, ENV_OPENROUTER_KEY))
+    except ValueError as exc:
+        raise UsageError(f"{ENV_OPENROUTER_KEY}: {exc}") from None
+
+
 def _installation_id(env: Mapping[str, str]) -> int:
     raw = _require_env(env, ENV_INSTALLATION_ID)
     if not (raw.isascii() and raw.isdigit() and int(raw) > 0):
@@ -634,7 +642,7 @@ def _select_provider(
         provider = args.tenant_factory(route, limits)
         telemetry.span("model preflight", "price table", provider.preflight)
         return provider
-    provider = openrouter(_require_env(env, ENV_OPENROUTER_KEY), limits)
+    provider = openrouter(_model_key(env), limits)
     if isinstance(provider, OpenRouterProvider):
         provider.key_ceiling = _key_ceiling(args, env)
         provider.configure(
@@ -1148,6 +1156,7 @@ class _DryRunLensModel:
     confirming every prior finding by silence."""
 
     name = "dry-run"
+    timeout_s: float | None = None
 
     def worst_case_usd(self, request: TurnRequest) -> Decimal:
         return Decimal("0.01")
@@ -1578,7 +1587,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             def live_model() -> LensModel:
                 adapter = _live_lens_model(provider, limits)
                 live_models.append(adapter)
-                return cast(LensModel, adapter)
+                return adapter
 
             lens_model = live_model()
             model_factory = live_model
@@ -3673,7 +3682,7 @@ def _self_test_keys(env: Mapping[str, str]) -> list[_SelfTestKey] | None:
     unreadable."""
     document = env.get(ENV_SELF_TEST_KEYS, "")
     if not document:
-        key = env.get(ENV_OPENROUTER_KEY, "")
+        key = env.get(ENV_OPENROUTER_KEY, "").strip()
         return [_SelfTestKey("default", KIND_OPENROUTER, key)] if key else []
     try:
         return [
@@ -5539,7 +5548,7 @@ def _bench_provider(
     carries out of the preflight are the review's own, a fail-safe that
     caps any call made before its step's own sized budget is installed;
     the sizing pass installs that budget before the step's first call."""
-    key = _require_env(run.env, ENV_OPENROUTER_KEY)
+    key = _model_key(run.env)
     if openrouter_factory is not None:
         provider = openrouter_factory(key, CallLimits())
         # The production factory builds the provider without a model (the

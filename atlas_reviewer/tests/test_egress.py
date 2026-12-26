@@ -18,6 +18,7 @@ from atlas_reviewer.egress import (
     EgressRefused,
     Pinned,
     PinnedHTTPSConnection,
+    RequestNotSent,
     TenantEndpointTransport,
     blocked_reason,
     check_url,
@@ -82,6 +83,7 @@ def test_every_blocked_ipv4_range_is_refused_by_name(address):
         "fd00::1",
         "fe80::1",
         "febf::1",
+        "fec0::1",
         "ff01::1",
         "ff0e::1",
     ],
@@ -128,6 +130,7 @@ def test_the_blocked_set_names_the_plans_required_ranges():
         "2002::/16",
         "fc00::/7",
         "fe80::/10",
+        "fec0::/10",
         "ff00::/8",
     ):
         wanted = ipaddress.ip_network(required)
@@ -221,6 +224,24 @@ def test_a_host_that_does_not_resolve_refuses_with_the_reason_named(
     assert "does not resolve" in str(exc.value)
 
 
+def test_a_lookup_that_failed_for_now_is_an_unsent_request_to_a_call(monkeypatch):
+    """A busy resolver is no verdict on the address: the settings page still
+    refuses it, and a model call may be tried again."""
+
+    def busy(*_args, **_kw):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure")
+
+    monkeypatch.setattr("atlas_reviewer.egress.socket.getaddrinfo", busy)
+    with pytest.raises(EgressRefused):
+        resolve_and_check("api.example.invalid", 443)
+    with pytest.raises(BoundaryError, match="does not resolve") as exc:
+        TenantEndpointTransport(1024).request(
+            "POST", "https://api.example.invalid/v1", {}, b"{}", 30.0
+        )
+    assert isinstance(exc.value, RequestNotSent)
+    assert not isinstance(exc.value, EgressRefused)
+
+
 def test_an_empty_host_refuses():
     with pytest.raises(EgressRefused):
         resolve_and_check("", 443)
@@ -241,6 +262,34 @@ def test_an_empty_host_refuses():
 def test_a_non_https_or_hostless_url_is_refused_at_the_url_level(url):
     with pytest.raises(EgressRefused):
         check_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"https://{'a' * 64}.example/",
+        "https://a..b/",
+        "https://h.example:99999/x",
+        "https://h.example:port/x",
+        "https://[::1/x",
+        "https://h\0.example/x",
+        "https://localhost\0.example/x",
+        "https://h .example/x",
+    ],
+)
+def test_a_malformed_url_is_a_named_refusal_that_sends_nothing(url):
+    """Issue #1399: through the real resolver step, so a name it can't even
+    encode is a refusal too, and the URL's own text is in no message."""
+
+    def connect(*_args):
+        raise AssertionError("a refused URL reached the connect")
+
+    with pytest.raises(EgressRefused, match="egress refused") as exc:
+        TenantEndpointTransport(1024, connect=connect).request(
+            "POST", url, {}, b"{}", 30.0
+        )
+    assert type(exc.value) is EgressRefused, "refused before any lookup"
+    assert not any(part in str(exc.value) for part in ("example", "99999", "port/"))
 
 
 def test_an_https_url_with_a_host_passes_the_url_level_check():
