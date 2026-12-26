@@ -213,6 +213,7 @@ def test_is_no_findings_true_for_observed_formattings(text):
         # The sentence goes on to report one (#1441).
         "No findings on concurrency, but the SQL is injectable: Blocker",
         "No findings on naming, one on SQL (blocker).",
+        "No findings on naming, but the retry loop drops errors (major issue).",
         "No findings on naming, but the SQL is injectable: major.",
         "No findings on naming, but the SQL is injectable: blocker in line 3.",
         "No findings: nothing here is slow but the SQL is Major",

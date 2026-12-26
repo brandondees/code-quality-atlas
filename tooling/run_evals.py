@@ -332,10 +332,11 @@ class ScenarioRun:
 _SEVERITY = r"(?:blocker|major|minor|nit)s?\b"
 # A severity used as a label. In lower case the words are ordinary ones ("a
 # minor refactor") unless they follow a colon or an opening bracket, where
-# "minor version bump" is still an adjective.
+# "minor version bump" is still an adjective and "(major issue)" is not.
 _SEVERITY_LABEL = re.compile(
     r"\b(?:Blocker|Major|Minor|Nit|BLOCKER|MAJOR|MINOR|NIT)s?\b"
-    r"|[:(\[]\s*(?:(?:blocker|nit)s?\b|(?:major|minor)s?\b(?!-?\s*\w))"
+    r"|[:(\[]\s*(?:(?:blocker|nit)s?\b|(?:major|minor)s?\b"
+    r"(?!-?\s*(?!(?:issue|finding|bug|defect|problem|flaw|risk)s?\b)\w))"
 )
 _SEVERITIES = (
     rf"{_SEVERITY}(?:(?:\s*[,/]\s*|\s+)(?:(?:or|and|nor)\s+)?{_SEVERITY})*"

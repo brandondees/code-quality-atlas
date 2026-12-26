@@ -172,9 +172,15 @@ class CitedFinding:
 # unless its own clause says where the sweep looked or what is safe.
 _SIBLING_NONE = re.compile(r"\W*(?:none|no (?:other|further)|nothing)\b", re.IGNORECASE)
 _SIBLING_CLAUSE = re.compile(r"[:;.](?=\s)")
+_LOOKED = r"\b(?:checked|searched|swept|scanned|reviewed|read|looked)\b"
+# "searched: app.py:40, app.py:52" is one clause.
+_SIBLING_LOOKED_LABEL = re.compile(rf"({_LOOKED}):(?=\s)", re.IGNORECASE)
 _SIBLING_LOOKED = re.compile(
-    r"^\W*(?:(?:i|we|also|only)\s+)?"
-    r"(?:checked|searched|swept|scanned|reviewed|read|looked)\b"
+    rf"^\W*(?:(?:i|we|also|only)\s+)?{_LOOKED}"
+    # "checked lines 40 and 52, both share the bug" names two siblings, and
+    # "checked lines 40 and 52 for the same bug" none.
+    r"(?!(?:(?!\bfor\b).)*\b(?:same|shares?|bugs?|broken|unguarded|missing|lacks?"
+    r"|fails?|(?:not|never)\s+(?:yet\s+)?guarded|(?:is|are)n['\u2019]t\s+guarded)\b)"
     # "lines 10 and 20 are guarded", and never "are never guarded".
     r"|^(?!.*(?:\b(?:not|never|none|neither|nor|no)\b|n['\u2019]t\b))"
     r".*(?:\b(?:all|both|each|is|are)(?:\s+\w+)?\s+|^\W*)"
@@ -219,6 +225,7 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
             continue
         note = item.siblings
         if _SIBLING_NONE.match(note):
+            note = _SIBLING_LOOKED_LABEL.sub(r"\1", note)
             clauses = _SIBLING_CLAUSE.split(note)[1:]
             note = "; ".join(c for c in clauses if not _SIBLING_LOOKED.search(c))
         seen: set[tuple[str, int]] = set()
