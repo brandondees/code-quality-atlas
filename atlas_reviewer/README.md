@@ -421,14 +421,14 @@ on one delivery — the admission read and, when a review is running, the
 classification — share one overall read budget, so however many run they
 cannot together hold the handler past GitHub's response window.
 
-Only these three keys are read at admission. The repo's two post settings
+Six keys are read at admission: these three and the three requester
+settings (`review_requesters:`, `review_request_actions:`,
+`review_request_teams:`). The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
-are read from the same default branch, at post time. The file's
-review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
-`review_grounding_budget_seconds:`, `review_model_tier:`,
-`review_strong_paths:`, `review_fast_paths:`, `review_mode:`, `review_deep_paths:`, `review_sibling_search:`, `review_lens_include:`,
-`review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
-`review_generated_files:`) are the review child's, read from the
+are read from the same default branch, at post time.
+[`docs/review-md-settings.md`](../docs/review-md-settings.md) lists every
+key with its values, its default and the branch it is read from. The file's
+review-side settings are the review child's, read from the
 merge-base
 tree it already fetches through the shared parse module
 (`repo_config.py`, config slice S1); an unknown key — including a

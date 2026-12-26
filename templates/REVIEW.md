@@ -249,6 +249,11 @@ reviewing session doesn't have it, the reviewer says so and falls back to
 
 ## Per-review ceiling
 
+Every setting line that the reviewer service reads from this file is listed,
+with its values, its default and when a change takes effect, in
+<https://github.com/brandondees/code-quality-atlas/blob/main/docs/review-md-settings.md>.
+The sections below explain the ones most repos need.
+
 Beside the prose policy, this file carries one machine setting the reviewer
 service parses: a `review_ceiling_usd:` line sets the repo's per-review
 dollar ceiling for the agentic review, overriding the deployment's `$10`
