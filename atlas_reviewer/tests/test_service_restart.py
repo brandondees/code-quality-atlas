@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: MIT
+"""What a restart does with the reviews the dead process left."""
+
+import time
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from atlas_reviewer.clock import SystemClock
+from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.ledger import FileLedger
+from atlas_reviewer.service import Worker, _admit_to_queue
+from atlas_reviewer.service_admit import Admitted
+from atlas_reviewer.service_queue import Board, JobState
+from atlas_reviewer.service_run import ReviewRun, run_dir
+from atlas_reviewer.telemetry import Telemetry
+
+from .crowded_board import MINE, NEXT, at
+from .test_service_receive import (
+    REPORT,
+    _append_events,
+    _config,
+    _progress_record,
+    _run_start_record,
+    _spend,
+)
+
+
+class _Statuses:
+    def __init__(self) -> None:
+        self.told: list[tuple[str, str]] = []
+
+    def publish(self, event, phase, reason="", *, covered_by_post=False) -> str:
+        self.told.append((event.head_sha, phase))
+        return ""
+
+
+def _left_run(root: Path, event: PrEvent) -> Path:
+    """A run directory as a killed process leaves it: what it spent, and a
+    runner it could not verify gone."""
+    directory = run_dir(root, event)
+    (directory / "state").mkdir(parents=True)
+    _append_events(
+        directory / "events.jsonl", _run_start_record(), _progress_record("2.20", 7)
+    )
+    (directory / "state" / "runners.ledger").write_text(
+        "cqa-rev-pr7-left sprites2\n", encoding="utf-8"
+    )
+    return directory
+
+
+def _booted(root: Path, board: Board, ran: list[str], **options) -> Worker:
+    """The worker threads started, and stopped once the queue is empty."""
+
+    def runner(event, cancel):
+        ran.append(event.head_sha)
+        return ReviewRun(False, error="not run here")
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        state_root=root,
+        spend=_spend(root),
+        **options,
+    )
+    worker.start()
+    try:
+        assert _until(
+            lambda: all(
+                state not in (JobState.QUEUED, JobState.RUNNING)
+                for _sha, state in board.states()
+            )
+        )
+    finally:
+        worker.stop()
+    return worker
+
+
+def _until(condition) -> bool:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_a_review_superseded_before_the_crash_is_cleared_at_boot(tmp_path):
+    """#1467: no worker ever saw the job again, so its spend was not
+    booked, its runner was in no ledger the sweep reads, and its directory
+    stayed."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+    assert board.claim() is not None
+    left = _left_run(tmp_path, MINE)
+    board.enqueue(NEXT, at=at(2))
+    ran: list[str] = []
+    statuses = _Statuses()
+    _booted(tmp_path, Board(tmp_path / "queue.json"), ran, status=statuses)
+    assert ran == [NEXT.head_sha]
+    assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")
+    assert FileLedger(tmp_path / "runners.ledger").backends() == {
+        "cqa-rev-pr7-left": "sprites2"
+    }
+    assert not left.exists()
+    # Its check run would stay in progress for good.
+    assert (MINE.head_sha, "superseded") in statuses.told
+
+
+def test_a_directory_left_between_the_settle_and_its_removal_goes_at_boot(tmp_path):
+    """The spend was booked before that settle, and is not booked again."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+    job = board.claim()
+    assert job is not None
+    left = _left_run(tmp_path, MINE)
+    board.settle(job, JobState.FAILED)
+    for _boot in range(2):
+        _booted(tmp_path, Board(tmp_path / "queue.json"), [])
+        assert not left.exists()
+        assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")
+        _left_run(tmp_path, MINE)
+    assert "cqa-rev-pr7-left" in FileLedger(tmp_path / "runners.ledger").backends()
+
+
+@pytest.mark.parametrize("publishes", [False, True])
+def test_a_kept_draft_survives_a_restart_when_nothing_is_published(tmp_path, publishes):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+    job = board.claim()
+    assert job is not None
+    left = _left_run(tmp_path, MINE)
+    board.settle(job, JobState.DONE)
+    publisher = (lambda event, report: False) if publishes else None
+    _booted(tmp_path, Board(tmp_path / "queue.json"), [], publisher=publisher)
+    assert left.exists() is not publishes
+
+
+def test_a_review_a_push_replaced_after_the_crash_is_booked_too(tmp_path):
+    """The restart queued the head again, so a push that replaces it before
+    its claim settles it with no worker to book what the dead run spent."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+    assert board.claim() is not None
+    left = _left_run(tmp_path, MINE)
+    board = Board(tmp_path / "queue.json")
+    assert board.states() == ((MINE.head_sha, JobState.QUEUED),)
+    worker = Worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT),
+        Telemetry(SystemClock()),
+        state_root=tmp_path,
+        spend=_spend(tmp_path),
+    )
+    _admit_to_queue(
+        Admitted(NEXT, at(2)),
+        _config(tmp_path),
+        board,
+        worker=worker,
+        classifier=None,
+        telemetry=None,
+    )
+    assert not left.exists()
+    assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")

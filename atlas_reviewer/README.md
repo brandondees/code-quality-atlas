@@ -1095,6 +1095,12 @@ the day the retry is admitted under — the same safe direction. A crash
 whose run directory holds no readable progress figure records nothing,
 and the gap is named on the recovery's telemetry.
 
+A review that a newer push had superseded when the process died, or one
+that died between its settle and the removal of its run directory, is not
+run again. At boot its spend is booked, once, whatever day it is, its
+runner records go to the ledger `sweep` reads, and the directory goes. A
+service that posts nothing keeps the directory of a finished review.
+
 **Where the total lives.** One append-only
 `<state dir>/spend/<owner>-<repo>-<UTC date>.jsonl` file per repo per
 UTC day, where the owner and repo segments are percent-encoded with every

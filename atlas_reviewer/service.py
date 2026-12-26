@@ -1823,9 +1823,13 @@ def _backfill_crashed_spend(
     state_root: Path,
     event: PrEvent,
     telemetry: Telemetry | None,
+    *,
+    maybe_booked: bool = False,
 ) -> None:
     """Backfill one crashed attempt's committed spend onto the day's
-    ledger (r1 review of #773, M1).
+    ledger (r1 review of #773, M1). ``maybe_booked`` says the attempt may
+    have settled in the ordinary way, so a record that is already there,
+    or no figure, is no news.
 
     A review whose process died before the worker could settle it never
     reached the settle-time spend recording, so its committed spend --
@@ -1857,6 +1861,8 @@ def _backfill_crashed_spend(
     evidence = last_run_progress(*paths)
     fields: dict[str, str | int] = dict(_fields(event))
     if evidence is None:
+        if maybe_booked:
+            return
         _record(
             telemetry,
             "crashed spend",
@@ -1919,6 +1925,8 @@ def _backfill_crashed_spend(
         _record(telemetry, "crashed spend", fields, error=gap)
         return
     if not appended:
+        if maybe_booked:
+            return
         fields["measured"] = "already recorded"
     _record(telemetry, "crashed spend", fields, error=note)
 
@@ -2074,10 +2082,37 @@ class Worker:
         )
 
     def start(self) -> None:
+        superseded = self._clear_left_runs()
         for index in range(self._concurrency):
-            thread = threading.Thread(target=self._loop, name=f"atlas-review-{index}")
+            thread = threading.Thread(
+                target=self._loop,
+                args=(superseded if index == 0 else (),),
+                name=f"atlas-review-{index}",
+            )
             thread.start()
             self._threads.append(thread)
+
+    def _clear_left_runs(self) -> tuple[Job, ...]:
+        """Clear the run directories of ended jobs that a dead process left
+        behind (#1467), before any worker can use one again: a review that
+        was superseded and had not stopped yet, or one that died between
+        its settle and the removal. No worker sees such a job again, and
+        its directory holds the only record of what it spent and of a
+        runner it could not delete.
+
+        A service that posts nothing keeps a finished review's directory
+        on purpose (`_publish`). Returns the superseded jobs, whose pull
+        requests still have to be told."""
+        superseded = []
+        for job in self._board.ended():
+            if job.state is JobState.DONE and self._publisher is None:
+                continue
+            if not run_dir(self._state_root, job.event).is_dir():
+                continue
+            self._book_and_drop(job)
+            if job.state is JobState.SUPERSEDED:
+                superseded.append(job)
+        return tuple(superseded)
 
     def stop(self, timeout: float = CLEANUP_WAIT_S) -> None:
         """Cancel an in-flight review so its child can delete the Sprite,
@@ -2167,7 +2202,11 @@ class Worker:
         )
         self._status_update(job.event, service_status.FAILED, service_status.CRASH_LOOP)
 
-    def _loop(self) -> None:
+    def _loop(self, superseded: Sequence[Job] = ()) -> None:
+        for job in superseded:
+            # A log that can't be written must not end the worker.
+            with contextlib.suppress(Exception):
+                self._note(job, JobState.SUPERSEDED, _fields(job.event))
         while not self._stop.is_set():
             if self._draining.is_set():
                 # Nothing is claimed while draining, so the wait below
@@ -3374,8 +3413,21 @@ class Worker:
         if stored is not JobState.SUPERSEDED:
             return
         self._forget_head_cause(job)
-        self._drop_run_dir(job)
+        self._book_and_drop(job)
         self._note(job, stored, _fields(job.event))
+
+    def _book_and_drop(self, job: Job) -> None:
+        """Remove the run directory of a job that may have ended without
+        `_cost_event`: its spend is booked first, once, because the
+        directory is the only record of it."""
+        _backfill_crashed_spend(
+            self._spend,
+            self._state_root,
+            job.event,
+            self._telemetry,
+            maybe_booked=True,
+        )
+        self._drop_run_dir(job)
 
     def _drop_run_dir(self, job: Job) -> None:
         path = run_dir(self._state_root, job.event)

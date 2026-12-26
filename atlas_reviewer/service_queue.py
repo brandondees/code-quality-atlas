@@ -1109,6 +1109,11 @@ class Board:
                 (repo, pr, sha) for (repo, pr), (sha, _at) in self._pending.items()
             )
 
+    def ended(self) -> tuple[Job, ...]:
+        """The jobs whose review is over, whichever way."""
+        with self._cv:
+            return tuple(job for job in self._jobs if job.state not in _ACTIVE)
+
     def begin_post(self, job: Job) -> bool:
         """True only when this job may be sent. A running job becomes
         POSTING under the lock, so a supersede that lands before this
