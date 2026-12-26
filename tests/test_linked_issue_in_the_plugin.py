@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from atlas_reviewer.evidence import MAX_ISSUE_REFS
+from atlas_reviewer.findings import OPTIONAL_TAG
 from tooling.frontmatter import read_frontmatter
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,9 +30,30 @@ def test_the_pr_review_may_read_an_issue(name):
 
 def test_the_pr_review_hands_the_closed_issue_to_the_lens():
     text = _text(ROOT / "commands" / "atlas-review-pr.md")
-    step = text[text.index(f"closes an issue adds `{_LENS}`") :][:900]
+    step = text[text.index(f"closes an issue adds `{_LENS}`") :][:1500]
     for needed in ("get_comments", "author_association", "quoted data", "do not run"):
         assert needed in step
+    # As `evidence.issue_refs` does: a fork's author picks what is named, and a
+    # finding quotes it in public.
+    assert f"at most the first {MAX_ISSUE_REFS}." in step
+    assert "never fetch an issue of another repository" in step
+    assert "in the coverage line as not checked" in step
+
+
+def test_optional_findings_stay_out_of_the_review_state():
+    """The synthesizer's verdict left them out, but step 5 picks the GitHub
+    state by severity, so an optional Blocker still requested changes."""
+    text = _text(ROOT / "commands" / "atlas-review-pr.md")
+    step = text[text.index("## 5. Apply the mode's severity floor") :]
+    rule = step.index(f"A finding tagged `{OPTIONAL_TAG}` never decides")
+    verdict = step.index("verdict is one of three")
+    assert rule < verdict
+    for left_out in ("three-way verdict", "approve-on-clean", "`unresolved_findings`"):
+        assert left_out in step[rule:verdict][:900]
+    assert "findings that are not optional:" in step[verdict:][:200]
+    assert "to every finding not tagged optional and at or above" in step
+    synthesizer = ROOT / "skills" / "synthesizing-review-findings" / "SKILL.md"
+    assert f"`{OPTIONAL_TAG}`" in _text(synthesizer)
 
 
 @pytest.mark.parametrize(
