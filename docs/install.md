@@ -206,7 +206,8 @@ the collapsed form by re-enabling its account skills or re-running
 If you stay on an interactive install and don't want to enable auto-update,
 [`../tooling/keep-plugin-current.sh`](../tooling/keep-plugin-current.sh) refreshes
 the marketplace clone and updates **every** recorded install at its own scope (user,
-project, local), saying for each whether it moved. With no install it does nothing.
+project, local), saying for each whether it moved, or that it cannot tell (a plugin
+whose marketplace entry names another repo). With no install it does nothing.
 While the known limit above stands, that leaves an installed copy of this plugin as it
 was, and the reinstall there is what moves it. It reads the installs from
 `~/.claude/plugins/installed_plugins.json`, so new projects are picked up automatically. A Claude restart still applies the

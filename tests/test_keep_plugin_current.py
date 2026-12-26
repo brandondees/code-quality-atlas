@@ -391,7 +391,7 @@ def test_lock_is_released_after_a_normal_run_so_the_next_one_can_proceed(tmp_pat
 
 
 class _Installed:
-    """A config folder with a real marketplace clone at its newest commit and a
+    """A config folder with a real marketplace clone, one commit past `old`, and a
     `claude` that moves the installs whose project folder has a `.moves` file."""
 
     def __init__(self, tmp_path):
@@ -404,10 +404,15 @@ class _Installed:
         clone.mkdir(parents=True)
         git = ["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@e.x"]
         subprocess.run([*git, "init", "-q"], check=True)
-        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
-        self.head = subprocess.run(
-            [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
-        ).stdout.strip()
+        for message in ("old", "new"):
+            commit = [*git, "commit", "-q", "--allow-empty", "-m", message]
+            subprocess.run(commit, check=True)
+        self.old, self.head = subprocess.run(
+            [*git, "rev-parse", "HEAD~", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
         self.file = self.config / "plugins" / "installed_plugins.json"
         claude = self.bin / "claude"
         claude.write_text(
@@ -420,12 +425,13 @@ class _Installed:
         )
         claude.chmod(0o755)
 
-    def run(self, *entries):
+    def run(self, *entries, **env_extra):
         self.file.write_text(json.dumps({"plugins": {DEFAULT_PLUGIN: entries}}))
         env = {
             "PATH": str(self.bin),
             "HOME": str(self.config.parent),
             "CLAUDE_CONFIG_DIR": str(self.config),
+            **env_extra,
         }
         return _run([], env)
 
@@ -466,8 +472,10 @@ def test_an_update_that_moves_nothing_is_not_called_done(tmp_path):
     stuck = _project(tmp_path, "stuck", moves=False)
     moved = _project(tmp_path, "moved", moves=True)
     result = installed.run(
-        {"scope": "project", "projectPath": stuck, "gitCommitSha": "a" * 40},
-        {"scope": "project", "projectPath": moved, "gitCommitSha": "a" * 40},
+        {"scope": "project", "projectPath": stuck, "gitCommitSha": installed.old},
+        {"scope": "project", "projectPath": moved, "gitCommitSha": installed.old},
+        # Set by a caller that sits in another repo; not the clone's.
+        GIT_DIR=str(tmp_path / "elsewhere"),
     )
     assert result.returncode == 0, result.stderr
     assert "Done" not in result.stdout
@@ -481,3 +489,30 @@ def test_a_current_install_is_reported_as_current(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "Already current; nothing to apply." in result.stdout
     assert "Done" not in result.stdout
+
+
+def test_an_install_from_another_repo_is_not_called_behind(tmp_path):
+    """A marketplace entry can name another repo; the recorded commit is then
+    that repo's, and the clone's newest says nothing about it."""
+    installed = _Installed(tmp_path)
+    result = installed.run({"scope": "user", "gitCommitSha": "a" * 40})
+    assert result.returncode == 0, result.stderr
+    assert "Did not move (aaaaaaaaaaaa); cannot tell" in result.stderr
+    assert "Not current" not in result.stderr
+    assert result.stdout.splitlines()[-1].startswith("Updating")
+
+
+def test_an_install_with_no_recorded_commit_is_not_called_done(tmp_path):
+    result = _Installed(tmp_path).run({"scope": "user"})
+    assert result.returncode == 0, result.stderr
+    assert "no commit is recorded for it" in result.stderr
+    assert "Cannot tell whether 1 install(s) above are current" in result.stderr
+    assert "Done" not in result.stdout
+
+
+def test_a_run_that_could_update_nothing_says_so(tmp_path):
+    gone = str(tmp_path / "gone")
+    result = _Installed(tmp_path).run({"scope": "project", "projectPath": gone})
+    assert result.returncode == 0, result.stderr
+    assert f"skipped (project path missing): {gone}" in result.stderr
+    assert "Nothing updated: no install of" in result.stderr

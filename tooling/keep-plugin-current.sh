@@ -35,6 +35,8 @@
 # bash 3.2 compatible (macOS default).
 
 set -u
+# Set by a caller inside another repo, these would point every git call there.
+unset GIT_DIR GIT_WORK_TREE
 
 DEFAULT_PLUGIN="code-quality-atlas@code-quality-atlas"
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -140,7 +142,7 @@ claude plugin marketplace update "$marketplace" \
   || { printf '  Error: marketplace refresh failed\n' >&2; fail=1; }
 
 # The commit an up-to-date install is at. Empty when it cannot be told (no git,
-# or a marketplace that is not a clone); the check below is then left out.
+# or a marketplace that is not a clone).
 marketplace_head=""
 clone="$(jq -r --arg m "$marketplace" '.[$m].installLocation // empty' \
   "$CLAUDE_DIR/plugins/known_marketplaces.json" 2>/dev/null)"
@@ -149,9 +151,16 @@ if [ -e "$clone/.git" ]; then
   marketplace_head="$(git -C "$clone" rev-parse HEAD 2>/dev/null)"
 fi
 
+# Whether commit $1 can be compared with it: a plugin whose marketplace entry
+# names another repo is recorded at a commit of that repo, not of the clone.
+in_marketplace() {
+  [ -n "$marketplace_head" ] && git -C "$clone" cat-file -e "$1^{commit}" 2>/dev/null
+}
+
 changed=0
 unchanged=0
 behind=0
+unknown=0
 while IFS="$SEP" read -r scope proj old_sha; do
   where="$scope scope${proj:+: $proj}"
   if [ -n "$proj" ] && [ ! -d "$proj" ]; then
@@ -168,15 +177,21 @@ while IFS="$SEP" read -r scope proj old_sha; do
   new_sha="$(read_installs | while IFS="$SEP" read -r s p sha; do
     if [ "$s" = "$scope" ] && [ "$p" = "$proj" ]; then printf '%s' "$sha"; break; fi
   done)"
-  if [ -n "$marketplace_head" ] && [ -n "$new_sha" ] && [ "$new_sha" != "$marketplace_head" ]; then
+  if [ -z "$new_sha" ]; then
+    printf '  Cannot tell whether it moved: no commit is recorded for it.\n' >&2
+    unknown=$((unknown + 1))
+  elif in_marketplace "$new_sha" && [ "$new_sha" != "$marketplace_head" ]; then
     printf '  Still behind (%s): installed %.12s, marketplace %.12s.\n' "$where" "$new_sha" "$marketplace_head" >&2
     behind=$((behind + 1))
-  elif [ -n "$new_sha" ] && [ "$new_sha" = "$old_sha" ]; then
+  elif [ "$new_sha" != "$old_sha" ]; then
+    printf '  Updated: %.12s -> %.12s\n' "${old_sha:-unknown}" "$new_sha"
+    changed=$((changed + 1))
+  elif [ "$new_sha" = "$marketplace_head" ]; then
     printf '  Already current (%.12s).\n' "$new_sha"
     unchanged=$((unchanged + 1))
   else
-    [ -z "$new_sha" ] || printf '  Updated: %.12s -> %.12s\n' "${old_sha:-unknown}" "$new_sha"
-    changed=$((changed + 1))
+    printf '  Did not move (%.12s); cannot tell whether there is a newer one: the marketplace clone has no such commit to compare.\n' "$new_sha" >&2
+    unknown=$((unknown + 1))
   fi
 done <<< "$installs"
 
@@ -188,8 +203,15 @@ if [ "$behind" -ne 0 ]; then
   # Not a failure: running this again would not move it, so the documented
   # once-a-day wrapper may write its stamp.
   printf 'Not current: %s install(s) above did not move. Uninstall and reinstall them; see docs/install.md, "How updates reach you".\n' "$behind" >&2
-elif [ "$changed" -ne 0 ]; then
+fi
+if [ "$unknown" -ne 0 ]; then
+  printf 'Cannot tell whether %s install(s) above are current. Restart Claude in case an update was staged.\n' "$unknown" >&2
+fi
+[ "$((behind + unknown))" -eq 0 ] || exit 0
+if [ "$changed" -ne 0 ]; then
   printf 'Done. Restart Claude to apply staged updates.\n'
 elif [ "$unchanged" -ne 0 ]; then
   printf 'Already current; nothing to apply.\n'
+else
+  printf 'Nothing updated: no install of %s has a project folder that still exists.\n' "$plugin" >&2
 fi
