@@ -71,6 +71,68 @@ def test_migration_is_elevated() -> None:
     assert assess_risk(["db/migrations/001.sql"], added=3).level == ELEVATED
 
 
+@pytest.mark.parametrize(
+    ("path", "security"),
+    [
+        ("src/processor.py", False),
+        ("lib/lesson.py", False),
+        ("app/authors.py", False),
+        ("models/oracle.py", False),
+        ("src/dataclass_utils.py", False),
+        ("ui/Accessor.java", False),
+        ("app/obsessions.rb", False),
+        ("src/tokenizer.py", False),
+        ("skills/reviewing-ai-authored-code/run.sh", False),
+        ("hooks/queue-session-retro.sh", True),
+        ("src/AuthService.ts", True),
+        ("src/authservice.ts", True),
+        ("src/auth_service.ts", True),
+        ("src/OAuth2Client.kt", True),
+        ("src/oauth2client.py", True),
+        ("src/SSOLogin.java", True),
+        ("app/LoginController.java", True),
+        ("app/loginform.tsx", True),
+        ("app/TokenStore.kt", True),
+        ("src/sso.py", True),
+        ("src/saml.py", True),
+        ("src/cors.go", True),
+        ("src/signing.py", True),
+        ("app/checkout.rb", True),
+        ("app/invoices.rb", True),
+        ("src/html_escape.py", True),
+    ],
+)
+def test_both_rankings_read_the_same_whole_security_words(path, security) -> None:
+    """#1450: the risk score matched inside a word ("sso" in "processor"),
+    and the audit's ranking lower-cased a camel-case name before it split
+    it, so the login code of a TypeScript or Java repo ranked as filler."""
+    from atlas_reviewer.repo_audit import file_risk
+
+    risk = assess_risk([path], added=1)
+    assert ("security-relevant" in risk.note) is security
+    assert risk.level == (ELEVATED if security else NORMAL)
+    assert (file_risk(path) >= 40) is security
+
+
+@pytest.mark.parametrize(
+    ("text", "breaking"),
+    [
+        ("feat!: x", True),
+        ("feat(api)!: x", True),
+        ("Fix a thing\n\nrefactor(core)!: drop v1", True),
+        ("BREAKING CHANGE: y", True),
+        ("BREAKING-CHANGE: y", True),
+        ("breaking: y", True),
+        ("this has a breaking change in the API", True),
+        ("oh wow!: x", False),
+        ("feat(api): not groundbreaking changes", False),
+    ],
+)
+def test_the_breaking_marker_is_read_in_every_form(text, breaking) -> None:
+    risk = assess_risk(["src/a.py"], added=3, pr_text=text)
+    assert (risk.level == ELEVATED) is breaking
+
+
 def test_repo_risk_paths_raise() -> None:
     risk = assess_risk(["core/x.py"], added=3, sensitive_paths=["core/*"])
     assert risk.level == ELEVATED

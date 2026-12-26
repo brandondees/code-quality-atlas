@@ -29,6 +29,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+from atlas_reviewer.risk_policy import is_security_path
+
 SMOKE = "smoke"
 STANDARD = "standard"
 DEEP = "deep"
@@ -328,40 +330,6 @@ _RISK_RULES: tuple[tuple[re.Pattern[str], int], ...] = (
     ),
     (re.compile(r"(^|/)(review\.md|agents\.md|claude\.md|skill\.md)$"), 20),
 )
-_SECURITY_WORDS = frozenset(
-    [
-        "auth",
-        "authn",
-        "authz",
-        "login",
-        "logout",
-        "session",
-        "sessions",
-        "password",
-        "passwords",
-        "passwd",
-        "credential",
-        "credentials",
-        "secret",
-        "secrets",
-        "token",
-        "tokens",
-        "crypto",
-        "oauth",
-        "jwt",
-        "csrf",
-        "permission",
-        "permissions",
-        "rbac",
-        "acl",
-        "payment",
-        "payments",
-        "billing",
-        "webhook",
-        "webhooks",
-    ]
-)
-_SECURITY_PREFIXES = ("crypt", "encrypt", "decrypt", "authent", "authoriz")
 _PROSE = re.compile(r"\.(md|rst|txt|adoc)$")
 _LOW_RISK = re.compile(r"(^|/)(tests?|spec|fixtures?|docs?|examples?)/|\.(md|rst|txt)$")
 
@@ -371,11 +339,8 @@ def file_risk(path: str) -> int:
     doc paths rank low but are never excluded: they are audited last."""
     low = path.lower()
     score = 10 + sum(points for rule, points in _RISK_RULES if rule.search(low))
-    if not _PROSE.search(low):
-        # Whole words only: `author` and `tokenizer` are not security paths.
-        words = re.findall(r"[a-z]+", low)
-        if any(w in _SECURITY_WORDS or w.startswith(_SECURITY_PREFIXES) for w in words):
-            score += 40
+    if not _PROSE.search(low) and is_security_path(path):
+        score += 40
     if _LOW_RISK.search(low):
         score = max(1, score - 8)
     return min(score, 100)

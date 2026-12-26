@@ -89,12 +89,25 @@ _MANIFESTS = (
 )
 
 # Security and legal signals, from the path alone. Each is one reason in
-# the note. Patterns match the lower-cased path anywhere in it.
-_SECURITY_PATH = re.compile(
-    r"(auth|login|session|password|passwd|credential|secret|token|crypt|"
-    r"signing|permission|acl|rbac|oauth|jwt|sso|saml|csrf|cors|sanitiz|"
-    r"escape|payment|billing|checkout|invoice|webhook)"
-)
+# the note. The security words are matched against the path's whole words
+# (#1450): anywhere in the text, `sso` is in "processor" and `auth` in
+# "author". A joined lower-case name that matters is listed as a word.
+_SECURITY_WORDS = frozenset({
+    "auth", "authn", "authz", "secret", "secrets", "token", "tokens", "acl",
+    "acls", "rbac", "jwt", "sso", "saml", "cors", "signing", "escape",
+    "authservice", "authmiddleware", "authcontroller", "authprovider",
+    "authhandler", "authclient", "authguard", "userauth", "accesstoken",
+    "refreshtoken",
+})  # fmt: skip
+# Words that start this way are security words however they go on; none of
+# these begins an ordinary word the way `auth` begins "author".
+_SECURITY_PREFIXES = (
+    "authent", "authoriz", "oauth", "login", "logout", "session", "password",
+    "passwd", "credential", "permission", "csrf", "crypt", "encrypt", "decrypt",
+    "sanitiz", "payment", "billing", "checkout", "invoice", "webhook",
+)  # fmt: skip
+_PATH_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+# The other signals' patterns match the lower-cased path anywhere in it.
 _LEGAL_PATH = re.compile(
     r"(^|/)(license|licence|copying|notice|patents|privacy|gdpr|consent|"
     r"terms|security\.md|codeowners)([^/]*)$"
@@ -115,7 +128,10 @@ _BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)", re.MULTILINE
 
 _INTENT_WORDS = {
     "hotfix": re.compile(r"\b(hot-?fix|security fix|cve-\d|vulnerab)", re.IGNORECASE),
-    "breaking": re.compile(r"\b(breaking change|breaking:|!:)", re.IGNORECASE),
+    "breaking": re.compile(
+        r"\bbreaking[ -]change\b|\bbreaking:|^\w+(?:\([^)\n]*\))?!:",
+        re.IGNORECASE | re.MULTILINE,
+    ),
 }
 
 
@@ -192,6 +208,22 @@ def _is_policy(path: str) -> bool:
         _base(low) in _POLICY_NAMES
         or low.startswith(("commands/", ".claude/", ".code-quality-atlas/"))
         or "/commands/" in low
+    )
+
+
+def path_words(path: str) -> tuple[str, ...]:
+    """The path's words, lower-cased: split at everything that is not a
+    letter and at case changes (`AuthService` is auth and service,
+    `SSOLogin` is sso and login)."""
+    return tuple(word.lower() for word in _PATH_WORD.findall(path))
+
+
+def is_security_path(path: str) -> bool:
+    """Whether a word of the path names security, access or payment code.
+    The one list both the risk score and the audit's ranking read."""
+    return any(
+        word in _SECURITY_WORDS or word.startswith(_SECURITY_PREFIXES)
+        for word in path_words(path)
     )
 
 
@@ -279,21 +311,23 @@ def _path_signals(
     """(count, weight, floor, reason) per path signal that fired."""
     # One count per changed file: a rename touches two paths but is one
     # file, and either path may carry the sensitivity.
-    files = [[p.lower() for p in _touched(f)] for f in paths]
+    files = [_touched(f) for f in paths]
 
-    def hits(pattern: re.Pattern[str], *, skip_docs: bool = False) -> int:
+    def hits(pattern: re.Pattern[str]) -> int:
         return sum(
-            1
-            for touched in files
-            if any(
-                pattern.search(p) and not (skip_docs and _is_doc(p)) for p in touched
-            )
+            1 for touched in files if any(pattern.search(p.lower()) for p in touched)
         )
+
+    security = sum(
+        1
+        for touched in files
+        if any(is_security_path(p) and not _is_doc(p) for p in touched)
+    )
 
     custom = matching_paths(paths, sensitive) if sensitive else 0
     found = (
         (
-            hits(_SECURITY_PATH, skip_docs=True),
+            security,
             35,
             ELEVATED,
             "{} changed file(s) touch security-relevant code",
