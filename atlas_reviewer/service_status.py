@@ -56,8 +56,10 @@ is still closed as ``neutral``. The refusal and failure notices post
 either way; their visibility is what the issue asks for. When the review
 outcome is already on the pull request -- the real review, or the refused
 key's error post, was just accepted -- the caller passes
-``covered_by_post`` and the comment path stays silent, so a refusal never
-appears twice in the conversation.
+``covered_by_post`` and the comment path posts nothing, so a refusal never
+appears twice in the conversation. A status review the head already has is
+updated at every end, also then and beside a check run that landed: it said
+that a review is running, and one that has ended must not go on saying so.
 
 Every body is fixed controller text plus the head SHA's first twelve hex
 characters. No pull-request content, no model output, and no child log
@@ -564,9 +566,9 @@ class StatusPublisher:
         there was nothing to do). A refusal or failure the caller says is
         already visible on the pull request (`covered_by_post` -- the real
         review, or the refused key's error post, was just accepted)
-        updates the check run but adds no conversation entry; a completion
-        updates the head's existing status review in place, creating none
-        when the head has none."""
+        updates the check run but adds no conversation entry. Every end of
+        a review updates the head's existing status review in place; a
+        completion creates none when the head has none."""
         if phase not in _PHASES:
             raise ValueError(f"unknown review status phase {phase!r}")
         if phase in {REFUSED, FAILED} and not reason:
@@ -582,10 +584,7 @@ class StatusPublisher:
                 # it minted to the log scrubber. The degradation is named
                 # on this update's return, once per process.
                 self._checks = False
-                notice = f"check-run status is off ({error})"
-                if covered_by_post:
-                    return notice
-                errors.append(notice)
+                errors.append(f"check-run status is off ({error})")
             elif error:
                 errors.append(f"check run: {error}")
         # `covered_by_post` governs the comment path whatever state the
@@ -594,16 +593,13 @@ class StatusPublisher:
         # caller says is already there. A check write that failed this
         # update sends every phase to the comment path, the
         # acknowledgement included: an ack that exists nowhere is the
-        # visibility the issue asks for, and a terminal update heals the
-        # gap a transient STARTED failure left. A completion -- the full
-        # one and the partial ones alike -- updates the head's status
-        # review in place, the posted review beneath it being the
-        # completion's content.
-        review_needed = not covered_by_post and (
-            not self._checks or not check_done or phase in _COMPLETIONS
-        )
-        if review_needed:
-            error = self._publish_review(event, phase, reason)
+        # visibility the issue asks for. Where the comment path has nothing
+        # to add, the end of a review still updates the entry an earlier
+        # update left, or it says "is running" for good (#1525): the check
+        # tier can have failed for the acknowledgement alone.
+        adds = not covered_by_post and not check_done
+        if adds or phase != STARTED:
+            error = self._publish_review(event, phase, reason, adds=adds)
             if error:
                 errors.append(f"pull-request review: {error}")
         return "; ".join(errors)
@@ -781,13 +777,17 @@ class StatusPublisher:
 
     # -- the comment tier --
 
-    def _publish_review(self, event: PrEvent, phase: str, reason: str) -> str:
+    def _publish_review(
+        self, event: PrEvent, phase: str, reason: str, *, adds: bool
+    ) -> str:
         """The one status review per head: created at the acknowledgement,
         updated in place at a terminal state -- the completion included,
         so the entry does not keep claiming a review is running after the
         review it announced has posted. A head with no status review gains
         none from a completion or a supersede: a review that never started
-        leaves no conversation entry behind."""
+        leaves no conversation entry behind. Without ``adds`` it gains none
+        from any phase, and an update GitHub refuses posts no fallback."""
+        adds = adds and phase not in _COMPLETIONS
         owner, name = event.repo.split("/", 1)
         base = _repo_base(self._api_url, owner, name)
         url = f"{base}/pulls/{event.pr_number}/reviews?per_page=100"
@@ -800,15 +800,16 @@ class StatusPublisher:
         except BoundaryError as exc:
             return f"the status review list failed ({exc})"
         if existing is None:
-            if phase in _COMPLETIONS | {SUPERSEDED}:
+            if not adds or phase == SUPERSEDED:
                 return ""
             return self._create_review(url, event, status_body(event, phase, reason))
         body = status_body(event, phase, reason)
         error = self._update_review(base, event, existing, body)
-        if error == "" or phase == STARTED or phase in _COMPLETIONS:
+        if error == "" or phase == STARTED or not adds:
             # A completion never piles a second review when its in-place
             # update is refused: the posted review beneath the entry is
-            # the completion's content either way.
+            # the completion's content either way. Nor does an end that
+            # the check run or a post already shows.
             return error
         # The in-place update was refused. A refusal or a failure must
         # still be visible, so the fallback is one further review carrying

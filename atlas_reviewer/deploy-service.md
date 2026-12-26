@@ -340,7 +340,7 @@ volume and runs after the restart.
 labels only:
 
 ```text
-{"draining": false, "idle": true, "post_pending": 0, "posting": 0, "queued": 0, "running": 0,
+{"draining": false, "idle": true, "inbox": 0, "inbox_bad": 0, "post_pending": 0, "posting": 0, "queued": 0, "running": 0,
  "self_test": {"at": "2026-12-10T20:00:00Z", "egress": "held", "model": "ok", "ok": true, "runner": "completed", "state": "ok"}}
 ```
 
@@ -536,8 +536,8 @@ for example, costs no review: the log then has a line that the event "is
 missing from the service log file", with the cause.
 
 If `flyp checks list` shows `/health` critical while the Machine is
-started, read the log. A 503 there means a worker died or the queue could
-not be saved, and GitHub will not redeliver the webhook. For a failed save
+started, read the log. A 503 there means a worker or the intake thread died,
+or the queue could not be saved, and GitHub will not redeliver the webhook. For a failed save
 (`queue save failed, trying again`), fix the store: free space on `/data`, or
 bring the database back. The worker tries the save every second and `/health`
 answers 200 again by itself. Every review in the queue goes on.
@@ -549,7 +549,7 @@ down they wait in the inbox for about 32 minutes. After that they are dropped
 (`intake gave up on`), and a restart doesn't bring them back, because GitHub
 got a 202. Comment `/atlas review` on those pull requests.
 
-Restart also for a dead worker, or for a save refused because another process
+Restart also for a dead worker or intake thread, or for a save refused because another process
 changed the queue, which does not heal:
 
 ```sh
@@ -743,8 +743,8 @@ never arrived:
   comment that never landed, or an internal error concludes it
   `failure`. A refused key's own error post (D92) already names its
   cause on the pull request, so the status adds no second conversation
-  entry for it: it closes the check run and leaves the conversation
-  alone.
+  entry for it: it closes the check run, and updates the head's status
+  review if it has one, so that no longer says the review is running.
 - **Completed.** When the COMMENT review posts, the check run concludes
   `success`, and the head's status review is updated in place to say the
   review finished — an update adds no conversation entry, so the

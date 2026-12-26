@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from atlas_reviewer import service as service_module
 from atlas_reviewer import service_wait_idle
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
@@ -19,6 +20,7 @@ from atlas_reviewer.service import (
     _drain_on_stop,
     _serve_until_stopped,
     handle_delivery,
+    serve,
     status_body,
 )
 from atlas_reviewer.service_queue import Board, JobState
@@ -280,6 +282,66 @@ def test_the_first_stop_signal_drains_before_the_worker_stops(tmp_path):
     assert board.states() == ((SHA_A, JobState.DONE),)
     assert not worker.healthy()
     assert "drained" in lines[-1]
+
+
+@pytest.fixture
+def _workers(monkeypatch):
+    """The workers `serve` makes, stopped here if it left them running, so
+    a failure does not hang the suite."""
+    made: list[Worker] = []
+
+    class Recorded(Worker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(service_module, "Worker", Recorded)
+    yield made
+    for worker in made:
+        worker.stop(timeout=5)
+
+
+def _lasting_threads() -> set[threading.Thread]:
+    return {t for t in threading.enumerate() if not t.daemon}
+
+
+def _boot(root, log=lambda line: None):
+    return serve(
+        _config(root),
+        {},
+        runner=lambda event, cancel: ReviewRun(False, error="x"),
+        log=log,
+    )
+
+
+def test_a_boot_step_that_fails_leaves_no_thread_behind(tmp_path, _workers):
+    """#1519: the worker threads are not daemons, so a boot that failed
+    after they started kept the process, and its paid reviews, running with
+    no server."""
+    before = _lasting_threads()
+    (tmp_path / "inbox").write_text("not a directory")
+    with pytest.raises(NotADirectoryError):
+        _boot(tmp_path)
+    assert _lasting_threads() == before
+    assert len(_workers) == 1
+
+
+def test_a_stop_signal_during_the_boot_drains_and_exits(
+    tmp_path, _workers, monkeypatch
+):
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    before = _lasting_threads()
+    monkeypatch.setattr(service_module, "start_redelivery", interrupted)
+    lines: list[str] = []
+    try:
+        assert _boot(tmp_path, lines.append) == 0
+    except KeyboardInterrupt:  # it would end the whole test run
+        pytest.fail("the stop signal was not handled")
+    assert _lasting_threads() == before
+    assert len(_workers) == 1
+    assert any("stop received; draining 0 job(s)" in line for line in lines)
 
 
 def _fetches(*answers):

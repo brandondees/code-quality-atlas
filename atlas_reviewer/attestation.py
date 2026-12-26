@@ -13,14 +13,15 @@ one body identified by its SHA-256:
 Each attempt is written to `AttemptLedger` when it starts, before its first
 model call, and again when it ends, with its attestation, what cut it
 short, and its checked findings. The retry policy (`next_step`) reads only
-the ledger: an attempt that started and never finished is abandoned, and
-counts as used, so a crashed or restarted controller resumes the same
-attempt count instead of starting over, and a lens that already finished
-is not run again for the same head and body. A settled lens keeps the
-verified findings of its earlier attempts (#691): the last attempt's
-outcome stands -- its attestation and causes, so a retry that still
-failed is still partial or failed -- with the earlier attested attempts'
-verified findings merged into it, deduplicated.
+the ledger: an attempt that started and never finished is abandoned. A
+crashed or restarted controller resumes the same attempt numbers instead
+of starting over. The crash says nothing about the lens, so an abandoned
+attempt uses up no retry (#1527); `MAX_ABANDONED` bounds those alone. A
+lens that already finished is not run again for the same head and body. A
+settled lens keeps the verified findings of its earlier attempts (#691):
+the last attempt's outcome stands -- its attestation and causes, so a
+retry that still failed is still partial or failed -- with the earlier
+attested attempts' verified findings merged into it, deduplicated.
 """
 
 from __future__ import annotations
@@ -56,6 +57,11 @@ from atlas_reviewer.quotes import QuoteSource
 
 LEDGER_VERSION = 1
 RETRIES = 1
+# How many abandoned attempts one lens may leave behind. The service's own
+# limit, `service.MAX_REVIEW_INTERRUPTIONS` (D1359), counts only the times
+# it died under a review, not its graceful stops, so a lens needs a bound of
+# its own; a test holds the two equal.
+MAX_ABANDONED = 3
 
 
 def body_digest(body: str) -> str:
@@ -822,13 +828,16 @@ def _str(value: Any) -> str:
 
 @dataclass(frozen=True)
 class RunAttempt:
-    """Run attempt `number`; `forced` means a retry with the body forced."""
+    """Run attempt `number`. `retry_of` is the finished attempt it retries,
+    when it retries one: an attempt that only follows abandoned ones is the
+    lens's first real run. `forced` means a retry with the body forced."""
 
     number: int
+    retry_of: AttemptOutcome | None = field(default=None, compare=False)
 
     @property
     def forced(self) -> bool:
-        return self.number > 1
+        return self.retry_of is not None
 
 
 @dataclass(frozen=True)
@@ -899,10 +908,11 @@ def _merged_findings(attempts: tuple[Attempt, ...]) -> tuple[CheckedFinding, ...
 
 def next_step(attempts: tuple[Attempt, ...], retries: int = RETRIES) -> Step:
     """From the ledger alone: run the first attempt; after a retryable
-    outcome, run another while fewer than `1 + retries` were made; else
-    the last outcome stands with the earlier verified findings merged in
-    (#691): the retry re-verifies or replaces what failed, it does not
-    throw away what was already verified."""
+    outcome, run another while fewer than `1 + retries` finished and fewer
+    than `MAX_ABANDONED` were abandoned; else the last outcome stands with
+    the earlier verified findings merged in (#691): the retry re-verifies or
+    replaces what failed, it does not throw away what was already
+    verified."""
     if not attempts:
         return RunAttempt(1)
     last = attempts[-1].outcome
@@ -911,9 +921,11 @@ def next_step(attempts: tuple[Attempt, ...], retries: int = RETRIES) -> Step:
             replace(last, findings=_merged_findings(attempts)), len(attempts),
             escalated=False,
         )  # fmt: skip
-    if len(attempts) >= 1 + retries:
+    finished = [a.outcome for a in attempts if Cause.ABANDONED not in a.outcome.causes]
+    abandoned = len(attempts) - len(finished)
+    if len(finished) >= 1 + retries or abandoned >= MAX_ABANDONED:
         return Settled(
             replace(last, findings=_merged_findings(attempts)), len(attempts),
             escalated=True,
         )  # fmt: skip
-    return RunAttempt(attempts[-1].number + 1)
+    return RunAttempt(attempts[-1].number + 1, finished[-1] if finished else None)

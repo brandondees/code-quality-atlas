@@ -79,9 +79,16 @@ class InboxError(OSError):
 
 
 class Inbox:
-    def __init__(self, directory: Path, *, max_entries: int = MAX_ENTRIES) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        max_entries: int = MAX_ENTRIES,
+        log: Callable[[str], None] = lambda line: None,
+    ) -> None:
         self._dir = directory
         self._max = max_entries
+        self._log = log
         self._lock = threading.Lock()
         self._seq = 0
         self.arrived = threading.Event()
@@ -122,9 +129,13 @@ class Inbox:
         return True
 
     def entries(self) -> list[Entry]:
-        """Every readable entry, oldest first. An unreadable file is
-        renamed aside (``.bad``) so it is not retried forever."""
+        """Every readable entry, oldest first. A file whose content does
+        not decode is renamed aside (``.bad``) so it is not retried
+        forever. One the volume would not hand over (too many open files,
+        an I/O error) says nothing about its content: it stays, and the
+        next pass reads it again (#1518)."""
         out: list[Entry] = []
+        unread: list[str] = []
         with self._lock:
             names = self._names()
         for name in names:
@@ -150,17 +161,33 @@ class Inbox:
                 body = base64.b64decode(raw["body"], validate=True)
             except FileNotFoundError:
                 continue
-            except (
-                OSError,
-                ValueError,
-                KeyError,
-                TypeError,
-                binascii.Error,
-            ):
-                self._set_aside(path)
+            except OSError as exc:
+                unread.append(f"{name}: {type(exc).__name__}: {exc}")
+                continue
+            except (ValueError, KeyError, TypeError, binascii.Error) as exc:
+                self._set_aside(path, f"{type(exc).__name__}: {exc}")
                 continue
             out.append(Entry(name, headers, body, attempts, float(retry_at)))
+        if unread:
+            # One line a pass, however many entries one bad moment hits.
+            self._log(
+                f"atlas-reviewer: intake could not read {len(unread)} waiting"
+                f" delivery(ies), trying again; the first: {unread[0]}"
+            )
         return out
+
+    def counts(self) -> tuple[int, int]:
+        """How many entries wait, and how many are set aside as
+        ``.bad``. Raises ``OSError`` when the directory cannot be read."""
+        with self._lock:
+            try:
+                names = os.listdir(self._dir)
+            except FileNotFoundError:
+                return 0, 0
+        return (
+            sum(1 for name in names if _NAME.match(name)),
+            sum(1 for name in names if name.endswith(".bad")),
+        )
 
     def done(self, entry: Entry) -> bool:
         """Delete a finished entry. False when the file could not be
@@ -223,12 +250,17 @@ class Inbox:
         except FileNotFoundError:
             return []
 
-    def _set_aside(self, path: Path) -> None:
+    def _set_aside(self, path: Path, reason: str) -> None:
+        note = "set aside"
         with self._lock:
             try:
                 os.replace(path, path.with_name(path.name + ".bad"))
             except OSError:
-                pass
+                note = "could not set aside"
+        self._log(
+            f"atlas-reviewer: intake {note} {path.name}, which does not decode:"
+            f" {reason}"
+        )
 
 
 Admit = Callable[[Entry], Outcome]
@@ -282,6 +314,11 @@ class IntakeLoop:
         self._inbox.arrived.set()
         if self._thread is not None:
             self._thread.join(timeout=timeout)
+
+    def healthy(self) -> bool:
+        """False when no intake thread runs: deliveries are then answered
+        202 and never admitted, so ``/health`` fails."""
+        return self._thread is not None and self._thread.is_alive()
 
     def run_once(self) -> float | None:
         """Admit every due entry once. Returns the seconds until the

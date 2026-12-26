@@ -6191,7 +6191,6 @@ def _attempts(
 ) -> str:
     step = next_step(ledger.attempts(key), limits.retries)
     while isinstance(step, RunAttempt):
-        attempts = ledger.attempts(key)
         ledger.start(key, step.number)
         # The bridge session budget is per attempt (#693): each attempt,
         # a retry included, begins with the full call and output budget,
@@ -6203,7 +6202,7 @@ def _attempts(
                 job, bridge, model, spend, clock,
                 review_deadline=review_deadline,
                 review_started=review_started,
-                retry_of=attempts[-1].outcome if step.forced and attempts else None,
+                retry_of=step.retry_of,
                 attempt=step.number,
                 secrets=secrets_seen,
                 shared_sweep=shared_sweep,

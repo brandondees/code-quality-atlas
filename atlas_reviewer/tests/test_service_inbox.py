@@ -3,12 +3,14 @@
 kept on the volume and answered at once; the intake thread admits it
 later under a longer read budget, retrying a failed head read."""
 
+import errno
 import json
 import os
 import stat
 import threading
 import time
 from http.client import HTTPConnection
+from pathlib import Path
 
 import pytest
 
@@ -81,13 +83,47 @@ def test_a_full_inbox_refuses(tmp_path):
 
 
 def test_an_unreadable_entry_is_set_aside_not_retried(tmp_path):
-    inbox = Inbox(tmp_path / "inbox")
+    lines: list[str] = []
+    inbox = Inbox(tmp_path / "inbox", log=lines.append)
     inbox.put({}, b"good")
     bad = tmp_path / "inbox" / f"{1:020d}-x.json"
     bad.write_text("{not json")
     assert [e.body for e in inbox.entries()] == [b"good"]
     assert bad.with_name(bad.name + ".bad").exists()
     assert len(inbox) == 1
+    assert inbox.counts() == (1, 1)
+    (line,) = lines
+    assert bad.name in line and "JSONDecodeError" in line
+
+
+def test_a_moment_the_volume_cannot_be_read_loses_no_delivery(tmp_path, monkeypatch):
+    """#1518: one pass that ran out of file handles set every waiting
+    delivery aside, and nothing reads a ``.bad`` file again."""
+    lines: list[str] = []
+    inbox = Inbox(tmp_path / "inbox", log=lines.append)
+    for number in range(3):
+        inbox.put({"X-GitHub-Delivery": str(number)}, b"%d" % number)
+    admitted: list[bytes] = []
+
+    def admit(entry: Entry) -> Outcome:
+        admitted.append(entry.body)
+        return Outcome(False, "ok")
+
+    loop = IntakeLoop(inbox, admit, lines.append)
+
+    def exhausted(self, *args, **kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", exhausted)
+        loop.run_once()
+    assert admitted == []
+    assert inbox.counts() == (3, 0)
+    (line,) = lines
+    assert "could not read 3 waiting" in line and "Too many open files" in line
+    loop.run_once()
+    assert admitted == [b"0", b"1", b"2"]
+    assert inbox.counts() == (0, 0)
 
 
 def test_a_put_wakes_the_intake_thread(tmp_path):
@@ -573,4 +609,41 @@ def test_boot_wires_the_intake_only_when_on(tmp_path):
         service_module._stop_intake(intake)
         service_module._stop_intake(None)
     finally:
+        server.server_close()
+
+
+def _get(server, route) -> tuple[int, bytes]:
+    conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+    try:
+        conn.request("GET", route)
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
+
+
+def test_status_counts_the_inbox_and_health_fails_without_its_thread(tmp_path):
+    server = ReviewServer(_config(tmp_path), Board(tmp_path / "queue.json"), print)
+    intake = service_module._intake(server, _config(tmp_path), lambda line: None)
+    assert intake is not None and server.inbox is not None
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        intake.start()
+        assert _get(server, "/health")[0] == 200
+        intake.stop()
+        assert _get(server, "/health")[0] == 503
+
+        server.inbox.put({}, b"x")
+        (tmp_path / "inbox" / "a.json.bad").write_text("bad")
+        body = json.loads(_get(server, "/status")[1])
+        assert (body["inbox"], body["inbox_bad"]) == (1, 1)
+        server.inbox = Inbox(tmp_path / "queue.json")
+        (tmp_path / "queue.json").write_text("not a directory")
+        status, raw = _get(server, "/status")
+        body = json.loads(raw)
+        assert status == 200
+        assert (body["inbox"], body["inbox_bad"]) == (None, None)
+    finally:
+        server.shutdown()
         server.server_close()

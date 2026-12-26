@@ -9,6 +9,7 @@ import pytest
 
 from atlas_reviewer.attestation import (
     ABANDONED,
+    MAX_ABANDONED,
     Attempt,
     AttemptLedger,
     AttemptOutcome,
@@ -36,6 +37,7 @@ from atlas_reviewer.lens_contract import (
     Valence,
 )
 from atlas_reviewer.quotes import QuoteSource
+from atlas_reviewer.service import MAX_REVIEW_INTERRUPTIONS
 
 from .helpers import HEAD, FakeClock
 
@@ -706,14 +708,55 @@ def test_an_outcome_that_is_not_retryable_settles_at_once(last):
     assert next_step((Attempt(1, last),)) == Settled(last, 1, escalated=False)
 
 
-@pytest.mark.parametrize("first", [RETRYABLE, QUOTES, ABANDONED])
+@pytest.mark.parametrize("first", [RETRYABLE, QUOTES])
 def test_a_retryable_outcome_is_retried_once_with_the_body_forced(first):
     step = next_step((Attempt(1, first),))
     assert step == RunAttempt(2)
     assert step.forced
+    assert step.retry_of is first
 
 
-@pytest.mark.parametrize("second", [RETRYABLE, QUOTES, ABANDONED])
+def _numbered(*outcomes):
+    return tuple(Attempt(n, o) for n, o in enumerate(outcomes, 1))
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_an_abandoned_attempt_uses_up_no_retry(count):
+    """#1527: two interruptions settled every lens in flight as failed, so
+    the third run the service allows started none of them."""
+    step = next_step(_numbered(*[ABANDONED] * count))
+    assert step == RunAttempt(count + 1)
+    assert not step.forced
+
+
+@pytest.mark.parametrize(
+    "history",
+    [(ABANDONED, QUOTES), (QUOTES, ABANDONED), (ABANDONED, QUOTES, ABANDONED)],
+)
+def test_a_real_failure_gets_one_retry_whatever_was_abandoned_around_it(history):
+    step = next_step(_numbered(*history))
+    assert step == RunAttempt(len(history) + 1)
+    # It is told what the finished attempt got wrong, not the interruption.
+    assert step.retry_of is QUOTES
+    done = next_step(_numbered(*history, RETRYABLE))
+    assert done == Settled(RETRYABLE, len(history) + 1, escalated=True)
+
+
+@pytest.mark.parametrize("history", [(), (QUOTES,)])
+def test_abandoned_attempts_are_bounded_like_the_services_own_reruns(history):
+    assert MAX_ABANDONED == MAX_REVIEW_INTERRUPTIONS
+    attempts = _numbered(*history, *[ABANDONED] * MAX_ABANDONED)
+    assert next_step(attempts) == Settled(ABANDONED, len(attempts), escalated=True)
+
+
+def test_a_verified_finding_survives_abandoned_attempts():
+    kept = quotes_failed(verified(finding()))
+    step = next_step(_numbered(kept, ABANDONED, CLEAN))
+    assert [c.finding for c in step.outcome.findings] == [finding()]
+    assert step.outcome.state is LensState.CLEAN
+
+
+@pytest.mark.parametrize("second", [RETRYABLE, QUOTES])
 def test_a_second_retryable_outcome_escalates_and_is_never_clean(second):
     step = next_step((Attempt(1, RETRYABLE), Attempt(2, second)))
     assert step == Settled(second, 2, escalated=True)
@@ -737,7 +780,10 @@ def test_a_controller_that_crashed_mid_attempt_resumes_the_count_not_a_fresh_one
     assert next_step(restarted.attempts(KEY)) == RunAttempt(2)
     restarted.start(KEY, 2)
     again = ledger(tmp_path)
-    assert next_step(again.attempts(KEY)) == Settled(ABANDONED, 2, escalated=True)
+    assert next_step(again.attempts(KEY)) == RunAttempt(3)
+    again.start(KEY, 3)
+    last = ledger(tmp_path)
+    assert next_step(last.attempts(KEY)) == Settled(ABANDONED, 3, escalated=True)
 
 
 def test_a_lens_that_already_finished_is_not_run_again_for_the_same_head_and_body(
