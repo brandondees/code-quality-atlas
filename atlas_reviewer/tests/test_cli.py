@@ -5082,13 +5082,15 @@ def test_select_provider_refuses_tenant_without_live_inference(tmp_path):
 
 
 def test_the_tenant_key_is_a_scrubbed_secret():
-    assert "ATLAS_TENANT_MODEL_KEY" in cli.SECRET_ENV
+    held = cli._Credentials({"ATLAS_TENANT_MODEL_KEY": "tenant-key-value"})
+    assert "tenant-key-value" not in held.scrub("refused tenant-key-value")
 
 
 def test_the_sprites2_token_is_a_scrubbed_secret():
     """The beta organization's token is a credential the command's own
     output scrub covers, the way the Sprites 1 token is."""
-    assert "ATLAS_SPRITES2_TOKEN" in cli.SECRET_ENV
+    held = cli._Credentials({"ATLAS_SPRITES2_TOKEN": "org2/secret-value"})
+    assert "org2/secret-value" not in held.scrub("refused org2/secret-value")
 
 
 def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):

@@ -142,6 +142,7 @@ from atlas_reviewer.coordinator import (
     review_lenses,
     synthesize,
 )
+from atlas_reviewer.credentials import secret_values
 from atlas_reviewer.delta import (
     CARRY_TARGET_PREFIX,
     DeltaScope,
@@ -431,7 +432,6 @@ from atlas_reviewer.tracing import (
     TelemetrySpanSink,
     acquire_shared,
     export_plan,
-    header_values,
     opening_trace,
     release_shared,
     shared_trace,
@@ -501,13 +501,6 @@ PROBE_JUDGE_OUTPUT_FLOOR_TOKENS = 1_024
 # bounded at one plus this, so one call's burst of retryable failures
 # cannot spend a later planned call's slots.
 RETRY_ALLOWANCE_PER_CALL = 1
-SECRET_ENV = (
-    ENV_APP_KEY,
-    ENV_SPRITES_TOKEN,
-    ENV_SPRITES2_TOKEN,
-    ENV_OPENROUTER_KEY,
-    ENV_TENANT_MODEL_KEY,
-)
 
 EXIT_OK, EXIT_USAGE, EXIT_BOUNDARY, EXIT_INCOMPLETE = 0, 2, 3, 4
 EXIT_CHANGES_REQUESTED = 5
@@ -690,16 +683,8 @@ class _Credentials:
     a mint all lose the token."""
 
     def __init__(self, env: Mapping[str, str]) -> None:
-        values = [env.get(name, "") for name in SECRET_ENV]
-        values.append(normalize_pem_key(env.get(ENV_APP_KEY, "")))
-        values.append(env.get(ENV_INSTALLATION_TOKEN, ""))
-        values.extend(header_values(env))
-        # The self-test child also holds every funding source's key.
-        values.extend(entry.key for entry in _self_test_keys(env) or ())
         self._sources: list[Callable[[], Sequence[str]]] = []
-        self.redactor = Redactor(
-            tuple(dict.fromkeys(v for v in values if v)), sources=(self._minted,)
-        )
+        self.redactor = Redactor(secret_values(env), sources=(self._minted,))
 
     def register(self, source: Callable[[], Sequence[str]]) -> None:
         self._sources.append(source)

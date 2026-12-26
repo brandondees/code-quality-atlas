@@ -50,6 +50,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from atlas_reviewer import skip_causes
+from atlas_reviewer.credentials import secret_values
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
     DIFF_READ_PERMISSIONS,
@@ -2006,7 +2007,8 @@ def publisher_from_env(
 ) -> ReviewPoster:
     """The poster for one installation. The private key and the minted
     token stay in this process and are not given to the review child. The
-    scrubber removes both from the comment, and -- when the caller hands
+    scrubber removes both, and every other credential this process holds
+    (`credentials.secret_values`), from the comment, and -- when the caller hands
     it the runs' holder (config slice S10) -- the tenant key a run
     resolved from the installation store: the comment's report fields
     come from the child-scrubbed draft, but the poster's redaction is
@@ -2024,16 +2026,6 @@ def publisher_from_env(
     slug = _env(env, "ATLAS_GITHUB_APP_SLUG")
     if not valid_app_slug(slug):
         raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
-    secret = env.get("ATLAS_GITHUB_WEBHOOK_SECRET", "")
-    known = [secret, private_key]
-    for name in (
-        "ATLAS_SPRITES_TOKEN",
-        "ATLAS_SPRITES2_TOKEN",
-        "ATLAS_OPENROUTER_API_KEY",
-    ):
-        value = env.get(name, "")
-        if value:
-            known.append(value)
     tokens = AppInstallationTokens(
         transport,
         clock,
@@ -2084,7 +2076,7 @@ def publisher_from_env(
         repositories=repository_names(allowlist),
     )
     sources = (*sources, check_tokens.secrets, status_tokens.secrets)
-    redactor = Redactor(known_secrets=tuple(known), sources=sources)
+    redactor = Redactor(known_secrets=secret_values(env), sources=sources)
     return ReviewPoster(
         transport,
         tokens,
@@ -2092,6 +2084,7 @@ def publisher_from_env(
         lambda text: redactor(text).text,
         secrets=lambda: (
             *tokens.secrets(),
+            *diff_tokens.secrets(),
             *check_tokens.secrets(),
             *status_tokens.secrets(),
         ),
