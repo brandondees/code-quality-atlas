@@ -176,7 +176,10 @@ def missed(exc: BaseException) -> bool:
     """Whether a refresh was lost on its way rather than refused by the
     guest: nothing answered it, or the control plane failed or throttled
     the exec that carries it (#1514). A 5xx and a dead connection arrive as
-    the plain `BoundaryError`; any other 4xx is an answer."""
+    the plain `BoundaryError`; any other 4xx is an answer, and so is a body
+    that says a retry will not help (`retryable: false`)."""
+    if isinstance(exc, BoundaryError) and exc.retryable is False:
+        return False
     return (
         unanswered(exc)
         or isinstance(exc, RateLimitedError)

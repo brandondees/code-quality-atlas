@@ -949,11 +949,14 @@ def test_a_refusal_or_a_deadline_is_never_tolerated_as_a_missed_refresh():
     """Only a refresh that was lost is carried on: a refusal (an error
     status from the guest, a 4xx from the control plane) and a spent
     deadline fail the hold at once."""
+    final = BoundaryError("Sprites HTTP 502")
+    final.retryable = False  # the body says that a retry will not help
     for error in (
         HoldRefusedError("HTTP 500"),
         RefusedError("Sprites HTTP 403"),
         NotFoundError("Sprites HTTP 404"),
         DeadlineExceededError("deadline"),
+        final,
     ):
         client = _Flaky(refresh=[error])
         hold = LensHold(client, NAME, missed_refreshes_tolerated=2)
