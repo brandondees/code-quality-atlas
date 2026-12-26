@@ -15,7 +15,7 @@ from __future__ import annotations
 import dataclasses
 import hmac
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -52,8 +52,13 @@ from atlas_settings.github import (
 )
 from atlas_settings.phrases import (
     ADMIN_REFUSED,
+    CAP_CLEARED,
+    CAP_SAVED_PREFIX,
     CONSENT_REFUSED,
+    CONSENT_SAVED,
     CONSENT_UNCHECKED,
+    CREDENTIALS_REVOKED,
+    CREDENTIALS_SAVED,
     CSRF_REFUSED,
     DELETE_CONFIRM_WORD,
     DELETE_MISMATCH,
@@ -62,15 +67,18 @@ from atlas_settings.phrases import (
     GITHUB_CHECK_FAILED,
     KEY_REFUSED,
     KEY_REFUSED_PREFIX,
+    LIMITS_SAVED,
     LOGIN_CHANGED,
     LOGIN_FAILED,
     MODE_CAP_REFUSED,
+    MODE_CAP_SAVED,
     MODEL_REFUSED_PREFIX,
     RATE_LIMITED,
     SESSION_EXPIRED,
     STORE_REFUSED_PREFIX,
     STORE_UNREAD_PREFIX,
     TIER_FLOOR_REFUSED,
+    TIER_FLOOR_SAVED,
 )
 from atlas_settings.ratelimit import RateLimiter
 from atlas_settings.sessions import (
@@ -255,14 +263,16 @@ class SettingsApp:
         self, session: Session, form: dict[str, str], covered: int
     ) -> Response:
         if form.get("acknowledge", "") != "1":
-            return self._settings_render(session, CONSENT_UNCHECKED, 400, covered)
+            return self._settings_render(
+                session, CONSENT_UNCHECKED, 400, covered, fields=("acknowledge",)
+            )
         self._write(
             session,
             "record-consent",
             lambda: self.store.record_consent(self.config.installation_id),
             covered,
         )
-        return self._redirect("/settings")
+        return self._saved(session, CONSENT_SAVED)
 
     def _post_credentials(
         self, session: Session, form: dict[str, str], covered: int
@@ -284,36 +294,41 @@ class SettingsApp:
         # judge.
         typed = {"base_url": _shown_endpoint(base_url), "model": model}
 
-        def refused(text: str) -> Response:
+        def refused(text: str, *fields: str) -> Response:
             return self._settings_render(
                 session,
                 text,
                 400,
                 covered,
                 typed=typed,
+                fields=fields,
             )
 
         if not base_url or not key or not model:
-            return refused("the endpoint, the key and the model are all required")
+            given = (("base_url", base_url), ("key", key), ("model", model))
+            return refused(
+                "the endpoint, the key and the model are all required",
+                *(name for name, value in given if not value),
+            )
         try:
             checks.validate_endpoint(base_url, resolve=self.resolve)
         except egress.EgressRefused as exc:
-            return refused(f"{ENDPOINT_REFUSED_PREFIX}{exc}")
+            return refused(f"{ENDPOINT_REFUSED_PREFIX}{exc}", "base_url")
         try:
             model_fn = self.validate_model_fn or checks.validate_model
             model_fn(model)
         except PricingUnknownError as exc:
-            return refused(f"{MODEL_REFUSED_PREFIX}{exc}")
+            return refused(f"{MODEL_REFUSED_PREFIX}{exc}", "model")
         try:
             usable_key(key)
         except ValueError as exc:
-            return refused(f"{KEY_REFUSED_PREFIX}{exc}")
+            return refused(f"{KEY_REFUSED_PREFIX}{exc}", "key")
         try:
             checks.check_key_against_controller_text(key)
         except InstallationStoreError:
             # The page's own intake check, not a store condition: a 400
             # with its own phrase, not a store-attributed 503.
-            return refused(KEY_REFUSED)
+            return refused(KEY_REFUSED, "key")
         # Every write goes through `_write`: the store refusal, the
         # unconfigured store, and the audit line are one path, so a
         # stored key can never be answered with a bare 500 as if
@@ -328,7 +343,7 @@ class SettingsApp:
             covered,
             typed=typed,
         )
-        return self._redirect("/settings")
+        return self._saved(session, CREDENTIALS_SAVED)
 
     def _post_revoke(
         self, session: Session, form: dict[str, str], covered: int
@@ -340,7 +355,7 @@ class SettingsApp:
             lambda: self.store.revoke_credentials(self.config.installation_id),
             covered,
         )
-        return self._redirect("/settings")
+        return self._saved(session, CREDENTIALS_REVOKED)
 
     def _post_cap(
         self, session: Session, form: dict[str, str], covered: int
@@ -349,7 +364,9 @@ class SettingsApp:
         try:
             cap = parse_daily_cap(typed["cap_usd"])
         except CapRejectedError as exc:
-            return self._settings_render(session, str(exc), 400, covered, typed)
+            return self._settings_render(
+                session, str(exc), 400, covered, typed, fields=("cap_usd",)
+            )
         self._write(
             session,
             "set-cap",
@@ -357,7 +374,10 @@ class SettingsApp:
             covered,
             typed,
         )
-        return self._redirect("/settings")
+        return self._saved(
+            session,
+            CAP_CLEARED if cap is None else f"{CAP_SAVED_PREFIX}{_cap_text(cap)}",
+        )
 
     def _post_limits(
         self, session: Session, form: dict[str, str], covered: int
@@ -369,7 +389,9 @@ class SettingsApp:
             # One submit writes both, so the field that was right comes back
             # as typed too: with its stored value there, correcting the other
             # one would quietly keep the old limit (issue #1400).
-            return self._settings_render(session, str(exc), 400, covered, typed)
+            return self._settings_render(
+                session, str(exc), 400, covered, typed, fields=exc.fields
+            )
         self._write(
             session,
             "set-review-limits",
@@ -379,14 +401,16 @@ class SettingsApp:
             covered,
             typed,
         )
-        return self._redirect("/settings")
+        return self._saved(session, LIMITS_SAVED)
 
     def _post_tier_floor(
         self, session: Session, form: dict[str, str], covered: int
     ) -> Response:
         raw = form.get("tier_floor", "").strip()
         if raw not in ("", *TIERS):
-            return self._settings_render(session, TIER_FLOOR_REFUSED, 400, covered)
+            return self._settings_render(
+                session, TIER_FLOOR_REFUSED, 400, covered, fields=("tier_floor",)
+            )
         floor = raw or None
         self._write(
             session,
@@ -394,14 +418,16 @@ class SettingsApp:
             lambda: self.store.set_tier_floor(self.config.installation_id, floor),
             covered,
         )
-        return self._redirect("/settings")
+        return self._saved(session, TIER_FLOOR_SAVED)
 
     def _post_mode_cap(
         self, session: Session, form: dict[str, str], covered: int
     ) -> Response:
         raw = form.get("mode_cap", "").strip()
         if raw not in ("", *MODES):
-            return self._settings_render(session, MODE_CAP_REFUSED, 400, covered)
+            return self._settings_render(
+                session, MODE_CAP_REFUSED, 400, covered, fields=("mode_cap",)
+            )
         cap = raw or None
         self._write(
             session,
@@ -409,7 +435,7 @@ class SettingsApp:
             lambda: self.store.set_review_mode_cap(self.config.installation_id, cap),
             covered,
         )
-        return self._redirect("/settings")
+        return self._saved(session, MODE_CAP_SAVED)
 
     def _post_delete(
         self, session: Session, form: dict[str, str], covered: int
@@ -421,7 +447,9 @@ class SettingsApp:
         if not hmac.compare_digest(
             confirm.encode("utf-8"), DELETE_CONFIRM_WORD.encode("utf-8")
         ):
-            return self._settings_render(session, DELETE_MISMATCH, 400, covered)
+            return self._settings_render(
+                session, DELETE_MISMATCH, 400, covered, fields=("confirm",)
+            )
         try:
             self._write(
                 session,
@@ -445,9 +473,15 @@ class SettingsApp:
                     set_cookie=cleared_cookie_header(),
                 )
             return refused.response
-        # The record is gone; the session ends with the delete too.
+        # The record is gone; the session ends with the delete too, so the
+        # confirmation is this answer, not a page after it.
         self.sessions.destroy(session)
-        return self._redirect("/", set_cookie=cleared_cookie_header())
+        return self._page(pages.deleted_page(), 200, set_cookie=cleared_cookie_header())
+
+    def _saved(self, session: Session, notice: str) -> Response:
+        """A change was made: the settings page, which says so once."""
+        session.notice = notice
+        return self._redirect("/settings")
 
     # ---- shared write plumbing -------------------------------------
 
@@ -730,7 +764,10 @@ class SettingsApp:
             return self._error(
                 "Store unavailable", f"{STORE_UNREAD_PREFIX}{exc}", 503, session
             )
-        body = self._render_settings(account, covered, record, session, flash=None)
+        notice, session.notice = session.notice, ""
+        body = self._render_settings(
+            account, covered, record, session, flash=None, notice=notice
+        )
         return self._page(body, 200)
 
     def _settings_render(
@@ -740,6 +777,8 @@ class SettingsApp:
         status: int,
         covered: int,
         typed: Mapping[str, str] | None = None,
+        *,
+        fields: Iterable[str] | Mapping[str, str] = (),
     ) -> Response:
         """A refused write re-rendered as the settings page with the
         fixed phrase. The authorization checks already ran in `post`;
@@ -751,7 +790,9 @@ class SettingsApp:
         account. `covered` is the allowlist count `post` verified for
         this request, so the coverage row shows the verified fact. `typed`
         is what the refused form's fields show again, by field name; the
-        key is never in it."""
+        key is never in it. `fields` names the fields the refusal is about;
+        a mapping has the words for each, where they are not `flash`."""
+        errors = fields if isinstance(fields, Mapping) else dict.fromkeys(fields, flash)
         try:
             account = self.github.installation_account()
         except GitHubRefused as exc:
@@ -773,6 +814,7 @@ class SettingsApp:
             session,
             flash=flash,
             typed=typed,
+            errors=errors,
         )
         return self._page(body, status)
 
@@ -786,6 +828,8 @@ class SettingsApp:
         session: Session,
         flash: str | None,
         typed: Mapping[str, str] | None = None,
+        errors: Mapping[str, str] | None = None,
+        notice: str = "",
     ) -> str:
         """The settings page from the record: the stored-credentials fact
         as the one value the page takes (or None), and what a refused
@@ -826,6 +870,8 @@ class SettingsApp:
             served_tiers=self.config.served_tiers,
             flash=flash,
             typed=typed,
+            errors=errors,
+            notice=notice,
         )
 
     def _load_record(self) -> InstallationRecord | None:

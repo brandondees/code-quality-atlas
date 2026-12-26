@@ -1882,6 +1882,13 @@ when the current floor is strong and its configuration names no strong
 model. Set the two variables for the page as they are set for the
 service, or the page reports every tier as unserved.
 
+**What the page says back.** A change that was made is confirmed once, on
+the next settings page; a delete, which ends the session, is confirmed on
+its own answer. A refusal starts the page's title with "Error:", stands
+beside the field it is about, tied to it with `aria-describedby`, and puts
+the focus there. The two review limits have a message each. None of these
+texts holds the key.
+
 **Audit.** Each accepted write appends one JSONL line to
 `<state dir>/settings-audit.jsonl` — the action, the installation id,
 the GitHub user id, and the UTC time — and never a value: the

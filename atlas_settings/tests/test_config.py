@@ -456,14 +456,16 @@ def test_an_unusable_review_limit_refuses_both_with_the_fixed_phrase(
 ) -> None:
     from atlas_reviewer.installation_store import MAX_REVIEW_WALL_S
     from atlas_settings.config import LimitsRejectedError, parse_review_limits
-    from atlas_settings.phrases import LIMITS_REFUSED
+    from atlas_settings.phrases import CEILING_REFUSED, WALL_REFUSED
 
     with pytest.raises(LimitsRejectedError) as excinfo:
         parse_review_limits(ceiling, wall)
-    assert str(excinfo.value) == LIMITS_REFUSED
+    assert excinfo.value.fields == (
+        {"wall_s": WALL_REFUSED} if wall else {"ceiling_usd": CEILING_REFUSED}
+    )
     # The phrase names the bounds the parser and the store enforce.
-    assert f"${MAX_CAP_USD}" in LIMITS_REFUSED
-    assert str(MAX_REVIEW_WALL_S) in LIMITS_REFUSED
+    assert f"${MAX_CAP_USD}" in CEILING_REFUSED
+    assert str(MAX_REVIEW_WALL_S) in WALL_REFUSED
 
 
 def test_config_reads_which_tiers_have_a_model_and_refuses_a_bad_one() -> None:

@@ -66,6 +66,8 @@ class Session:
     # Signed-in identity, present from the callback on.
     user_id: int | None = None
     login: str | None = None
+    # What the next settings page says once: the change just made.
+    notice: str = ""
     # The monotonic timestamps the expiry comparisons run on, beside the
     # wall-clock record above; 0.0 only for a hand-built session.
     created_mono: float = 0.0

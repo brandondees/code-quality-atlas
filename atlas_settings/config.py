@@ -47,7 +47,7 @@ from cryptography.fernet import Fernet
 from atlas_reviewer.github_auth import normalize_pem_key, rs256
 from atlas_reviewer.installation_store import ENV_STORE_KEY
 from atlas_reviewer.model_tier import tier_models
-from atlas_settings.phrases import CAP_REFUSED, LIMITS_REFUSED
+from atlas_settings.phrases import CAP_REFUSED, CEILING_REFUSED, WALL_REFUSED
 
 ENV_CLIENT_ID = "ATLAS_SETTINGS_GITHUB_CLIENT_ID"
 ENV_CLIENT_SECRET = "ATLAS_SETTINGS_GITHUB_CLIENT_SECRET"
@@ -89,8 +89,13 @@ _WALL_RE = re.compile(r"\A[0-9]{1,6}\Z")
 
 
 class LimitsRejectedError(ValueError):
-    """A submitted review-limit default the page refuses; its text is
-    the fixed phrase, never the submitted value."""
+    """Submitted review-limit defaults the page refuses: a fixed phrase
+    for each field that is wrong, by the field's name, never the submitted
+    value."""
+
+    def __init__(self, fields: Mapping[str, str]) -> None:
+        super().__init__(". ".join(fields.values()))
+        self.fields = fields
 
 
 class CapRejectedError(ValueError):
@@ -300,19 +305,22 @@ def parse_review_limits(
     """The submitted review-limit defaults as the store takes them
     (D1169): the per-review ceiling in the daily cap's grammar and
     bounds, and the review wall as a whole number of seconds. An empty
-    field is None, "no default". Either field failing refuses both with
-    the fixed phrase, so one submit is one write or none."""
+    field is None, "no default". Either field failing refuses both, so one
+    submit is one write or none, and names each field that is wrong."""
     ceiling_text, wall_text = raw_ceiling.strip(), raw_wall.strip()
     ceiling: Decimal | None = None
+    refused: dict[str, str] = {}
     if ceiling_text:
-        if _CAP_RE.fullmatch(ceiling_text) is None:
-            raise LimitsRejectedError(LIMITS_REFUSED)
-        ceiling = Decimal(ceiling_text)
-        if ceiling <= 0 or ceiling > MAX_CAP_USD:
-            raise LimitsRejectedError(LIMITS_REFUSED)
+        if _CAP_RE.fullmatch(ceiling_text) is not None:
+            ceiling = Decimal(ceiling_text)
+        if ceiling is None or not 0 < ceiling <= MAX_CAP_USD:
+            refused["ceiling_usd"] = CEILING_REFUSED
     wall: int | None = None
     if wall_text:
         if _WALL_RE.fullmatch(wall_text) is None or int(wall_text) < 1:
-            raise LimitsRejectedError(LIMITS_REFUSED)
-        wall = int(wall_text)
+            refused["wall_s"] = WALL_REFUSED
+        else:
+            wall = int(wall_text)
+    if refused:
+        raise LimitsRejectedError(refused)
     return ceiling, wall
