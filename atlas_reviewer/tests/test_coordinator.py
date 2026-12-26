@@ -11298,6 +11298,27 @@ def test_a_tool_faults_text_cannot_replace_the_findings_in_the_post(tmp_path):
     assert len(section(draft, "Synthesis merge")) < 1000
 
 
+def test_a_merge_reply_the_contract_refuses_gets_one_repair_turn(tmp_path):
+    """A reply that is not one JSON object used to fail the review closed
+    at once (a Dec 21 run, PR 1197). Mutant: no repair turn, which leaves
+    the merge unapplied and the review incomplete."""
+
+    class ProseFirst(ToolMergeModel):
+        def turn(self, request):
+            turn = super().turn(request)
+            if isinstance(turn, FinalReply) and self.merge_turns == 1:
+                return FinalReply("I reviewed these and they look fine.", turn.cost_usd)
+            return turn
+
+    model = ProseFirst([READ_ALL, final(finding())], merge={})
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert model.merge_turns == 2
+    repair = _merge_requests(model)[-1]
+    assert isinstance(repair.messages[1], AssistantText)
+    assert "refused" in repair.messages[2].text
+
+
 @pytest.mark.parametrize("ends", ["raises", "does not reconcile"])
 def test_a_merge_that_fails_twice_names_the_tools_fault_too(tmp_path, ends):
     class Twice(ToolMergeModel):
