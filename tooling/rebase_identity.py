@@ -1,33 +1,32 @@
 # SPDX-License-Identifier: MIT
 # tooling/rebase_identity.py
 """The docs-only rebase path's proof step (AGENTS.md's "Docs-only rebases"):
-before a rebased head is pushed, its non-docs patch must be identical to the
-approved head's. The rebase may resolve conflicts under docs/, but the code
-the review approved must arrive on the new main unchanged -- identical as a
-diff: file modes, hunk positions, changed lines, and end-of-file newline
-markers are all compared. Two artifacts that measure the bases rather than
-the patch are excluded: the `index` lines (blob SHAs, each measured against
-its own side's base) and the funcname suffix git appends to a `@@` header
-(the text enclosing the hunk, which the same patch can inherit differently
-from two bases). Both sides' diffs run hermetically (--no-ext-diff
---no-textconv --no-renames, diff.external cleared), so ambient git
-configuration cannot reshape or empty either side of the comparison.
+before a rebased head is pushed, everything outside docs/ must be exactly what
+a clean rebase of the approved head gives. The rebase may resolve conflicts
+under docs/, but the code the review approved must arrive on the new main
+unchanged.
 
-Run from the repo root, on the rebased branch, with the approved head's SHA
-(the head as it was *before* the rebase) and the ref rebased onto:
+The proof compares trees, not diff text. `git merge-tree` merges the approved
+head onto the new base; that tree is what the rebase had to produce. Every
+non-docs path in HEAD must hold the same blob, with the same mode, as it does
+there. So line endings, control characters, binary files, submodule pointers
+and a change re-applied at another place all count, nothing is decoded, and the
+machine's diff settings have no say. A conflict outside docs/ is never proven.
+
+Run on the rebased branch, with the approved head's SHA (the head as it was
+*before* the rebase) and the ref rebased onto:
 
     python -m tooling.rebase_identity <approved-head-sha> origin/main
 
-Exit 0: identical -- the fast path may push. Exit 1: the non-docs patch
-moved, or HEAD is not even rebased onto the new base -- push nothing, hand
-the branch back. Exit 2: the check cannot prove anything (an unknown ref,
-a binary non-docs change, an old head that is not a pre-rebase head, an
+Exit 0: identical -- the fast path may push. Exit 1: the non-docs content is
+not the clean rebase's, or HEAD is not even rebased onto the new base -- push
+nothing, hand the branch back. Exit 2: the check cannot prove anything (an
+unknown ref, an old head that is not a pre-rebase head, git older than 2.38, an
 unreadable repository) -- treat exactly like exit 1: fail closed.
 
-"Non-docs" is everything outside the docs/ tree (the `:!docs/` pathspec
-excludes the directory only), the only place the docs-only procedure permits
-conflicts -- and therefore the only place a resolved conflict may
-legitimately change the branch's diff."""
+"Non-docs" is everything outside the root docs/ directory, the only place the
+docs-only procedure permits conflicts -- and therefore the only place where the
+rebased head may differ from the clean rebase."""
 
 from __future__ import annotations
 
@@ -38,46 +37,41 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-_DOCS_EXCLUSION = ":!docs/"
-_BINARY = "-"
-# The comparison must not depend on the machine's git configuration: an
-# external diff driver or textconv filter can change or empty a diff's text
-# (a repo-local `diff.external = /bin/true` made both sides empty), and
-# rename detection recomputes similarity against whichever base each side
-# measures from, so the same rename could be named differently on each side.
-# The config pin sits before the subcommand; the rest are diff options.
-_CONFIG_PIN = ["-c", "diff.external="]
-_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-renames"]
+_DOCS = "docs/"
+# Pinned against the machine's git configuration: rename settings change what a
+# merge does, `diff.relative` and `diff.ignoreSubmodules` (or .gitmodules) hide
+# paths from a comparison. The values are git's own defaults for a rebase.
+_MERGE_PIN = ["-c", "merge.renames=true", "-c", "merge.directoryRenames=conflict"]
+_DIFF_FLAGS = ["--no-renames", "--no-relative", "--ignore-submodules=none"]
 
 
 class IdentityError(Exception):
-    """The check could not run (unknown refs, a git failure, a binary
-    non-docs change it cannot compare, an old head that is not a pre-rebase
-    head) -- distinct from a proven mismatch, which is a normal report
-    result. Fails closed."""
-
-
-def _diff_argv(base: str, head: str, kinds: list[str]) -> list[str]:
-    """The git-diff argv (after the leading `git`) for one side of the
-    comparison, hermetic flags and the docs/ exclusion pinned in
-    construction."""
-    return [
-        *_CONFIG_PIN,
-        "diff",
-        *_DIFF_FLAGS,
-        *kinds,
-        base,
-        head,
-        "--",
-        ".",
-        _DOCS_EXCLUSION,
-    ]
+    """The check could not run (unknown refs, a git failure, an old head that
+    is not a pre-rebase head) -- distinct from a proven mismatch, which is a
+    normal report result. Fails closed."""
 
 
 def _run(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, cwd=str(repo), check=False
+    """Git's output with every byte kept: text mode would rewrite line endings
+    in a path."""
+    done = subprocess.run(
+        ["git", *args], capture_output=True, cwd=str(repo), check=False
     )
+    return subprocess.CompletedProcess(
+        done.args,
+        done.returncode,
+        done.stdout.decode("utf-8", "surrogateescape"),
+        done.stderr.decode("utf-8", "surrogateescape"),
+    )
+
+
+def _toplevel(repo: Path) -> Path:
+    """The checkout's root, so a `repo` naming a subdirectory still checks all
+    of it."""
+    result = _run(repo, ["rev-parse", "--show-toplevel"])
+    if result.returncode != 0:
+        raise IdentityError(f"not a git checkout: {repo}: {result.stderr.strip()}")
+    return Path(result.stdout.removesuffix("\n"))
 
 
 def _merge_base(repo: Path, a: str, b: str) -> str:
@@ -111,53 +105,45 @@ def _require_ref(repo: Path, ref: str) -> str:
     return result.stdout.strip()
 
 
-def _numstat(repo: Path, base: str, head: str) -> list[tuple[str, str, str]]:
-    """One (added, deleted, path) row per changed non-docs file."""
-    result = _run(repo, _diff_argv(base, head, ["--numstat"]))
+def _differing(repo: Path, one: str, other: str) -> set[str]:
+    """The non-docs paths whose blob or mode differs between two trees."""
+    args = ["diff-tree", "-r", "--name-only", "-z", *_DIFF_FLAGS, one, other]
+    result = _run(repo, args)
     if result.returncode != 0:
         raise IdentityError(
-            f"git diff --numstat {base} {head} failed: {result.stderr.strip()}"
+            f"git diff-tree {one} {other} failed: {result.stderr.strip()}"
         )
-    rows = []
-    for line in result.stdout.splitlines():
-        if not line:
-            continue
-        added, deleted, path = line.split("\t", 2)
-        rows.append((added, deleted, path))
-    return rows
+    return _non_docs(result.stdout.split("\0"))
 
 
-def _hunk_header(line: str) -> str:
-    """A `@@` hunk header stripped of its funcname suffix: `@@ -1 +1 @@`
-    stays; `@@ -1 +1 @@ def renamed():` becomes `@@ -1 +1 @@`. The suffix is
-    git's derived context -- the nearest enclosing section heading -- so the
-    same patch against two bases carries different suffixes when main
-    renamed the heading above the hunk; content lines never start with
-    `@@` (they carry their own `+`/`-` prefix)."""
-    if not line.startswith("@@"):
-        return line
-    _, spans, _ = line.split("@@", 2)
-    return "@@" + spans + "@@"
+def _non_docs(paths: list[str]) -> set[str]:
+    return {path for path in paths if path and not path.startswith(_DOCS)}
 
 
-def _diff_text(repo: Path, base: str, head: str) -> list[str]:
-    r"""The whole raw `-U0` diff of the non-docs change -- mode lines, `@@`
-    hunk positions, `+`/`-` content, and `\ No newline at end of file`
-    markers included -- with the base-measuring artifacts excluded: the
-    `index` lines, whose blob SHAs agree when neither side's base moved the
-    file and disagree when one did (so they measure the bases, not the
-    patch), and the funcname suffix of each `@@` header, which is the same
-    patch's derived context, not its content."""
-    result = _run(repo, _diff_argv(base, head, ["-U0"]))
-    if result.returncode != 0:
+def _clean_rebase(repo: Path, new_base: str, old_head: str) -> tuple[str, set[str]]:
+    """The tree a rebase of `old_head` onto `new_base` gives, and the non-docs
+    paths that conflict on the way."""
+    result = _run(
+        repo,
+        [
+            *_MERGE_PIN,
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            new_base,
+            old_head,
+        ],
+    )
+    # 0: a clean merge. 1: conflicts, listed after the tree.
+    if result.returncode not in (0, 1):
         raise IdentityError(
-            f"git diff -U0 {base} {head} failed: {result.stderr.strip()}"
+            f"git merge-tree {new_base} {old_head} failed (it needs git 2.38 or "
+            f"newer): {result.stderr.strip()}"
         )
-    return [
-        _hunk_header(line)
-        for line in result.stdout.splitlines()
-        if not line.startswith("index ")
-    ]
+    tree, *conflicts = result.stdout.split("\0")
+    return tree, _non_docs(conflicts)
 
 
 @dataclass
@@ -167,18 +153,18 @@ class IdentityReport:
 
 
 def check(old_head: str, new_base: str, repo: Path = ROOT) -> IdentityReport:
-    """Whether the rebased HEAD's non-docs patch equals the approved head's.
+    """Whether HEAD holds, outside docs/, exactly what a clean rebase of the
+    approved head gives.
 
     `old_head` is the approved head as it was *before* the rebase; `new_base`
-    is what it was rebased onto. The approved head's patch is measured
-    against the merge-base of the two, which the rebase made equal to the
-    point the branch grew from."""
+    is what it was rebased onto."""
+    repo = _toplevel(repo)
+    # Resolved once: a ref that moves mid-check (an advancing origin/main, a
+    # commit on HEAD) cannot make two steps measure different commits.
     old_head_sha = _require_ref(repo, old_head)
     new_base_sha = _require_ref(repo, new_base)
-    # The ancestry proof and every diff below measure the resolved SHA, so a
-    # ref that moves mid-check (an advancing origin/main) cannot make the
-    # proof and the patches disagree about which commit they measured.
-    if not _is_ancestor(repo, new_base_sha, "HEAD"):
+    head_sha = _require_ref(repo, "HEAD")
+    if not _is_ancestor(repo, new_base_sha, head_sha):
         return IdentityReport(
             ok=False,
             detail=f"HEAD is not rebased onto {new_base}; rebase first, then check",
@@ -200,48 +186,35 @@ def check(old_head: str, new_base: str, repo: Path = ROOT) -> IdentityReport:
             "before the rebase -- its diff against itself is empty, which a "
             "docs-only branch would vacuously prove identical"
         )
-    old_rows = _numstat(repo, old_base, old_head_sha)
-    new_rows = _numstat(repo, new_base_sha, "HEAD")
-    binary = sorted(
-        {
-            path
-            for added, deleted, path in old_rows + new_rows
-            if _BINARY in (added, deleted)
-        }
-    )
-    if binary:
-        raise IdentityError(
-            f"binary non-docs change(s) {binary}: the check cannot compare "
-            "binary content, so it cannot prove identity"
+    expected, conflicts = _clean_rebase(repo, new_base_sha, old_head_sha)
+    if conflicts:
+        return IdentityReport(
+            ok=False,
+            detail=(
+                f"rebasing {old_head} onto {new_base} conflicts outside docs/: "
+                f"{sorted(conflicts)}"
+            ),
         )
-    if old_rows == new_rows and _diff_text(repo, old_base, old_head_sha) == _diff_text(
-        repo, new_base_sha, "HEAD"
-    ):
-        files = len(new_rows)
+    moved = _differing(repo, expected, head_sha)
+    new_paths = _differing(repo, new_base_sha, head_sha)
+    if not moved:
+        files = len(new_paths)
         return IdentityReport(
             ok=True,
             detail=(
-                f"the non-docs diff of {old_head} vs {old_base} is identical "
-                f"to HEAD's vs {new_base} ({files} file{'s' if files != 1 else ''})"
+                f"outside docs/, HEAD is the clean rebase of {old_head} onto "
+                f"{new_base} ({files} file{'s' if files != 1 else ''})"
             ),
         )
-    old_paths = {row[2] for row in old_rows}
-    new_paths = {row[2] for row in new_rows}
-    only_old = sorted(old_paths - new_paths)
-    only_new = sorted(new_paths - old_paths)
+    old_paths = _differing(repo, old_base, old_head_sha)
     detail = (
-        f"the non-docs patch moved: {old_head} vs {old_base} differs from "
-        f"HEAD vs {new_base}"
+        f"HEAD is not the clean rebase of {old_head} onto {new_base}: "
+        f"{sorted(moved)} differ{'s' if len(moved) == 1 else ''} in content or mode"
     )
-    if only_old:
+    if only_old := sorted(moved & old_paths - new_paths):
         detail += f"; only the approved head changed {only_old}"
-    if only_new:
+    if only_new := sorted(moved & new_paths - old_paths):
         detail += f"; only the rebased head changed {only_new}"
-    if not only_old and not only_new:
-        detail += (
-            "; the same files, with diffs that differ in changed lines, mode "
-            "bits, hunk positions, or end-of-file newline markers"
-        )
     return IdentityReport(ok=False, detail=detail)
 
 
@@ -249,8 +222,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m tooling.rebase_identity",
         description=(
-            "Prove a rebased head's non-docs patch is identical to the "
-            "approved head's (the docs-only rebase path's gate)."
+            "Prove a rebased head is, outside docs/, the clean rebase of the "
+            "approved head (the docs-only rebase path's gate)."
         ),
     )
     parser.add_argument(
