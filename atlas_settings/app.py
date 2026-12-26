@@ -152,6 +152,8 @@ class SettingsApp:
             return self._start_login(remote_addr)
         if path == "/callback":
             return self._callback(query, cookie, remote_addr)
+        if path == "/signed-in":
+            return self._page(pages.signed_in_page(), 200)
         if path == "/settings":
             return self._settings_page(cookie)
         if path == "/static/styles.css":
@@ -644,7 +646,10 @@ class SettingsApp:
                 ),
                 500,
             )
-        return self._redirect("/settings", set_cookie=cookie_header(value))
+        # Not to `/settings`: a redirect belongs to the navigation GitHub's
+        # page started, and a browser sends no Strict cookie on one. That page
+        # opens `/settings` itself, a navigation from this site.
+        return self._redirect("/signed-in", set_cookie=cookie_header(value))
 
     def _settings_page(self, cookie: str) -> Response:
         session = self.sessions.get(cookie)

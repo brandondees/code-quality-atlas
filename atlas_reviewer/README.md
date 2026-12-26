@@ -1797,7 +1797,10 @@ CSRF token, the OAuth bindings — stays in the page process. The
 signed-in session's cookie is `SameSite=Strict`; the short-lived
 pre-login binding is `SameSite=Lax`, because the redirect back from
 GitHub's authorize page is a cross-site top-level GET navigation a
-`Strict` cookie is not sent on. A signed-in session's TTL is 30
+`Strict` cookie is not sent on. For the same reason the callback does not
+redirect to `/settings`: it goes to `/signed-in`, a page with nothing of
+the session in it, which opens `/settings` itself, so the browser sends
+the new `Strict` cookie. A signed-in session's TTL is 30
 minutes of idle time with a 12-hour absolute cap; a pre-login session
 lives 10 minutes. Every
 state-changing POST carries the session's CSRF token, only POST

@@ -44,7 +44,7 @@ class StoredCredentials:
     model: str
 
 
-def layout(title: str, body: str, flash: str | None = None) -> str:
+def layout(title: str, body: str, flash: str | None = None, head: str = "") -> str:
     """One page: the stylesheet link, the flash line when a status
     message rides the render, the body. The flash is escaped like every
     other interpolated text — it is written by this page from fixed
@@ -56,7 +56,7 @@ def layout(title: str, body: str, flash: str | None = None) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(title)}</title>
-<link rel="stylesheet" href="/static/styles.css">
+<link rel="stylesheet" href="/static/styles.css">{head}
 </head>
 <body>
 <header><h1>Atlas reviewer — BYOK settings</h1></header>
@@ -75,6 +75,16 @@ owner, or the owner of the user account the App is installed on — may
 use this page.</p>
 <p><a href="/login" rel="nofollow">Sign in with GitHub</a></p>"""
     return layout("Sign in", body)
+
+
+def signed_in_page() -> str:
+    """The stop between GitHub and the settings (issue #1339). It holds
+    nothing of the session, so anyone may open it."""
+    return layout(
+        "Signed in",
+        '<p>You are signed in. <a href="/settings">Open the settings</a></p>',
+        head='\n<meta http-equiv="refresh" content="0; url=/settings">',
+    )
 
 
 def error_page(title: str, message: str) -> str:
