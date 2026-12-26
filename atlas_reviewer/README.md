@@ -1807,15 +1807,17 @@ redirect to `/settings`: it goes to `/signed-in`, a page with nothing of
 the session in it, which opens `/settings` itself, so the browser sends
 the new `Strict` cookie. A signed-in session's TTL is 30
 minutes of idle time with a 12-hour absolute cap; a pre-login session
-lives 10 minutes. Every page of a signed-in session names the GitHub user
-and has a **Sign out** button, which needs the CSRF token but no answer from
+lives 10 minutes. The settings page, and the page that refuses anything
+done on it, name the GitHub user
+and have a **Sign out** button, which needs the CSRF token but no answer from
 GitHub, so it works for a user who lost the role and during an outage.
-Starting a new sign-in ends the session the browser had. Every
+A new sign-in ends the older session whose cookie the browser sends with it.
+A link on another site sends none, so that session runs out by itself. Every
 state-changing POST carries the session's CSRF token, only POST
 changes state, request bodies are bounded at 8 KiB, and sign-in and
 writes are rate limited (per IP on sign-in, per session and per IP on
 writes). The IP is the connection's own unless
-`ATLAS_SETTINGS_CLIENT_IP_HEADER` is set (D1342, below); starting a sign-in
+`ATLAS_SETTINGS_CLIENT_IP_HEADER` is set (D1604, below); starting a sign-in
 and ending one count apart. Every response carries `Content-Security-Policy: default-src
 'none'` (plus `style-src 'self'`, `form-action 'self'`,
 `frame-ancestors 'none'`), `X-Frame-Options: DENY`, HSTS,
@@ -1884,10 +1886,12 @@ service, or the page reports every tier as unserved.
 
 **What the page says back.** A change that was made is confirmed once, on
 the next settings page; a delete, which ends the session, is confirmed on
-its own answer. A refusal starts the page's title with "Error:", stands
-beside the field it is about, tied to it with `aria-describedby`, and puts
-the focus there. The two review limits have a message each. None of these
-texts holds the key.
+its own answer. The confirmation has the focus, so that a screen reader reads
+it. A refused form comes back as the settings page, with "Error:" before its
+title. A refusal about a field stands beside that field, tied to it with
+`aria-describedby`, and puts the focus there; the two review limits have a
+message each. A refused check (the CSRF token, the role, the allowlist, a rate
+limit) is a page of its own. None of these texts holds the key.
 
 **Audit.** Each accepted write appends one JSONL line to
 `<state dir>/settings-audit.jsonl` — the action, the installation id,
@@ -1912,7 +1916,7 @@ is set, naming the missing ones, and when a key among them cannot be used:
 | `ATLAS_REVIEW_REPOS` | no (part A) | The allowlist behind the invite-only gate (default `brandondees/code-quality-atlas`) |
 | `ATLAS_REVIEWER_STATE_DIR` | no (part A) | The state directory the page shares with the review service. Set it to the **same absolute path** the service runs with: the default is cwd-relative (`.atlas-reviewer-state`), so two processes started from different working directories would silently open different stores and the per-installation `flock` would no longer serialize their writes |
 
-**Behind a proxy (D1342).** The page speaks plain HTTP, so a proxy ends the
+**Behind a proxy (D1604).** The page speaks plain HTTP, so a proxy ends the
 TLS and every connection comes from it. Without
 `ATLAS_SETTINGS_CLIENT_IP_HEADER` all visitors then share one allowance, and
 ten sign-ins by anyone refuse the admin's for five minutes. Set it only to a
@@ -1921,7 +1925,9 @@ visitor sent: `Fly-Client-IP` on Fly, or in nginx a header of your own from
 `proxy_set_header X-Real-IP $remote_addr`. The page cannot check that, and a
 header the proxy passes through lets a visitor pick a new address for every
 try. What the page does check: the header must come once, hold one address,
-and arrive on a connection from a private or loopback address. Any other
+and arrive on a connection from a private address (`10.0.0.0/8`,
+`172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) or a loopback one. Tailscale's
+`100.64.0.0/10` is not among them. Any other
 request counts under the connection's own address, and the log says so. A
 proxy that reaches the page over the public internet is therefore not
 supported.

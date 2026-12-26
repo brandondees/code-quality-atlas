@@ -177,9 +177,12 @@ class SettingsApp:
     def head(self, path: str, query: str, cookie: str, remote_addr: str) -> Response:
         """A GET's answer, whose body the server leaves out. The two routes
         that act on a visit take none: a link checker must not start a
-        sign-in or use up its code."""
+        sign-in or use up its code. The settings page keeps its confirmation
+        for the visit that shows it."""
         if path in ("/login", "/callback"):
             return Response(405, b"", headers=(("Allow", "GET"),))
+        if path == "/settings":
+            return self._settings_page(cookie, shown=False)
         return self.get(path, query, cookie, remote_addr)
 
     # ---- POST ------------------------------------------------------
@@ -747,7 +750,7 @@ class SettingsApp:
         # opens `/settings` itself, a navigation from this site.
         return self._redirect("/signed-in", set_cookie=cookie_header(value))
 
-    def _settings_page(self, cookie: str) -> Response:
+    def _settings_page(self, cookie: str, *, shown: bool = True) -> Response:
         session = self.sessions.get(cookie)
         if session is None or not session.signed_in:
             return self._redirect("/login")
@@ -764,7 +767,9 @@ class SettingsApp:
             return self._error(
                 "Store unavailable", f"{STORE_UNREAD_PREFIX}{exc}", 503, session
             )
-        notice, session.notice = session.notice, ""
+        notice = session.notice
+        if shown:
+            session.notice = ""
         body = self._render_settings(
             account, covered, record, session, flash=None, notice=notice
         )

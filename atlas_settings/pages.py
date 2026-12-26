@@ -62,6 +62,10 @@ _OTHER_ACCOUNT = (
 )
 
 
+# A paragraph takes the focus only with a tab index.
+_FOCUSED = ' tabindex="-1" autofocus'
+
+
 def layout(
     title: str,
     body: str,
@@ -72,12 +76,13 @@ def layout(
 ) -> str:
     """One page: the stylesheet link, the flash line when a refusal rides
     the render, which the title says too, the notice line when a change was
-    made, the body. The flash is escaped like every
-    other interpolated text — it is written by this page from fixed
-    phrases, but the escape is not a judgment call."""
+    made, the body. The notice has the focus, because a screen reader
+    announces no text that is there as the page loads. The flash is escaped
+    like every other interpolated text — it is written by this page from
+    fixed phrases, but the escape is not a judgment call."""
     flash_html = f'<p class="flash" role="status">{esc(flash)}</p>' if flash else ""
     if notice:
-        flash_html += f'<p class="notice" role="status">{esc(notice)}</p>'
+        flash_html += f'<p class="notice" role="status"{_FOCUSED}>{esc(notice)}</p>'
     if flash:
         title = f"Error: {title}"
     bar = (

@@ -10,7 +10,11 @@ from pathlib import Path
 import pytest
 
 from atlas_reviewer.installation_store import TenantCredentials
-from atlas_settings.phrases import ENDPOINT_REFUSED_PREFIX
+from atlas_settings.phrases import (
+    CEILING_REFUSED,
+    ENDPOINT_REFUSED_PREFIX,
+    WALL_REFUSED,
+)
 
 from .harness import (
     FAKE_KEY,
@@ -174,6 +178,11 @@ _CONFIRMED = {
 }
 
 
+# Without it a screen reader user is told nothing: the text is there as the
+# page loads, which a live region does not announce.
+_FOCUSED = ' tabindex="-1" autofocus'
+
+
 def test_every_change_is_confirmed_once(tmp_path: Path) -> None:
     """Issue #1401: a rotated key looked the same as before, but for a
     time, and a delete ended on the ordinary sign-in page."""
@@ -184,10 +193,12 @@ def test_every_change_is_confirmed_once(tmp_path: Path) -> None:
         if action == "delete":
             page = answer.body.decode()
             assert "was deleted, and you were signed out" in page
+            assert f'<p class="notice" role="status"{_FOCUSED}>' in page
             continue
-        said = f'<p class="notice" role="status">{_CONFIRMED[action]}</p>'
+        said = f'<p class="notice" role="status"{_FOCUSED}>{_CONFIRMED[action]}</p>'
         page = world.page_text()
         assert said in page, action
+        assert page.count(" autofocus") == 1, action
         assert "<title>Installation settings</title>" in page
         assert FAKE_KEY not in page
         assert 'class="notice"' not in world.page_text(), action
@@ -206,6 +217,20 @@ def test_a_confirmation_waits_for_a_page_that_can_show_it(tmp_path: Path) -> Non
     world.github.repos_error = TimeoutError("timed out")
     assert "Daily cap set" not in world.page_text()
     assert "Daily cap set" in world.page_text()
+
+
+def test_a_head_request_does_not_use_up_the_confirmation(tmp_path: Path) -> None:
+    world = _signed_in(tmp_path)
+    world.submit("cap", cap_usd="5")
+    assert world.app.head("/settings", "", world.cookie, "1.2.3.4").status == 200
+    assert "Daily cap set" in world.page_text()
+
+
+def test_two_refused_limits_say_once_that_nothing_was_changed(tmp_path: Path) -> None:
+    refused = _signed_in(tmp_path).submit("limits", ceiling_usd="x", wall_s="90m")
+    page = refused.body.decode()
+    assert page.count("Nothing was changed") == 1
+    assert (f"{CEILING_REFUSED}; {WALL_REFUSED}. Nothing was changed</p>") in page
 
 
 def _tag_of(page: str, name: str) -> str:

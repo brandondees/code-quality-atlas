@@ -143,12 +143,11 @@ LIMITS_STATEMENT = (
 )
 CEILING_REFUSED = (
     "the per-review ceiling must be a dollar amount between $0.01 and "
-    "$10000 with at most two decimal places, or empty for no default. "
-    "Nothing was changed"
+    "$10000 with at most two decimal places, or empty for no default"
 )
 WALL_REFUSED = (
     "the review time limit must be a whole number of seconds between 1 and "
-    "999999, or empty for no default. Nothing was changed"
+    "999999, or empty for no default"
 )
 
 # The model-tier floor (D1173): what it does, and the refusal for a

@@ -830,6 +830,13 @@ def _handler(world, *lines: str, peer: str = "127.0.0.1") -> SettingsHandler:
         (["Fly-Client-IP: 203.0.113.7"], "127.0.0.1", "203.0.113.7"),
         (["fly-client-ip:  2001:db8::7 "], "fdaa:0:1::3", "2001:db8::7"),
         (["Fly-Client-IP: 203.0.113.7"], "::ffff:172.16.0.2", "203.0.113.7"),
+        (["Fly-Client-IP: 203.0.113.7"], "192.168.0.2", "203.0.113.7"),
+        (["Fly-Client-IP: 203.0.113.7"], "::1", "203.0.113.7"),
+        # Where a visitor on Tailscale or a carrier's network can be.
+        (["Fly-Client-IP: 203.0.113.7"], "100.64.0.1", "100.64.0.1"),
+        # 6to4 and Teredo, which Python calls private.
+        (["Fly-Client-IP: 203.0.113.7"], "2002:808:808::1", "2002:808:808::1"),
+        (["Fly-Client-IP: 203.0.113.7"], "2001:0:1::1", "2001:0:1::1"),
         # Sent past the proxy, straight from the internet.
         (["Fly-Client-IP: 203.0.113.7"], "8.8.8.8", "8.8.8.8"),
         (["Fly-Client-IP: 203.0.113.7"], "::ffff:8.8.8.8", "::ffff:8.8.8.8"),

@@ -31,6 +31,20 @@ from atlas_settings.app import (
 )
 
 _FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+# Where a proxy's connection may come from (D1604): the private and the
+# loopback ranges. Not `is_private`, which holds 6to4 and Teredo too: a
+# visitor can come from those over the internet.
+_PROXY_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+        "127.0.0.0/8",
+        "::1/128",
+    )
+)
 # The decided security headers, applied to every response the handler
 # sends — its own and the stdlib's error pages alike.
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
@@ -277,7 +291,7 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
         header configured for it (issue #1342). Any client can send that
         header, so it counts only when it came once and holds one address,
         on a connection from inside the operator's network: a visitor who
-        reaches the page past the proxy comes from a public address, and is
+        reaches the page past the proxy comes from another address, and is
         counted under that one."""
         peer = remote_address(self.client_address)
         header = self.app.config.client_ip_header
@@ -286,7 +300,8 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
         try:
             (named,) = self.headers.get_all(header, [])
             client = str(ipaddress.ip_address(named.strip()))
-            trusted = not _unmapped(peer).is_global
+            inside = _unmapped(peer)
+            trusted = any(inside in network for network in _PROXY_NETWORKS)
         except ValueError:
             trusted = False
         if trusted:

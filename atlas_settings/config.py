@@ -94,7 +94,7 @@ class LimitsRejectedError(ValueError):
     value."""
 
     def __init__(self, fields: Mapping[str, str]) -> None:
-        super().__init__(". ".join(fields.values()))
+        super().__init__("; ".join(fields.values()) + ". Nothing was changed")
         self.fields = fields
 
 
