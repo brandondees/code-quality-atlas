@@ -487,3 +487,57 @@ def test_a_retry_that_has_recorded_nothing_yet_is_early(tmp_path, died_mid_line)
     assert decided[0].lens_fraction == 0.0
     # What the dead attempt spent was booked before that.
     assert _spend(tmp_path).committed("o/a") == (Decimal("1.10"), "")
+
+
+@pytest.mark.parametrize("retry_records", [False, True])
+@pytest.mark.parametrize("full_until", ["the claim", "the reboot"])
+def test_a_bill_the_claim_could_not_book_outlives_its_retry(
+    tmp_path, monkeypatch, retry_records, full_until
+):
+    """Two attempts die, and the ledger takes neither bill while the next
+    one is claimed. Their records are the only ones of those bills after a
+    restart, so what the retry writes must not hide them."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(MINE, at=at(1))
+    events = run_dir(tmp_path, MINE) / "events.jsonl"
+
+    with monkeypatch.context() as patch:
+
+        def killed(event, cancel):
+            if not events.parent.is_dir():
+                _left_run(tmp_path, event)
+            else:
+                _append_events(
+                    events, _run_start_record(2), _progress_record("4.40", 8)
+                )
+            raise SystemExit
+
+        def retry(event, cancel):
+            if retry_records:
+                _append_events(
+                    events, _run_start_record(3), _progress_record("8.80", 9)
+                )
+            if full_until == "the claim":
+                patch.undo()
+            return ReviewRun(False, error="no")
+
+        patch.setattr(budget, "_append_line", _full_volume)
+        for runner in (killed, killed, retry):
+            # Each a new process: what the one before kept in memory is gone.
+            worker = Worker(
+                Board(tmp_path / "queue.json"),
+                runner,
+                Telemetry(SystemClock()),
+                state_root=tmp_path,
+                spend=_spend(tmp_path),
+            )
+            if runner is killed:
+                with pytest.raises(SystemExit):
+                    worker.run_one()
+            else:
+                assert worker.run_one()
+    for _boot in range(2):
+        _booted(tmp_path, Board(tmp_path / "queue.json"), [])
+        spent = Decimal("3.30") if retry_records else Decimal("2.20")
+        assert _spend(tmp_path).committed("o/a") == (spent, "")
+        assert not events.parent.exists()

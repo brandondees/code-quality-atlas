@@ -1121,7 +1121,9 @@ run again. At boot its spend is booked, once, whatever day it is, its
 runner records go to the ledger `sweep` reads, and the directory goes.
 Every removal of a run directory books the spend first, and a directory
 whose spend the ledger did not take is kept, so that the next claim of the
-head or the next boot books it. A
+head or the next boot books it. When a claim cannot book a dead attempt's
+spend, it moves that attempt's events files aside in the directory
+(`unbooked-<n>.jsonl`), so the retry's own events do not hide them. A
 service that posts nothing keeps the directory of a finished review.
 
 **Where the total lives.** One append-only

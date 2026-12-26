@@ -52,9 +52,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -360,6 +361,37 @@ def mark_run_start(events: Path) -> None:
             with events.open("a", encoding="utf-8") as handle:
                 # The dead attempt may have stopped inside a line.
                 handle.write(f"\n{line}\n")
+
+
+def set_aside_unbooked(events: Path) -> None:
+    """Move a dead attempt's events files out of the next attempt's way,
+    for a bill the spend ledger did not take. They are the only record of
+    it, and `last_run_progress` reads only the last run of a file, so the
+    next attempt's first line would hide it. A rename asks a full volume
+    for nothing."""
+    kept = _unbooked_pair(events, 1 + sum(1 for _ in unbooked_attempts(events)))
+    with contextlib.suppress(OSError):
+        for path, to in zip(_event_pair(events), kept, strict=True):
+            if path.exists():
+                path.rename(to)
+
+
+def unbooked_attempts(events: Path) -> Iterator[tuple[Path, Path]]:
+    """The events files `set_aside_unbooked` kept, oldest attempt first."""
+    for number in itertools.count(1):
+        kept = _unbooked_pair(events, number)
+        if not any(path.exists() for path in kept):
+            return
+        yield kept
+
+
+def _unbooked_pair(events: Path, number: int) -> tuple[Path, Path]:
+    return _event_pair(events.with_name(f"unbooked-{number}.jsonl"))
+
+
+def _event_pair(events: Path) -> tuple[Path, Path]:
+    """An events file with its rotated part, the older one first."""
+    return events.with_name(events.name + ".1"), events
 
 
 def last_run_progress(

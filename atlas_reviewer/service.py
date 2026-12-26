@@ -85,6 +85,8 @@ from atlas_reviewer.head_change import (
     last_run_progress,
     mark_run_start,
     read_progress,
+    set_aside_unbooked,
+    unbooked_attempts,
 )
 from atlas_reviewer.http import usable_key
 from atlas_reviewer.installation_store import (
@@ -1860,11 +1862,39 @@ def _backfill_crashed_spend(
     *,
     maybe_booked: bool = False,
 ) -> bool:
-    """Backfill one crashed attempt's committed spend onto the day's
-    ledger (r1 review of #773, M1). ``maybe_booked`` says the attempt may
-    have settled in the ordinary way, so a record that is already there,
-    or no figure, is no news. False when a figure is there and the ledger
-    did not take it.
+    """Backfill a head's crashed attempts onto the day's ledger: the last
+    one, and before it each one whose bill the ledger did not take when the
+    next was claimed (`set_aside_unbooked`). ``maybe_booked`` says the last
+    attempt may have settled in the ordinary way, so a record that is
+    already there, or no figure, is no news. False when a figure is there
+    and the ledger did not take it.
+
+    No run directory at all is the ordinary first run of a head -- or a
+    pending head that was re-queued without ever having run -- and is
+    silent."""
+    if spend is None or not run_dir(state_root, event).is_dir():
+        return True
+    paths = _progress_paths(state_root, event)
+    booked = [
+        _backfill_attempt(spend, kept, event, telemetry, maybe_booked=True)
+        for kept in unbooked_attempts(paths[-1])
+    ]
+    booked.append(
+        _backfill_attempt(spend, paths, event, telemetry, maybe_booked=maybe_booked)
+    )
+    return all(booked)
+
+
+def _backfill_attempt(
+    spend: DailySpend,
+    paths: tuple[Path, ...],
+    event: PrEvent,
+    telemetry: Telemetry | None,
+    *,
+    maybe_booked: bool,
+) -> bool:
+    """Backfill the last attempt in one pair of events files (r1 review of
+    #773, M1), with `_backfill_crashed_spend`'s ``maybe_booked`` and answer.
 
     A review whose process died before the worker could settle it never
     reached the settle-time spend recording, so its committed spend --
@@ -1878,9 +1908,7 @@ def _backfill_crashed_spend(
     record has no figure of its own, and the previous attempt's stale
     tail is not re-counted (r2 review of #773, M-R2-1).
 
-    No run directory at all is the ordinary first run of a head -- or a
-    pending head that was re-queued without ever having run -- and is
-    silent. A directory left behind with no figure of the crashed
+    A directory left behind with no figure of the crashed
     attempt's own records nothing, and the gap is named on the
     telemetry, where the unrecorded possibility stays visible -- the
     overshoot bound carries it the way it carries the race. An
@@ -1888,11 +1916,6 @@ def _backfill_crashed_spend(
     refuse earlier, never later. A recovery that crosses the UTC
     boundary backfills into the recovery day's ledger -- the day the
     retry is admitted under -- which is the same safe direction."""
-    if spend is None:
-        return True
-    paths = _progress_paths(state_root, event)
-    if not run_dir(state_root, event).is_dir():
-        return True
     evidence = last_run_progress(*paths)
     fields: dict[str, str | int] = dict(_fields(event))
     if evidence is None:
@@ -2542,9 +2565,10 @@ class Worker:
         recorded for this head. Another head's cause is not posted."""
         if self._spend is None:
             return False
-        _backfill_crashed_spend(
+        if not _backfill_crashed_spend(
             self._spend, self._state_root, job.event, self._telemetry
-        )
+        ):
+            set_aside_unbooked(_progress_paths(self._state_root, job.event)[-1])
         refusal, gap = self._spend.refusal(job.event.repo, self._installation)
         if not refusal:
             return False
@@ -2615,7 +2639,8 @@ class Worker:
         fields = _fields(job.event)
         if self._budget_stops(job, fields):
             return
-        # The dead attempt's bill is booked: its progress is not this run's.
+        # The dead attempt's bill is booked, or its records are set aside:
+        # its progress is not this run's.
         mark_run_start(_progress_paths(self._state_root, job.event)[-1])
         self._telemetry.record(
             "service",
