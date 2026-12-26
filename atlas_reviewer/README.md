@@ -116,17 +116,20 @@ while every body read is taken. A client is the address in
 address when that header is absent; an IPv6 client is counted by its
 /64. The limits are constants in `service.py`.
 
-### Redelivering what a restart missed (D1223)
+### Redelivering what the service missed (D1223)
 
 While the Machine is down GitHub's delivery fails, and GitHub does not
-retry it. A few seconds after boot, the service lists the App's webhook
+retry it. The same goes for one the service could not take while it was
+up. A few seconds after boot and then every hour, the service lists the App's webhook
 deliveries from the last six hours (`GET /app/hook/deliveries`, signed
 with the App's JWT) and asks GitHub to redeliver each delivery GUID that
 never succeeded and whose newest attempt got no response, 408, 429 or a
 5xx (`POST /app/hook/deliveries/{id}/attempts`). A 4xx the service chose,
 such as a bad signature, is not retried. Each GUID is asked for at most
-twice across boots (`<state>/redelivered.json`), and at most 50 per
-boot. The pass logs one `redelivery pass` line and never stops the boot.
+twice across passes and boots (`<state>/redelivered.json`, saved before
+each request), and at most 50 per pass, oldest first; the next pass takes
+up the rest. The boot pass logs one `redelivery pass` line, a later one
+only when it asked for something, and neither stops the service.
 It is off without the App credentials, or with
 `ATLAS_SERVICE_REDELIVER=off`.
 
@@ -1073,8 +1076,8 @@ any temp file a crashed write of it left behind. No other `installation` action 
 the service cannot honor right now (a store it cannot read) is a 500,
 with the gap named on the telemetry. GitHub does not send it again by
 itself: with the intake inbox on (the default), the intake thread retries
-it for about 34 minutes; with the inbox off, the next boot's redelivery
-pass asks GitHub for it again. A retention sweep catches a missed
+it for about 34 minutes; with the inbox off, the next redelivery
+pass, within the hour, asks GitHub for it again. A retention sweep catches a missed
 webhook. It runs once per boot, on its own thread after the service starts
 listening, so a slow GitHub delays no webhook. For each record unrefreshed
 past `ATLAS_INSTALLATION_RETENTION_DAYS` (default 30) it asks GitHub, as the App, whether the installation still exists
@@ -4285,7 +4288,7 @@ D41 records the 2026-11-12 probe that did.
 | `delta.py` | the delta review a kept head's follow-up runs (#702, D83): the delta scope — what is new and the resolution gate, not a lens scope — the coordinator's per-lens re-run/reuse decision, the incremental-diff highlight block, the prior findings parsed from the round record, the carry-forward turn's pieces and the composition | GitHub (the range comparison) |
 | `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
 | `uninstall_check.py` | ask GitHub, as the App, whether an installation is gone, before the retention sweep deletes its record | GitHub (`/app`, `/app/installations/{id}`) |
-| `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
+| `service_redeliver.py` | at boot and hourly, ask GitHub to redeliver deliveries that failed (D1223) | `redelivered.json` |
 | `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
 | `service_dispatch.py` | review runs handed to worker processes through Postgres behind `ATLAS_REVIEW_DISPATCH=postgres` (D1230): the coordinator's `RemoteRunner`, the worker loop, and the run files streamed back as chunks | the `atlas_runs` and `atlas_run_chunks` tables |
 | `service_jobinputs.py` | the run inputs a worker gets from the coordinator (D1232): the resolver, the registry keyed by run token, the private `POST /inputs` listener and the worker's fetch | the coordinator's second port (`ATLAS_JOB_INPUTS_PORT`, default 8081) |

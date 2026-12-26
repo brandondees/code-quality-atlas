@@ -1578,7 +1578,7 @@ def _installation_deleted(
     delivery again by itself (D1223). With the intake inbox on, the 500 is
     the inbox entry's outcome and the intake thread retries it for about
     34 minutes (`service_inbox.RETRY_DELAYS_S`); with it off, GitHub
-    records the failed delivery and the next boot's redelivery pass asks
+    records the failed delivery and the next redelivery pass asks
     for it again."""
     ident = _delivery_installation(payload)
     if not ident:
@@ -4699,12 +4699,14 @@ def serve(
                 f" ({post_config_reason})"
             )
 
+        stopping = threading.Event()
+
         def boot() -> None:
             worker.start()
             _start_intake(intake, server, log)
             # After the listener is built, so the redeliveries GitHub sends
             # land on it (slice 2 of the scale-out plan, D1223).
-            start_redelivery(redeliverer, log)
+            start_redelivery(redeliverer, log, stop=stopping)
             _start_retention_sweep(store, config, log, uninstall_check)
             _start_self_test(self_test, log)
             log(
@@ -4730,6 +4732,7 @@ def serve(
         try:
             _serve_until_stopped(server, worker, log, boot)
         finally:
+            stopping.set()
             _stop_intake(intake)
             self_test.stop()
     finally:
@@ -5376,7 +5379,7 @@ REDELIVER_ENV = "ATLAS_SERVICE_REDELIVER"
 
 
 def _redeliverer(config: ServiceConfig, env: Mapping[str, str]) -> Redeliverer | None:
-    """The boot pass that asks GitHub to redeliver what a restart missed
+    """The passes that ask GitHub to redeliver what the service missed
     (service_redeliver), signed with the App's own JWT. None without the
     App credentials, or with ``ATLAS_SERVICE_REDELIVER=off``."""
     from atlas_reviewer.http import UrllibTransport
