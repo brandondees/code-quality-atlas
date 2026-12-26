@@ -3012,9 +3012,13 @@ def test_an_env_value_is_exported_as_github_writes_it(written, exported):
     [
         ("cd backend\npytest -q", "cd backend && pytest -q"),
         ("cd backend || exit 1\npytest -q", "cd backend && pytest -q"),
-        ("set -e; cd a\ncd b\npytest", "cd a && cd b && pytest"),
+        ("set -e\ncd a\ncd 'b c'; \npytest", "cd a && cd 'b c' && pytest"),
         ("export X='a b' Y=2\npytest", "export X='a b' Y=2 && pytest"),
         ("(cd web && true)\npytest", "pytest"),
+        ("X=$(cd web && pwd)\npytest", "pytest"),
+        ("export A=1\nB=2\npytest", "export A=1 && pytest"),
+        ("python tools/export.py\necho 'then cd'\npytest", "pytest"),
+        ("(\n  true\n)\npytest", "pytest"),
         ("echo hi\nmkdir out\npytest", "pytest"),
         (". .venv/bin/activate\npytest", "pytest"),
     ],
@@ -3023,24 +3027,56 @@ def test_a_check_keeps_what_the_steps_earlier_lines_changed(run, command):
     assert _runs(run) == ([command], [])
 
 
-def test_a_check_after_another_checks_cd_runs_there_too():
-    ran, _ = _runs("cd backend && ruff check .\npytest")
-    assert ran == ["cd backend && ruff check .", "cd backend && pytest"]
-
-
 @pytest.mark.parametrize(
     "line",
     [
         "cd $DIR", "cd `pwd`/x", "cd /opt/x", "cd ~", "cd -", "pushd web",
         "export PATH=$HOME/bin:$PATH", "export X", "mkdir b && cd b", "cd a | true",
-        "cd a || cd b",
+        "cd a || cd b", "cd a || true", "cd a && ruff check .", "set -e; cd a",
+        "export A=1\nunset A", "export A=1\nA=2", "cd pkg*", "time cd a",
+        "setup() { cd a; }", "case $X in a) cd a ;; esac",
         "if [ -d a ]; then cd a; fi", "if [ -d a ]\nthen\ncd a\nfi",
     ],
 )  # fmt: skip
 def test_a_check_after_a_change_the_parse_cannot_carry_is_named(line):
     """A red result from the wrong directory reads as the change's fault."""
-    assert _runs(f"{line}\npytest") == ([], ["pytest"])
-    assert _runs(f"pytest\n{line}") == (["pytest"], [])
+    ran, named = _runs(f"{line}\npytest")
+    assert (len(named), named[0].endswith("pytest")) == (1, True)
+    assert not any(command.endswith("pytest") for command in ran)
+    assert _runs(f"pytest\n{line}")[0][0] == "pytest"
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "(\n  cd backend\n  true\n)",
+        "(cd backend\ntrue)",
+        "setup() {\n  cd backend\n}",
+        "setup()\n{\n  export A=1\n}",
+        "{\n  cd backend\n}",
+        "cat <<EOF > x\ncd backend\nEOF",
+        'echo "\n  cd backend\n"',
+        "echo '\nexport A=1\n'",
+        "case $X in\na)\n  cd backend\n  ;;\nesac",
+    ],
+)
+def test_a_change_inside_a_longer_block_is_never_carried_out_of_it(block):
+    """CI may run what follows at the root: it is not rerun in `backend`."""
+    assert _runs(f"{block}\nruff check .") == ([], ["ruff check ."])
+
+
+@pytest.mark.parametrize(
+    "level", ["env: {SETUP: 'echo; cd backend; echo'}", 'env: {SETUP: "a\'; cd b;"}']
+)
+def test_an_operator_inside_an_env_value_is_text(level):
+    plan = _planned(f"{level}\n{_one('ruff check .')}")
+    (scoped,) = scope_commands(plan.commands, {"a.py"})
+    assert scoped.command.command.endswith("; ruff check --force-exclude -- a.py")
+
+
+def test_an_env_key_that_is_no_variable_name_is_not_written_into_the_command():
+    ran, _ = _runs("pytest", workflow='env: {"A=1; exit 0; B": x, "C\\n": y, D: z}')
+    assert ran == ["export D=z; pytest"]
 
 
 def test_a_step_after_that_one_starts_afresh():

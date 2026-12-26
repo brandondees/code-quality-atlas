@@ -914,8 +914,7 @@ def _workflow_commands(
             # `sh` runs as `sh -e {0}`: errexit on, no pipefail -- the
             # default shell's semantics, so it needs no mark.
             shell_marked = shell is not None and shell not in ("bash", "sh")
-            prefix = _step_prefix(parsed, job, step)
-            carried = _Carried()
+            carried = _Carried(_step_prefix(parsed, job, step))
             # Shell control flow (`if`/`for`/`while`/`until`/`case`/
             # `select`) around a check can end the step green without the
             # check having run, so a command on a line inside one is
@@ -938,7 +937,7 @@ def _workflow_commands(
                 chain = _CHAIN_SPLIT.split(line)
                 segments = chain[0::2]
                 separators = chain[1::2]
-                before, carried = carried, carried.after(chain, in_control)
+                before, carried = carried, carried.after(line, in_control)
                 classified = next(
                     (
                         (index, found)
@@ -971,7 +970,9 @@ def _workflow_commands(
                 # So does an earlier line of the step that changed the
                 # directory or the environment in a way the parse cannot
                 # carry over (#1534).
-                unreproducible = provisions or before.unknown or "${{" in prefix + line
+                unreproducible = provisions or (
+                    before.unknown or "${{" in before.prefix + line
+                )
                 # The construct rule, not a literal list: a `||` after the
                 # classified segment runs whatever arm the check's failure
                 # would take, a `;`-chained later segment makes the step's
@@ -1005,7 +1006,7 @@ def _workflow_commands(
                 commands.append(
                     GroundingCommand(
                         family,
-                        prefix + before.prefix + line,
+                        before.prefix + line,
                         tool,
                         path,
                         unreproducible=unreproducible,
@@ -1070,63 +1071,55 @@ def _if_cannot_skip(value: object) -> bool:
     return text.lower() in ("always()", "success()")
 
 
-_CHANGES = ("cd", "export", "pushd", "popd")
-# Words that change nothing for the lines after them.
-_CHANGES_NOTHING = frozenset({"echo", "printf", "set", "true", ":"})
-_EXPORT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A word the shell takes as it stands: nothing in it is expanded.
+_PLAIN = r"""(?:[\w./:=,@%+-]|'[^']*'|"[^"$`\\]*")"""
+# The lines whose change is written in front of the step's later commands:
+# `cd DIR`, `cd DIR || exit N` and `export NAME=VALUE`, alone on their line.
+_PLAIN_CHANGE = re.compile(
+    rf"(cd\s+(?!['\"]?[/~-]){_PLAIN}+)(?:\s*\|\|\s*exit(?:\s+\d+)?)?\s*;?"
+    rf"|(export(?:\s+{_ENV_NAME.pattern}={_PLAIN}*)+)\s*;?"
+)
+# Any other way to change the directory or the environment, wherever a
+# command can start, with the variable's name where it is an assignment.
+_CHANGE = re.compile(
+    r"(?:^|[;&|(){]|!\s|\b(?:if|elif|while|until|then|do|else|time)\s)\s*"
+    rf"(?:(?:cd|pushd|popd|export|unset)(?![^\s;&|)])|({_ENV_NAME.pattern}\+?=))"
+)
+_CLOSED_SUBSHELL = re.compile(r"\([^()'\"\\]*\)")
 
 
 @dataclass(frozen=True)
 class _Carried:
-    """What the lines of one `run:` block have done so far to the shell the
-    next one runs in: the block is one shell, and each check runs in a shell
-    of its own. `unknown` once a line did it in a way that cannot be written
-    in front of a later command: a variable, `pushd`, a directory another
-    command of the line had to make."""
+    """What a `run:` block's directory, `env` and lines so far have done to
+    the shell the next line runs in: the block is one shell, and each check
+    runs in a shell of its own. Only a `_PLAIN_CHANGE` at the top level is
+    carried. After any other change the shell is `unknown`: a check rerun in
+    the wrong place is worse than one that is named. `nested` once a line
+    left something open (a quote, a heredoc, a subshell, a function's body):
+    whether a later change is run, and in which shell, is then not known."""
 
     prefix: str = ""
     unknown: bool = False
+    nested: bool = False
 
-    def after(self, chain: Sequence[str], in_control: bool) -> _Carried:
-        segments = [segment.strip() for segment in chain[0::2]]
-        changing = [
-            segment for segment in segments if _change_head(segment) in _CHANGES
-        ]
-        if not changing:
-            return self
-        simple = all(
-            _is_simple_change(segment)
-            or _segment_head(segment) in _CHANGES_NOTHING
-            or _classify(segment) is not None
-            # `cd app || exit 1`
-            or (_segment_head(segment) == "exit" and index > 0)
-            for index, segment in enumerate(segments)
+    def after(self, line: str, in_control: bool) -> _Carried:
+        nested = (
+            self.nested
+            or "<<" in line
+            or _tokens(line) is None
+            or any(line.count(a) != line.count(b) for a, b in ("()", "{}"))
         )
-        maybe = "|" in chain[1::2] or any(
-            separator == "||" and _change_head(segments[index + 1]) in _CHANGES
-            for index, separator in enumerate(chain[1::2])
+        plain = _PLAIN_CHANGE.fullmatch(line)
+        if plain and not nested and not in_control:
+            change = plain[1] or plain[2]
+            return replace(self, prefix=f"{self.prefix}{change} && ")
+        changed = any(
+            # An assignment changes only a variable that is exported.
+            match[1] is None or match[1].replace("+", "") in self.prefix
+            for match in _CHANGE.finditer(_CLOSED_SUBSHELL.sub("", line))
         )
-        if in_control or maybe or not simple:
-            return replace(self, unknown=True)
-        return replace(self, prefix=self.prefix + "".join(f"{c} && " for c in changing))
-
-
-def _change_head(segment: str) -> str:
-    """The segment's command, behind `then`, `do` and the like."""
-    words = segment.split()
-    while words and words[0] in _CONTROL_PREFIXES:
-        words = words[1:]
-    return words[0] if words else ""
-
-
-def _is_simple_change(segment: str) -> bool:
-    """`cd <path>` or `export NAME=value`, with every word plain text."""
-    words = _tokens(segment)
-    if words is None or len(words) < 2 or set("$`#") & set(segment):
-        return False
-    if words[0] == "cd":
-        return len(words) == 2 and not words[1].startswith(("/", "~", "-"))
-    return words[0] == "export" and all(map(_EXPORT_WORD.fullmatch, words[1:]))
+        return replace(self, unknown=self.unknown or changed, nested=nested)
 
 
 def _run_default(mapping: Mapping[str, object], name: str) -> str | None:
@@ -1248,7 +1241,7 @@ def _step_prefix(
         given = level.get("env")
         for key, value in given.items() if isinstance(given, Mapping) else ():
             text = _scalar_text(value)
-            if text is None or not _EXPORT_WORD.fullmatch(f"{key}="):
+            if text is None or not _ENV_NAME.fullmatch(str(key)):
                 continue
             env.pop(key, None)
             if level is step or "${{" not in text:
@@ -1459,7 +1452,7 @@ def _scoped(
     request falls back to the tree run, named. A segment that does not
     tokenize (unbalanced quoting the shell would also reject) leaves the
     whole command unscoped."""
-    parts = _SEGMENT_PARTS.split(command.command)
+    parts = _segment_parts(command.command)
     found = _scoping_segment(parts)
     if found is None:
         return ScopedCommand(command, Scope.TREE)
@@ -1569,7 +1562,7 @@ def _cwd_of(line: str) -> str:
     `working-directory:` step prints its hit paths relative to that
     directory."""
     cwd = ""
-    for segment in _SEGMENT_PARTS.split(line)[::2]:
+    for segment in _segment_parts(line)[::2]:
         tokens = _tokens(segment)
         if tokens is None:
             continue
@@ -1629,9 +1622,20 @@ def _scoped_form(tokens: list[str]) -> str | None:
     return None
 
 
-# The chain operators kept through a scoping rewrite: a capturing split,
-# so `cd package && ruff check .` rejoins with its `&&`.
-_SEGMENT_PARTS = re.compile(r"(&&|\|\||;)")
+_OPERATOR = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(&&|\|\||;)""", re.DOTALL)
+
+
+def _segment_parts(command: str) -> list[str]:
+    """The command's segments with the chain operators between them kept, so
+    `cd package && ruff check .` rejoins with its `&&`. An operator inside
+    quotes is text: a step's `env` values are quoted into the command."""
+    parts, at = [], 0
+    for match in _OPERATOR.finditer(command):
+        if match[1]:
+            parts += [command[at : match.start()], match[1]]
+            at = match.end()
+    return [*parts, command[at:]]
+
 
 # An output line shaped `path:line:` -- the linters' hit lists and the
 # type checkers' diagnostics.
