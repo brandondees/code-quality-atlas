@@ -260,6 +260,9 @@ def test_an_exclude_pattern_keeps_the_comma_in_its_quantifier():
     raw = r"^gen/v\d{1,3}/, ^out/"
     read = AuditSettings.from_env({"ATLAS_AUDIT_EXCLUDE": raw})
     assert read.exclude[-2:] == (r"^gen/v\d{1,3}/", "^out/")
+    # A brace that never closes is a literal to `re`, and holds no comma.
+    read = AuditSettings.from_env({"ATLAS_AUDIT_EXCLUDE": r"a{,^b/,gen{1,3}/,^c/"})
+    assert read.exclude[-4:] == ("a{", "^b/", "gen{1,3}/", "^c/")
 
 
 def test_render_all_skipped_lists_every_shard():

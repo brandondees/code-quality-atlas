@@ -201,16 +201,19 @@ _EXCLUDE_LINE = re.compile(r"^audit_paths_exclude:[ \t]*(.*?)[ \t]*$", re.MULTIL
 _COMMENT = re.compile(r"(^|[ \t])#.*$")
 
 
+_BRACES = re.compile(r"\{[^{}]*\}")
+
+
 def _split_patterns(value: str) -> list[str]:
     """Split on commas outside a `[...]` class or a `{...}` quantifier, and
     never on an escaped character, so `gen{1,3}/` and `[a,b]` stay whole and
-    a `{` inside a class or after a backslash opens nothing. A `]` that
-    comes first in a class is a literal, as `re` reads it (#1575)."""
+    a `{` inside a class, after a backslash or never closed opens nothing.
+    A `]` that comes first in a class is a literal, as `re` reads it
+    (#1575)."""
     parts: list[str] = []
     cur: list[str] = []
     in_class = False
     first = 0  # where the open class's first member stands
-    braces = 0
     i = 0
     while i < len(value):
         ch = value[i]
@@ -223,11 +226,11 @@ def _split_patterns(value: str) -> list[str]:
         elif ch == "[":
             in_class = True
             first = i + (2 if value.startswith("^", i + 1) else 1)
-        elif ch == "{":
-            braces += 1
-        elif ch == "}":
-            braces = max(0, braces - 1)
-        if ch == "," and not in_class and braces == 0:
+        elif (closed := _BRACES.match(value, i)) is not None:
+            cur.append(closed[0])
+            i = closed.end()
+            continue
+        if ch == "," and not in_class:
             parts.append("".join(cur))
             cur = []
         else:
