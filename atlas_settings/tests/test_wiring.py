@@ -14,6 +14,7 @@ from .harness import (
     FAKE_KEY,
     GOOD_ENDPOINT,
     GOOD_MODEL,
+    GOOD_VALUES,
     UNKNOWN_MODEL,
     build_world,
     sign_in,
@@ -42,12 +43,7 @@ def test_the_stylesheet_is_served_and_unknown_paths_404(tmp_path: Path) -> None:
 def test_a_write_with_a_missing_field_refuses(tmp_path: Path) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
     csrf = world.csrf()
     for fields in (
         {"base_url": GOOD_ENDPOINT, "key": FAKE_KEY, "model": ""},
@@ -73,16 +69,16 @@ def test_a_broken_store_refuses_every_write(tmp_path: Path) -> None:
     broken = InstallationStore.open(world.state_dir, {})
     assert not broken.configured
     world.app.store = broken
-    for path, fields in (
-        ("/settings/revoke", {}),
-        ("/settings/cap", {"cap_usd": "5"}),
-        ("/settings/delete", {"confirm": "DELETE"}),
-        ("/settings/consent", {"acknowledge": "1"}),
-    ):
+    # A store that is not configured holds no consent, so the credentials
+    # save stops at that first.
+    for action in world.app.actions().keys() - {"credentials"}:
         response = world.app.post(
-            path, {"csrf": csrf, **fields}, world.cookie, "1.2.3.4"
+            f"/settings/{action}",
+            {"csrf": csrf, **GOOD_VALUES[action]},
+            world.cookie,
+            "1.2.3.4",
         )
-        assert response.status == 503, (path, response.status)
+        assert response.status == 503, (action, response.status)
         assert "the installation store refused the change" in response.body.decode()
 
 
@@ -153,18 +149,14 @@ def test_the_settings_page_refuses_when_the_store_is_broken(
     sign_in(world)
     # A record on disk is what makes the keyless store *broken* rather
     # than unconfigured: the records it cannot read may hold state.
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
     broken = InstallationStore.open(world.state_dir, {})
     assert broken.broken_reason
     world.app.store = broken
     response = world.app.get("/settings", "", world.cookie, "1.2.3.4")
     assert response.status == 503
-    assert "the installation store refused the change" in response.body.decode()
+    # Nobody asked for a change, so none was refused.
+    assert "the installation store could not be read: " in response.body.decode()
 
 
 def test_the_refusal_render_falls_back_when_the_account_cannot_be_read(
@@ -187,29 +179,14 @@ def test_the_refusal_render_falls_back_when_the_account_cannot_be_read(
     assert "<td>- (-)</td>" in response.body.decode()
 
 
-def test_the_audit_gap_does_not_lose_the_written_value(
+def test_a_save_with_an_unknown_model_stores_nothing(
     tmp_path: Path,
 ) -> None:
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    # A credentials save with the unknown model exercises the model
-    # refusal render's fallback path too.
-    response = world.app.post(
-        "/settings/credentials",
-        {
-            "csrf": world.csrf(),
-            "base_url": GOOD_ENDPOINT,
-            "key": FAKE_KEY,
-            "model": UNKNOWN_MODEL,
-        },
-        world.cookie,
-        "1.2.3.4",
+    world.submit("consent", acknowledge="1")
+    response = world.submit(
+        "credentials", base_url=GOOD_ENDPOINT, key=FAKE_KEY, model=UNKNOWN_MODEL
     )
     assert response.status == 400
     assert "the model was refused" in response.body.decode()
@@ -271,23 +248,8 @@ def test_the_credentials_time_falls_back_to_the_record(
     (kills the fallback's dropped-record mutant)."""
     world = build_world(tmp_path)
     sign_in(world)
-    world.app.post(
-        "/settings/consent",
-        {"csrf": world.csrf(), "acknowledge": "1"},
-        world.cookie,
-        "1.2.3.4",
-    )
-    world.app.post(
-        "/settings/credentials",
-        {
-            "csrf": world.csrf(),
-            "base_url": GOOD_ENDPOINT,
-            "key": FAKE_KEY,
-            "model": GOOD_MODEL,
-        },
-        world.cookie,
-        "1.2.3.4",
-    )
+    world.submit("consent", acknowledge="1")
+    world.submit("credentials", base_url=GOOD_ENDPOINT, key=FAKE_KEY, model=GOOD_MODEL)
     (tmp_path / "state" / "settings-audit.jsonl").unlink()
     page = world.page_text()
     assert "Credentials last saved:" in page

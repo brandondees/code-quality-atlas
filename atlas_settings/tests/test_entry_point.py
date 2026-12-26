@@ -119,6 +119,18 @@ def test_the_serving_loop_starts_and_stops_cleanly(
     assert stub.closed is True
     out = capsys.readouterr().out
     assert "serving on http://127.0.0.1:8090" in out
+    main(["--host", "::1"])
+    assert "serving on http://[::1]:8090" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("port", ["99999", "-1", "http"])
+def test_a_port_no_socket_has_exits_two_with_a_message(
+    port: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        main([f"--port={port}"])
+    assert stopped.value.code == 2
+    assert "a port is a number from 0 to 65535" in capsys.readouterr().err
 
 
 def test_a_bind_failure_folds_into_the_clean_exit(

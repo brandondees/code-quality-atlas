@@ -9,13 +9,16 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from atlas_reviewer.egress import TenantEndpointTransport
 from atlas_reviewer.http import (
+    MAX_KEY_CHARS,
     HttpResponse,
     StreamWindow,
     UrllibStreamingTransport,
     UrllibTransport,
     answered,
     safe_url,
+    usable_key,
 )
 from atlas_reviewer.ledger import FileLedger, ReviewInProgressError, single_review_lock
 from atlas_reviewer.ports import (
@@ -711,3 +714,39 @@ def test_the_cutoff_marks_itself_fired_even_before_a_socket_exists():
     with _Cutoff(lambda: conn.sock, 0.0) as cutoff:
         assert cutoff.fired.wait(1.0)
     assert conn.sock is None
+
+
+def test_a_key_is_used_without_the_white_space_of_its_paste():
+    assert usable_key(" sk-abc\r\n") == "sk-abc"
+    assert usable_key("k" * MAX_KEY_CHARS) == "k" * MAX_KEY_CHARS
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["", "   ", "sk-a\nbc", "sk a", "\u201csk-abc\u201d", "sk\x00a", "k" * 4097],
+)
+def test_a_key_no_request_could_carry_is_refused_without_its_value(raw):
+    with pytest.raises(ValueError, match="1 to 4096 visible ASCII") as exc:
+        usable_key(raw)
+    assert raw.strip() == "" or raw not in str(exc.value)
+
+
+@pytest.mark.parametrize("key", ["sk-secret\nmore", "sk-secret\u201d"])
+@pytest.mark.parametrize("sender", ["request", "stream", "tenant"])
+def test_a_header_that_cannot_be_built_is_an_error_without_its_value(sender, key):
+    """Issue #1388: `http.client` prints the whole header it refuses, and it
+    was no `BoundaryError` on the first two, so one bad key ended the caller."""
+    args = ("GET", "https://93.184.216.34/v1", {"Authorization": f"Bearer {key}"}, None)
+
+    def unreached(*_args):
+        raise AssertionError("a request that can't be built reached the connect")
+
+    with pytest.raises(BoundaryError, match="header could not be built") as exc:
+        if sender == "stream":
+            UrllibStreamingTransport().stream(*args, StreamWindow(5.0))
+        elif sender == "request":
+            UrllibTransport().request(*args, 5.0)
+        else:
+            TenantEndpointTransport(1024, connect=unreached).request(*args, 5.0)
+    assert "sk-secret" not in str(exc.value)
+    assert exc.value.__context__ is None

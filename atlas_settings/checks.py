@@ -2,16 +2,16 @@
 """The intake validations the settings page runs before anything is
 stored (D90):
 
-- the endpoint base URL passes part A's URL-level check (`egress`)
-  **and** its host passes the egress guard's resolution check — HTTPS
+- the endpoint base URL passes part A's URL-level checks (`egress` and
+  the store's own) **and** its host passes the egress guard's resolution check — HTTPS
   only, no userinfo, and every address the host resolves to outside the
   blocked set. No test model call is made: the validation costs no
   tenant money, and the per-connection pinned connect is the review
   path's own half. Every failure is the guard's own named refusal: a
   non-numeric or out-of-range port, an empty or over-long DNS label,
-  and a resolver failure are caught and re-raised as `EgressRefused`
-  with fixed text — tenant input never escapes as a raw `ValueError`,
-  `UnicodeError`, or a message quoting it.
+  a URL that does not parse, and a resolver failure are all
+  `EgressRefused` with fixed text — tenant input never escapes as a raw
+  `ValueError`, `UnicodeError`, or a message quoting it.
 - the chosen model passes the operator's price table — the same public
   catalog read and parse part A's tenant provider runs. A model that is
   not a visible model id is refused before any URL is built from it; a
@@ -33,13 +33,13 @@ import json
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
-from urllib.parse import urlsplit
 
 from atlas_reviewer import egress
 from atlas_reviewer.http import UrllibTransport
 from atlas_reviewer.installation_store import (
     InstallationStoreError,
-    _check_model,
+    check_base_url,
+    check_model,
 )
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.tenant_provider import (
@@ -61,9 +61,6 @@ _MODEL_SHAPE_REFUSED = (
     "the model id is not a visible model id of the shape the store "
     "accepts; the model is refused"
 )
-# The DNS label limit (RFC 1035): a label longer than this, or an empty
-# one, is a host no resolver can use.
-_MAX_DNS_LABEL_CHARS = 63
 _MODEL_UNKNOWN_REFUSED = (
     "the operator's price table has no readable entry for this model; "
     "the model is refused"
@@ -78,30 +75,15 @@ def validate_endpoint(
     """The endpoint's intake check: the URL-level guard, then the host's
     resolution against the blocked set. Raises `EgressRefused` — the
     guard's own refusal, the same words the review path refuses with —
-    when either half fails, and when the URL itself is unusable in a
-    shape the guard's own checks do not name (a port outside its range,
-    a port that is not a number, an empty or over-long DNS label)."""
-    egress.check_url(url)
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    if any(
-        label == "" or len(label) > _MAX_DNS_LABEL_CHARS for label in host.split(".")
-    ):
-        raise egress.EgressRefused(
-            "egress refused: the endpoint's host has an empty or over-long DNS label"
-        )
+    when either half fails, and in the store's words for a URL the store
+    would not keep: that is the admin's mistake, not a store fault."""
+    parts = egress.check_url(url)
     try:
-        # `parts.port` raises for a non-numeric or out-of-range port and
-        # `getaddrinfo` for an unusable label; both are the tenant's
-        # input, and both are the named refusal, never a raw traceback
-        # quoting the token.
-        port = parts.port if parts.port is not None else 443
-        resolver = resolve if resolve is not None else egress.resolve_and_check
-        resolver(host, port)
-    except (ValueError, UnicodeError) as exc:
-        raise egress.EgressRefused(
-            "egress refused: the endpoint's URL is not a usable host and port"
-        ) from exc
+        check_base_url(url)
+    except InstallationStoreError as exc:
+        raise egress.EgressRefused(str(exc)) from None
+    resolver = resolve if resolve is not None else egress.resolve_and_check
+    resolver(parts.hostname or "", parts.port if parts.port is not None else 443)
 
 
 def validate_model(
@@ -114,7 +96,7 @@ def validate_model(
     the model is priced, and nothing about the check makes a model
     call. The transport is a test seam; production uses the real one."""
     try:
-        _check_model(model)
+        check_model(model)
     except InstallationStoreError:
         raise PricingUnknownError(_MODEL_SHAPE_REFUSED) from None
     mover = transport if transport is not None else UrllibTransport()

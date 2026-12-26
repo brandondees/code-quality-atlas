@@ -11,9 +11,12 @@ from atlas_reviewer.budget import (
     CAP_REACHED,
     STORE_UNAVAILABLE,
 )
+from atlas_reviewer.http import KEY_UNUSABLE
 from atlas_reviewer.installation_store import (
+    CHANGE_NOT_CONFIRMED,
     CONSENT_MISSING_AT_COMMIT,
     CONSENT_REQUIRED,
+    SETTING_LABELS,
     STORE_BROKEN,
 )
 
@@ -24,7 +27,7 @@ CONSENT_STATEMENT = "The PR diff is sent to the installation's own endpoint."
 
 CONSENT_PROMPT = (
     "I acknowledge that reviews for this installation run on its own "
-    "model endpoint and that " + CONSENT_STATEMENT
+    "model endpoint and that the" + CONSENT_STATEMENT.removeprefix("The")
 )
 
 # Saving credentials while the consent is unacknowledged stores nothing
@@ -48,15 +51,23 @@ CSRF_REFUSED = (
     "the form's cross-site request token was missing or stale; nothing was changed"
 )
 
+LOGIN_CHANGED = (
+    "the GitHub account you signed in with goes by another name now; sign in again"
+)
+
 SESSION_EXPIRED = "the session expired; sign in again"
 
-RATE_LIMITED = "too many requests; wait and try again"
+# The minutes are `app.LOGIN_WINDOW_S` and `app.WRITE_WINDOW_S`: past a whole
+# window no earlier request counts. The tests pin them together.
+RATE_LIMITED = "too many requests; wait 5 minutes and try again"
 
 LOGIN_FAILED = "GitHub sign-in did not complete; try again"
 
 GITHUB_CHECK_FAILED = (
     "GitHub could not confirm what this request needs; nothing was changed"
 )
+
+STORE_UNREAD_PREFIX = "the installation store could not be read: "
 
 STORE_REFUSED_PREFIX = "the installation store refused the change: "
 
@@ -68,6 +79,7 @@ MODEL_REFUSED_PREFIX = "the model was refused: "
 # condition): a key that would collide with the fixed log text is
 # refused before the store is touched, with the typed endpoint and
 # model prefilled back like every other intake refusal.
+KEY_REFUSED_PREFIX = "the API key was refused: "
 KEY_REFUSED = (
     "the API key was refused: it would collide with the service's own "
     "fixed log text, so nothing was stored"
@@ -76,8 +88,25 @@ KEY_REFUSED = (
 DELETE_CONFIRM_WORD = "DELETE"
 
 DELETE_CONFIRM_PROMPT = (
-    f"type {DELETE_CONFIRM_WORD} to delete this installation's "
-    "credentials, cap and consent"
+    f"type {DELETE_CONFIRM_WORD} to delete everything stored for this installation"
+)
+
+# What each removal takes and what it does not do (issue #1404): with no
+# stored credentials a review does not stop, it runs on the operator's key
+# (D89), so an admin who revokes to keep diffs at home has to know it.
+_REVIEWS_GO_ON = (
+    " Reviews of repositories on the operator's list then run on the "
+    "operator's own key and model provider. To stop reviews, remove the App "
+    "from the repository."
+)
+REVOKE_STATEMENT = (
+    "This removes the key, the endpoint and the model. The other settings "
+    "and the consent stay." + _REVIEWS_GO_ON
+)
+_LABELS = tuple(SETTING_LABELS.values())
+DELETE_STATEMENT = (
+    f"This removes the {', the '.join(_LABELS[:-1])} and the {_LABELS[-1]}."
+    + _REVIEWS_GO_ON
 )
 
 DELETE_MISMATCH = "the confirmation word did not match; nothing was deleted"
@@ -168,11 +197,14 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     ADMIN_REFUSED,
     GATE_REFUSED,
     CSRF_REFUSED,
+    LOGIN_CHANGED,
     SESSION_EXPIRED,
     RATE_LIMITED,
     LOGIN_FAILED,
     GITHUB_CHECK_FAILED,
     DELETE_CONFIRM_PROMPT,
+    DELETE_STATEMENT,
+    REVOKE_STATEMENT,
     DELETE_MISMATCH,
     CAP_STATEMENT,
     CAP_REFUSED,
@@ -184,11 +216,15 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     MODE_CAP_STATEMENT,
     MODE_CAP_REFUSED,
     STORE_REFUSED_PREFIX,
+    STORE_UNREAD_PREFIX,
     ENDPOINT_REFUSED_PREFIX,
     MODEL_REFUSED_PREFIX,
     KEY_REFUSED,
+    KEY_REFUSED_PREFIX,
+    KEY_UNUSABLE,
     CONSENT_REQUIRED,
     STORE_BROKEN,
+    CHANGE_NOT_CONFIRMED,
     CONSENT_MISSING_AT_COMMIT,
     BUDGET_REACHED,
     CAP_REACHED,

@@ -20,6 +20,7 @@ from atlas_reviewer.funding import (
     FundingSource,
     configured_model,
     funding_byok,
+    funding_key_values,
     key_probe,
     load_funding_sources,
     noted_funding_source,
@@ -1114,3 +1115,50 @@ def test_the_service_boots_with_a_go_source_beside_a_strong_tier():
         }
     )
     config_from_env(env)
+
+
+@pytest.mark.parametrize("bad", ["sk-or-v1\n-subs", "\u201csk-or-v1-subs\u201d"])
+def test_a_key_that_no_request_could_carry_is_refused_by_its_position(bad):
+    """Issue #1388: the start accepted it, and every review then failed."""
+    good, broken = _source(name="a"), _source(name="b", key_env="ATLAS_FUNDING_B")
+    with pytest.raises(ValueError, match="source 1 names a key variable") as exc:
+        load_funding_sources(_env(good, broken, ATLAS_FUNDING_B=bad))
+    assert bad not in str(exc.value)
+
+
+def test_a_key_pasted_with_a_line_break_is_the_stripped_key_everywhere():
+    from atlas_reviewer.funding import self_test_key_document
+
+    env = _env(_source(), ATLAS_FUNDING_SUBS_A="sk-or-v1-subs-a\n")
+    probed: list[str] = []
+
+    def probe(key: str) -> KeyStatus:
+        probed.append(key)
+        return _credit()
+
+    choice = _selector(env, probe).choose().choice
+    assert choice is not None and choice.key == "sk-or-v1-subs-a"
+    assert probed == ["sk-or-v1-subs-a"]
+    assert funding_key_values(env) == ("sk-or-v1-subs-a",)
+    assert json.loads(self_test_key_document(env))[0]["key"] == "sk-or-v1-subs-a"
+
+
+def test_an_unusable_key_falls_through_to_the_next_source():
+    env = _env(_source(name="a"), _source(name="b", key_env="ATLAS_FUNDING_B"))
+    selector = _selector(env, lambda key: _credit())
+    env["ATLAS_FUNDING_SUBS_A"] = "sk-or\n-v1"
+    choice = selector.choose().choice
+    assert choice is not None and choice.name == "b"
+    env["ATLAS_FUNDING_B"] = "sk-or\n-v1"
+    assert "a: the key is not usable" in selector.choose().error
+
+
+def test_the_service_refuses_an_unusable_single_key_at_the_start():
+    base = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        "ATLAS_ALLOW_LIVE_INFERENCE": "1",
+    }
+    with pytest.raises(ServiceError, match="ATLAS_OPENROUTER_API_KEY: an API key") as e:
+        config_from_env({**base, "ATLAS_OPENROUTER_API_KEY": "sk-or\n-v1"})
+    assert "sk-or" not in str(e.value)
+    config_from_env({**base, "ATLAS_OPENROUTER_API_KEY": "sk-or-v1\n"})

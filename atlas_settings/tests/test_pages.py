@@ -3,8 +3,14 @@
 every section's both states, the escaping, and the write-only key — the
 settings render never carries a key, whatever the inputs."""
 
+import re
 from datetime import UTC, datetime, timedelta, timezone
 
+from atlas_reviewer.installation_store import (
+    _OPTIONAL_PAYLOAD_FIELDS,
+    _PAYLOAD_FIELDS,
+    SETTING_LABELS,
+)
 from atlas_settings.pages import (
     StoredCredentials,
     error_page,
@@ -14,6 +20,8 @@ from atlas_settings.pages import (
     login_page,
     settings_page,
 )
+
+from .harness import forms_on
 
 NOW = datetime(2026, 11, 19, 12, 0, 0, tzinfo=UTC)
 CSRF = "csrf-token-value"
@@ -56,6 +64,20 @@ def test_the_layout_escapes_and_carries_the_flash_only_when_given() -> None:
     assert "flash" not in plain
     flashed = layout("Title", "<p>body</p>", flash="the fixed phrase")
     assert '<p class="flash" role="status">the fixed phrase</p>' in flashed
+
+
+def test_the_coverage_row_counts_in_words_and_every_row_has_its_header() -> None:
+    assert "1 repository on the reviewer's allowlist" in _render()
+    page = _render(allowlisted_repo_count=2)
+    assert "2 repositories on the reviewer's allowlist" in page
+    assert page.count('<th scope="row">') == page.count("<th") == 3
+
+
+def test_the_consent_prompt_is_one_sentence() -> None:
+    assert (
+        "I acknowledge that reviews for this installation run on its own model "
+        "endpoint and that the PR diff is sent to the installation's own endpoint."
+    ) in _render()
 
 
 def test_the_login_page_asks_for_github_sign_in() -> None:
@@ -126,11 +148,7 @@ def test_every_state_changing_form_is_a_post_with_the_csrf_token() -> None:
             daily_cap_usd="5.25",
         ),
     ):
-        actions = [
-            name
-            for name in ("consent", "credentials", "revoke", "cap", "delete")
-            if f'action="/settings/{name}"' in page
-        ]
+        actions = _actions(page)
         assert actions
         for action in actions:
             form = _form_for(page, action)
@@ -149,16 +167,16 @@ def test_every_state_changing_form_is_a_post_with_the_csrf_token() -> None:
             csrf=quote_csrfs,
         ),
     ):
-        for action in (
-            name
-            for name in ("consent", "credentials", "revoke", "cap", "delete")
-            if f'action="/settings/{name}"' in page
-        ):
+        for action in _actions(page):
             form = _form_for(page, action)
             assert (
                 'name="csrf" value="tok&quot;en&amp;#x27;&#x27;&amp;&lt;csrf&gt;"'
                 in form
             ), action
+
+
+def _actions(page: str) -> list[str]:
+    return [form.action.removeprefix("/settings/") for form in forms_on(page)]
 
 
 def _form_for(page: str, action: str) -> str:
@@ -277,11 +295,7 @@ def test_the_hostile_payload_escapes_in_every_field() -> None:
     # "raw open-tag absent" check passes even when a text escaper ends
     # a value attribute early, and because one swapped call site must
     # fail alone, not only when every site swaps at once.
-    for action in (
-        name
-        for name in ("consent", "credentials", "revoke", "cap", "delete")
-        if f'action="/settings/{name}"' in page
-    ):
+    for action in _actions(page):
         form = _form_for(page, action)
         assert (
             'name="csrf" value="&lt;script&gt;&quot;&#x27;&amp; onsubmit=x"' in form
@@ -305,8 +319,10 @@ def test_the_credentials_form_refills_the_non_secret_fields() -> None:
     prefill input fails alone."""
     page = _render(
         consent_acknowledged_at=NOW,
-        prefill_base_url="https://api.example.com/v1",
-        prefill_model="vendor/good-model",
+        typed={
+            "base_url": "https://api.example.com/v1",
+            "model": "vendor/good-model",
+        },
     )
     flat = " ".join(page.split())
     assert (
@@ -319,10 +335,13 @@ def test_the_credentials_form_refills_the_non_secret_fields() -> None:
     # broken out of, per field.
     hostile = _render(
         consent_acknowledged_at=NOW,
-        prefill_base_url="<script>\"'&",
-        prefill_model="<script>\"'&",
+        typed=dict.fromkeys(
+            ("base_url", "model", "cap_usd", "ceiling_usd", "wall_s"),
+            "<script>\"'&",
+        ),
     )
     assert 'value="<script>' not in hostile
+    assert hostile.count('value="&lt;script&gt;&quot;&#x27;&amp;"') == 5
     hostile_flat = " ".join(hostile.split())
     assert (
         'name="base_url" autocomplete="off" '
@@ -332,6 +351,27 @@ def test_the_credentials_form_refills_the_non_secret_fields() -> None:
         'name="model" autocomplete="off" '
         'value="&lt;script&gt;&quot;&#x27;&amp;"' in hostile_flat
     )
+
+
+def test_the_delete_and_revoke_texts_name_all_they_remove_and_what_follows() -> None:
+    """Issue #1404: every stored field but the store's own stamp has a
+    label, and the delete text names it."""
+    page = _render(
+        has_credentials=True,
+        credentials_saved_at=NOW,
+        base_url="https://api.example.com/v1",
+        model="vendor/good-model",
+        consent_acknowledged_at=NOW,
+    )
+    paragraphs = re.findall(r"<p>(This removes .*?)</p>", page, re.DOTALL)
+    assert len(paragraphs) == 2
+    revoke, delete = paragraphs
+    fields = {*_PAYLOAD_FIELDS, *_OPTIONAL_PAYLOAD_FIELDS} - {"updated_at"}
+    assert SETTING_LABELS.keys() == fields
+    for label in SETTING_LABELS.values():
+        assert f"the {label}" in delete, label
+    for text in (revoke, delete):
+        assert "run on the operator's own key and model provider" in text
 
 
 def test_the_destructive_buttons_carry_the_danger_class_and_the_safe_ones_do_not() -> (

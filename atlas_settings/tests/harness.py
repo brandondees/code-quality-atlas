@@ -17,10 +17,11 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from html.parser import HTMLParser
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from cryptography.fernet import Fernet
 
@@ -28,7 +29,7 @@ from atlas_reviewer.egress import Pinned
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.installation_store import InstallationStore
 from atlas_reviewer.tenant_provider import PricingUnknownError
-from atlas_settings.app import SettingsApp
+from atlas_settings.app import Response, SettingsApp
 from atlas_settings.audit import AUDIT_FILE_NAME, AuditLog
 from atlas_settings.config import ENV_APP_ID, settings_config
 from atlas_settings.github import GitHubClient
@@ -47,6 +48,20 @@ GOOD_ENDPOINT = "https://api.example.com/v1"
 GOOD_MODEL = "vendor/good-model"
 ZERO_MODEL = "vendor/zero-priced-model"
 UNKNOWN_MODEL = "vendor/not-in-the-table"
+
+# What an admin enters in each form for it to be accepted, by action. A
+# test that walks `SettingsApp.actions()` reads it, so an action added
+# without a line here fails.
+GOOD_VALUES: dict[str, dict[str, str]] = {
+    "consent": {"acknowledge": "1"},
+    "credentials": {"base_url": GOOD_ENDPOINT, "key": FAKE_KEY, "model": GOOD_MODEL},
+    "cap": {"cap_usd": "5"},
+    "limits": {"ceiling_usd": "15.00", "wall_s": "5400"},
+    "tier-floor": {"tier_floor": "strong"},
+    "mode-cap": {"mode_cap": "quick"},
+    "revoke": {},
+    "delete": {"confirm": "DELETE"},
+}
 
 STORE_KEY = Fernet.generate_key().decode("ascii")
 SESSION_KEY = "fake-session-signing-key-0123456789abcdef"
@@ -104,7 +119,7 @@ class FakeGitHub:
         self.requests: list[Recorded] = []
         self.user = {"id": ADMIN_ID, "login": ADMIN_LOGIN}
         self.account = {"id": ADMIN_ID, "login": ADMIN_LOGIN, "type": "User"}
-        self.membership: dict[str, str] | None = {"role": "admin", "state": "active"}
+        self.membership: dict[str, Any] | None = {"role": "admin", "state": "active"}
         self.repos: list[str] = [ALLOWLISTED_REPO]
         self.exchange_status = 200
         self.exchange_body: dict[str, Any] = {
@@ -164,7 +179,9 @@ class FakeGitHub:
         if path.startswith("/orgs/") and "/memberships/" in path:
             if self.membership is None:
                 return _json(404, {"message": "Not Found"})
-            return _json(self.membership_status, self.membership)
+            return _json(self.membership_status, {"user": self.user, **self.membership})
+        if path == f"/user/{ADMIN_ID}":
+            return _json(self.user_status, self.user)
         if path == "/installation/repositories":
             if self.repos_error is not None:
                 exc, self.repos_error = self.repos_error, None
@@ -185,6 +202,76 @@ def _json(status: int, payload: Any) -> HttpResponse:
         {"Content-Type": "application/json"},
         json.dumps(payload).encode("utf-8"),
     )
+
+
+@dataclass
+class Form:
+    """One form as a browser holds it: where it goes, how, and what each
+    field would send if nobody touched it (None: it sends nothing)."""
+
+    method: str
+    action: str
+    fields: dict[str, str | None] = field(default_factory=dict)
+    # The closed choices: a checkbox's one value, a select's options.
+    choices: dict[str, list[str]] = field(default_factory=dict)
+
+    def filled(self, values: dict[str, str]) -> dict[str, str]:
+        """What a submit sends with `values` entered. A field the form
+        does not have, or a choice it does not offer, fails the test."""
+        for name, value in values.items():
+            assert name in self.fields, f"{self.action} has no field {name}"
+            assert value in self.choices.get(name, [value]), (
+                f"{self.action} does not offer {value!r} for {name}"
+            )
+        sent = {**self.fields, **values}
+        return {name: value for name, value in sent.items() if value is not None}
+
+
+class _FormReader(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.forms: list[Form] = []
+        self._open: Form | None = None
+        self._select = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        at = {name: value or "" for name, value in attrs}
+        if tag == "form":
+            self._open = Form(at.get("method", "get").lower(), at.get("action", ""))
+            self.forms.append(self._open)
+        if self._open is None:
+            return
+        form, name = self._open, at.get("name", "")
+        if tag == "input" and at.get("type") == "checkbox":
+            form.choices[name] = [at.get("value", "on")]
+            form.fields[name] = at.get("value", "on") if "checked" in at else None
+        elif tag == "input":
+            form.fields[name] = at.get("value", "")
+        elif tag == "select":
+            self._select = name
+            form.choices[name] = []
+        elif tag == "option":
+            form.choices[self._select].append(at["value"])
+            if "selected" in at or self._select not in form.fields:
+                form.fields[self._select] = at["value"]
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self._open = None
+
+
+def forms_on(page: str) -> list[Form]:
+    """Every form on a rendered page, in order."""
+    reader = _FormReader()
+    reader.feed(page)
+    return reader.forms
+
+
+def form_on(page: str, name: str) -> Form:
+    """The page's one form that posts to `/settings/<name>`."""
+    found = [f for f in forms_on(page) if f.action == f"/settings/{name}"]
+    assert len(found) == 1, f"{len(found)} forms post to /settings/{name}"
+    return found[0]
 
 
 @dataclass
@@ -218,6 +305,30 @@ class World:
     def page_text(self) -> str:
         response = self.app.get("/settings", "", self.cookie, "1.2.3.4")
         return response.body.decode("utf-8", errors="replace")
+
+    def submit(
+        self, action: str, *, on: Response | None = None, **values: str
+    ) -> Response:
+        """Fill the page's own form for `action` and send it the way the
+        form says to: its method, its address, its hidden fields and its
+        defaults. `on` is the response whose page is filled in; without
+        it the settings page is opened fresh. A test that forges a
+        request posts to the app itself instead."""
+        page = self.page_text() if on is None else on.body.decode("utf-8")
+        form = form_on(page, action)
+        fields = form.filled(values)
+        if form.method != "post":
+            return self.app.get(form.action, urlencode(fields), self.cookie, "1.2.3.4")
+        return self.app.post(form.action, fields, self.cookie, "1.2.3.4")
+
+    def save_credentials(
+        self,
+        *,
+        endpoint: str = GOOD_ENDPOINT,
+        key: str = FAKE_KEY,
+        model: str = GOOD_MODEL,
+    ) -> Response:
+        return self.submit("credentials", base_url=endpoint, key=key, model=model)
 
     def bump_time(self, seconds: float) -> None:
         self.clock.advance(seconds)
@@ -370,12 +481,3 @@ def sign_in(
     signed_in_cookie = world.cookie_from(callback)
     world.cookie = signed_in_cookie
     return signed_in_cookie
-
-
-def _credentials_form(world, *, endpoint=GOOD_ENDPOINT, key=FAKE_KEY, model=GOOD_MODEL):
-    return {
-        "csrf": world.csrf(),
-        "base_url": endpoint,
-        "key": key,
-        "model": model,
-    }

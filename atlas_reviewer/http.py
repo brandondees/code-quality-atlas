@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import re
 import socket
 import threading
 import time
@@ -30,6 +31,36 @@ from atlas_reviewer.ports import (
 
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+MAX_KEY_CHARS = 4096
+# What an `Authorization` header can carry and no key contains: a pasted
+# line break, a space inside or a smart quote is a bad paste.
+_KEY = re.compile(rf"[!-~]{{1,{MAX_KEY_CHARS}}}")
+KEY_UNUSABLE = (
+    f"an API key must be 1 to {MAX_KEY_CHARS} visible ASCII characters, "
+    "with no space or line break inside"
+)
+
+
+def usable_key(raw: str) -> str:
+    """The key as every caller uses it, without the white space around a
+    paste. A `ValueError` in fixed text, never the value, for one no request
+    could carry (issue #1388)."""
+    key = raw.strip()
+    if _KEY.fullmatch(key) is None:
+        raise ValueError(KEY_UNUSABLE)
+    return key
+
+
+def check_headers(method: str, url: str, headers: Mapping[str, str]) -> None:
+    """Refuse a header `http.client` would refuse, before anything is sent
+    and in fixed text: its own error prints the whole value, which can be a
+    key (issue #1388)."""
+    for value in headers.values():
+        if re.search(r"[\r\n\u0100-\U0010ffff]", value):
+            raise BoundaryError(
+                f"{method} {safe_url(url)} failed: a request header could not be built"
+            )
 
 
 @dataclass(frozen=True)
@@ -105,6 +136,7 @@ class UrllibTransport:
     ) -> HttpResponse:
         if urlsplit(url).scheme not in self._schemes:
             raise BoundaryError(f"refusing non-allowed URL scheme: {safe_url(url)}")
+        check_headers(method, url, headers)
         clock = WallClock(timeout_s if self._wall_clock else None)
         req = _ClockedRequest(url, data=body, method=method, headers=dict(headers))
         req.clock = clock
@@ -247,6 +279,7 @@ class UrllibStreamingTransport(UrllibTransport):
         parts = urlsplit(url)
         if parts.scheme not in self._schemes:
             raise BoundaryError(f"refusing non-allowed URL scheme: {safe_url(url)}")
+        check_headers(method, url, headers)
         cap = self._max_bytes if max_bytes is None else min(max_bytes, self._max_bytes)
         stream = _Stream(method, url, window, time.monotonic())
         before_body = window.wait_s(0.0, got_any=False)
