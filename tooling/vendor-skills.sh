@@ -48,6 +48,9 @@ FORCE=0
 DRY_RUN=0
 UNINSTALL=0
 WITH_LENS_COVERAGE_HOOK=0
+# Set when the hook was asked for but refused: the skills are still finished, and
+# the run ends non-zero.
+LENS_COVERAGE_HOOK_REFUSED=0
 SUBDIR=".claude/skills"
 MARKER_NAME=".atlas-vendored"
 # Where the attribution files go when the target repo has its own under the
@@ -571,7 +574,10 @@ vendor_lens_coverage_hook() {
     "${target_dir%/}"/*) ;;
     *)
       printf 'Error: %s/.claude/settings.json leads into %s, outside the target; no hook was installed. Merge the lens-coverage hook in by hand -- see hooks/lens-coverage/ in code-quality-atlas.\n' "$abs_target" "$settings_dir" >&2
-      return 1
+      # Nothing is half-installed here, so let main() prune and write the marker
+      # before it fails.
+      LENS_COVERAGE_HOOK_REFUSED=1
+      return 0
       ;;
   esac
 
@@ -1089,7 +1095,7 @@ write_marker_and_summary() {
 
   printf 'Source: code-quality-atlas@%s' "$marker_sha"
   [ "$pruned" -gt 0 ] && printf ' (pruned %s)' "$pruned"
-  if [ "$WITH_LENS_COVERAGE_HOOK" -eq 1 ]; then
+  if [ "$WITH_LENS_COVERAGE_HOOK" -eq 1 ] && [ "$LENS_COVERAGE_HOOK_REFUSED" -eq 0 ]; then
     printf '\nNext: review and commit %s, %s, .claude/settings.json and .gitignore in the target repo.\n' \
       "$SUBDIR" "$HOOK_SUBDIR"
     printf 'The lens-coverage gate stays off until .code-quality-atlas/preferences.md there has the line: lens-coverage-gate: on\n'
@@ -1136,6 +1142,7 @@ main() {
       "${#SKIPPED_COLLISIONS[@]}" "${SKIPPED_COLLISIONS[*]}" >&2
     return 1
   fi
+  [ "$LENS_COVERAGE_HOOK_REFUSED" -eq 0 ]
 }
 
 main "$@"

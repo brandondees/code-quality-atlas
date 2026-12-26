@@ -1164,6 +1164,10 @@ def test_a_settings_json_outside_the_target_is_not_written_to(tmp_path, linked):
     assert "outside the target; no hook was installed" in result.stderr
     assert (home / "settings.json").read_text() == "{}\n"
     assert not (target / ".claude" / "hooks").exists()
+    # The skills are finished all the same, marker included.
+    marker = (target / ".claude" / "skills" / ".atlas-vendored").read_text()
+    assert "# source=" in marker
+    assert "settings.json and .gitignore" not in result.stdout
 
 
 def test_a_new_settings_json_is_not_private_to_its_owner(tmp_path):
