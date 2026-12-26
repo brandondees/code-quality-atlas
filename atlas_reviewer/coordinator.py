@@ -3498,11 +3498,20 @@ def _marked_run_reports(
     """Every lens runner's report, paired with whether a re-provision
     recovered it: an earlier runner's failure is recovered when the same
     lens's standing runner completed (D1036) -- the re-provision is the
-    retry the failure earned -- and the standing runner's own report is
-    never marked recovered."""
+    retry the failure earned -- or, where that was refused, a later run of
+    the lens did. The standing runner's own report is never marked
+    recovered."""
     return tuple(
-        (report, report is not ran.report and _standing_completed(ran))
-        for ran in runs
+        (
+            report,
+            report is not ran.report
+            and any(
+                _standing_completed(later)
+                for later in runs[index:]
+                if later.result.lens == ran.result.lens
+            ),
+        )
+        for index, ran in enumerate(runs)
         for report in (
             *ran.earlier_reports,
             *(() if ran.report is None else (ran.report,)),

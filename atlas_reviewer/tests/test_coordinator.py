@@ -4612,6 +4612,37 @@ def test_an_unverified_delete_is_named_once_without_a_second_runner(
     assert ("; re-provisioned: " in line) == (second != "halted")
 
 
+@pytest.mark.parametrize("deleted", [True, False])
+def test_a_continuation_recovers_a_lens_whose_re_provision_was_refused(
+    tmp_path, monkeypatch, deleted
+):
+    """The kept report of the first runner (#1507) must not hold back a
+    review whose lens then read everything on a fresh Sprite. Its Sprite
+    that may still be up does."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    nonces = itertools.chain(["aaaa"], (f"{n:04x}" for n in itertools.count()))
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(nonces))
+
+    class Outage(RefusedWriteOnce if deleted else UnverifiedFirstDelete):
+        creates = 0
+
+        def create(self, name):
+            self.creates += 1
+            if self.creates == 2:
+                raise RefusedError("Sprites HTTP 409 for POST /v1/sprites")
+            super().create(name)
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=Outage(),
+    )  # fmt: skip
+    states = [lens.state for lens in result.lenses]
+    assert states == [LensState.NOT_RUN, LensState.CLEAN]
+    assert result.runners[0].status is RunnerStatus.FAILED
+    assert result.coverage_complete is deleted
+    assert result.event is (ReviewEvent.APPROVE if deleted else ReviewEvent.COMMENT)
+
+
 def test_what_the_first_runner_masked_outlives_a_refused_re_provision(
     tmp_path, monkeypatch
 ):
