@@ -9,6 +9,7 @@ are the operator's state, not anyone else's on the machine.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import threading
 from collections.abc import Iterator
@@ -173,6 +174,20 @@ def sync_dir(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def write_private_json(path: Path, doc: object) -> None:
+    """Replace `path` with `doc` as JSON, mode 0600, so a crash leaves the
+    old file or the new one: a synced temporary file is renamed over it and
+    the directory is synced. The directory must already exist."""
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(doc, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    sync_dir(path.parent)
 
 
 @contextmanager
