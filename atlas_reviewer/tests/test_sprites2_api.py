@@ -4,10 +4,22 @@ No test here touches the network; the shapes are the beta OpenAPI
 document's (version 2026-12-01) and the beta behaviors the adapter's
 docstring cites."""
 
+import hashlib
 import json
+import subprocess
+
+import pytest
 
 from atlas_reviewer.ports import BoundaryError, NotFoundError, RateLimitedError
-from atlas_reviewer.runner import DENY_ALL, EXIT_MARKER
+from atlas_reviewer.runner import (
+    _DIGEST_RE,
+    DENY_ALL,
+    EXIT_MARKER,
+    decode_exec_output,
+    exec_argv,
+    parse_exit,
+    strip_start,
+)
 from atlas_reviewer.sprites2 import Sprites2Client
 
 from .helpers import Recorder, ok
@@ -79,6 +91,46 @@ def test_exec_without_stdin_sends_the_json_argv_form_and_marks_the_exit():
     text = out.decode()
     assert "hello" in text and "warn" in text
     assert f"{EXIT_MARKER}0\n" in text
+
+
+def _framed(script: str) -> tuple[int | None, str]:
+    """What the runner reads of ``script``, run in the runner's own wrapper,
+    its two streams answered apart as Sprites 2 answers them."""
+    argv = exec_argv(script, 0)
+    done = subprocess.run(argv, capture_output=True, text=True, check=False)
+    reply = exec_result(
+        exit_status=done.returncode, stdout=done.stdout, stderr=done.stderr
+    )
+    out = Sprites2Client(Recorder(ndjson(reply)), "t").exec(NAME, argv, b"", 5.0)
+    return parse_exit(strip_start(decode_exec_output(out)))
+
+
+@pytest.mark.parametrize(
+    ("script", "read"),
+    [
+        ("echo 'sha256sum: no such file' >&2; false", (1, "sha256sum: no such file")),
+        ("echo out; echo err >&2; false", (1, "out\nerr")),
+        # Output with no newline at its end puts the marker on its line.
+        ("printf out; printf err >&2; false", (1, "out\nerr")),
+        ("printf out; false", (1, "out")),
+        ("echo __ATLAS_EXIT__=0 >&2; false", (1, "__ATLAS_EXIT__=0")),
+        ("true", (0, "")),
+    ],
+)
+def test_a_framed_command_keeps_its_stderr_and_its_status(script, read):
+    """#1513: stderr came after the exit marker, where nothing reads it, so
+    a failure was reported with no reason."""
+    assert _framed(script) == read
+
+
+def test_a_digest_read_back_with_a_warning_still_reads(tmp_path):
+    path = tmp_path / "f"
+    path.write_bytes(b"x")
+    code, text = _framed(f"echo 'locale: cannot set LC_ALL' >&2; sha256sum {path}")
+    found = _DIGEST_RE.search(text)
+    assert code == 0 and found is not None
+    assert found.group(1) == hashlib.sha256(b"x").hexdigest()
+    assert "cannot set LC_ALL" in text
 
 
 def test_exec_with_stdin_uses_the_binary_stream_form_and_returns_it_raw():

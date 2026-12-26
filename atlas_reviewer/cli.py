@@ -2676,7 +2676,7 @@ def _model_tier(
         )
         # D1304: a tier the mode alone raised, which no tier line, path rule
         # or installation floor asked for. If its endpoints cannot be read
-        # the review falls back to what it would have run on.
+        # the review falls back to what it would have run on, `base`.
         base = (
             choose_tier(
                 config.model_tier.tier,
@@ -2708,40 +2708,41 @@ def _model_tier(
     if provider is not None:
         standard = _price_pair(provider)
         original = provider.route
-        provider.configure(
-            model_route(
-                env,
-                model=tier.model,
-                providers=args.providers,
-                allow_safety_retention=args.allow_safety_retention,
-                require_zdr=False if args.no_require_zdr else None,
+
+        def switch(choice: TierChoice) -> tuple[Decimal, Decimal] | None:
+            provider.configure(
+                model_route(
+                    env,
+                    model=choice.model,
+                    providers=args.providers,
+                    allow_safety_retention=args.allow_safety_retention,
+                    require_zdr=False if args.no_require_zdr else None,
+                )
             )
-        )
-        raised = _price_pair(provider)
-        if raised is None and mode_raised and base.model is None:
+            return _price_pair(provider)
+
+        raised = switch(tier)
+        if raised is None and mode_raised:
             # D1304: the mode raised the tier, and its model's endpoints
-            # cannot be read or served on this route. Standard would have
-            # worked, so the review runs on it and says so.
-            provider.configure(original)
-            return (
-                replace(
-                    base,
-                    mode=mode.mode,
-                    note="; ".join(
-                        note
-                        for note in (
-                            mode.note,
-                            (
-                                f"the {tier.tier} tier's model endpoints could not "
-                                "be read on this review's providers, so the review "
-                                f"ran on the {base.tier} model"
-                            ),
-                        )
-                        if note
-                    ),
+            # cannot be read or served on this route. What the review would
+            # have run on without the mode would have worked, so it runs on
+            # that and says so (#1541: also when that is a tier's own model).
+            why = (
+                mode.note,
+                (
+                    f"the {tier.tier} tier's model endpoints could not "
+                    "be read on this review's providers, so the review "
+                    f"ran on the {base.tier} model"
                 ),
-                TierScale(),
+                base.note if base.model is not None else "",
             )
+            tier = replace(
+                base, mode=mode.mode, note="; ".join(note for note in why if note)
+            )
+            if tier.model is None:
+                provider.configure(original)
+                return tier, TierScale()
+            raised = switch(tier)
         usd, price_note = _tier_price_factor(standard, raised)
         if provider.route.providers != original.providers:
             price_note = "; ".join(

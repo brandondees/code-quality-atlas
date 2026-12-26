@@ -116,17 +116,20 @@ while every body read is taken. A client is the address in
 address when that header is absent; an IPv6 client is counted by its
 /64. The limits are constants in `service.py`.
 
-### Redelivering what a restart missed (D1223)
+### Redelivering what the service missed (D1223)
 
 While the Machine is down GitHub's delivery fails, and GitHub does not
-retry it. A few seconds after boot, the service lists the App's webhook
+retry it. The same goes for one the service could not take while it was
+up. A few seconds after boot and then every hour, the service lists the App's webhook
 deliveries from the last six hours (`GET /app/hook/deliveries`, signed
 with the App's JWT) and asks GitHub to redeliver each delivery GUID that
 never succeeded and whose newest attempt got no response, 408, 429 or a
 5xx (`POST /app/hook/deliveries/{id}/attempts`). A 4xx the service chose,
 such as a bad signature, is not retried. Each GUID is asked for at most
-twice across boots (`<state>/redelivered.json`), and at most 50 per
-boot. The pass logs one `redelivery pass` line and never stops the boot.
+twice across passes and boots (`<state>/redelivered.json`, saved before
+each request), and at most 50 per pass, oldest first; the next pass takes
+up the rest. The boot pass logs one `redelivery pass` line, a later one
+only when it asked for something, and neither stops the service.
 It is off without the App credentials, or with
 `ATLAS_SERVICE_REDELIVER=off`.
 
@@ -177,14 +180,20 @@ atlas_reviewer.service_dispatch`) claims the row, runs the same review
 child on its own disk, and writes the result back. The queue, the
 budgets and the post stay on the service. While the child runs, the
 worker streams the run's files (the draft, the events trail, stderr, the
-run's Sprite ledger and the pull request's round log) back as chunks,
-and the service writes them into its own run directory, so everything
-that reads a run directory today reads the same files.
+run's Sprite ledger, its lens ledger and the pull request's round log) back
+as chunks, and the service writes them into its own run directory, so
+everything that reads a run directory today reads the same files. The row
+carries the service's copy of the round log and of the lens ledger to the
+worker, so when the service restarts, the next run of the head keeps the
+lenses that had finished, as a local run does.
 
 A claim is a lease the worker renews every 15 seconds and that lapses 90
 seconds after the last renewal. A lapsed lease fails the review (it is
 not handed to a second worker, which would create a second set of
-Sprites), a run no worker claims within 10 minutes fails too, and a
+Sprites), and a run no worker claims within 10 minutes fails too. Those
+minutes, and the review's own time, count only while no worker is busy with
+another run, up to six hours in all; the boot log names an
+`ATLAS_REVIEW_CONCURRENCY` above the number of worker Machines. A
 cancel (a newer head, a stop) reaches the worker at its next renewal. A
 service that starts tells every run an earlier process left open to stop,
 because its queue re-runs those jobs; that assumes one service Machine,
@@ -545,7 +554,10 @@ diff the placements are built from is read under its own read-only
 token -- the comparison endpoint's Contents read, which the posting
 token does not carry -- and inside the optional reads' own share of the
 post attempt, so a slow read costs the inline comments, never the
-review. The event stays COMMENT; the idempotency key and the marker are
+review. A post that goes on without one of these features writes one line
+to the service log, `inline comments degraded:` with the step (`diff-read`,
+`prior-comments`, `review-threads` or `inline-refused`), the exception's
+class and the HTTP status, never the response's text. The event stays COMMENT; the idempotency key and the marker are
 unchanged; and a held finding -- below the severity floor -- is not in
 this post in any form.
 
@@ -673,7 +685,10 @@ offset each events file stood at when the child launched, so a retry
 attempt's own failures are relayed and an earlier attempt's are not,
 whatever the run wrote in between; a relayed failure is per-call
 evidence and is recorded even when a later retry of the same call
-succeeded.
+succeeded. A review that posts nothing (killed, past its deadline, no
+usable draft, superseded), or in which no lens ran, also relays the end of
+its child's stderr and its last events, `review stderr` and `review event`
+in the same log, with the last progress record among them (#1378).
 
 The follow-up review of a kept head is a **delta review** (`delta.py`).
 Its subject is still the whole pull request at the new head — the
@@ -1073,8 +1088,8 @@ any temp file a crashed write of it left behind. No other `installation` action 
 the service cannot honor right now (a store it cannot read) is a 500,
 with the gap named on the telemetry. GitHub does not send it again by
 itself: with the intake inbox on (the default), the intake thread retries
-it for about 34 minutes; with the inbox off, the next boot's redelivery
-pass asks GitHub for it again. A retention sweep catches a missed
+it for about 34 minutes; with the inbox off, the next redelivery
+pass, within the hour, asks GitHub for it again. A retention sweep catches a missed
 webhook. It runs once per boot, on its own thread after the service starts
 listening, so a slow GitHub delays no webhook. For each record unrefreshed
 past `ATLAS_INSTALLATION_RETENTION_DAYS` (default 30) it asks GitHub, as the App, whether the installation still exists
@@ -1551,7 +1566,15 @@ be the truncation of a run a wider bound passes — is shown to no lens
 as the tool's failing result. The commands run with the
 setup-provisioned tools' own bin directory on PATH, so a repo whose
 setup spec installs its linters resolves them the way CI's environment
-does.
+does. Each runs in the directory and with the `env` CI gives it: the
+step's, its job's and its workflow's, and what earlier lines of the same
+step changed with a plain `cd DIR` (or `cd DIR || exit 1`) or
+`export NAME=VALUE` on a line of its own. After any other `cd` or `export`
+(`cd "$DIR"`, `cd a && make`, one inside a subshell, function or heredoc of
+several lines), a `pushd`, `popd` or `unset`, or a new value for a variable
+the step exported, the step's later checks are named as not reproducible,
+not run. Nothing else is seen: after `source env.sh`, `PATH=$HOME/bin:$PATH`
+or `builtin cd a`, a check runs as written, without that change.
 
 Each command is scoped to what is under review where the tool's own CLI
 takes the file list: a command whose whole-tree form ends in the tree
@@ -4285,7 +4308,7 @@ D41 records the 2026-11-12 probe that did.
 | `delta.py` | the delta review a kept head's follow-up runs (#702, D83): the delta scope — what is new and the resolution gate, not a lens scope — the coordinator's per-lens re-run/reuse decision, the incremental-diff highlight block, the prior findings parsed from the round record, the carry-forward turn's pieces and the composition | GitHub (the range comparison) |
 | `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
 | `uninstall_check.py` | ask GitHub, as the App, whether an installation is gone, before the retention sweep deletes its record | GitHub (`/app`, `/app/installations/{id}`) |
-| `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
+| `service_redeliver.py` | at boot and hourly, ask GitHub to redeliver deliveries that failed (D1223) | `redelivered.json` |
 | `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
 | `service_dispatch.py` | review runs handed to worker processes through Postgres behind `ATLAS_REVIEW_DISPATCH=postgres` (D1230): the coordinator's `RemoteRunner`, the worker loop, and the run files streamed back as chunks | the `atlas_runs` and `atlas_run_chunks` tables |
 | `service_jobinputs.py` | the run inputs a worker gets from the coordinator (D1232): the resolver, the registry keyed by run token, the private `POST /inputs` listener and the worker's fetch | the coordinator's second port (`ATLAS_JOB_INPUTS_PORT`, default 8081) |

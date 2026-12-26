@@ -310,3 +310,17 @@ def test_the_worker_vm_size():
     assert WORKERS["vm"] == [
         {"size": "shared-cpu-2x", "memory": "2048mb", "processes": ["worker"]}
     ]
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "transport", "said"),
+    [
+        (3, _Transport(_machines("stopped", "started")), "CONCURRENCY is 3"),
+        (2, _Transport(_machines("stopped", "started")), None),
+        (3, _Transport(status=401), "was not sized: could not list"),
+    ],
+)
+def test_the_boot_names_a_concurrency_above_the_pool(concurrency, transport, said):
+    lines: list[str] = []
+    _scaler(transport, lambda: 0, lines=lines).compare(concurrency)
+    assert [said in line for line in lines] == ([True] if said else [])

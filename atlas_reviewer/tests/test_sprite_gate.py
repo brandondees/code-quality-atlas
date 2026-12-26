@@ -371,7 +371,8 @@ def test_a_halted_review_spends_no_reprovision():
     assert provisioned == [1]
     assert report.status is RunnerStatus.FAILED
     assert "halted" in note, note
-    assert len(earlier) == 1
+    # The standing report is not also an earlier one: it would be listed twice.
+    assert earlier == ()
 
 
 def test_a_halted_review_spends_no_reprovision_on_a_refused_first_create():

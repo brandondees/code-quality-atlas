@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Ask GitHub to redeliver the webhooks a restart missed.
+"""Ask GitHub to redeliver the webhooks the service missed.
 
 While the service's Machine is down, GitHub's delivery fails: Fly's
 proxy answers 5xx, or the connection fails. GitHub does not redeliver
@@ -7,8 +7,11 @@ a failed delivery on its own, so on 2026-12-10 a `/atlas review` comment
 posted during a restart was never reviewed (plan
 ``docs/plans/2026-12-11-demand-scaled-review-workers.md``, slice 2).
 
-At boot, after the listener is up, ``Redeliverer.run`` lists the App's
-webhook deliveries from the last ``LOOKBACK_S`` (``GET
+A delivery can also fail while the service is up: a 503 with the inbox
+full, a 500 when it cannot be written, a proxy error.
+
+At boot, after the listener is up, and every ``EVERY_S`` from then on
+(#1524), ``Redeliverer.run`` lists the App's webhook deliveries from the last ``LOOKBACK_S`` (``GET
 /app/hook/deliveries``, App JWT), and for each delivery GUID with no
 successful attempt whose newest attempt failed in a way a restart
 explains -- no response (``status_code`` 0), 408, 429 or any 5xx -- asks
@@ -17,10 +20,11 @@ GitHub for one more attempt (``POST
 signature, a body too large) is not retried: the same body would get the
 same answer.
 
-Each GUID is redelivered at most ``MAX_ATTEMPTS`` times across boots,
-counted in ``<state>/redelivered.json``, so a delivery the service keeps
-failing cannot loop. At most ``MAX_PER_BOOT`` redeliveries are asked for
-per boot. Admission is idempotent per head, so a redelivery of something
+Each GUID is redelivered at most ``MAX_ATTEMPTS`` times across passes and
+boots, counted in ``<state>/redelivered.json`` before each request, so a
+delivery the service keeps failing cannot loop, nor can a pass that dies
+midway forget what it asked for. A pass asks for at most ``MAX_PER_PASS``
+redeliveries, oldest first; the next one takes up what is left. Admission is idempotent per head, so a redelivery of something
 the service did admit (its 2xx lost on the way back) is a duplicate.
 """
 
@@ -43,7 +47,8 @@ from atlas_reviewer.ports import BoundaryError
 
 LOOKBACK_S = 6 * 3600.0
 MAX_ATTEMPTS = 2
-MAX_PER_BOOT = 50
+MAX_PER_PASS = 50
+EVERY_S = 3600.0
 MAX_PAGES = 20
 STATE_FILE = "redelivered.json"
 _NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
@@ -135,7 +140,7 @@ class Redeliverer:
         clock: Callable[[], float] = time.time,
         api_url: str = API_URL,
         lookback_s: float = LOOKBACK_S,
-        max_per_boot: int = MAX_PER_BOOT,
+        max_per_pass: int = MAX_PER_PASS,
         timeout_s: float = 15.0,
     ) -> None:
         self._transport = transport
@@ -144,7 +149,7 @@ class Redeliverer:
         self._clock = clock
         self._api = api_url.rstrip("/")
         self._lookback_s = lookback_s
-        self._max = max_per_boot
+        self._max = max_per_pass
         self._timeout_s = timeout_s
 
     def run(self) -> Report:
@@ -159,19 +164,25 @@ class Redeliverer:
         asked: list[Delivery] = []
         refused: list[tuple[Delivery, int]] = []
         for item in picked[: self._max]:
+            # Counted before the request, and whether or not GitHub accepts
+            # it: a pass that dies midway, and a refusal on every pass, both
+            # stop after MAX_ATTEMPTS. A count that cannot be saved asks for
+            # nothing. An authentication refusal (401, 403) says nothing
+            # about the delivery, so it gets its chance back.
+            before = records.get(item.guid)
+            records[item.guid] = ((before[0] if before else 0) + 1, now)
+            self._save(records)
             status = self._redeliver(item.id)
-            # Counted whether or not GitHub accepted it, so a refusal on
-            # every boot still stops after MAX_ATTEMPTS -- except an
-            # authentication refusal (401, 403), which says nothing about
-            # the delivery and must not spend its chances.
-            if status not in _AUTH_REFUSED:
-                count = records.get(item.guid, (0, now))[0]
-                records[item.guid] = (count + 1, now)
+            if status in _AUTH_REFUSED:
+                if before is None:
+                    del records[item.guid]
+                else:
+                    records[item.guid] = before
+                self._save(records)
             if status == 202:
                 asked.append(item)
             else:
                 refused.append((item, status))
-        self._save(records)
         return Report(len(deliveries), tuple(asked), tuple(refused), capped, truncated)
 
     def _headers(self) -> dict[str, str]:
@@ -220,7 +231,9 @@ class Redeliverer:
 
     def _load(self, since: float) -> dict[str, tuple[int, float]]:
         """Each GUID's redelivery count and when it was last asked for,
-        for GUIDs asked for inside the window. An unreadable file is an
+        for GUIDs asked for inside the window or the one before it: the
+        attempt asked for is itself a delivery, a little newer than its
+        record, and must not outlive its count. An unreadable file is an
         empty record: at worst one GUID gets MAX_ATTEMPTS more."""
         try:
             raw = json.loads(self._state.read_text(encoding="utf-8"))
@@ -239,7 +252,7 @@ class Redeliverer:
                 and not isinstance(count, bool)
                 and isinstance(at, (int, float))
                 and not isinstance(at, bool)
-                and at >= since
+                and at >= since - self._lookback_s
             ):
                 kept[guid] = (count, float(at))
         return kept
@@ -268,24 +281,29 @@ def start_after(
     log: Callable[[str], None],
     *,
     delay_s: float = 5.0,
+    every_s: float = EVERY_S,
+    stop: threading.Event | None = None,
 ) -> threading.Thread | None:
-    """Run one pass on a daemon thread after ``delay_s``, so the listener
-    is up before GitHub's redeliveries arrive. A failure is logged, never
-    raised: a boot does not depend on this pass."""
+    """Run a pass on a daemon thread after ``delay_s``, so the listener is
+    up before GitHub's redeliveries arrive, and another every ``every_s``
+    until ``stop`` is set (without a ``stop``, only the first). A failure is
+    logged, never raised: the service does not depend on a pass. The first
+    pass is always logged, a later one only when it has something to say."""
     if redeliverer is None:
         log(
             "atlas-reviewer: the redelivery pass is off (no App credentials,"
             " or ATLAS_SERVICE_REDELIVER=off): a delivery missed while the"
-            " service was down stays missed"
+            " service was down or busy stays missed"
         )
         return None
 
-    def run() -> None:
-        time.sleep(delay_s)
+    def one_pass(first: bool) -> None:
         try:
             report = redeliverer.run()
         except (BoundaryError, OSError, ValueError) as exc:
             log(f"atlas-reviewer: redelivery pass failed: {exc}")
+            return
+        if not (first or report.asked or report.refused or report.truncated):
             return
         log(
             f"atlas-reviewer: redelivery pass: {report.listed} delivery(ies)"
@@ -298,13 +316,22 @@ def start_after(
                 f"; {item.guid} refused HTTP {status}"
                 for item, status in report.refused
             )
-            + (f"; {report.capped} over the per-boot cap" if report.capped else "")
+            + (f"; {report.capped} left for the next pass" if report.capped else "")
             + (
                 f"; listing stopped at {MAX_PAGES} pages, older failures unseen"
                 if report.truncated
                 else ""
             )
         )
+
+    ended = stop if stop is not None else threading.Event()
+
+    def run() -> None:
+        if ended.wait(delay_s):
+            return
+        one_pass(first=True)
+        while stop is not None and not ended.wait(every_s):
+            one_pass(first=False)
 
     thread = threading.Thread(target=run, name="atlas-redeliver", daemon=True)
     thread.start()

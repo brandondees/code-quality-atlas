@@ -6,7 +6,7 @@ is not activity (see `sprite_hold` for the mechanism and its sources).
 The controller starts the hold when the lens starts: a model turn runs on
 the controller, so the Sprite would otherwise sit quiet for the whole
 call. Refresh and tool execs share the runner's exec lock, so they do not
-write one stream. Each hold exec has its own 15-second budget and the
+write one stream; an exec that waits to try again lets go of it. Each hold exec has its own 15-second budget and the
 guest socket call times out after 10 seconds, so a stuck refresh cannot
 hold that lock until the 5-minute task expires. The join waits at most 20
 seconds, then the delete runs anyway.
@@ -24,8 +24,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, Self
 
-from atlas_reviewer.ports import BoundaryError
-from atlas_reviewer.runner import DeadlineExceededError, Session
+from atlas_reviewer.ports import BoundaryError, context_target
+from atlas_reviewer.runner import Session
 from atlas_reviewer.sprite_hold import (
     EXPIRE,
     HOLD_BUDGET_S,
@@ -38,6 +38,7 @@ from atlas_reviewer.sprite_hold import (
     create_hold,
     exchange,
     hold_script,
+    missed,
     task_name,
     unanswered,
 )
@@ -58,11 +59,12 @@ __all__ = [
     "hold_script",
     "lens_hold",
     "task_name",
+    "unanswered",
 ]
 
 Wait = Callable[[float], bool]
 
-# Two refreshes in a row may go unanswered (each bounded by HOLD_BUDGET_S)
+# Two refreshes in a row may be missed (each bounded by HOLD_BUDGET_S)
 # before the lens's hold fails: 60s cadence x 3 beats stays well inside the
 # five-minute expiry.
 LENS_REFRESH_MISSES_TOLERATED = 2
@@ -101,7 +103,10 @@ class LensHold:
         create_hold(self.client, self.name)
         self._held = True
         self._thread = threading.Thread(
-            target=self._beat, name=f"atlas-task-{self.name}", daemon=True
+            # Its events belong to the span of the lens it holds for.
+            target=context_target(self._beat),
+            name=f"atlas-task-{self.name}",
+            daemon=True,
         )
         try:
             self._thread.start()
@@ -150,8 +155,10 @@ class LensHold:
             try:
                 self.client.refresh(self.name)
                 self._misses = 0
-            except (BoundaryError, DeadlineExceededError) as exc:
-                if unanswered(exc) and self._misses < self.missed_refreshes_tolerated:
+            except Exception as exc:
+                # Every failure, not only a boundary's: an error that ended
+                # the thread unstored would leave a lens with no hold (#1514).
+                if missed(exc) and self._misses < self.missed_refreshes_tolerated:
                     # D1316: one refresh the guest never answered is not
                     # a lapsed hold -- the hold expires five minutes after
                     # its last refresh and the cadence is one a minute, so
@@ -168,7 +175,7 @@ class LensHold:
         while not wait(self.refresh_s):
             try:
                 self.refresh()
-            except (BoundaryError, DeadlineExceededError):
+            except Exception:  # noqa: BLE001 - `refresh` stored it for `__exit__`
                 return
 
     def _release(self) -> None:
