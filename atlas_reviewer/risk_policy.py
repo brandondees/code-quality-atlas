@@ -10,8 +10,8 @@ merge-base `REVIEW.md` (`repo_config.RiskRead`).
 The result is a `RiskAssessment`. Its `level` is one of `trivial`,
 `normal`, `elevated`, `critical`. Its `signal` is the three-valued
 `RiskSignal` (`low`, `medium`, `high`) that the review-mode escalation
-reads (the review-mode escalation (not yet in the tree)). This module chooses no model and no
-mode. It only says how risky the change looks and why.
+reads (`review_mode`). This module chooses no model and no mode. It
+only says how risky the change looks and why.
 
 Recall comes first. Anything this module cannot classify scores
 `normal`, never `trivial`; `trivial` needs a positive reason (every
@@ -89,12 +89,40 @@ _MANIFESTS = (
 )
 
 # Security and legal signals, from the path alone. Each is one reason in
-# the note. Patterns match the lower-cased path anywhere in it.
-_SECURITY_PATH = re.compile(
-    r"(auth|login|session|password|passwd|credential|secret|token|crypt|"
-    r"signing|permission|acl|rbac|oauth|jwt|sso|saml|csrf|cors|sanitiz|"
-    r"escape|payment|billing|checkout|invoice|webhook)"
+# the note. A security stem counts anywhere in a word of the path, so a
+# joined name (`webauthn`, `authtoken`, `signingkey`) needs no list of its
+# own; `_ORDINARY` is taken out first, so a name that no list knows is
+# flagged rather than missed (#1450). The two shortest stems are in too many
+# ordinary words for that: `sso` counts at an end of a word or before a usual
+# joined ending ("processor", "lesson"), `acl` not before a vowel inside a
+# word ("oracle", "dataclass").
+_SECURITY = re.compile(
+    r"auth|login|logout(?!put)|session|passw|credential|secret|token|crypt|signing|"
+    r"permission|rbac|jwt|saml|csrf|cors|saniti[sz]|escap|payment|billing|"
+    r"checkout|invoice|webhook|"
+    r"^sso|sso(?=$|client|config|controller|handler|manager|middleware|"
+    r"provider|service)|"
+    r"^acl|acl(?![aeiou])"
 )
+# Ordinary words that hold a stem. A shape that a joined security name can
+# also have stays out of these: `authorization`, `authority`, `authorigin`,
+# `loginform`, `jobsession`, `secretarn`, `tokenissuer`, `codesigning`.
+_ORDINARY = re.compile(
+    r"author(?!g(?:s?$|an)|i[gstz])|login(?:fo$|dex|put)|^(?:ob|(?:re|dis)?pos)session|"
+    r"secretar(?:y|ies|ia)|tokeni(?:z|s(?:er|ed|es|ing|ation|e$))|"
+    r"^(?:de|rede|as|reas|unas|con)signing|^(?:espre|la|pica)sso|corsair|corset"
+)
+_PATH_WORD = re.compile(r"[A-Z]+s?(?![a-z])|[A-Z]?[a-z]+")
+# `JWThelper` splits as `JW` and `Thelper`, so a run of capitals is read whole
+# as well.
+_CAPITALS = re.compile(r"[A-Z]{3,}")
+# A security word that is often written as two (`WebHook`, `onLogIn`), which
+# the split at case changes takes apart.
+_TWO_WORDS = re.compile(
+    r"(?:Web|(?<![A-Za-z])web)Hook|(?:Log|(?<![A-Za-z])log)(?:In|Out)(?![a-z])|"
+    r"(?:Check|(?<![A-Za-z])check)Out(?![a-z])|(?:Pass|(?<![A-Za-z])pass)Word"
+)
+# The other signals' patterns match the lower-cased path anywhere in it.
 _LEGAL_PATH = re.compile(
     r"(^|/)(license|licence|copying|notice|patents|privacy|gdpr|consent|"
     r"terms|security\.md|codeowners)([^/]*)$"
@@ -115,7 +143,12 @@ _BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)", re.MULTILINE
 
 _INTENT_WORDS = {
     "hotfix": re.compile(r"\b(hot-?fix|security fix|cve-\d|vulnerab)", re.IGNORECASE),
-    "breaking": re.compile(r"\b(breaking change|breaking:|!:)", re.IGNORECASE),
+    "breaking": re.compile(
+        # A squash commit's body lists its commits as bullets.
+        r"\bbreaking[ -]change\b|\bbreaking:|"
+        r"^[ \t]*(?:[-*+][ \t]+)?\w+(?:\([^)\n]*\))?!:",
+        re.IGNORECASE | re.MULTILINE,
+    ),
 }
 
 
@@ -192,6 +225,22 @@ def _is_policy(path: str) -> bool:
         _base(low) in _POLICY_NAMES
         or low.startswith(("commands/", ".claude/", ".code-quality-atlas/"))
         or "/commands/" in low
+    )
+
+
+def path_words(path: str) -> tuple[str, ...]:
+    """The path's words, lower-cased: split at everything that is not a
+    letter and at case changes (`AuthService` is auth and service,
+    `SSOLogin` is sso and login, `JWTs` is jwts)."""
+    return tuple(word.lower() for word in _PATH_WORD.findall(path))
+
+
+def is_security_path(path: str) -> bool:
+    """Whether a word of the path names security, access or payment code.
+    The one list both the risk score and the audit's ranking read."""
+    words = (*path_words(path), *map(str.lower, _CAPITALS.findall(path)))
+    return _TWO_WORDS.search(path) is not None or any(
+        _SECURITY.search(_ORDINARY.sub(" ", word)) for word in words
     )
 
 
@@ -279,21 +328,23 @@ def _path_signals(
     """(count, weight, floor, reason) per path signal that fired."""
     # One count per changed file: a rename touches two paths but is one
     # file, and either path may carry the sensitivity.
-    files = [[p.lower() for p in _touched(f)] for f in paths]
+    files = [_touched(f) for f in paths]
 
-    def hits(pattern: re.Pattern[str], *, skip_docs: bool = False) -> int:
+    def hits(pattern: re.Pattern[str]) -> int:
         return sum(
-            1
-            for touched in files
-            if any(
-                pattern.search(p) and not (skip_docs and _is_doc(p)) for p in touched
-            )
+            1 for touched in files if any(pattern.search(p.lower()) for p in touched)
         )
+
+    security = sum(
+        1
+        for touched in files
+        if any(is_security_path(p) and not _is_doc(p) for p in touched)
+    )
 
     custom = matching_paths(paths, sensitive) if sensitive else 0
     found = (
         (
-            hits(_SECURITY_PATH, skip_docs=True),
+            security,
             35,
             ELEVATED,
             "{} changed file(s) touch security-relevant code",

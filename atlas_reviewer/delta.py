@@ -401,6 +401,11 @@ class DeltaScope:
     `delta_from`: what a finding carried without a new anchor is followed
     by (`followed_to_head`). A touched file whose comparison entry shows no
     complete patch is not here, so nothing is moved on a guess."""
+    cut_own: frozenset[str] | None = None
+    """Set when GitHub cut the range's file list at its cap and it still
+    stands: the pull request's own files. Those are proved unchanged when the
+    range does not name them. Any other file may be one of the files past the
+    cap (issue #1588)."""
 
     def shown(self, cited: Collection[str | None] = ()) -> str:
         """The incremental diff as a model reads it: `range_diff`, the
@@ -486,6 +491,7 @@ def delta_scope(
         if base_ref and not (complete and set(names) <= set(pull_paths))
         else None
     )
+    cut_own = None if complete else own
     if not complete and own is not None:
         _names, complete = range_paths(compare, cut_is_complete=True)
     if not complete:
@@ -516,6 +522,7 @@ def delta_scope(
         base_diffs=base_diffs,
         patchless=_patchless(compare),
         moves=_range_moves(compare),
+        cut_own=cut_own,
     )
 
 
@@ -1531,14 +1538,18 @@ def followed_to_head(result: CarryResult, delta: DeltaScope) -> CarryResult:
     Only the numbers and a renamed file's path change, and only when the
     range's own hunks keep both ends of the citation at the distance they
     had. Otherwise -- a cited line the range took out, a file with no
-    complete patch, a range that was not established -- the finding keeps its
-    recorded place, and the notes say so."""
+    complete patch, a range that was not established, a file that may be past
+    a cut range's cap -- the finding keeps its recorded place, and the notes
+    say so."""
     kept: list[tuple[str, Finding]] = []
     lost: list[str] = []
     for identifier, finding in result.unanchored:
         place = finding.location
         path = _cited_path(place)
-        if path is not None and (delta.gate_reason or path in delta.resolution_paths):
+        past_cap = delta.cut_own is not None and path not in delta.cut_own
+        if path is not None and (
+            delta.gate_reason or path in delta.resolution_paths or past_cap
+        ):
             moved = _moved(place, delta.moves.get(path))
             if moved is not None:
                 finding = replace(finding, location=moved)

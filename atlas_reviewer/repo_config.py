@@ -47,6 +47,9 @@ Today's keys:
   either direction (D81 Q2 keeps D68's semantics), and the ceiling
   actually used is resolved by `review_wide.resolve_ceiling` and named
   in the draft and the post through D68's ceiling note.
+- `review_wall_seconds:` (D1165) -- the wall time of one review, a whole
+  number of seconds from 1 to 999999, in place of the derived wall; the
+  service holds it between its own bounds. Read from the merge-base tree.
 - `review_grounding_budget_seconds:` (issue #1012) -- the wall budget of
   the grounding pre-pass that runs the repo's declared CI commands, a
   whole number of seconds from 1 to `GROUNDING_BUDGET_MAX_S`; absent or
@@ -222,12 +225,14 @@ windows over it.
 
 from __future__ import annotations
 
+import fnmatch
 import io
 import re
 import tarfile
 from collections.abc import Collection
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from functools import cached_property
 
 from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.bridge_args import MAX_COMMAND_CHARS, path_problem
@@ -255,6 +260,9 @@ CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)
 # The `REVIEW.md` line the reviewed repo sets its review's wall time
 # with (D1165): whole seconds, the ceiling line's value grammar.
 WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+# A dollar amount below a million, `.50` and `5.` included. A bare `Decimal`
+# also read `1E+999999`, whose clamp note was a million characters long (#1449).
+_CEILING_VALUE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{0,6})?|\.[0-9]{1,6}")
 _WALL_VALUE = re.compile(r"[0-9]{1,6}")
 # The `REVIEW.md` line the reviewed repo sets the grounding pre-pass's
 # wall budget with (issue #1012): whole seconds, the wall line's grammar,
@@ -321,12 +329,20 @@ PATH_EXCLUDE_LINE = re.compile(
 GENERATED_FILES_LINE = re.compile(
     r"^review_generated_files:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
 )
+
+
+def setting_lines(text: str) -> list[str]:
+    """The file's lines, without the byte-order mark some Windows editors
+    put first: the mark would hide a setting on the first line (#1447)."""
+    return text.removeprefix("\ufeff").splitlines()
+
+
 # What a seen-but-unusable ceiling line says (round-1 review of #717,
 # m-5): the fail-open fallback is not silent.
 _UNUSABLE_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} carries a "
     "review_ceiling_usd: line that is not a positive dollar amount; it is "
-    "ignored and the configured ceiling (default $10) stands"
+    "ignored and the next ceiling setting that applies stands"
 )
 # What a seen-but-unusable wall line says (D1165): fail-open, named.
 _UNUSABLE_WALL_NOTE = (
@@ -390,10 +406,9 @@ POST_VERBOSITIES = ("full", "brief")
 POST_VERBOSITY_FULL = "full"
 POST_VERBOSITY_BRIEF = "brief"
 # The severity names the floor line accepts: the atlas severity
-# vocabulary itself (`lens_contract.Severity`), lowercase, the same
-# lowercase-strict convention the lens-name grammar uses. The protocol's
-# prose capitalizes the names ("Major"); the setting takes the enum's
-# own spelling.
+# vocabulary itself (`lens_contract.Severity`). The protocol's prose
+# capitalizes the names ("Major"), so the line is read without regard to
+# case, as every fixed-word setting is (#1447).
 _SEVERITY_NAMES = tuple(severity.value for severity in Severity)
 # What a seen-but-unusable floor line says: the fail-open fallback is
 # not silent, and the note never echoes the rejected value -- the
@@ -557,7 +572,7 @@ def parse_run_proposals(text: str | None) -> RunProposalsRead:
     proposals: tuple[CommandProposal, ...] | None = None
     unusable = False
     matched = 0
-    for line in text.splitlines():
+    for line in setting_lines(text):
         match = TEST_COMMANDS_LINE.match(line)
         if match is None:
             continue
@@ -612,6 +627,7 @@ _SETUP_FILE_NAME = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 # only from the default branch, run before any PR content exists, and
 # are the owner's own words.
 _SETUP_ARG_TOKEN = re.compile(r"[A-Za-z0-9_.+/-]{1,120}")
+_SETUP_ARG_CHARS = re.compile(r"[A-Za-z0-9_.+/-]+")
 # `review_setup_outputs:` (D1265, corrected by D1266): the paths a setup
 # leaves that the review's tools need, relative to the checkout
 # (`node_modules`, `vendor/bundle`) or to the runner's home (`~/.cargo`).
@@ -653,9 +669,21 @@ def _setup_files(raw: str | None) -> tuple[str, ...] | None:
     return tuple(files)
 
 
-def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
-    """The comma-separated declared commands of one line's value, or None
-    when the value is unusable, by the S7 proposal grammar's own rules --
+class _CommandError(ValueError):
+    """Why a setup or verify line's commands cannot be used (#1446): fixed
+    text and positions, never the token, which is the repo's own text."""
+
+    def __init__(self, reason: str, command: int = 0, token: int = 0) -> None:
+        where = f"command {command}" if command else "the line"
+        if token:
+            where += f", token {token}"
+        super().__init__(f"{where}: {reason}")
+
+
+def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...]:
+    """The comma-separated declared commands of one line's value, or a
+    `_CommandError` with the first thing that makes the value unusable, by
+    the S7 proposal grammar's own rules --
     empty, a token outside its grammar, a traversal-shaped argument
     token, more tokens or commands than the bounds, a program whose path
     the bridge's own path rule refuses, or the same command twice -- with
@@ -667,31 +695,46 @@ def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
     the grammar accepts, so it is unusable, like any other
     out-of-grammar token."""
     if raw is None or not raw.strip():
-        return None
+        raise _CommandError("it names no command")
     commands: list[tuple[str, ...]] = []
-    for piece in raw.split(","):
+    for number, piece in enumerate(raw.split(","), start=1):
         tokens = piece.split()
-        if not tokens or len(tokens) > _MAX_COMMAND_TOKENS:
-            return None
-        program, *args = tokens
-        if program not in (_SETUP_PLACEHOLDER, _SETUP_UV_PLACEHOLDER) and (
-            not _COMMAND_PROGRAM_TOKEN.fullmatch(program)
-            or path_problem(program) is not None
-        ):
-            return None
-        # `{python}` may also stand as an argument (`{uv} pip install
-        # --python {python} ...`): the controller's own resolved path,
-        # never a repo-named one.
-        if not all(
-            token == _SETUP_PLACEHOLDER or _setup_arg_ok(token) for token in args
-        ):
-            return None
+        if number > _MAX_SETUP_COMMANDS:
+            raise _CommandError(f"more than {_MAX_SETUP_COMMANDS} commands")
+        if not tokens:
+            raise _CommandError("no program", number)
+        if len(tokens) > _MAX_COMMAND_TOKENS:
+            raise _CommandError(f"more than {_MAX_COMMAND_TOKENS} tokens", number)
+        for at, token in enumerate(tokens, start=1):
+            reason = _setup_token_problem(token, program=at == 1)
+            if reason:
+                raise _CommandError(reason, number, at)
         if tuple(tokens) in commands:
-            return None
+            raise _CommandError("the same command twice", number)
         commands.append(tuple(tokens))
-    if len(commands) > _MAX_SETUP_COMMANDS:
-        return None
     return tuple(commands)
+
+
+def _setup_token_problem(token: str, *, program: bool) -> str:
+    """Why one token of a setup command is refused, or an empty string."""
+    # `{python}` may also stand as an argument (`{uv} pip install
+    # --python {python} ...`): the controller's own resolved path,
+    # never a repo-named one.
+    if token == _SETUP_PLACEHOLDER or (program and token == _SETUP_UV_PLACEHOLDER):
+        return ""
+    if token == _SETUP_UV_PLACEHOLDER:
+        return "{uv} can only be the program"
+    if not _SETUP_ARG_CHARS.fullmatch(token):
+        return "a character outside A-Z a-z 0-9 _ . + / -"
+    if token in _TRAVERSAL_ARGS:
+        return "a bare . or .."
+    if token.startswith("/"):
+        return "an absolute path"
+    if program:
+        if not _COMMAND_PROGRAM_TOKEN.fullmatch(token) or path_problem(token):
+            return "not a plain relative program path"
+        return ""
+    return "" if _setup_arg_ok(token) else "too long, or not a plain relative path"
 
 
 def _setup_arg_ok(token: str) -> bool:
@@ -764,10 +807,16 @@ def _unusable_setup_outputs_note(lines: int) -> str:
     )
 
 
-def _unusable_setup_note(lines: int) -> str:
+def _first_problem(problem: str) -> str:
+    """The end of an unusable commands line's note: where the first problem
+    is and what it is (#1446). Empty when the problem is a second line."""
+    return f". The first problem is in {problem}" if problem else ""
+
+
+def _unusable_setup_note(lines: int, problem: str = "") -> str:
     """The note for the offending `review_setup_commands:` lines: the key,
-    the condition, the count, and the default that stands -- no setup
-    phase -- and never any rejected value."""
+    the condition, the count, the default that stands -- no setup phase --
+    and the first problem, and never any rejected value."""
     if lines == 1:
         return (
             f"the reviewed repo's default-branch {REVIEW_MD} carries a "
@@ -776,7 +825,7 @@ def _unusable_setup_note(lines: int) -> str:
             "one line per key, the program token may be the {python} "
             "or {uv} placeholder); it is ignored and the runner runs no setup "
             "phase -- the execution tools stay as unavailable as they "
-            "were without one"
+            f"were without one{_first_problem(problem)}"
         )
     return (
         f"the reviewed repo's default-branch {REVIEW_MD} carries "
@@ -785,7 +834,7 @@ def _unusable_setup_note(lines: int) -> str:
         "commands, one line per key, the program token may be the "
         "{python} or {uv} placeholder); they are ignored and the runner runs no "
         "setup phase -- the execution tools stay as unavailable as they "
-        "were without one"
+        f"were without one{_first_problem(problem)}"
     )
 
 
@@ -862,17 +911,23 @@ def parse_setup_commands(text: str | None) -> SetupRead:
     files: tuple[str, ...] | None = None
     outputs: tuple[str, ...] | None = None
     commands_unusable = False
+    commands_problem = ""
     files_unusable = False
     outputs_unusable = False
     commands_lines = 0
     files_lines = 0
     outputs_lines = 0
-    for line in text.splitlines():
+    for line in setting_lines(text):
         match = SETUP_COMMANDS_LINE.match(line)
         if match is not None:
             commands_lines += 1
-            parsed_commands = _setup_commands(match.group(1))
-            if parsed_commands is None or commands is not None:
+            try:
+                parsed_commands = _setup_commands(match.group(1))
+            except _CommandError as exc:
+                commands_problem = commands_problem or str(exc)
+                commands_unusable = True
+                continue
+            if commands is not None:
                 commands_unusable = True
             else:
                 commands = parsed_commands
@@ -896,7 +951,7 @@ def parse_setup_commands(text: str | None) -> SetupRead:
                 outputs = parsed_outputs
     notes: list[str] = []
     if commands_unusable:
-        notes.append(_unusable_setup_note(commands_lines))
+        notes.append(_unusable_setup_note(commands_lines, commands_problem))
     if files_unusable or (files is not None and commands is None):
         notes.append(_unusable_setup_files_note(files_lines))
     if outputs_unusable or (outputs is not None and commands is None):
@@ -919,17 +974,17 @@ VERIFY_COMMANDS_LINE = re.compile(
 )
 
 
-def _unusable_verify_note(lines: int) -> str:
+def _unusable_verify_note(lines: int, problem: str = "") -> str:
     """The note for the offending `review_verify_commands:` lines: the
-    key, the condition, the count, and the default that stands -- no
-    verify commands -- and never any rejected value."""
+    key, the condition, the count, the default that stands -- no verify
+    commands -- and the first problem, and never any rejected value."""
     if lines == 1:
         return (
             f"the reviewed repo's default-branch {REVIEW_MD} carries a "
             "review_verify_commands: line it cannot use as the environment's "
             "verify commands (a comma-separated list of commands in the "
             "setup commands' grammar, one line per key); it is ignored and "
-            "the environment has no verify commands"
+            f"the environment has no verify commands{_first_problem(problem)}"
         )
     return (
         f"the reviewed repo's default-branch {REVIEW_MD} carries "
@@ -937,6 +992,7 @@ def _unusable_verify_note(lines: int) -> str:
         "environment's verify commands (a comma-separated list of commands "
         "in the setup commands' grammar, one line per key); they are "
         "ignored and the environment has no verify commands"
+        f"{_first_problem(problem)}"
     )
 
 
@@ -970,19 +1026,25 @@ def parse_verify_commands(text: str | None) -> VerifyRead:
         return DEFAULT_VERIFY
     commands: tuple[tuple[str, ...], ...] | None = None
     unusable = False
+    problem = ""
     lines = 0
-    for line in text.splitlines():
+    for line in setting_lines(text):
         match = VERIFY_COMMANDS_LINE.match(line)
         if match is None:
             continue
         lines += 1
-        parsed = _setup_commands(match.group(1))
-        if parsed is None or commands is not None:
+        try:
+            parsed = _setup_commands(match.group(1))
+        except _CommandError as exc:
+            problem = problem or str(exc)
+            unusable = True
+            continue
+        if commands is not None:
             unusable = True
         else:
             commands = parsed
     if unusable:
-        return VerifyRead((), (_unusable_verify_note(lines),))
+        return VerifyRead((), (_unusable_verify_note(lines, problem),))
     if commands is None:
         return DEFAULT_VERIFY
     return VerifyRead(commands)
@@ -1002,13 +1064,13 @@ def parse_post_config(text: str | None) -> PostConfigRead:
         return DEFAULT_POST_CONFIG
 
     def value(raw: str | None) -> str:
-        return raw.strip() if raw else ""
+        return raw.strip().lower() if raw else ""
 
     floor: Severity | None = None
     verbosity: str = POST_VERBOSITY_FULL
     floor_seen = verbosity_seen = False
     floor_bad = verbosity_bad = False
-    for line in text.splitlines():
+    for line in setting_lines(text):
         match = SEVERITY_FLOOR_LINE.match(line)
         if match is not None:
             if floor_seen:
@@ -1136,21 +1198,18 @@ def _ceiling_value(text: str) -> CeilingRead:
     unchanged, so a fenced known key is still live config."""
     found: Decimal | None = None
     seen_line = False
-    for line in text.splitlines():
+    for line in setting_lines(text):
         match = CEILING_LINE.match(line)
         if match is None:
             continue
         if found is not None:
             return CeilingRead(None, _UNUSABLE_NOTE)
         seen_line = True
-        raw = match.group(1)
-        if raw is None or not raw.strip():
+        raw = (match.group(1) or "").strip()
+        if not _CEILING_VALUE.fullmatch(raw):
             return CeilingRead(None, _UNUSABLE_NOTE)
-        try:
-            found = Decimal(raw)
-        except InvalidOperation:
-            return CeilingRead(None, _UNUSABLE_NOTE)
-    if found is None or not found.is_finite() or found <= 0:
+        found = Decimal(raw)
+    if found is None or found <= 0:
         if seen_line:
             return CeilingRead(None, _UNUSABLE_NOTE)
         return CeilingRead(None, "")
@@ -1164,7 +1223,7 @@ def _wall_value(text: str) -> WallRead:
     -- reads as unusable, with the note that says so. Fence-blind, as
     the ceiling line is."""
     found: float | None = None
-    for line in text.splitlines():
+    for line in setting_lines(text):
         match = WALL_LINE.match(line)
         if match is None:
             continue
@@ -1183,7 +1242,7 @@ def _grounding_budget_value(text: str) -> GroundingBudgetRead:
     unusable, with the note that says so. Fence-blind, as the wall line
     is."""
     found: float | None = None
-    for line in text.splitlines():
+    for line in setting_lines(text):
         match = GROUNDING_BUDGET_LINE.match(line)
         if match is None:
             continue
@@ -1201,7 +1260,7 @@ def _grounding_budget_value(text: str) -> GroundingBudgetRead:
 _UNUSABLE_TIER_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_model_tier: "
     "line that is not one of fast, standard or strong, or has more than "
-    "one; it was ignored and the standard model tier stands"
+    "one; it was ignored and the next tier setting that applies stands"
 )
 _UNUSABLE_STRONG_PATHS_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_strong_paths: "
@@ -1218,7 +1277,7 @@ _UNUSABLE_FAST_PATHS_NOTE = (
 _UNUSABLE_MODE_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_mode: line "
     "that is not a review mode name, or has more than one; it was ignored "
-    "and the quick mode stands"
+    "and the next mode setting that applies stands"
 )
 _UNUSABLE_SIBLING_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_sibling_search: "
@@ -1277,21 +1336,41 @@ class ModelTierRead:
 
 
 class _PathList:
-    """One path-list key's read: at most one usable line."""
+    """One path-list key's read: at most one usable line. An entry outside
+    the pattern grammar makes the line unusable, unless the key can only
+    raise the review's depth (`keep_good`): then the other entries still
+    apply, since dropping them would review a sensitive path like any other
+    (#1448)."""
 
-    def __init__(self) -> None:
-        self.paths: tuple[str, ...] = ()
+    def __init__(self, key: str, *, keep_good: bool = False) -> None:
+        self.key = key
+        self.keep_good = keep_good
         self.bad = False
-        self._seen = False
+        self._read: _Patterns | None = None
 
     def read(self, raw: str | None) -> None:
         parsed = _path_patterns(raw)
-        if self._seen or parsed is None:
+        if self._read is not None or parsed is None or not parsed.usable:
             self.bad = True
-            self.paths = ()
-        else:
-            self.paths = tuple(parsed)
-        self._seen = True
+        self._read = parsed or _Patterns()
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        refused = self._read is not None and self._read.refused
+        if self._read is None or self.bad or (refused and not self.keep_good):
+            return ()
+        return self._read.usable
+
+    def note(self, unusable: str, tree: _BaseTree) -> str:
+        """The key's notes: `unusable` when no entry applies, and the
+        entries, by position, that are outside the grammar or can match no
+        file. Empty when every entry of the line can apply."""
+        if self._read is None:
+            return ""
+        notes = [_entry_notes(self.key, self._read, tree)]
+        if self.bad or (self._read.refused and not self.keep_good):
+            notes.insert(0, unusable)
+        return "; ".join(note for note in notes if note)
 
 
 class _Choice:
@@ -1324,7 +1403,7 @@ class _Choice:
 _ON_OFF = ("on", "off")
 
 
-def _model_tier(text: str) -> ModelTierRead:
+def _model_tier(text: str, tree: _BaseTree) -> ModelTierRead:
     """The `review_model_tier:`, `review_strong_paths:` and
     `review_fast_paths:` lines' values (D1172, D1175). One line per key.
     Each key is read on its own: an unusable tier line does not drop a
@@ -1335,9 +1414,9 @@ def _model_tier(text: str) -> ModelTierRead:
     advisories = _Choice(_ON_OFF)
     suggestions = _Choice(_ON_OFF)
     issues = _Choice(ISSUE_REQUIREMENTS)
-    strong = _PathList()
-    fast = _PathList()
-    deep = _PathList()
+    strong = _PathList("review_strong_paths", keep_good=True)
+    fast = _PathList("review_fast_paths")
+    deep = _PathList("review_deep_paths", keep_good=True)
     readers: tuple[tuple[re.Pattern[str], _Choice | _PathList], ...] = (
         (SUGGESTIONS_LINE, suggestions),
         (ISSUE_REQUIREMENTS_LINE, issues),
@@ -1349,20 +1428,22 @@ def _model_tier(text: str) -> ModelTierRead:
         (STRONG_PATHS_LINE, strong),
         (FAST_PATHS_LINE, fast),
     )
-    for line in text.splitlines():
+    for line in setting_lines(text):
         for pattern, reader in readers:
             match = pattern.match(line)
             if match is not None:
                 reader.read(match.group(1))
                 break
     notes = [
+        strong.note(_UNUSABLE_STRONG_PATHS_NOTE, tree),
+        fast.note(_UNUSABLE_FAST_PATHS_NOTE, tree),
+        deep.note(_UNUSABLE_DEEP_PATHS_NOTE, tree),
+    ]
+    notes += [
         note
         for bad, note in (
             (tier.bad, _UNUSABLE_TIER_NOTE),
-            (strong.bad, _UNUSABLE_STRONG_PATHS_NOTE),
-            (fast.bad, _UNUSABLE_FAST_PATHS_NOTE),
             (mode.bad, _UNUSABLE_MODE_NOTE),
-            (deep.bad, _UNUSABLE_DEEP_PATHS_NOTE),
             (sibling.bad, _UNUSABLE_SIBLING_NOTE),
             (advisories.bad, _UNUSABLE_ADVISORIES_NOTE),
             (suggestions.bad, _UNUSABLE_SUGGESTIONS_NOTE),
@@ -1380,7 +1461,7 @@ def _model_tier(text: str) -> ModelTierRead:
         dependency_advisories=advisories.on,
         suggestions=suggestions.on,
         issue_requirements=issues.value,
-        note=" ".join(notes),
+        note="; ".join(note for note in notes if note),
     )
 
 
@@ -1430,18 +1511,19 @@ class RiskRead:
     rules (the CI-bypass opt-in) or marks the sensitivity check unread."""
 
 
-def _risk(text: str) -> RiskRead:
+def _risk(text: str, tree: _BaseTree | None = None) -> RiskRead:
     """The `review_risk_paths:` and `review_ci_bypass:` lines (D1301).
-    One line per key; an unusable line is ignored with a note. Both keys
-    fail toward the safer side: no extra path, no bypass."""
-    paths = _PathList()
+    One line per key; an unusable line is ignored with a note. A risk line
+    with one bad entry keeps the others, and its note still marks the
+    owner's rules as not all read (`cli._with_merge_verdict`)."""
+    paths = _PathList("review_risk_paths", keep_good=True)
     bypass: str | None = None
     bypass_bad = False
     verdict: bool | None = None
     verdict_bad = False
     cap: int | None = None
     cap_bad = False
-    for line in text.splitlines():
+    for line in setting_lines(text):
         match = MERGE_VERDICT_LINE.match(line)
         if match is not None:
             raw = (match.group(1) or "").strip().lower()
@@ -1479,12 +1561,8 @@ def _risk(text: str) -> RiskRead:
             else:
                 bypass = raw
     notes = [
-        note
-        for bad, note in (
-            (paths.bad, _UNUSABLE_RISK_PATHS_NOTE),
-            (bypass_bad, _UNUSABLE_CI_BYPASS_NOTE),
-        )
-        if bad
+        paths.note(_UNUSABLE_RISK_PATHS_NOTE, tree or _BaseTree(b"")),
+        _UNUSABLE_CI_BYPASS_NOTE if bypass_bad else "",
     ]
     merge_notes = [
         note
@@ -1497,8 +1575,8 @@ def _risk(text: str) -> RiskRead:
     return RiskRead(
         paths=paths.paths,
         ci_bypass=bypass,
-        note=" ".join(notes),
-        merge_note=" ".join(merge_notes),
+        note="; ".join(note for note in notes if note),
+        merge_note="; ".join(merge_notes),
         merge_verdict=verdict,
         merge_max_lines=cap,
     )
@@ -1516,7 +1594,7 @@ def _lens_preferences(text: str) -> LensPreferencesRead:
         (LENS_INCLUDE_LINE, "include"),
         (LENS_EXCLUDE_LINE, "exclude"),
     ):
-        for line in text.splitlines():
+        for line in setting_lines(text):
             match = pattern.match(line)
             if match is None:
                 continue
@@ -1556,41 +1634,172 @@ def _lens_names(raw: str | None) -> list[str] | None:
 
 
 # The shape of one path pattern (S5): glob-lite, the characters a repo
-# path plausibly holds plus fnmatch's `*` and `?`. Bracket classes are
-# outside the grammar -- fnmatch would honor them, but their content is
-# the one place a pattern could carry markup or a `[!...]` surprise, and
-# `*` and `?` cover the shapes repos actually write (`src/**`,
-# `*.min.js`, `dist/**` -- a pattern with no wildcard must match the
-# whole path exactly, so a bare directory prefix matches nothing). A
-# pattern never reaches a model: only its effect
-# on the order does, so this bound is the whole trust boundary the
-# pattern carries.
-_PATH_PATTERN = re.compile(r"[A-Za-z0-9/_.\- *?]{1,200}")
+# path plausibly holds plus fnmatch's `*` and `?`. The framework paths
+# `app/[slug]/page.tsx`, `app/(auth)/**` and `packages/@acme/**` are
+# such paths, so `@ + ( ) [ ]` stand for themselves (#1448). Bracket
+# classes stay outside the grammar: fnmatch would honor them, so a `[`
+# is escaped, and an entry that can only mean a class (`[a-z]`) is
+# refused with a note. Any other bracket (`*.[ch]`, `[id]`) can be a
+# class or a name, so the merge-base tree decides: one that names nothing
+# there draws a note, and still applies to a folder a change adds. `*`
+# and `?` cover the shapes repos actually
+# write (`src/**`, `*.min.js`, `dist/**` -- a pattern with no wildcard
+# must match the whole path exactly, so a bare directory prefix matches
+# nothing, and a note says so). A pattern never reaches a model or a
+# note: only its effect on the order does, so this bound is the whole
+# trust boundary the pattern carries.
+_PATH_PATTERN = re.compile(r"[A-Za-z0-9/_.\- *?@+()\[\]]{1,200}")
+_BRACKET_CLASS = re.compile(r"\[(?:[A-Za-z0-9]-[A-Za-z0-9])+\]")
 # How many distinct patterns one line may carry; a longer list is
 # unusable, fail-open, rather than silently truncated.
 _MAX_PATH_PATTERNS = 32
 
 
-def _path_patterns(raw: str | None) -> list[str] | None:
-    """A comma-separated list of path patterns, deduplicated in file
-    order, or None when the value is empty, any pattern is outside the
-    grammar above, or there are more than `_MAX_PATH_PATTERNS`. Whitespace
-    around a pattern is the list's separator at work, not part of one."""
+@dataclass(frozen=True)
+class _Patterns:
+    """One path-list line's entries. `usable` is ready for fnmatch,
+    deduplicated in file order. The positions count from 1 in the line:
+    `refused` are outside the grammar, `anchored` start or end with a slash
+    or start with `./`, which no repo path does, `plain` are the ones with
+    no wildcard, lowercased, for the directory check, and `bracketed` are
+    the path segments that hold a bracket, for the name check."""
+
+    usable: tuple[str, ...] = ()
+    refused: tuple[int, ...] = ()
+    anchored: tuple[int, ...] = ()
+    plain: tuple[tuple[int, str], ...] = ()
+    bracketed: tuple[tuple[int, str], ...] = ()
+
+
+def _path_patterns(raw: str | None) -> _Patterns | None:
+    """A comma-separated list of path patterns, or None when the value is
+    empty or there are more than `_MAX_PATH_PATTERNS`. Whitespace around a
+    pattern is the list's separator at work, not part of one."""
     if raw is None or not raw.strip():
         return None
-    patterns: list[str] = []
-    for piece in raw.split(","):
+    usable: dict[str, None] = {}
+    refused: list[int] = []
+    anchored: list[int] = []
+    plain: list[tuple[int, str]] = []
+    bracketed: list[tuple[int, str]] = []
+    for position, piece in enumerate(raw.split(","), start=1):
         pattern = piece.strip()
-        if not _PATH_PATTERN.fullmatch(pattern):
-            return None
-        if pattern not in patterns:
-            patterns.append(pattern)
-    if len(patterns) > _MAX_PATH_PATTERNS:
+        if not _PATH_PATTERN.fullmatch(pattern) or _BRACKET_CLASS.search(pattern):
+            refused.append(position)
+            continue
+        if pattern.startswith(("/", "./")) or pattern.endswith("/"):
+            anchored.append(position)
+        elif not {"*", "?"} & set(pattern):
+            plain.append((position, pattern.lower()))
+        escaped = pattern.replace("[", "[[]")
+        bracketed += [
+            (position, part)
+            for part in escaped.lower().split("/")
+            if {"[", "]"} & set(part)
+        ]
+        usable[escaped] = None
+    if len(usable) > _MAX_PATH_PATTERNS:
         return None
-    return patterns
+    return _Patterns(
+        tuple(usable),
+        tuple(refused),
+        tuple(anchored),
+        tuple(plain),
+        tuple(bracketed),
+    )
 
 
-def _path_ranks(text: str) -> PathRanksRead:
+class _BaseTree:
+    """The merge-base tree's paths, read from the tarball only when a
+    pattern asks about them. The archive check has passed by the time there
+    is a pattern to ask about."""
+
+    def __init__(self, tarball: bytes) -> None:
+        self._tarball = tarball
+
+    @cached_property
+    def _paths(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Every path of the tree, lowercased, and those of directories."""
+        found: set[str] = set()
+        directories: set[str] = set()
+        try:
+            with tarfile.open(
+                fileobj=io.BytesIO(self._tarball), mode="r:gz"
+            ) as archive:
+                for member in archive:
+                    path = member.name.partition("/")[2].rstrip("/").lower()
+                    found.add(path)
+                    if not member.isdir():
+                        path = path.rpartition("/")[0]
+                    while path and path not in directories:
+                        directories.add(path)
+                        path = path.rpartition("/")[0]
+        except (tarfile.TarError, OSError, EOFError):
+            return frozenset(), frozenset()
+        return frozenset(found), frozenset(directories)
+
+    @property
+    def directories(self) -> frozenset[str]:
+        return self._paths[1]
+
+    def names(self, part: str) -> bool:
+        """Whether a path of the tree has a name that `part` matches, `part`
+        being one segment of a pattern, lowercased and escaped."""
+        match = re.compile(fnmatch.translate(f"*/{part}/*")).match
+        return any(match(f"/{path}/") for path in self._paths[0])
+
+
+def _entry_notes(key: str, read: _Patterns, tree: _BaseTree) -> str:
+    """The note that names, by position, the entries of one path-list line
+    that do nothing (#1448): never the entry's own text."""
+    dead = sorted(
+        {
+            *read.anchored,
+            *(at for at, path in read.plain if path in tree.directories),
+        }
+    )
+    # Each distinct segment once: a line can repeat one thousands of times,
+    # and every look goes through the whole tree.
+    absent = {part for _, part in read.bracketed}
+    absent -= {part for part in absent if tree.names(part)}
+    unnamed = sorted({at for at, part in read.bracketed if part in absent})
+    notes = []
+    for positions, says in (
+        (
+            read.refused,
+            (
+                "not a path pattern (letters, digits, spaces and / _ . - @ + "
+                "( ) [ ], with * and ? as the wildcards, and no bracket class)"
+            ),
+        ),
+        (
+            dead,
+            (
+                "a pattern that can match no file: a directory is written "
+                "dir/**, with no leading / or ./ and no trailing /"
+            ),
+        ),
+        (
+            unnamed,
+            (
+                "a pattern whose [ ] names no file or directory of the merge "
+                "base: brackets stand for themselves, and a class such as "
+                "[ch] is not supported"
+            ),
+        ),
+    ):
+        if positions:
+            one = len(positions) == 1
+            listed = ", ".join(map(str, positions))
+            notes.append(
+                f"the reviewed repo's merge-base {REVIEW_MD}: "
+                f"{'entry' if one else 'entries'} {listed} of its {key}: line "
+                f"{'is' if one else 'are each'} {says}"
+            )
+    return "; ".join(notes)
+
+
+def _path_ranks(text: str, tree: _BaseTree) -> PathRanksRead:
     """The `review_path_include:`, `review_path_exclude:` and
     `review_generated_files:` lines' values (S5, D81 Q6). One line per
     key; no line for a key reads as absent. Any line that is present but
@@ -1601,14 +1810,15 @@ def _path_ranks(text: str) -> PathRanksRead:
     this is the known keys' line-based parser, so a fenced known key is
     still live config, exactly as the ceiling's and the lens lines' own
     parsers read."""
-    patterns: dict[str, list[str]] = {}
+    patterns: dict[str, tuple[str, ...]] = {}
+    entry_notes: list[str] = []
     generated: bool | None = None
     bad: list[tuple[str, str]] = []
     for regex, key in (
         (PATH_INCLUDE_LINE, "review_path_include"),
         (PATH_EXCLUDE_LINE, "review_path_exclude"),
     ):
-        for line in text.splitlines():
+        for line in setting_lines(text):
             match = regex.match(line)
             if match is None:
                 continue
@@ -1616,11 +1826,13 @@ def _path_ranks(text: str) -> PathRanksRead:
                 bad.append((key, _PATH_PATTERN_CONDITION))
                 continue
             parsed = _path_patterns(match.group(1))
-            if parsed is None:
+            if parsed is not None:
+                entry_notes.append(_entry_notes(key, parsed, tree))
+            if parsed is None or parsed.refused:
                 bad.append((key, _PATH_PATTERN_CONDITION))
                 continue
-            patterns[key] = parsed
-    for line in text.splitlines():
+            patterns[key] = parsed.usable
+    for line in setting_lines(text):
         match = GENERATED_FILES_LINE.match(line)
         if match is None:
             continue
@@ -1628,15 +1840,17 @@ def _path_ranks(text: str) -> PathRanksRead:
             bad.append(("review_generated_files", _GENERATED_VALUE_CONDITION))
             continue
         raw = match.group(1)
-        value = raw.strip() if raw is not None else ""
+        value = raw.strip().lower() if raw is not None else ""
         if value == "deprioritize":
             generated = True
         elif value == "normal":
             generated = False
         else:
             bad.append(("review_generated_files", _GENERATED_VALUE_CONDITION))
+    entries = "; ".join(note for note in entry_notes if note)
     if bad:
-        return PathRanksRead(None, _unusable_ranks_note(bad))
+        note = _unusable_ranks_note(bad)
+        return PathRanksRead(None, f"{note}; {entries}" if entries else note)
     if not patterns and generated is None:
         return PathRanksRead(None, "")
     return PathRanksRead(
@@ -1645,7 +1859,7 @@ def _path_ranks(text: str) -> PathRanksRead:
             exclude=tuple(patterns.get("review_path_exclude", ())),
             generated=bool(generated),
         ),
-        "",
+        entries,
     )
 
 
@@ -1677,43 +1891,19 @@ def _unusable_ranks_note(bad: list[tuple[str, str]]) -> str:
 # variant -- are not config attempts in this grammar and stay unremarked,
 # exactly as they read today.
 _UNSUPPORTED_KEY_LINE = re.compile(r"^review_([a-z0-9_]{1,80}):")
-# The keys the build carries. The first five are this module's own
-# schema -- the merge-base reads' three, plus the service's two
-# post-window keys (S3), parsed by `parse_post_config` from the
-# default-branch file -- and the rest are the default-branch-class keys
-# other modules read and honor from the repo's default branch: the
-# admission keys `service_admit.py` reads (#756, #761) and the S7
-# execution-tool allow-list proposals `parse_run_proposals` reads (D88)
-# -- the same file serves both windows, so a key a default-branch read
-# carries is supported by the build, and naming it "unsupported" here
-# would be the false note the named-note pattern exists to prevent.
-# They are checked against `service_admit` `_ADMISSION_KEYS` by a test,
-# so a key added there without this set fails rather than drawing a
-# false note. All of them match the unsupported scan's shape, so the
-# scan excludes them by name.
-_KNOWN_KEYS = frozenset(
+# The keys the build carries, in two sets by the branch that they are read
+# from. The first set is read from the repo's default branch: the service's
+# two post-window keys (S3, `parse_post_config`), the admission keys
+# `service_admit.py` reads (#756, #761), the S7 execution-tool allow-list
+# proposals (D88) and the setup and verify keys. The same file serves both
+# windows, so a key a default-branch read carries is supported by the build,
+# and naming it "unsupported" here would be the false note the named-note
+# pattern exists to prevent. They are checked against `service_admit`
+# `_ADMISSION_KEYS` by a test, so a key added there without this set fails
+# rather than drawing a false note. All of them match the unsupported scan's
+# shape, so the scan excludes them by name.
+_DEFAULT_BRANCH_KEYS = frozenset(
     {
-        "review_ceiling_usd",
-        "review_wall_seconds",
-        "review_grounding_budget_seconds",
-        "review_model_tier",
-        "review_strong_paths",
-        "review_fast_paths",
-        "review_mode",
-        "review_deep_paths",
-        "review_sibling_search",
-        "review_dependency_advisories",
-        "review_suggestions",
-        "review_issue_requirements",
-        "review_risk_paths",
-        "review_ci_bypass",
-        "review_merge_verdict",
-        "review_merge_verdict_max_lines",
-        "review_lens_include",
-        "review_lens_exclude",
-        "review_path_include",
-        "review_path_exclude",
-        "review_generated_files",
         "review_severity_floor",
         "review_post_verbosity",
         "review_base_include",
@@ -1729,6 +1919,35 @@ _KNOWN_KEYS = frozenset(
         "review_verify_commands",
     }
 )
+# The keys `read_repo_config` reads from the merge base, each with what
+# applies when its line could not be read. The over-bound notes are built
+# from this table, so a key added here is always named in one (#1447).
+_MERGE_BASE_KEYS = {
+    "review_ceiling_usd": "the next ceiling setting that applies stands",
+    "review_wall_seconds": "the derived review wall stands",
+    "review_grounding_budget_seconds": "the default grounding budget stands",
+    "review_model_tier": "the next tier setting that applies stands",
+    "review_strong_paths": "no path raises the model tier",
+    "review_fast_paths": "no path lowers the model tier",
+    "review_mode": "the next mode setting that applies stands",
+    "review_deep_paths": "no path deepens the review",
+    "review_sibling_search": "the review mode decides",
+    "review_dependency_advisories": (
+        "the advisory lookup is off for this review and no package name leaves it"
+    ),
+    "review_suggestions": "no one-click fixes are offered",
+    "review_issue_requirements": "linked-issue findings stay optional",
+    "review_risk_paths": "no extra path raises the risk level",
+    "review_ci_bypass": "no expedited-process recommendation is made",
+    "review_merge_verdict": "no merge verdict is published",
+    "review_merge_verdict_max_lines": "its default cap stands",
+    "review_lens_include": "the picker's guideline stands",
+    "review_lens_exclude": "the picker's guideline stands",
+    "review_path_include": "the risk order stands",
+    "review_path_exclude": "the risk order stands",
+    "review_generated_files": "the risk order stands",
+}
+_KNOWN_KEYS = _DEFAULT_BRANCH_KEYS | _MERGE_BASE_KEYS.keys()
 # How many distinct unsupported keys one note names; the remainder is
 # counted, never listed, so the note is bounded controller text no
 # matter how many unknown keys a file packs.
@@ -1743,8 +1962,34 @@ _UNSUPPORTED_KEYS_NAMED = 8
 _FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
+# A line that means to set a key but is not in the form the parsers read: a
+# leading space, a list bullet, a hyphen in the key, or a space before the
+# colon. The key letters are the exact form's own, so naming one carries no
+# author text, and an uppercase key stays prose, as above. An example in an
+# indented code block is named too: it looks the same as a setting indented by
+# mistake, and an opt-out that is ignored in silence costs more than a note.
+_NEAR_KEY_LINE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(review[-_][a-z0-9_-]{1,80})[ \t]*:"
+)
+
+
+def _near_miss_note(keys: Collection[str]) -> str:
+    """The note for the known keys a line named in a form that is not read
+    (#1447). The value is never applied, so `review_x: off` written as a
+    bullet has not switched anything off, and the note says so."""
+    listed = ", ".join(f"{key}:" for key in keys)
+    return (
+        f"the reviewed repo's merge-base {REVIEW_MD} has a line that looks like "
+        f"{listed} but is not in the form this file needs (the key at the very "
+        "start of the line, with underscores and no bullet, leading space or "
+        "space before the colon); it is ignored and does not set anything"
+    )
+
+
 def _unsupported_notes(text: str) -> tuple[str, ...]:
-    """The named note for the keys the schema does not carry: one note,
+    """The notes for the lines no parser reads: the known keys written in a
+    form that is not read (`_near_miss_note`), and the keys the schema does
+    not carry: one note,
     naming each distinct unknown `review_` key (at most
     `_UNSUPPORTED_KEYS_NAMED` of them, the remainder counted), the
     condition, and the default that stands -- never any rejected value.
@@ -1764,8 +2009,9 @@ def _unsupported_notes(text: str) -> tuple[str, ...]:
     parsers are line-based and unchanged, so a fenced known key is still
     live config."""
     seen: list[str] = []
+    near: list[str] = []
     fence: str | None = None  # the open fence's marker run, e.g. "```"
-    for line in text.splitlines():
+    for line in setting_lines(text):
         marker = _FENCE_MARKER.match(line)
         if fence is not None:
             if (
@@ -1781,13 +2027,18 @@ def _unsupported_notes(text: str) -> tuple[str, ...]:
             continue
         match = _UNSUPPORTED_KEY_LINE.match(line)
         if match is None:
+            miss = _NEAR_KEY_LINE.match(line)
+            key = miss.group(1).replace("-", "_") if miss is not None else ""
+            if key in _KNOWN_KEYS and key not in near:
+                near.append(key)
             continue
         key = f"review_{match.group(1)}"
         if key in _KNOWN_KEYS or key in seen:
             continue
         seen.append(key)
+    notes = (_near_miss_note(near),) if near else ()
     if not seen:
-        return ()
+        return notes
     named = seen[:_UNSUPPORTED_KEYS_NAMED]
     listed = ", ".join(f"{key}:" for key in named)
     extra = len(seen) - len(named)
@@ -1805,7 +2056,7 @@ def _unsupported_notes(text: str) -> tuple[str, ...]:
             f"setting lines {listed}, which this build does not support; "
             "they are ignored and the defaults stand"
         )
-    return (note,)
+    return (*notes, note)
 
 
 @dataclass(frozen=True)
@@ -1813,9 +2064,10 @@ class PathRanksRead:
     """What the reviewed repo's merge-base `REVIEW.md` said about path
     ranking (config slice S5, D81 Q6): `ranks` is the ordering-only
     override, None when there is none; `note` is controller text,
-    non-empty only when a ranking line was seen and ignored, so "lines
-    present but unusable" can be told apart from "no lines". The value
-    the note never carries is the rejected one: the risk order stands."""
+    non-empty only when a ranking line was seen and ignored, or an entry of
+    a usable one can match no file, so "lines present but unusable" can be
+    told apart from "no lines". The value the note never carries is the
+    rejected one: the risk order stands."""
 
     ranks: PathRanks | None
     note: str
@@ -1839,6 +2091,22 @@ class RepoConfig:
     risk: RiskRead = RiskRead()
 
 
+def _unread_note(keys: Collection[str]) -> str:
+    """The note for merge-base keys whose lines were not read because the
+    file is over the read bound: each key with what applies instead."""
+    effects: dict[str, list[str]] = {}
+    for key in keys:
+        effects.setdefault(_MERGE_BASE_KEYS[key], []).append(f"{key}:")
+    listed = "; ".join(
+        f"{' and '.join(named)} ({effect})" for effect, named in effects.items()
+    )
+    return (
+        f"the reviewed repo's merge-base {REVIEW_MD} is over the "
+        f"{MAX_CHECKED_BYTES}-byte read bound, so these lines, if any, were not "
+        f"read: {listed}"
+    )
+
+
 def read_repo_config(
     base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
 ) -> RepoConfig:
@@ -1852,55 +2120,29 @@ def read_repo_config(
     every read."""
     text = _review_md_text(base_tarball, unpack)
     if isinstance(text, _OverBound):
-        bound = (
-            f"the reviewed repo's merge-base {REVIEW_MD} is over the "
-            f"{MAX_CHECKED_BYTES}-byte read bound, so its "
-        )
+        ceiling = ("review_ceiling_usd",)
+        lenses = ("review_lens_include", "review_lens_exclude")
+        ranks = ("review_path_include", "review_path_exclude", "review_generated_files")
+        wall = ("review_wall_seconds",)
+        grounding = ("review_grounding_budget_seconds",)
+        risk = ("review_risk_paths", "review_ci_bypass")
+        merge = ("review_merge_verdict", "review_merge_verdict_max_lines")
+        elsewhere = {*ceiling, *lenses, *ranks, *wall, *grounding, *risk, *merge}
         return RepoConfig(
-            CeilingRead(
-                None,
-                bound + "review_ceiling_usd: line, if any, was not read; the "
-                "configured ceiling (default $10) stands",
-            ),
-            LensPreferencesRead(
-                None,
-                bound + "review_lens_include: and review_lens_exclude: lines, if "
-                "any, were not read; the picker's guideline stands",
-            ),
-            PathRanksRead(
-                None,
-                bound + "review_path_include:, review_path_exclude: and "
-                "review_generated_files: lines, if any, were not read; the "
-                "risk order stands",
-            ),
-            wall=WallRead(
-                None,
-                bound + "review_wall_seconds: line, if any, was not read; the "
-                "derived review wall stands",
-            ),
+            CeilingRead(None, _unread_note(ceiling)),
+            LensPreferencesRead(None, _unread_note(lenses)),
+            PathRanksRead(None, _unread_note(ranks)),
+            wall=WallRead(None, _unread_note(wall)),
             model_tier=ModelTierRead(
-                note=bound + "review_model_tier:, review_strong_paths: and "
-                "review_fast_paths: lines, if any, were not read; the standard "
-                "model tier stands. Its review_dependency_advisories: line, if "
-                "any, was not read either, so the advisory lookup is off for "
-                "this review and no package name leaves it. Its "
-                "review_issue_requirements: line, if any, was not read, so "
-                "linked-issue findings stay optional",
+                # Every key no other read names, so a new one is named here.
+                note=_unread_note([k for k in _MERGE_BASE_KEYS if k not in elsewhere]),
                 # D1321: a repo's `off` may be in the unread file, so the
                 # lookup fails closed rather than sending names it may have
                 # refused.
                 dependency_advisories=False,
             ),
-            grounding_budget=GroundingBudgetRead(
-                None,
-                bound + "review_grounding_budget_seconds: line, if any, was "
-                "not read; the default grounding budget stands",
-            ),
-            risk=RiskRead(
-                note=bound + "review_risk_paths: and review_ci_bypass: lines, if "
-                "any, were not read; no extra path raises the risk level and no "
-                "expedited-process recommendation is made",
-            ),
+            grounding_budget=GroundingBudgetRead(None, _unread_note(grounding)),
+            risk=RiskRead(note=_unread_note(risk), merge_note=_unread_note(merge)),
         )
     if text is None:
         return RepoConfig(
@@ -1908,15 +2150,16 @@ def read_repo_config(
             LensPreferencesRead(None, ""),
             PathRanksRead(None, ""),
         )
+    tree = _BaseTree(base_tarball)
     return RepoConfig(
         _ceiling_value(text),
         _lens_preferences(text),
-        _path_ranks(text),
+        _path_ranks(text, tree),
         _unsupported_notes(text),
         _wall_value(text),
-        _model_tier(text),
+        _model_tier(text, tree),
         _grounding_budget_value(text),
-        _risk(text),
+        _risk(text, tree),
     )
 
 

@@ -2832,6 +2832,8 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
 
     def serve(config, env, **kwargs):
         seen["sources"] = kwargs.get("secret_sources", ())
+        # `serve` binds these to the log's scrubber itself.
+        seen["known"] = service_mod._service_secrets(config, env)
         return 0
 
     monkeypatch.setattr(service_mod, "serve", serve)
@@ -2884,7 +2886,7 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
     assert main(env=env) == 0
     sources = seen["sources"]
     assert isinstance(sources, tuple) and sources
-    scrubbed = Redactor(known_secrets=("webhook-secret-value",), sources=sources)(
+    scrubbed = Redactor(known_secrets=seen["known"], sources=sources)(
         f"stderr saw {sprite} and minted-app-credential"
     )
     assert sprite not in scrubbed.text
