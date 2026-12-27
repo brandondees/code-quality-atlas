@@ -33,7 +33,6 @@ restart does not leave its runner behind.
 from __future__ import annotations
 
 import json
-import signal
 import subprocess
 import sys
 import threading
@@ -42,7 +41,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from atlas_reviewer.service_run import CLEANUP_WAIT_S
+from atlas_reviewer.service_run import _stop as _terminate
 from atlas_reviewer.telemetry import ERROR, OK, Telemetry
 
 ENV_INTERVAL_S = "ATLAS_SELF_TEST_INTERVAL_S"
@@ -117,7 +116,6 @@ def self_test_argv(state_dir: Path) -> list[str]:
 
 
 Launch = Callable[[list[str], Mapping[str, str]], tuple[int | None, str]]
-_KILL_WAIT_S = 5.0
 
 
 def interval_from(env: Mapping[str, str]) -> float:
@@ -300,14 +298,3 @@ class SelfTest:
                 )
                 result = None
             wait = self.interval_s if result is not None else BUSY_RETRY_S
-
-
-def _terminate(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
-    proc.send_signal(signal.SIGTERM)
-    try:
-        proc.wait(timeout=CLEANUP_WAIT_S)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=_KILL_WAIT_S)
