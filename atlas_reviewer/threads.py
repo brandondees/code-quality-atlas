@@ -448,6 +448,13 @@ def _line(thread: ReviewThread) -> str:
     )
 
 
+def _child(node: Json, key: str, what: str) -> Json:
+    child = node.get(key)
+    if not isinstance(child, dict):
+        raise BoundaryError(f"GitHub GraphQL response has no {what}")
+    return child
+
+
 def threads_page(data: Json) -> tuple[tuple[ReviewThread, ...], str | None]:
     """One GraphQL response, parsed: the page's threads and the cursor to
     the next page, None when the response says there is none. A response
@@ -458,18 +465,10 @@ def threads_page(data: Json) -> tuple[tuple[ReviewThread, ...], str | None]:
         raise BoundaryError("GitHub GraphQL returned non-JSON")
     if data.get("errors"):
         raise BoundaryError("GitHub GraphQL returned errors")
-    payload = data.get("data")
-    if not isinstance(payload, dict):
-        raise BoundaryError("GitHub GraphQL response has no data object")
-    repository = payload.get("repository")
-    if not isinstance(repository, dict):
-        raise BoundaryError("GitHub GraphQL response has no repository")
-    pull = repository.get("pullRequest")
-    if not isinstance(pull, dict):
-        raise BoundaryError("GitHub GraphQL response has no pull request")
-    page = pull.get("reviewThreads")
-    if not isinstance(page, dict):
-        raise BoundaryError("GitHub GraphQL response has no reviewThreads page")
+    payload = _child(data, "data", "data object")
+    repository = _child(payload, "repository", "repository")
+    pull = _child(repository, "pullRequest", "pull request")
+    page = _child(pull, "reviewThreads", "reviewThreads page")
     info = page.get("pageInfo")
     cursor = None
     if isinstance(info, dict) and info.get("hasNextPage") is True:

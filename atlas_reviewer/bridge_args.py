@@ -88,7 +88,7 @@ def _path(value: Any, _revs: frozenset[Rev]) -> str:
     text = _string(value)
     if _utf8_byte_length(text) > MAX_PATH_BYTES:
         raise RejectedError(INVALID, f"is over {MAX_PATH_BYTES} bytes")
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+    if _has_control(text):
         raise RejectedError(INVALID, "contains a control character")
     if text.startswith(("-", "/")):
         raise RejectedError(INVALID, "may not start with '-' or '/'")
@@ -159,6 +159,7 @@ MAX_BASH_CHARS = 2000
 # a few dozen lines; 16 KiB is generous headroom over that and matches the
 # run tools' output cap's order.
 MAX_PROBE_CHARS = 16 * 1024
+# What the bash command and the probe file may hold beyond printable text.
 PROBE_ALLOWED_CONTROLS = frozenset("\n\t\r")
 
 
@@ -175,11 +176,17 @@ def _utf8_byte_length(text: str) -> int:
         raise RejectedError(INVALID, "is not encodable as UTF-8 text") from None
 
 
+def _has_control(text: str, allowed: frozenset[str] = frozenset()) -> bool:
+    """Whether the text holds a C0 control character or DEL that `allowed`
+    does not name."""
+    return any((ord(c) < 0x20 and c not in allowed) or ord(c) == 0x7F for c in text)
+
+
 def _command(value: Any, _revs: frozenset[Rev]) -> str:
     text = _string(value)
     if _utf8_byte_length(text) > MAX_COMMAND_CHARS:
         raise RejectedError(INVALID, f"is over {MAX_COMMAND_CHARS} characters")
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+    if _has_control(text):
         raise RejectedError(INVALID, "contains a control character")
     return text
 
@@ -234,7 +241,7 @@ def _bash_command(value: Any, _revs: frozenset[Rev]) -> str:
     text = _string(value)
     if _utf8_byte_length(text) > MAX_BASH_CHARS:
         raise RejectedError(INVALID, f"is over {MAX_BASH_CHARS} bytes")
-    if any((ord(c) < 0x20 and c not in "\n\t\r") or ord(c) == 0x7F for c in text):
+    if _has_control(text, PROBE_ALLOWED_CONTROLS):
         raise RejectedError(INVALID, "contains a control character")
     return text
 
@@ -258,10 +265,7 @@ def _probe_content(value: Any, _revs: frozenset[Rev]) -> str:
     text = _string(value)
     if _utf8_byte_length(text) > MAX_PROBE_CHARS:
         raise RejectedError(INVALID, f"is over {MAX_PROBE_CHARS} bytes")
-    if any(
-        (ord(c) < 0x20 and c not in PROBE_ALLOWED_CONTROLS) or ord(c) == 0x7F
-        for c in text
-    ):
+    if _has_control(text, PROBE_ALLOWED_CONTROLS):
         raise RejectedError(INVALID, "contains a control character")
     return text
 
