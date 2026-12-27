@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 import http.client
+import json
 import socket
+import stat
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +22,12 @@ from atlas_reviewer.http import (
     safe_url,
     usable_key,
 )
-from atlas_reviewer.ledger import FileLedger, ReviewInProgressError, single_review_lock
+from atlas_reviewer.ledger import (
+    FileLedger,
+    ReviewInProgressError,
+    single_review_lock,
+    write_private_json,
+)
 from atlas_reviewer.ports import (
     BoundaryError,
     StreamTimeoutError,
@@ -750,3 +757,15 @@ def test_a_header_that_cannot_be_built_is_an_error_without_its_value(sender, key
             TenantEndpointTransport(1024, connect=unreached).request(*args, 5.0)
     assert "sk-secret" not in str(exc.value)
     assert exc.value.__context__ is None
+
+
+def test_write_private_json_replaces_the_file_at_0600(tmp_path: Path):
+    path = tmp_path / "state.json"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o644)
+
+    write_private_json(path, {"jobs": []})
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {"jobs": []}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert list(tmp_path.iterdir()) == [path]
