@@ -272,9 +272,8 @@ def _requirement_pins(
         comment = line.lstrip().startswith("#")
         # pip ends the requirement at a comment line, backslash or not.
         carries_on = line.endswith("\\") and not comment
-        if comment:
-            line = " " + line
-        parts.append((line[:-1] if carries_on else line, added, n))
+        part = " " + line if comment else line
+        parts.append((part[:-1] if carries_on else part, added, n))
         if not carries_on:
             flush()
     flush()

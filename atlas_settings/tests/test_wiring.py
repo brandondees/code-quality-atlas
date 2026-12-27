@@ -204,7 +204,7 @@ def test_a_bad_content_length_and_a_garbage_request_line_are_answered(
     import socket as socket_module
 
     world = build_world(tmp_path)
-    server = serve(world.app, "127.0.0.1", 0, lambda line: world.logs.append(line))
+    server = serve(world.app, "127.0.0.1", 0, world.logs.append)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

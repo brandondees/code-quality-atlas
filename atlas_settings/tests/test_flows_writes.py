@@ -429,7 +429,7 @@ def test_the_fake_key_and_tokens_appear_nowhere_across_every_flow(
     # flow runs through the real `serve()` with the sink wired, so a
     # secret that reached a request log would fail here — an
     # always-empty log list would not.
-    server = serve(world.app, "127.0.0.1", 0, lambda line: world.logs.append(line))
+    server = serve(world.app, "127.0.0.1", 0, world.logs.append)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
