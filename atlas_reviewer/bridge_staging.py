@@ -41,8 +41,11 @@ from atlas_reviewer.interpreter import (
     PYENV_VERSIONS,
     SYSTEM_PYTHON,
     TrustedPython,
+    as_python,
     bounded,
-    trusted_path,
+    newest,
+    prefer_installed,
+    trusted_candidates,
 )
 from atlas_reviewer.ports import (
     BoundaryError,
@@ -473,19 +476,12 @@ def choose_pytest(
     of the trusted shapes, or exactly a literal candidate the controller
     itself named, are accepted from the guest's answer; unreported
     candidates count as unavailable."""
-    found = [
-        (path, (int(a), int(b), int(c)))
-        for path, a, b, c in _PYTEST_RE.findall(text)
-        if trusted_path(path) or path in candidates
-    ]
+    found = trusted_candidates(_PYTEST_RE, text, candidates)
     if preferred is not None:
         baked = [c for c in found if c[0] == preferred]
         if baked:
-            return TrustedPython(baked[0][0], ".".join(map(str, baked[0][1])))
-    pyenv = sorted((c for c in found if c[0] != SYSTEM_PYTHON), key=_newest)
-    system = [c for c in found if c[0] == SYSTEM_PYTHON]
-    chosen = [*pyenv, *system][:1]
-    return next((TrustedPython(p, ".".join(map(str, v))) for p, v in chosen), None)
+            return as_python(baked[0])
+    return prefer_installed(found)
 
 
 def choose_shim(
@@ -500,17 +496,7 @@ def choose_shim(
     absent."""
     if pytest is not None:
         return pytest
-    found = [
-        (path, (int(a), int(b), int(c)))
-        for path, a, b, c in _SHIM_RE.findall(text)
-        if trusted_path(path) or path in candidates
-    ]
-    chosen = sorted(found, key=_newest)[:1] if found else []
-    return next((TrustedPython(p, ".".join(map(str, v))) for p, v in chosen), None)
-
-
-def _newest(candidate: tuple[str, tuple[int, int, int]]) -> tuple[int, ...]:
-    return tuple(-n for n in candidate[1])
+    return newest(trusted_candidates(_SHIM_RE, text, candidates))
 
 
 # The execution tools' test processes never run as root (Brandon's Nov 25
