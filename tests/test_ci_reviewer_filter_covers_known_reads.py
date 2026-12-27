@@ -19,10 +19,7 @@ directory globs already cover (`atlas_reviewer/**`, `atlas_settings/**`,
 `tooling/**`, `skills/**`, `collapsed/**`, `templates/**`, and the
 root-level `*.py`)."""
 
-from tests.test_ci_python_filter_covers_known_reads import (
-    _load_filter_globs,
-    _matches_any_glob,
-)
+from tests.ci_filters import load_filter_globs, matches_any_glob
 
 ROOT_INVENTORY = (
     # The repo-level files the suite's tests open or content-pin.
@@ -47,13 +44,13 @@ ROOT_INVENTORY = (
 
 
 def test_reviewer_filter_covers_every_known_external_read():
-    filters = _load_filter_globs()
+    filters = load_filter_globs()
     # `reviewer`/`requirements` jointly gate the `reviewer-tests` job (see
     # that job's `if:` in ci.yml) -- a path covered only by another output
     # doesn't count here.
     covering_globs = filters["reviewer"] + filters.get("requirements", [])
     uncovered = [
-        rel for rel in ROOT_INVENTORY if not _matches_any_glob(rel, covering_globs)
+        rel for rel in ROOT_INVENTORY if not matches_any_glob(rel, covering_globs)
     ]
     assert not uncovered, (
         "the following path(s) are read by atlas_reviewer/tests but aren't "

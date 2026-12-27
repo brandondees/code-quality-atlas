@@ -21,7 +21,7 @@ hand-maintained parallel list -- round-1 review finding).
 import re
 from pathlib import Path
 
-from tests.test_ci_python_filter_covers_known_reads import _load_filter_globs
+from tests.ci_filters import load_filter_globs
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -79,7 +79,7 @@ def _covered_tree_roots() -> list[str]:
     finding: a future tree added to the filter but not here would keep
     this test green while reintroducing the exact gap #342 closes)."""
     roots = []
-    for pattern in _load_filter_globs()["shell"]:
+    for pattern in load_filter_globs()["shell"]:
         prefix_segments = []
         for seg in pattern.split("/"):
             if "*" in seg:
