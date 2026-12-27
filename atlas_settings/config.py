@@ -14,7 +14,7 @@ and refuses to start without them, because a page that cannot verify
 the visitor or write the store must not start at all. The store key
 must also be a valid Fernet key: a malformed one would start a page
 that then refuses every write, the late failure this gate exists to
-prevent. The allowlist (`ATLAS_REVIEW_REPOS`) is the service variable
+prevent. The App's private key must sign, for the same reason. The allowlist (`ATLAS_REVIEW_REPOS`) is the service variable
 the page parses exactly the way the service parses it, default
 included; it is not a startup gate — the invite-only gate judges the
 installation's coverage, not the variable's presence. The README's
@@ -27,6 +27,9 @@ D1178: the page also reads the service's two tier-model variables
 have a model, so it can tell an admin when a tier floor would not be
 served. They are optional; a set value that is not a model id stops the
 page, as it stops the service.
+
+`ATLAS_SETTINGS_CLIENT_IP_HEADER` is optional too: the header in which
+the operator's proxy names the visitor (issue #1342).
 """
 
 from __future__ import annotations
@@ -41,14 +44,16 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
 
+from atlas_reviewer.github_auth import normalize_pem_key, rs256
 from atlas_reviewer.installation_store import ENV_STORE_KEY
 from atlas_reviewer.model_tier import tier_models
-from atlas_settings.phrases import CAP_REFUSED, LIMITS_REFUSED
+from atlas_settings.phrases import CAP_REFUSED, CEILING_REFUSED, WALL_REFUSED
 
 ENV_CLIENT_ID = "ATLAS_SETTINGS_GITHUB_CLIENT_ID"
 ENV_CLIENT_SECRET = "ATLAS_SETTINGS_GITHUB_CLIENT_SECRET"
 ENV_SESSION_KEY = "ATLAS_SETTINGS_SESSION_KEY"
 ENV_BASE_URL = "ATLAS_SETTINGS_BASE_URL"
+ENV_CLIENT_IP_HEADER = "ATLAS_SETTINGS_CLIENT_IP_HEADER"
 ENV_APP_ID = "ATLAS_GITHUB_APP_ID"  # == atlas_reviewer.cli.ENV_APP_ID; pinned by test
 ENV_APP_KEY = (
     "ATLAS_GITHUB_APP_PRIVATE_KEY"  # == atlas_reviewer.cli.ENV_APP_KEY; pinned by test
@@ -70,6 +75,8 @@ MAX_CAP_USD = Decimal(10000)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ASCII_DIGITS = re.compile(r"[0-9]+")
 _MAX_ID_DIGITS = 64
+# An HTTP header's name (RFC 9110's token).
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 _MIN_SESSION_KEY_CHARS = 32
 # The cap literal's shape: at most 7 integer digits (a length prefilter
 # only — `MAX_CAP_USD` is the actual limit) and at most 2 cent places.
@@ -82,8 +89,13 @@ _WALL_RE = re.compile(r"\A[0-9]{1,6}\Z")
 
 
 class LimitsRejectedError(ValueError):
-    """A submitted review-limit default the page refuses; its text is
-    the fixed phrase, never the submitted value."""
+    """Submitted review-limit defaults the page refuses: a fixed phrase
+    for each field that is wrong, by the field's name, never the submitted
+    value."""
+
+    def __init__(self, fields: Mapping[str, str]) -> None:
+        super().__init__("; ".join(fields.values()) + ". Nothing was changed")
+        self.fields = fields
 
 
 class CapRejectedError(ValueError):
@@ -116,6 +128,9 @@ class SettingsConfig:
     # The tiers the operator named a model for in this page's own
     # environment (D1178): tier names only, never a model id.
     served_tiers: frozenset[str] = frozenset()
+    # The header the operator's proxy names the visitor's address in
+    # (issue #1342). Empty: no header is read.
+    client_ip_header: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -191,10 +206,22 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
             f"{ENV_APP_ID} must be the App's numeric id, a positive "
             f"integer of at most {_MAX_ID_DIGITS} ASCII digits"
         )
+    try:
+        # What every check of a visitor does with the key first.
+        rs256({}, normalize_pem_key(environ[ENV_APP_KEY]))
+    except Exception:  # noqa: BLE001 -- key errors must not echo the key
+        raise SettingsConfigError(
+            f"{ENV_APP_KEY} must be the App's private key, a PEM RSA key"
+        ) from None
     session_key = environ[ENV_SESSION_KEY].strip()
     if len(session_key) < _MIN_SESSION_KEY_CHARS:
         raise SettingsConfigError(
             f"{ENV_SESSION_KEY} must be at least {_MIN_SESSION_KEY_CHARS} characters"
+        )
+    client_ip_header = environ.get(ENV_CLIENT_IP_HEADER, "").strip()
+    if client_ip_header and _HEADER_NAME.fullmatch(client_ip_header) is None:
+        raise SettingsConfigError(
+            f"{ENV_CLIENT_IP_HEADER} must be one HTTP header's name"
         )
     try:
         served_tiers = frozenset(tier_models(environ))
@@ -211,6 +238,7 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
         app_private_key=environ[ENV_APP_KEY],
         allowlist=_allowlist(environ),
         served_tiers=served_tiers,
+        client_ip_header=client_ip_header,
     )
 
 
@@ -277,19 +305,22 @@ def parse_review_limits(
     """The submitted review-limit defaults as the store takes them
     (D1169): the per-review ceiling in the daily cap's grammar and
     bounds, and the review wall as a whole number of seconds. An empty
-    field is None, "no default". Either field failing refuses both with
-    the fixed phrase, so one submit is one write or none."""
+    field is None, "no default". Either field failing refuses both, so one
+    submit is one write or none, and names each field that is wrong."""
     ceiling_text, wall_text = raw_ceiling.strip(), raw_wall.strip()
     ceiling: Decimal | None = None
+    refused: dict[str, str] = {}
     if ceiling_text:
-        if _CAP_RE.fullmatch(ceiling_text) is None:
-            raise LimitsRejectedError(LIMITS_REFUSED)
-        ceiling = Decimal(ceiling_text)
-        if ceiling <= 0 or ceiling > MAX_CAP_USD:
-            raise LimitsRejectedError(LIMITS_REFUSED)
+        if _CAP_RE.fullmatch(ceiling_text) is not None:
+            ceiling = Decimal(ceiling_text)
+        if ceiling is None or not 0 < ceiling <= MAX_CAP_USD:
+            refused["ceiling_usd"] = CEILING_REFUSED
     wall: int | None = None
     if wall_text:
         if _WALL_RE.fullmatch(wall_text) is None or int(wall_text) < 1:
-            raise LimitsRejectedError(LIMITS_REFUSED)
-        wall = int(wall_text)
+            refused["wall_s"] = WALL_REFUSED
+        else:
+            wall = int(wall_text)
+    if refused:
+        raise LimitsRejectedError(refused)
     return ceiling, wall

@@ -233,7 +233,7 @@ def test_every_write_leaves_its_own_audit_line(tmp_path: Path) -> None:
     world.submit("cap", cap_usd="5")
     world.submit("revoke")
     deleted = world.submit("delete", confirm="DELETE")
-    assert deleted.status == 303
+    assert deleted.status == 200
     for action, count in (
         ("store-credentials", 1),
         ("set-cap", 1),
@@ -290,7 +290,7 @@ def test_delete_requires_the_typed_confirmation(tmp_path: Path) -> None:
     assert DELETE_MISMATCH in wrong.body.decode()
     assert world.app.store.load("42") is not None
     gone = world.submit("delete", confirm="DELETE")
-    assert gone.status == 303
+    assert gone.status == 200
     assert world.app.store.load("42") is None
     # The session cookie is cleared.
     assert gone.set_cookie is not None
@@ -505,14 +505,14 @@ def test_the_admin_sets_and_clears_the_review_limits(tmp_path: Path) -> None:
 
 
 def test_a_refused_review_limit_changes_nothing(tmp_path: Path) -> None:
-    from atlas_settings.phrases import LIMITS_REFUSED
+    from atlas_settings.phrases import WALL_REFUSED
 
     world = build_world(tmp_path)
     sign_in(world)
     world.submit("limits", ceiling_usd="12", wall_s="900")
     refused = world.submit("limits", ceiling_usd="20", wall_s="soon")
     assert refused.status == 400
-    assert LIMITS_REFUSED in refused.body.decode()
+    assert WALL_REFUSED in refused.body.decode()
     record = world.app.store.load("42")
     assert record is not None
     assert record.review_ceiling_usd == Decimal(12)
