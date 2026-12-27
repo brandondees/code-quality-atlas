@@ -99,12 +99,16 @@ class FixtureGitHub:
             raise BoundaryError(f"fixture {name} is not an array")
         return Listing(tuple(data), truncated=False, pages_read=1)
 
+    def _runs_at(self, name: str, key: str, sha: str) -> Listing:
+        """The runs in the file's `key` array whose `head_sha` is `sha`."""
+        runs = self._list(name, key).items
+        at = tuple(r for r in runs if isinstance(r, dict) and r.get("head_sha") == sha)
+        return Listing(at, truncated=False, pages_read=1)
+
     def list_check_runs(self, repo: str, sha: str) -> Listing:
         """The check runs at `sha`, as GitHub lists them for one commit."""
         self.calls.append(("list_check_runs", repo, sha))
-        runs = self._list("check-runs.json", "check_runs").items
-        at = tuple(r for r in runs if isinstance(r, dict) and r.get("head_sha") == sha)
-        return Listing(at, truncated=False, pages_read=1)
+        return self._runs_at("check-runs.json", "check_runs", sha)
 
     def list_pull_commits(self, repo: str, number: int) -> Listing:
         self.calls.append(("list_pull_commits", repo, str(number)))
@@ -146,9 +150,7 @@ class FixtureGitHub:
 
     def list_workflow_runs_at(self, repo: str, sha: str) -> Listing:
         self.calls.append(("list_workflow_runs_at", repo, sha))
-        runs = self._list("workflow-runs.json", "workflow_runs").items
-        at = tuple(r for r in runs if isinstance(r, dict) and r.get("head_sha") == sha)
-        return Listing(at, truncated=False, pages_read=1)
+        return self._runs_at("workflow-runs.json", "workflow_runs", sha)
 
     def list_run_jobs(self, repo: str, run_id: int) -> Listing:
         self.calls.append(("list_run_jobs", repo, str(run_id)))

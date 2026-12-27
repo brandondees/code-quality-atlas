@@ -455,3 +455,19 @@ def test_get_repository_reads_the_repo_object():
     gh = github(t)
     assert gh.get_repository("o/r") == {"default_branch": "trunk"}
     assert t.requests[0][1] == f"{API}/repos/o/r"
+
+
+@pytest.mark.parametrize(
+    ("body", "method", "message"),
+    [
+        (b"<", "get_pull", "non-JSON for /repos/o/r/pulls/1"),
+        (b"\xff", "get_pull", "non-JSON for /repos/o/r/pulls/1"),
+        (b"[]", "get_pull", "a non-object for /repos/o/r/pulls/1"),
+        (b"<", "list_reviews", "non-JSON for /repos/o/r/pulls/1/reviews"),
+        (b"{}", "list_reviews", "a non-array for /repos/o/r/pulls/1/reviews"),
+    ],
+)
+def test_an_unreadable_body_names_the_route_without_its_query(body, method, message):
+    with pytest.raises(BoundaryError) as refused:
+        getattr(github(Recorder(ok(body=body))), method)("o/r", 1)
+    assert str(refused.value) == f"GitHub returned {message}"

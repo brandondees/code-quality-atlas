@@ -448,6 +448,16 @@ def _line(thread: ReviewThread) -> str:
     )
 
 
+_PAGE_PATH = (
+    ("data", "data object"),
+    ("repository", "repository"),
+    ("pullRequest", "pull request"),
+    ("reviewThreads", "reviewThreads page"),
+)
+"""The keys from a GraphQL response down to its thread page, each with the
+name its refusal uses."""
+
+
 def threads_page(data: Json) -> tuple[tuple[ReviewThread, ...], str | None]:
     """One GraphQL response, parsed: the page's threads and the cursor to
     the next page, None when the response says there is none. A response
@@ -458,18 +468,12 @@ def threads_page(data: Json) -> tuple[tuple[ReviewThread, ...], str | None]:
         raise BoundaryError("GitHub GraphQL returned non-JSON")
     if data.get("errors"):
         raise BoundaryError("GitHub GraphQL returned errors")
-    payload = data.get("data")
-    if not isinstance(payload, dict):
-        raise BoundaryError("GitHub GraphQL response has no data object")
-    repository = payload.get("repository")
-    if not isinstance(repository, dict):
-        raise BoundaryError("GitHub GraphQL response has no repository")
-    pull = repository.get("pullRequest")
-    if not isinstance(pull, dict):
-        raise BoundaryError("GitHub GraphQL response has no pull request")
-    page = pull.get("reviewThreads")
-    if not isinstance(page, dict):
-        raise BoundaryError("GitHub GraphQL response has no reviewThreads page")
+    page = data
+    for key, named in _PAGE_PATH:
+        below = page.get(key)
+        if not isinstance(below, dict):
+            raise BoundaryError(f"GitHub GraphQL response has no {named}")
+        page = below
     info = page.get("pageInfo")
     cursor = None
     if isinstance(info, dict) and info.get("hasNextPage") is True:
