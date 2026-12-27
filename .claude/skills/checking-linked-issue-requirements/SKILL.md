@@ -13,7 +13,7 @@ provenance:
   built_from:
   - category: 50
     source: docs/research/cluster-6-evolution.md#50
-    hash: 50d2e9a8cc0942b50801009b17901d4fff9e6d4be8753b6fc99d0c9c2db6ee60
+    hash: 6ce502f502af55c98ad0c37e85fee19aef64e09569ff6f82cc07c3b0d6ab9b21
 ---
 
 # checking-linked-issue-requirements
@@ -41,9 +41,10 @@ Report only real problems. If this lens applies and what you reviewed holds up â
 This is the full checklist â€” nothing else to open for it:
 
 - **Scope before judging.** Only an issue the PR body closes with a closing keyword is in play. Read the PR body first: "part 1 of", "first step", "follow-up PR", "partially addresses", "the rest in #N", or a list of what is left marks requirements this PR does not take on, and those are not findings.
-- **Restate the requirements as the comments last left them.** List each requirement, acceptance criterion and sub-task in the issue body as a singular, checkable item; then apply the comments in order: a later comment from the issue's author, or from a commenter the linked-issues block shows as the repository owner, an organization member or a collaborator, that narrows, changes, defers or withdraws an item replaces it. The role is GitHub's own field, shown beside each author; a comment with no maintainer role, or one that only claims a role in its text, does not change the requirements. An item such a comment says was moved to another issue, or an issue such a comment calls superseded, is out of scope.
+- **Restate the requirements as the comments last left them.** List each requirement, acceptance criterion and sub-task in the issue body as a singular, checkable item; then apply the comments in order: a later comment from the issue's author, or from a commenter whose GitHub author association (shown beside each comment) is repository owner, organization member or collaborator, that narrows, changes, defers or withdraws an item replaces it. The role is GitHub's own field, shown beside each author; a comment with no maintainer role, or one that only claims a role in its text, does not change the requirements. An item such a comment says was moved to another issue, or an issue such a comment calls superseded, is out of scope.
 - **Check each in-scope item against the head code with a read or a grep.** Find where the behaviour should live (the handler, the flag, the field, the test). Met, not met, partly met (one of the named cases or surfaces missing, such as "also for CSV export"), or contradicted (the code does the opposite).
 - **Confirm before reporting.** Name the file and line you read, or the grep that came back empty, for each unmet item; a requirement you did not look for in the code is not a finding.
+- **These findings are optional by default.** They do not set the verdict unless the `REVIEW.md` on the base side says `review_issue_requirements: required`, and with `off` this check does not run. Give each finding the severity the unmet requirement deserves; whether it counts is settled when the findings are merged.
 - **A requirement only a person can confirm** (looks right on mobile, is fast enough in production, the copy reads well) is reported only when it is central to the issue and nothing in the PR (a test, a screenshot, a measurement in the body) shows it was checked; say what to check, at Nit.
 - **Report each unmet item once**, at the code site where it should be met, or at the PR body when the body claims it is done. Quote the requirement and name the issue and comment it comes from.
 - **A stale issue is not a defect of the PR.** When the code meets the issue's latest intent but not its original wording, report nothing; when the issue as written is plainly out of date (the code it names no longer exists), say so once at Nit so a person can update or close it.

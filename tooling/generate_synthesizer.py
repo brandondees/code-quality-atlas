@@ -85,7 +85,7 @@ def _when_to_use_and_fanout_section(sy: Synthesizer, router_name: str) -> str:
     )
 
 
-def _how_to_synthesize_section(severity: str, top: str) -> str:
+def _how_to_synthesize_section(severity: str, top: str, lens_file: str) -> str:
     """The 7-step synthesis procedure: collect, dedupe, reconcile, rank,
     verdict, coverage & limitations, process notes."""
     return (
@@ -127,7 +127,12 @@ def _how_to_synthesize_section(severity: str, top: str) -> str:
         "acknowledgement alone does not drive the verdict to block — the team "
         "recorded and accepted it. A `suppress`ed preference-tier finding never "
         "reaches this report at all; only `acknowledge` (floor-tier) leaves a "
-        "visible trace. A verdict that rests on a **falsifiable claim the review "
+        "visible trace. A finding raised only by "
+        "`checking-linked-issue-requirements` is optional in the same way: "
+        "unless the base side's `REVIEW.md` says `review_issue_requirements: "
+        "required`, it appears under its severity tagged `optional: not counted "
+        "toward the verdict`, and the other findings set the verdict. One that "
+        "another lens raised too counts as usual. A verdict that rests on a **falsifiable claim the review "
         "could not itself execute** (see *Reviewer discipline*: provisional "
         "claims) is never a plain **approve** — at most **approve with "
         "changes**, the change being the named verification. "
@@ -138,7 +143,7 @@ def _how_to_synthesize_section(severity: str, top: str) -> str:
         'findings" — do not '
         "manufacture a harsher verdict than the findings justify.\n"
         "6. **State coverage & limitations** — close the report with what the "
-        "review did *not* establish: which lenses **actually had their `body.md` "
+        f"review did *not* establish: which lenses **actually had their `{lens_file}` "
         'opened this round** (that is what "ran" means here — not merely '
         "selected, see *Reviewer discipline* below), which were selected but "
         "never opened, and which the router did not select at all; anything that "
@@ -153,7 +158,7 @@ def _how_to_synthesize_section(severity: str, top: str) -> str:
         "7. **Note the process** — close with 0-3 one-line observations on the "
         "*review process itself*, never on the reviewed code: a lens that "
         "should have run per the router's own criteria but didn't, a finding two "
-        "lenses disagreed on with no entry in the tensions table above, or "
+        "lenses disagreed on with no entry in the tensions table below, or "
         "output that broke the finding contract. This is the suite's own "
         "self-improvement signal — every lens carries a one-line prompt to "
         "report a misfire here instead of inventing its own feedback format. "
@@ -273,7 +278,7 @@ def _finding_contract_section() -> str:
     )
 
 
-def _output_format_section(sy: Synthesizer) -> str:
+def _output_format_section(sy: Synthesizer, lens_file: str) -> str:
     """The literal report template plus the rules for omitting empty sections
     and what Non-blocking (advisory) is and isn't for."""
     return (
@@ -300,7 +305,7 @@ def _output_format_section(sy: Synthesizer) -> str:
         "Tensions\n"
         "- <lens> ↔ <lens>: <how it was resolved here>\n\n"
         "Coverage & limitations\n"
-        "- Lenses run (body.md opened): <names>. Selected but not opened: "
+        f"- Lenses run ({lens_file} opened): <names>. Selected but not opened: "
         '<names, or "none">. Not selected: <names, or "none">.\n'
         "- Not verifiable from this diff: <what needs runtime, data, or repo-wide "
         'context to confirm, or "nothing">.\n\n'
@@ -336,10 +341,10 @@ def _output_format_section(sy: Synthesizer) -> str:
     )
 
 
-def _reviewer_discipline_section() -> str:
+def _reviewer_discipline_section(lens_file: str, lens_list: str) -> str:
     """The anti-inflation guards: standing disputes, the quote-the-line gate,
     provisional (unexecuted) claims, the shape sweep, and attributing a finding only to a lens
-    whose bundle was actually opened. Static: no manifest input."""
+    whose own file was actually opened. No manifest input."""
     return (
         "## Reviewer discipline\n\n"
         "Synthesis must not inflate. Do not raise a finding no lens reported, do "
@@ -445,11 +450,11 @@ def _reviewer_discipline_section() -> str:
         "**Attribute a finding only to a lens whose bundle was actually opened "
         "this round.** Selecting a lens licenses it to run; it does not by "
         "itself produce a finding. A lens's one-line description in the "
-        "entrypoint's own Lenses list is specific enough to generate a fluent, "
+        f"{lens_list} is specific enough to generate a fluent, "
         "plausible-sounding finding in that lens's voice without ever reading "
-        "its `body.md` (issue #357) — indistinguishable, in the output, from a "
+        f"its `{lens_file}` (issue #357) — indistinguishable, in the output, from a "
         "finding the lens actually derived from its checklist. Before including "
-        "a finding under a lens's name, confirm that lens's `body.md` was read "
+        f"a finding under a lens's name, confirm that lens's `{lens_file}` was read "
         "this round; if it was not, drop the finding and report that lens under "
         "*Coverage & limitations* as selected but not opened, rather than let a "
         "lens-styled fabrication stand in for it.\n\n"
@@ -473,12 +478,13 @@ def _going_deeper_section(router_name: str) -> str:
     )
 
 
-def build_synthesizer_md(manifest: Manifest) -> str:
+def build_synthesizer_md(manifest: Manifest, *, collapsed: bool = False) -> str:
     """The back half of composition: merges the findings of the lenses the
     router picked into one report — deduplicated, conflicts reconciled,
     severity-ranked, single verdict. Like the router, it is built entirely from
     the manifest (provenance carries no research sections), so regeneration is
-    triggered by manifest edits, not docs drift."""
+    triggered by manifest edits, not docs drift. `collapsed` names the file and
+    the list a lens has in that form (#1546)."""
     sy = manifest.synthesizer
     assert sy is not None, "callers guard on manifest.synthesizer is not None"
     front = {
@@ -497,14 +503,19 @@ def build_synthesizer_md(manifest: Manifest) -> str:
         for t in sy.tensions
     )
     router_name = manifest.router.name if manifest.router else "choosing-review-lenses"
+    lens_file, lens_list = (
+        ("body.md", "entrypoint's own Lenses list")
+        if collapsed
+        else ("SKILL.md", "router's catalog")
+    )
     body = (
         _when_to_use_and_fanout_section(sy, router_name)
-        + _how_to_synthesize_section(severity, top)
+        + _how_to_synthesize_section(severity, top, lens_file)
         + _tensions_section(tension_rows)
         + _finding_contract_section()
-        + _output_format_section(sy)
+        + _output_format_section(sy, lens_file)
         + mode_floor_policy(manifest)
-        + _reviewer_discipline_section()
+        + _reviewer_discipline_section(lens_file, lens_list)
         + _going_deeper_section(router_name)
     )
     return f"---\n{fm}\n---\n\n{body}" + _gen_trailer()
