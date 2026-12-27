@@ -89,7 +89,7 @@ from atlas_reviewer.bridge_staging import (
     upload_history_bundle,
     withhold_for_setup,
 )
-from atlas_reviewer.diffs import risk_tier, split_files
+from atlas_reviewer.diffs import HUNK_HEADER, risk_tier, split_files
 from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
 from atlas_reviewer.env_paths import (
     OUTPUT_COLLISION_EXIT,
@@ -224,7 +224,6 @@ _SUMMARY_TOKENS = re.compile(rf"(\d+) ({_LABEL})")
 _PLURAL = {"error": "errors", "warning": "warnings"}
 _DIGIT = re.compile(r"\d+", re.ASCII)
 _MUT_COMMIT = re.compile(r"[0-9a-f]{40}")
-_HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _PLAIN_PATH = re.compile(r"[\x21-\x7e]+")
 _CONTINUATION = bytes(range(0x80, 0xC0))
 
@@ -2498,9 +2497,9 @@ def _diff_places(lines: Iterable[str], base_path: str, path: str) -> list[_Where
     places: list[_Where] = []
     base = head = None
     for line in lines:
-        hunk = _HUNK.match(line)
+        hunk = HUNK_HEADER.match(line)
         if hunk:
-            base, head = int(hunk.group(1)), int(hunk.group(2))
+            base, head = int(hunk["old"]), int(hunk["new"])
         place, base, head = _diff_line(line, (base_path, path), base, head, bool(hunk))
         places.append(place)
     return places

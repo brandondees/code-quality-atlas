@@ -1466,6 +1466,15 @@ def test_the_ranges_hunks_say_where_a_cited_line_went(after, span, place):
         assert (str(finding.location), result.notes) == (place, ())
 
 
+def test_a_later_hunk_is_read_by_its_old_side_numbers():
+    """Three lines added at the top make the second hunk's old and new
+    starts differ. Line 20 was rewritten, so it cannot be followed."""
+    after = ["a", "b", "c", *BEFORE[:19], "x", *BEFORE[20:]]
+    result = followed_to_head(_kept(20), _push(BEFORE, after))
+    assert result.unanchored == _kept(20).unanchored
+    assert "could not be followed" in result.notes[0]
+
+
 def test_a_line_that_cannot_be_followed_keeps_its_number_and_says_so():
     moved = ["x", *BEFORE]
     cut = _push(BEFORE, moved, patch="@@ -1,30 +1,31 @@\n+x\n line 1\n")

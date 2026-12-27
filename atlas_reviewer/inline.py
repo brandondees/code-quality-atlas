@@ -55,12 +55,11 @@ moves silently.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from atlas_reviewer.diffs import split_files
+from atlas_reviewer.diffs import HUNK_HEADER, split_files
 from atlas_reviewer.lens_contract import LineRange, Location
 from atlas_reviewer.notes import EVIDENCE_CHARS, kept_part
 from atlas_reviewer.quotes import (
@@ -71,8 +70,6 @@ from atlas_reviewer.quotes import (
     _quote_lines,
     _squash,
 )
-
-_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 class Side(StrEnum):
@@ -213,16 +210,16 @@ def _hunks(text: str) -> tuple[Hunk, ...]:
     if lines and lines[-1] == "":
         lines.pop()
     for line in lines:
-        header = _HUNK_HEADER.match(line)
+        header = HUNK_HEADER.match(line)
         if header is not None and (
             not in_hunk or (consumed_old >= old_count and consumed_new >= new_count)
         ):
             flush()
             in_hunk = True
-            old_no = int(header.group(1))
-            old_count = int(header.group(2) or 1)
-            new_no = int(header.group(3))
-            new_count = int(header.group(4) or 1)
+            old_no = int(header["old"])
+            old_count = int(header["old_count"] or 1)
+            new_no = int(header["new"])
+            new_count = int(header["new_count"] or 1)
             left, right = [], []
             consumed_old = consumed_new = 0
             continue

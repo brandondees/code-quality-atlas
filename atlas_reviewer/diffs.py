@@ -47,6 +47,11 @@ _HEADER = re.compile(
     + r"|b/(?P<new>.+))$",
     re.MULTILINE,
 )
+HUNK_HEADER = re.compile(
+    r"^@@ -(?P<old>\d+)(?:,(?P<old_count>\d+))?"
+    r" \+(?P<new>\d+)(?:,(?P<new_count>\d+))? @@"
+)
+"""One hunk's header line. A count git leaves out means 1."""
 _HUNK_START = re.compile(r"^(?:@@ |Binary files |GIT binary patch)", re.MULTILINE)
 _C_ESCAPE = re.compile(r"\\([0-7]{3}|.)")
 _C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13}
