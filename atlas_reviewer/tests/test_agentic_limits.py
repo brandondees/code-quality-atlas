@@ -8,7 +8,12 @@ from decimal import Decimal
 
 import pytest
 
-from atlas_reviewer.agentic_config import _apply, load_agentic_limits
+from atlas_reviewer.agentic_config import (
+    _PARSERS,
+    ENV,
+    _apply,
+    load_agentic_limits,
+)
 from atlas_reviewer.attestation import AttemptLedger, Cause, LensState
 from atlas_reviewer.bridge import SessionLimits
 from atlas_reviewer.budget import CallLimits
@@ -1031,3 +1036,7 @@ def test_the_page_mask_token_cap_is_configurable_and_zero_leaves_the_room_alone(
         AgenticLimits(page_mask_tokens=-5).resolve()
     with pytest.raises(ValueError, match="page_mask_tokens"):
         AgenticLimits(page_mask_tokens=True).resolve()
+
+
+def test_every_limit_has_a_parser():
+    assert set(_PARSERS) == set(ENV)

@@ -30,9 +30,11 @@ this: its 3 calls, $3 and 200k input cap stay D25's.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
+from functools import partial
+from typing import Any
 
 from atlas_reviewer.lens_loop import (
     LENS_FRAMINGS,
@@ -125,44 +127,8 @@ def load_agentic_limits(
 
 
 def _apply(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
-    if name == "reservation_usd":
-        return replace(limits, reservation_usd=_amount(name, raw))
-    if name == "per_lens_usd":
-        return replace(limits, per_lens_usd=_amount(name, raw))
-    if name == "review_ceiling_usd":
-        return replace(limits, review_ceiling_usd=_amount(name, raw))
-    applied = _apply_positive_int(limits, name, raw)
-    if applied is not None:
-        return applied
-    if name == "lens_wall_s":
-        return replace(limits, lens_wall_s=_positive_seconds(name, raw))
-    if name == "review_wall_s":
-        return replace(limits, review_wall_s=_positive_seconds(name, raw))
-    if name == "quote_repairs":
-        return replace(limits, quote_repairs=_bounded_int(name, raw, 3))
-    if name == "quote_tolerance":
-        return replace(limits, quote_tolerance=_bounded_int(name, raw, 8))
-    if name == "second_looks":
-        return replace(limits, second_looks=_bounded_int(name, raw, 1))
-    if name in ("reasoning_effort", "lens_framing"):
-        return _apply_choice(limits, name, raw)
-    if name == "create_retries":
-        return replace(limits, create_retries=_int_in_range(name, raw, 0, 24))
-    if name == "create_concurrency":
-        return replace(limits, create_concurrency=_int_in_range(name, raw, 1, 64))
-    if name == "diff_prefix_share":
-        return replace(limits, diff_prefix_share=_share(name, raw))
-    if name == "page_mask_share":
-        return replace(limits, page_mask_share=_share(name, raw))
-    raise ValueError(f"unknown agentic limit {name}")  # pragma: no cover
-
-
-def _apply_choice(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
-    """The closed-set limits, applied. Split from `_apply` so each stays
-    under the complexity gate."""
-    if name == "reasoning_effort":
-        return replace(limits, reasoning_effort=_reasoning_effort(name, raw))
-    return replace(limits, lens_framing=_lens_framing(name, raw))
+    """One limit, parsed by its own entry in `_PARSERS` and set."""
+    return replace(limits, **{name: _PARSERS[name](name, raw)})
 
 
 def _lens_framing(name: str, raw: str) -> str:
@@ -186,38 +152,6 @@ def _reasoning_effort(name: str, raw: str) -> ReasoningEffort:
             f"(set it with --{name.replace('_', '-')} or {ENV[name]})"
         )
     return value
-
-
-def _apply_positive_int(
-    limits: AgenticLimits, name: str, raw: str
-) -> AgenticLimits | None:
-    """The plain positive-integer limits, applied; None for any other
-    name. Split from `_apply` so each stays under the complexity gate."""
-    if name == "max_calls":
-        return replace(limits, max_calls=_positive_int(name, raw))
-    if name == "max_turns":
-        return replace(limits, max_turns=_positive_int(name, raw))
-    if name == "no_progress_turns":
-        return replace(limits, no_progress_turns=_positive_int(name, raw))
-    if name == "duplicate_calls":
-        return replace(limits, duplicate_calls=_positive_int(name, raw))
-    if name == "max_input_tokens":
-        return replace(limits, max_input_tokens=_positive_int(name, raw))
-    if name == "max_output_tokens":
-        return replace(limits, max_output_tokens=_positive_int(name, raw))
-    if name == "reasoning_max_tokens":
-        return replace(limits, reasoning_max_tokens=_positive_int(name, raw))
-    if name == "pool_size":
-        return replace(limits, pool_size=_positive_int(name, raw))
-    if name == "per_lens_calls":
-        return replace(limits, per_lens_calls=_positive_int(name, raw))
-    if name == "page_mask_tokens":
-        return replace(limits, page_mask_tokens=_bounded_int(name, raw, 10_000_000))
-    if name == "call_retries":
-        return replace(limits, call_retries=_bounded_int(name, raw, MAX_CALL_RETRIES))
-    if name == "min_output_tokens":
-        return replace(limits, min_output_tokens=_positive_int(name, raw))
-    return None
 
 
 def _amount(name: str, raw: str) -> Decimal:
@@ -280,3 +214,35 @@ def _share(name: str, raw: str) -> float:
     if not 0 <= value <= 1:
         raise ValueError(f"{name} must be a number from 0 to 1, not {raw!r}")
     return value
+
+
+# How each limit in `ENV` is parsed. The key is also the `AgenticLimits`
+# field the value is set on.
+_PARSERS: Mapping[str, Callable[[str, str], Any]] = {
+    "reservation_usd": _amount,
+    "max_calls": _positive_int,
+    "max_turns": _positive_int,
+    "lens_wall_s": _positive_seconds,
+    "review_wall_s": _positive_seconds,
+    "no_progress_turns": _positive_int,
+    "duplicate_calls": _positive_int,
+    "quote_repairs": partial(_bounded_int, hi=3),
+    "quote_tolerance": partial(_bounded_int, hi=8),
+    "second_looks": partial(_bounded_int, hi=1),
+    "max_input_tokens": _positive_int,
+    "max_output_tokens": _positive_int,
+    "reasoning_max_tokens": _positive_int,
+    "reasoning_effort": _reasoning_effort,
+    "pool_size": _positive_int,
+    "diff_prefix_share": _share,
+    "page_mask_share": _share,
+    "page_mask_tokens": partial(_bounded_int, hi=10_000_000),
+    "create_retries": partial(_int_in_range, low=0, high=24),
+    "create_concurrency": partial(_int_in_range, low=1, high=64),
+    "per_lens_calls": _positive_int,
+    "per_lens_usd": _amount,
+    "review_ceiling_usd": _amount,
+    "call_retries": partial(_bounded_int, hi=MAX_CALL_RETRIES),
+    "min_output_tokens": _positive_int,
+    "lens_framing": _lens_framing,
+}
