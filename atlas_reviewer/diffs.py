@@ -440,73 +440,91 @@ def rerank_note(
     back_keys_set = bool(ranks.exclude or ranks.generated)
     sentences = []
     if ranks.include:
-        if not front:
-            # The front group is empty for two different reasons, and the
-            # note must not mistake one for the other: no pattern matched,
-            # or patterns matched and `review_path_exclude:` took the
-            # matches (exclude wins on every path, D69's rule carried to
-            # paths). A false "none match" would record a wrong reason
-            # next to a correct exclude sentence.
-            matched = sum(1 for f in files if _matches(f.path, ranks.include))
-            if matched:
-                sentences.append(
-                    f"review_path_include: ranked nothing ahead: its "
-                    f"{matched} matching file(s) were deprioritized by "
-                    "review_path_exclude"
-                )
-            else:
-                sentences.append(
-                    f"review_path_include: ranked nothing: none of this diff's "
-                    f"{total} file(s) match its patterns"
-                )
-        elif not (middle or back):
-            sentences.append(
-                f"review_path_include: ranked all {total} file(s) first; "
-                "nothing ranks behind them"
-            )
-        elif not back_keys_set:
-            # Include alone: everything not matching is the set it
-            # deprioritized, and the note names it.
-            sentences.append(
-                f"review_path_include: ranked {len(front)} matching file(s) "
-                f"ahead of the other {len(middle)}, listed highest risk "
-                f"first: {_named_group(middle, scrub=scrub)}"
-            )
-        else:
-            # Combined with a deprioritizing key: the back group is named
-            # by that key's sentence below, so this one names only the
-            # middle and counts the rest.
-            behind = (
-                f", listed highest risk first: {_named_group(middle, scrub=scrub)}"
-                if middle
-                else ""
-            )
-            sentences.append(
-                f"review_path_include: ranked {len(front)} matching file(s) "
-                f"ahead of the other {len(middle or back)} file(s) ranking "
-                f"behind them{behind}"
-            )
+        sentences.append(
+            _include_sentence(files, ranks, front, middle, back, scrub=scrub)
+        )
     if back_keys_set:
-        keys = "review_path_exclude:" if ranks.exclude else ""
-        if ranks.exclude and ranks.generated:
-            keys += " and the "
-        elif ranks.generated:
-            keys += "the "
-        if ranks.generated:
-            keys += "review_generated_files: deprioritize setting"
-        if not back:
-            sentences.append(
-                f"{keys} ranked nothing: none of this diff's {total} file(s) match"
-            )
-        else:
-            sentences.append(
-                f"{keys} ranked {len(back)} file(s) last, listed highest "
-                f"risk first: {_named_group(back, scrub=scrub)}"
-            )
+        sentences.append(_back_sentence(ranks, back, total, scrub=scrub))
     return (
         "The reviewed repo's merge-base REVIEW.md re-ranked this review's "
         "changed files (ordering only: no file was dropped from review): "
         + " ".join(sentence + "." for sentence in sentences)
+    )
+
+
+def _include_sentence(
+    files: tuple[FileDiff, ...],
+    ranks: PathRanks,
+    front: list[FileDiff],
+    middle: list[FileDiff],
+    back: list[FileDiff],
+    *,
+    scrub: Callable[[str], str],
+) -> str:
+    """What `review_path_include:` did to the order."""
+    total = len(front) + len(middle) + len(back)
+    if not front:
+        # The front group is empty for two different reasons, and the
+        # note must not mistake one for the other: no pattern matched,
+        # or patterns matched and `review_path_exclude:` took the
+        # matches (exclude wins on every path, D69's rule carried to
+        # paths). A false "none match" would record a wrong reason
+        # next to a correct exclude sentence.
+        matched = sum(1 for f in files if _matches(f.path, ranks.include))
+        if matched:
+            return (
+                f"review_path_include: ranked nothing ahead: its "
+                f"{matched} matching file(s) were deprioritized by "
+                "review_path_exclude"
+            )
+        return (
+            f"review_path_include: ranked nothing: none of this diff's "
+            f"{total} file(s) match its patterns"
+        )
+    if not (middle or back):
+        return (
+            f"review_path_include: ranked all {total} file(s) first; "
+            "nothing ranks behind them"
+        )
+    if not (ranks.exclude or ranks.generated):
+        # Include alone: everything not matching is the set it
+        # deprioritized, and the note names it.
+        return (
+            f"review_path_include: ranked {len(front)} matching file(s) "
+            f"ahead of the other {len(middle)}, listed highest risk "
+            f"first: {_named_group(middle, scrub=scrub)}"
+        )
+    # Combined with a deprioritizing key: the back group is named
+    # by that key's own sentence (`_back_sentence`), so this one names
+    # only the middle and counts the rest.
+    behind = (
+        f", listed highest risk first: {_named_group(middle, scrub=scrub)}"
+        if middle
+        else ""
+    )
+    return (
+        f"review_path_include: ranked {len(front)} matching file(s) "
+        f"ahead of the other {len(middle or back)} file(s) ranking "
+        f"behind them{behind}"
+    )
+
+
+def _back_sentence(
+    ranks: PathRanks, back: list[FileDiff], total: int, *, scrub: Callable[[str], str]
+) -> str:
+    """What `review_path_exclude:` and the generated-files setting, whichever
+    are set, ranked last."""
+    named = []
+    if ranks.exclude:
+        named.append("review_path_exclude:")
+    if ranks.generated:
+        named.append("the review_generated_files: deprioritize setting")
+    keys = " and ".join(named)
+    if not back:
+        return f"{keys} ranked nothing: none of this diff's {total} file(s) match"
+    return (
+        f"{keys} ranked {len(back)} file(s) last, listed highest "
+        f"risk first: {_named_group(back, scrub=scrub)}"
     )
 
 
