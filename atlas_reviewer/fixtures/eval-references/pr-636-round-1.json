@@ -32,8 +32,8 @@
         "path": "atlas_reviewer/deploy-fly.md",
         "summary": "The sweep poll only stops on the two success lines. When the sweep fails (exit 3, \"the runner was not verified gone\"), its Machine writes `Main child exited normally with code: 3` and neither success line. The loop then sleeps and polls for",
         "lenses": [],
-        "line": 642,
-        "end_line": 651
+        "line": 624,
+        "end_line": 632
       },
       {
         "severity": "minor",

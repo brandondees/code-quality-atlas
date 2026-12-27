@@ -16,12 +16,8 @@ must still name the two modules the pins exercise (`bridge.py` and
 any of those lines — by drift or by deletion — fails here instead of
 silencing the pins on the pull request that needs them."""
 
-from pathlib import Path
+from tests.ci_filters import load_filter_globs
 
-import yaml
-
-ROOT = Path(__file__).resolve().parent.parent
-CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 KEY_GLOB = "atlas_reviewer/fixtures/parity-key/**"
 # The modules the pins exercise and the `liveness` filter deliberately
 # does not cover: dropping either from the pins filter reopens the r1b
@@ -29,17 +25,8 @@ KEY_GLOB = "atlas_reviewer/fixtures/parity-key/**"
 _PLANNER_PATHS = ("atlas_reviewer/bridge.py", "atlas_reviewer/diffs.py")
 
 
-def _filters() -> dict:
-    """The `changes` job's dorny/paths-filter filter map, parsed out of
-    the step's embedded YAML string."""
-    ci = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
-    steps = ci["jobs"]["changes"]["steps"]
-    step = next(s for s in steps if "dorny/paths-filter" in str(s.get("uses", "")))
-    return yaml.safe_load(step["with"]["filters"])
-
-
 def test_the_pins_filter_fires_on_a_parity_key_change():
-    filters = _filters()
+    filters = load_filter_globs()
     assert KEY_GLOB in filters["sweep_plan_pins"], (
         "the sweep_plan_pins filter no longer lists the parity key's "
         "fixtures: a re-anchor, a moved span or a new finding then runs "
@@ -48,7 +35,7 @@ def test_the_pins_filter_fires_on_a_parity_key_change():
 
 
 def test_the_liveness_filter_keeps_covering_the_key():
-    filters = _filters()
+    filters = load_filter_globs()
     assert KEY_GLOB in filters["liveness"], (
         "the liveness filter no longer lists the parity key's fixtures: "
         "the anchor-suite checks the pins do not run would not fire on a "
@@ -57,7 +44,7 @@ def test_the_liveness_filter_keeps_covering_the_key():
 
 
 def test_the_pins_filter_still_names_the_modules_it_exercises():
-    filters = _filters()
+    filters = load_filter_globs()
     for path in _PLANNER_PATHS:
         assert path in filters["sweep_plan_pins"], (
             f"the sweep_plan_pins filter no longer lists {path}: a "

@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Protocol
 
 from atlas_reviewer.ports import Json
-from atlas_reviewer.repo_config import SETUP_FILES_LINE, _setup_files
+from atlas_reviewer.repo_config import SETUP_FILES_LINE, _setup_files, setting_lines
 
 # The log-download order and bounds mirror the review path's ingest caps
 # (`gather.IngestConfig`): failing jobs first, then the anchor run's,
@@ -443,7 +443,7 @@ def _declared_setup_files(review_md: bytes) -> tuple[str, ...]:
     setup has no pytest (the validation run's blocker 1). No parseable
     line, or an unusable value, records nothing: the review drops the
     setup phase the same way."""
-    for line in review_md.decode("utf-8", errors="replace").splitlines():
+    for line in setting_lines(review_md.decode("utf-8", errors="replace")):
         match = SETUP_FILES_LINE.match(line)
         if match:
             return _setup_files(match.group(1)) or ()

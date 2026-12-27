@@ -214,6 +214,8 @@ ways, not one:
 1. Post a single issue comment marked `<!-- atlas-coverage-poke -->` that says
    review coverage may have lapsed for this push and a fresh review is needed —
    a human-visible record, kept even when nothing automated is wired to act on it.
+   When the round's reviewer is also the PR's author, add that nobody could be
+   re-requested, so someone has to start the review by hand (step 2 says why).
 2. **Re-request review from the same login that posted the most recent round
    review** (read it off that review's author, no hardcoded identity —
    `mcp__github__update_pull_request`, passing **only** `owner`, `repo`,
@@ -221,6 +223,8 @@ ways, not one:
    `title`, `body`, or `draft`, even though the tool schema permits them; this
    command is unattended, scheduled, and swept across every repo in scope, so
    its tool grant stays load-bearing only for what this step actually needs).
+   **Skip this call when that login also opened the PR:** GitHub does not accept
+   a review request to a pull request's own author.
    This fires a real GitHub `review_requested` event. If the reviewer has a
    companion routine on that trigger (see
    `docs/runbooks/pr-review-automation.md` §1a), this is what actually

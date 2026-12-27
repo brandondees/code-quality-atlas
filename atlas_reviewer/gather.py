@@ -150,6 +150,15 @@ class _Ctx:
     left: _Left
 
 
+COMMIT_STATUSES_NOTE = (
+    "Commit statuses were not read. CI that reports through GitHub's "
+    "commit-status API instead of check runs is not in this evidence, whatever "
+    "its result."
+)
+"""A note, not an omission (#1481): the reviewer never reads that API, so an
+omission would hold every review at COMMENT."""
+
+
 def gather_ci(
     event: PrEvent,
     head_ref: str | None,
@@ -168,6 +177,7 @@ def gather_ci(
     the logs, not the ZIPs, and a skipped archive entry there would be an
     omission that holds the whole review at COMMENT for evidence no lens
     asked for; the one-shot path keeps the default."""
+    out.notes.append(COMMIT_STATUSES_NOTE)
     left = _Left(config.max_job_logs, config.max_artifacts)
     ctx = _Ctx(event, github, now, redactor, config, out, left)
     repo, sha = event.repo, event.head_sha

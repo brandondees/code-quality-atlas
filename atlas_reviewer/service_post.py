@@ -50,6 +50,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from atlas_reviewer import skip_causes
+from atlas_reviewer.credentials import secret_values
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
     DIFF_READ_PERMISSIONS,
@@ -411,6 +412,25 @@ def _log_verdict(message: str) -> None:
     """One line on stderr, which the service's logs carry: the verdict
     status is best effort, and a lost one must be findable."""
     print(f"atlas-reviewer: merge verdict {message}", file=sys.stderr, flush=True)
+
+
+def _cause(exc: Exception) -> str:
+    """The exception's class and the HTTP status its message carries, if it
+    carries one: never the message itself, which may name a URL."""
+    code = re.search(r"HTTP (\d{3})", str(exc))
+    return type(exc).__name__ + (f" http={code.group(1)}" if code else "")
+
+
+def _log_degraded(step: str, exc: Exception, event: PrEvent, detail: str = "") -> None:
+    """One line on stderr for a post that goes on without one of its inline
+    features (#1385): a grant that was narrowed or an endpoint that changed
+    is otherwise off for good with nothing to show it."""
+    where = f"repo={event.repo} pr={event.pr_number} sha={event.head_sha[:12]}"
+    print(
+        f"atlas-reviewer: inline comments degraded: {step} {_cause(exc)}{detail} {where}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _suppress(
@@ -1199,7 +1219,8 @@ class ReviewPoster:
                 if placements is not None:
                     try:
                         prior = self._prior_comments(event)
-                    except Exception:  # noqa: BLE001 -- a comments read must never fail the post
+                    except Exception as exc:  # noqa: BLE001 -- a comments read must never fail the post
+                        _log_degraded("prior-comments", exc, event)
                         prior = ()
                     placements = tuple(
                         _suppress(line, placement, prior, self._bot_login, self._scrub)
@@ -1225,9 +1246,10 @@ class ReviewPoster:
             payload = comment_payload(event.head_sha, body, comments)
             try:
                 review_id = self._create(event, payload)
-            except PostRejected:
+            except PostRejected as exc:
                 if not comments:
                     raise
+                _log_degraded("inline-refused", exc, event, f" dropped={len(comments)}")
                 # A review GitHub rejects over an inline comment -- a
                 # placement it will not take -- must not lose the
                 # findings: one retry as the body-only review, every
@@ -1287,16 +1309,9 @@ class ReviewPoster:
                 transport=self._verdict_transport,
             )
         except Exception as exc:  # noqa: BLE001 -- best effort, but never silent
-            # The review is posted; the status is the only thing lost. The
-            # log names the exception class and an HTTP status code if the
-            # message carries one, never the message itself (it may name a
-            # URL), so a missing `statuses: write` grant is visible.
-            code = re.search(r"HTTP (\d{3})", str(exc))
-            _log_verdict(
-                f"status not posted {type(exc).__name__}"
-                + (f" http={code.group(1)}" if code else "")
-                + f" {where}"
-            )
+            # The review is posted; the status is the only thing lost, and a
+            # missing `statuses: write` grant is visible.
+            _log_verdict(f"status not posted {_cause(exc)} {where}")
             return
         try:
             self._ledger.record(ledger_key, _created_id(response, "commit status"))
@@ -1318,7 +1333,8 @@ class ReviewPoster:
             return None
         try:
             diff = self._pull_diff(event)
-        except Exception:  # noqa: BLE001 -- a diff read must never fail the post
+        except Exception as exc:  # noqa: BLE001 -- a diff read must never fail the post
+            _log_degraded("diff-read", exc, event)
             return None
         files = parse_hunks(diff)
         return tuple(draft_placement(line, files) for line in report.findings), files
@@ -1377,7 +1393,8 @@ class ReviewPoster:
                 if cursor is None:
                     break
                 after = cursor
-        except Exception:  # noqa: BLE001 -- a threads read must never fail the post
+        except Exception as exc:  # noqa: BLE001 -- a threads read must never fail the post
+            _log_degraded("review-threads", exc, event)
             return ()
         return stale_threads(tuple(threads), self._bot_login, covered)
 
@@ -2006,7 +2023,8 @@ def publisher_from_env(
 ) -> ReviewPoster:
     """The poster for one installation. The private key and the minted
     token stay in this process and are not given to the review child. The
-    scrubber removes both from the comment, and -- when the caller hands
+    scrubber removes both, and every other credential this process holds
+    (`credentials.secret_values`), from the comment, and -- when the caller hands
     it the runs' holder (config slice S10) -- the tenant key a run
     resolved from the installation store: the comment's report fields
     come from the child-scrubbed draft, but the poster's redaction is
@@ -2024,16 +2042,6 @@ def publisher_from_env(
     slug = _env(env, "ATLAS_GITHUB_APP_SLUG")
     if not valid_app_slug(slug):
         raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
-    secret = env.get("ATLAS_GITHUB_WEBHOOK_SECRET", "")
-    known = [secret, private_key]
-    for name in (
-        "ATLAS_SPRITES_TOKEN",
-        "ATLAS_SPRITES2_TOKEN",
-        "ATLAS_OPENROUTER_API_KEY",
-    ):
-        value = env.get(name, "")
-        if value:
-            known.append(value)
     tokens = AppInstallationTokens(
         transport,
         clock,
@@ -2084,7 +2092,7 @@ def publisher_from_env(
         repositories=repository_names(allowlist),
     )
     sources = (*sources, check_tokens.secrets, status_tokens.secrets)
-    redactor = Redactor(known_secrets=tuple(known), sources=sources)
+    redactor = Redactor(known_secrets=secret_values(env), sources=sources)
     return ReviewPoster(
         transport,
         tokens,
@@ -2092,6 +2100,7 @@ def publisher_from_env(
         lambda text: redactor(text).text,
         secrets=lambda: (
             *tokens.secrets(),
+            *diff_tokens.secrets(),
             *check_tokens.secrets(),
             *status_tokens.secrets(),
         ),

@@ -739,7 +739,7 @@ skills:
     # scope; D1298 fetches it) and 2026-12-22 (findings optional by default,
     # with config overrides: a link does not prove the PR covers the whole
     # issue, the issue may be stale or superseded, follow-ups may come in
-    # other PRs). The controller auto-includes it when the PR body closes an
+    # other PRs). The service auto-includes it when the PR body closes an
     # issue and marks its findings advisory unless REVIEW.md says required.
     # Built with the Q21 A-E scenario groups: A unmet requirement, B partly
     # met or contradicted, C delegate/route, D adversarial (deferred, superseded
@@ -2143,26 +2143,26 @@ router:
       run: [checking-regular-expressions]
       note: "the pattern-and-engine check — super-linear backtracking reachable
             by unbounded input, unanchored validators, unescaped metacharacters
-            or interpolated values, per-engine anchor and flag traps. The
-            controller auto-includes it when the diff's added lines carry a
-            regex; #14 owns the exploit judgement, #15 measured cost, #1 what
+            or interpolated values, per-engine anchor and flag traps. Always add
+            it when the diff's added lines carry a regex (see How to pick); #14 owns the exploit judgement, #15 measured cost, #1 what
             code does with a match"
     - when: The pull request body closes an issue with a closing keyword
             (`closes`, `fixes`, `resolves`, any tense)
       run: [checking-linked-issue-requirements]
       note: "each requirement the closed issue states, as its comments last
             refined it, checked against the code after scoping out what the PR
-            body defers. The service auto-includes it when the body closes an
-            issue and marks its findings advisory unless the repo's REVIEW.md
-            says required; #24 owns over-delivery and keyword syntax, #1
+            body defers. Always add it when the body closes an issue you can
+            read (see How to pick). Its findings are optional: they don't set
+            the verdict unless the repo's REVIEW.md says
+            `review_issue_requirements: required`; #24 owns over-delivery and keyword syntax, #1
             whether present code is correct"
     - when: Any change that touches source code, whatever else it is
       run: [reading-every-changed-line]
       note: "the checklist-free first read, added to whatever else runs: every
             changed hunk read at the head with its surrounding function, for a
             mismatch with its own name or description, the rest of the change,
-            or a guarding sibling. The controller auto-includes it on every
-            change with code; #1 owns the trace of invariants, #46 prose claims,
+            or a guarding sibling. Always add it on a change with code (see
+            How to pick); #1 owns the trace of invariants, #46 prose claims,
             #47/#17 tests"
     - when: Docs-only change (README, `docs/**`, comments) that is not itself a
             design doc, plan, spec, ADR, or RFC
@@ -2202,7 +2202,7 @@ router:
       note: "a license-allow-list gate is a #27 compliance verdict wearing CI-config
             clothing — the plain CI/config route below never reaches it, so a
             substring/partial-match false-negative (a combined SPDX expression like
-            `GPL-3.0-only OR MIT` slipping past an allow-list containing only `MIT`)
+            `GPL-3.0-only AND MIT` slipping past an allow-list containing only `MIT`)
             has no lens assigned to catch it; see #487"
     - when: CI / build / config change
       run: [auditing-config-and-build-hygiene, sweeping-for-security]

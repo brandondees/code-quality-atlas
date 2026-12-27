@@ -586,3 +586,54 @@ def test_fixture_heads_read_at_the_given_limits(tmp_path):
     tiny = replace(DEFAULT_UNPACK, max_archive_bytes=10)
     with pytest.raises(EvalFormatError, match="refused"):
         load_fixture_heads(fixtures, [run], tiny)
+
+
+def _also(**over: object) -> dict[str, object]:
+    return {
+        "id": "L2-F1",
+        "path": "src/app.py",
+        "line": 40,
+        "end_line": 41,
+        "message": "The second caller too.",
+        "source": "head",
+        **over,
+    }
+
+
+def test_a_merged_findings_other_locations_are_exported_too(tmp_path):
+    """Issue #1442: the benchmark's judge reads each location the merge step
+    folded into a finding, with that location's own statement."""
+    pulls = load_manifest(_manifest(tmp_path))
+    entries = [_also(), _also(id="L3-F1", source="removed lines")]
+    run = load_run(_run(tmp_path / "runs", [_finding(also_cited=entries)]))
+    export = export_run(run, pulls, "atlas")
+    assert [
+        (f["start_line"], f["end_line"], f["message"])
+        for f in export.document["findings"]
+    ] == [
+        (4, 6, "The flag is returned unchecked. Fix: check it."),
+        (40, 41, "The second caller too."),
+    ]
+    (skip,) = export.skipped
+    assert skip["finding"] == 0 and "removed lines" in skip["reason"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"a": 1},
+        [_also(line=5, end_line=4)],
+        [_also(id="")],
+        [_also(message=None)],
+        [_also(severity="minor")],
+        ["L2-F1"],
+    ],
+)
+def test_a_bad_also_cited_entry_is_refused(bad, tmp_path):
+    with pytest.raises(EvalFormatError, match="also_cited"):
+        load_run(_run(tmp_path, [_finding(also_cited=bad)]))
+
+
+def test_a_run_file_without_also_cited_still_loads(tmp_path):
+    (finding,) = load_run(_run(tmp_path, [_finding()])).findings
+    assert finding.also_cited == ()

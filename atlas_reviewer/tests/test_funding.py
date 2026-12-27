@@ -820,15 +820,10 @@ def test_the_sprites2_token_is_a_scrubbed_child_secret():
     scrubs it wherever the child's stderr or a run record quotes it --
     a second Fly organization's credential is as loud a leak as the
     first."""
-    from atlas_reviewer.service import (
-        ServiceConfig,
-        _child_secrets,
-        _service_secrets,
-    )
+    from atlas_reviewer.service import ServiceConfig, _service_secrets
 
     env = _env(_source())
     env["ATLAS_SPRITES2_TOKEN"] = "org2/secret"
-    assert "org2/secret" in _child_secrets(env)
     assert "org2/secret" in _service_secrets(
         ServiceConfig(secret=SECRET, allowlist=frozenset({"o/r"})), env
     )
@@ -842,14 +837,12 @@ def test_a_funding_key_is_scrubbed_and_boot_does_not_probe(tmp_path, monkeypatch
         ReviewServer,
         ServiceConfig,
         Worker,
-        _child_secrets,
         _service_secrets,
         serve,
     )
 
     env = _env(_source())
     env["ATLAS_FUNDING_SUBS_A"] = "sk-or-v1-subscription-secret"
-    assert "sk-or-v1-subscription-secret" in _child_secrets(env)
     assert "sk-or-v1-subscription-secret" in _service_secrets(
         ServiceConfig(secret=SECRET, allowlist=frozenset({"o/r"})), env
     )

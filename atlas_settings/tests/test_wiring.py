@@ -114,13 +114,29 @@ def test_the_callback_is_rate_limited_with_the_login_window(
     from atlas_settings.app import LOGIN_LIMIT
 
     world = build_world(tmp_path)
-    started = world.app.get("/login", "", "", "1.2.3.4")
-    cookie = world.cookie_from(started)
-    state = world.state_from(started)
-    for _ in range(LOGIN_LIMIT - 1):
-        world.app.get("/login", "", "", "1.2.3.4")
-    response = world.app.get("/callback", f"code=c&state={state}", cookie, "1.2.3.4")
-    assert response.status == 429
+    for _ in range(LOGIN_LIMIT):
+        assert world.app.get("/callback", "", "", "1.2.3.4").status == 403
+    assert world.app.get("/callback", "", "", "1.2.3.4").status == 429
+
+
+def test_a_sign_in_that_began_can_end_when_no_other_may_begin(
+    tmp_path: Path,
+) -> None:
+    """Issue #1342: the two halves shared one allowance."""
+    from atlas_settings.app import LOGIN_LIMIT
+
+    world = build_world(tmp_path)
+    started = [
+        world.app.get("/login", "", "", "1.2.3.4") for _ in range(LOGIN_LIMIT + 1)
+    ]
+    assert [answer.status for answer in started] == [302] * LOGIN_LIMIT + [429]
+    ended = world.app.get(
+        "/callback",
+        f"code=c&state={world.state_from(started[0])}",
+        world.cookie_from(started[0]),
+        "1.2.3.4",
+    )
+    assert ended.location == "/signed-in"
 
 
 def test_the_settings_page_refuses_when_rights_are_lost(tmp_path: Path) -> None:
@@ -204,7 +220,7 @@ def test_a_bad_content_length_and_a_garbage_request_line_are_answered(
     import socket as socket_module
 
     world = build_world(tmp_path)
-    server = serve(world.app, "127.0.0.1", 0, lambda line: world.logs.append(line))
+    server = serve(world.app, "127.0.0.1", 0, world.logs.append)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

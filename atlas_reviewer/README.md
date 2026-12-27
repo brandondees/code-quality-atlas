@@ -116,17 +116,20 @@ while every body read is taken. A client is the address in
 address when that header is absent; an IPv6 client is counted by its
 /64. The limits are constants in `service.py`.
 
-### Redelivering what a restart missed (D1223)
+### Redelivering what the service missed (D1223)
 
 While the Machine is down GitHub's delivery fails, and GitHub does not
-retry it. A few seconds after boot, the service lists the App's webhook
+retry it. The same goes for one the service could not take while it was
+up. A few seconds after boot and then every hour, the service lists the App's webhook
 deliveries from the last six hours (`GET /app/hook/deliveries`, signed
 with the App's JWT) and asks GitHub to redeliver each delivery GUID that
 never succeeded and whose newest attempt got no response, 408, 429 or a
 5xx (`POST /app/hook/deliveries/{id}/attempts`). A 4xx the service chose,
 such as a bad signature, is not retried. Each GUID is asked for at most
-twice across boots (`<state>/redelivered.json`), and at most 50 per
-boot. The pass logs one `redelivery pass` line and never stops the boot.
+twice across passes and boots (`<state>/redelivered.json`, saved before
+each request), and at most 50 per pass, oldest first; the next pass takes
+up the rest. The boot pass logs one `redelivery pass` line, a later one
+only when it asked for something, and neither stops the service.
 It is off without the App credentials, or with
 `ATLAS_SERVICE_REDELIVER=off`.
 
@@ -177,14 +180,20 @@ atlas_reviewer.service_dispatch`) claims the row, runs the same review
 child on its own disk, and writes the result back. The queue, the
 budgets and the post stay on the service. While the child runs, the
 worker streams the run's files (the draft, the events trail, stderr, the
-run's Sprite ledger and the pull request's round log) back as chunks,
-and the service writes them into its own run directory, so everything
-that reads a run directory today reads the same files.
+run's Sprite ledger, its lens ledger and the pull request's round log) back
+as chunks, and the service writes them into its own run directory, so
+everything that reads a run directory today reads the same files. The row
+carries the service's copy of the round log and of the lens ledger to the
+worker, so when the service restarts, the next run of the head keeps the
+lenses that had finished, as a local run does.
 
 A claim is a lease the worker renews every 15 seconds and that lapses 90
 seconds after the last renewal. A lapsed lease fails the review (it is
 not handed to a second worker, which would create a second set of
-Sprites), a run no worker claims within 10 minutes fails too, and a
+Sprites), and a run no worker claims within 10 minutes fails too. Those
+minutes, and the review's own time, count only while no worker is busy with
+another run, up to six hours in all; the boot log names an
+`ATLAS_REVIEW_CONCURRENCY` above the number of worker Machines. A
 cancel (a newer head, a stop) reaches the worker at its next renewal. A
 service that starts tells every run an earlier process left open to stop,
 because its queue re-runs those jobs; that assumes one service Machine,
@@ -421,14 +430,14 @@ on one delivery — the admission read and, when a review is running, the
 classification — share one overall read budget, so however many run they
 cannot together hold the handler past GitHub's response window.
 
-Only these three keys are read at admission. The repo's two post settings
+Six keys are read at admission: these three and the three requester
+settings (`review_requesters:`, `review_request_actions:`,
+`review_request_teams:`). The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
-are read from the same default branch, at post time. The file's
-review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
-`review_grounding_budget_seconds:`, `review_model_tier:`,
-`review_strong_paths:`, `review_fast_paths:`, `review_mode:`, `review_deep_paths:`, `review_sibling_search:`, `review_lens_include:`,
-`review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
-`review_generated_files:`) are the review child's, read from the
+are read from the same default branch, at post time.
+[`docs/review-md-settings.md`](../docs/review-md-settings.md) lists every
+key with its values, its default and the branch it is read from. The file's
+review-side settings are the review child's, read from the
 merge-base
 tree it already fetches through the shared parse module
 (`repo_config.py`, config slice S1); an unknown key — including a
@@ -507,8 +516,7 @@ limit.
 
 **An unusable line fails open to its key's default and is named.** A
 `review_severity_floor:` line that is not one of the four severity names
-(lowercase — the enum's own spelling, not the protocol prose's
-capitalization), a `review_post_verbosity:` line that is not `brief` or
+(in any case), a `review_post_verbosity:` line that is not `brief` or
 `full`, or a key that appears twice is ignored — the keys independent,
 each with its own default — with a note on a `post config` telemetry
 event that names the key, the condition and the default that stands and
@@ -545,7 +553,10 @@ diff the placements are built from is read under its own read-only
 token -- the comparison endpoint's Contents read, which the posting
 token does not carry -- and inside the optional reads' own share of the
 post attempt, so a slow read costs the inline comments, never the
-review. The event stays COMMENT; the idempotency key and the marker are
+review. A post that goes on without one of these features writes one line
+to the service log, `inline comments degraded:` with the step (`diff-read`,
+`prior-comments`, `review-threads` or `inline-refused`), the exception's
+class and the HTTP status, never the response's text. The event stays COMMENT; the idempotency key and the marker are
 unchanged; and a held finding -- below the severity floor -- is not in
 this post in any form.
 
@@ -673,7 +684,10 @@ offset each events file stood at when the child launched, so a retry
 attempt's own failures are relayed and an earlier attempt's are not,
 whatever the run wrote in between; a relayed failure is per-call
 evidence and is recorded even when a later retry of the same call
-succeeded.
+succeeded. A review that posts nothing (killed, past its deadline, no
+usable draft, superseded), or in which no lens ran, also relays the end of
+its child's stderr and its last events, `review stderr` and `review event`
+in the same log, with the last progress record among them (#1378).
 
 The follow-up review of a kept head is a **delta review** (`delta.py`).
 Its subject is still the whole pull request at the new head — the
@@ -1073,8 +1087,8 @@ any temp file a crashed write of it left behind. No other `installation` action 
 the service cannot honor right now (a store it cannot read) is a 500,
 with the gap named on the telemetry. GitHub does not send it again by
 itself: with the intake inbox on (the default), the intake thread retries
-it for about 34 minutes; with the inbox off, the next boot's redelivery
-pass asks GitHub for it again. A retention sweep catches a missed
+it for about 34 minutes; with the inbox off, the next redelivery
+pass, within the hour, asks GitHub for it again. A retention sweep catches a missed
 webhook. It runs once per boot, on its own thread after the service starts
 listening, so a slow GitHub delays no webhook. For each record unrefreshed
 past `ATLAS_INSTALLATION_RETENTION_DAYS` (default 30) it asks GitHub, as the App, whether the installation still exists
@@ -1551,7 +1565,15 @@ be the truncation of a run a wider bound passes — is shown to no lens
 as the tool's failing result. The commands run with the
 setup-provisioned tools' own bin directory on PATH, so a repo whose
 setup spec installs its linters resolves them the way CI's environment
-does.
+does. Each runs in the directory and with the `env` CI gives it: the
+step's, its job's and its workflow's, and what earlier lines of the same
+step changed with a plain `cd DIR` (or `cd DIR || exit 1`) or
+`export NAME=VALUE` on a line of its own. After any other `cd` or `export`
+(`cd "$DIR"`, `cd a && make`, one inside a subshell, function or heredoc of
+several lines), a `pushd`, `popd` or `unset`, or a new value for a variable
+the step exported, the step's later checks are named as not reproducible,
+not run. Nothing else is seen: after `source env.sh`, `PATH=$HOME/bin:$PATH`
+or `builtin cd a`, a check runs as written, without that change.
 
 Each command is scoped to what is under review where the tool's own CLI
 takes the file list: a command whose whole-tree form ends in the tree
@@ -1625,7 +1647,15 @@ Nov 25 analysis found missing.
 `--lenses picker` (the default) selects as a production review does;
 `--lenses owners` runs exactly the parity key's owner lenses for the
 fixture's pull request, no picker call; a comma-separated list fixes the
-set by name. `--run-file PATH` writes the eval-parity run file from the
+set by name, and a name the suite does not have is refused.
+
+Every run starts from nothing but the fixture. Its round log and its
+attestation ledger are its own, in `<state dir>/eval-runs/run-*/`, so a
+second repetition, or a run with another `--model`, calls the model for
+every lens again, also in the same state directory. Nothing removes those
+directories: delete them when you no longer need a run's records.
+
+`--run-file PATH` writes the eval-parity run file from the
 completed review — the loader's own schema, with this run's own settled
 usage recorded: the cost the review committed and the wall the command
 took, the lens plan's size (`lenses_planned`) and the planned lenses at
@@ -1777,7 +1807,10 @@ step, not done:** if the App does not carry Organization "Members:
 read" today, the org-admin check refuses — the mint fails, the page
 refuses, and nothing works around the missing permission. Granting
 the permission is an App-settings change the operator makes in
-GitHub's UI; this slice does not make it. Until then, org
+GitHub's UI; this slice does not make it. The page's log names what
+failed, for this and for every other check against GitHub, with GitHub's
+HTTP status ("the App may be missing the permission it requires (HTTP
+422)"); the visitor is told only that the check failed. Until then, org
 installations cannot use the page, and user-account installations are
 unaffected.
 
@@ -1787,7 +1820,9 @@ installation covers no repository on `ATLAS_REVIEW_REPOS`, checked at
 sign-in and again on every write; never widened or bypassed here. The
 coverage read stops at ten pages of one hundred repositories and
 treats an exhausted bound as unproven, so the bound can only refuse,
-never satisfy, the gate.
+never satisfy, the gate. A sign-in that either rule refuses names the GitHub
+account it was made with and offers another one (GitHub's
+`prompt=select_account`).
 
 **Sessions and request safety.** Server-side sessions behind a signed
 cookie (`HttpOnly`, `Secure`) keyed by
@@ -1797,13 +1832,23 @@ CSRF token, the OAuth bindings — stays in the page process. The
 signed-in session's cookie is `SameSite=Strict`; the short-lived
 pre-login binding is `SameSite=Lax`, because the redirect back from
 GitHub's authorize page is a cross-site top-level GET navigation a
-`Strict` cookie is not sent on. A signed-in session's TTL is 30
+`Strict` cookie is not sent on. For the same reason the callback does not
+redirect to `/settings`: it goes to `/signed-in`, a page with nothing of
+the session in it, which opens `/settings` itself, so the browser sends
+the new `Strict` cookie. A signed-in session's TTL is 30
 minutes of idle time with a 12-hour absolute cap; a pre-login session
-lives 10 minutes. Every
+lives 10 minutes. The settings page, and the page that refuses anything
+done on it, name the GitHub user
+and have a **Sign out** button, which needs the CSRF token but no answer from
+GitHub, so it works for a user who lost the role and during an outage.
+A new sign-in ends the older session whose cookie the browser sends with it.
+A link on another site sends none, so that session runs out by itself. Every
 state-changing POST carries the session's CSRF token, only POST
 changes state, request bodies are bounded at 8 KiB, and sign-in and
 writes are rate limited (per IP on sign-in, per session and per IP on
-writes). Every response carries `Content-Security-Policy: default-src
+writes). The IP is the connection's own unless
+`ATLAS_SETTINGS_CLIENT_IP_HEADER` is set (D1604, below); starting a sign-in
+and ending one count apart. Every response carries `Content-Security-Policy: default-src
 'none'` (plus `style-src 'self'`, `form-action 'self'`,
 `frame-ancestors 'none'`), `X-Frame-Options: DENY`, HSTS,
 `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and
@@ -1869,6 +1914,15 @@ when the current floor is strong and its configuration names no strong
 model. Set the two variables for the page as they are set for the
 service, or the page reports every tier as unserved.
 
+**What the page says back.** A change that was made is confirmed once, on
+the next settings page; a delete, which ends the session, is confirmed on
+its own answer. The confirmation has the focus, so that a screen reader reads
+it. A refused form comes back as the settings page, with "Error:" before its
+title. A refusal about a field stands beside that field, tied to it with
+`aria-describedby`, and puts the focus there; the two review limits have a
+message each. A refused check (the CSRF token, the role, the allowlist, a rate
+limit) is a page of its own. None of these texts holds the key.
+
 **Audit.** Each accepted write appends one JSONL line to
 `<state dir>/settings-audit.jsonl` — the action, the installation id,
 the GitHub user id, and the UTC time — and never a value: the
@@ -1876,7 +1930,7 @@ append-only record takes none of them as parameters. The page reads it
 back only for the credentials' last-saved time.
 
 **Run it.** The page refuses to start unless every variable it needs
-is set, naming the missing ones:
+is set, naming the missing ones, and when a key among them cannot be used:
 
 | Variable | New here | Purpose |
 | --- | --- | --- |
@@ -1884,12 +1938,29 @@ is set, naming the missing ones:
 | `ATLAS_SETTINGS_GITHUB_CLIENT_SECRET` | yes | The App's client secret, for the server-side code exchange |
 | `ATLAS_SETTINGS_SESSION_KEY` | yes | The HMAC key the session cookie is signed under (generate: `python -c "import secrets; print(secrets.token_urlsafe(32))"`). Must be at least 32 characters — shorter is refused at startup |
 | `ATLAS_SETTINGS_BASE_URL` | yes | The page's own base URL; `redirect_uri` is `<base>/callback`. Must be https with nothing after the host but an optional `/` (a loopback http URL is accepted for local testing) |
+| `ATLAS_SETTINGS_CLIENT_IP_HEADER` | yes, optional | The header in which the proxy in front of the page names the visitor's address, for the per-IP limits. See "Behind a proxy" below before setting it |
 | `ATLAS_GITHUB_APP_ID` | no (part A) | The App's numeric id, for the App JWT the admin check reads with |
 | `ATLAS_GITHUB_APP_PRIVATE_KEY` | no (part A) | The App's PEM private key, for the App JWT and the installation-token mints |
 | `ATLAS_GITHUB_INSTALLATION_ID` | no (part A) | The installation this deployment reviews for — the page manages exactly it |
 | `ATLAS_INSTALLATION_STORE_KEY` | no (part A) | The store's Fernet key; the page refuses to start without it |
 | `ATLAS_REVIEW_REPOS` | no (part A) | The allowlist behind the invite-only gate (default `brandondees/code-quality-atlas`) |
 | `ATLAS_REVIEWER_STATE_DIR` | no (part A) | The state directory the page shares with the review service. Set it to the **same absolute path** the service runs with: the default is cwd-relative (`.atlas-reviewer-state`), so two processes started from different working directories would silently open different stores and the per-installation `flock` would no longer serialize their writes |
+
+**Behind a proxy (D1604).** The page speaks plain HTTP, so a proxy ends the
+TLS and every connection comes from it. Without
+`ATLAS_SETTINGS_CLIENT_IP_HEADER` all visitors then share one allowance, and
+ten sign-ins by anyone refuse the admin's for five minutes. Set it only to a
+header that your proxy sets itself on every request, replacing what the
+visitor sent: `Fly-Client-IP` on Fly, or in nginx a header of your own from
+`proxy_set_header X-Real-IP $remote_addr`. The page cannot check that, and a
+header the proxy passes through lets a visitor pick a new address for every
+try. What the page does check: the header must come once, hold one address,
+and arrive on a connection from a private address (`10.0.0.0/8`,
+`172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) or a loopback one. Tailscale's
+`100.64.0.0/10` is not among them. Any other
+request counts under the connection's own address, and the log says so. A
+proxy that reaches the page over the public internet is therefore not
+supported.
 
 All of the above are documented here and set in no deployment yet.
 `--host` (default `127.0.0.1`, or an IPv6 address such as `::1`) and
@@ -2081,7 +2152,8 @@ reference findings is below 1, a selected lens was NOT RUN or failed,
 a lens named by a reference finding was not run, or file coverage is
 incomplete. An extra finding, a different verdict,
 and a different severity do not fail it. A match is the same path and
-a line within five. The hand-built fixture is expected to fail the
+a line within five, and a citation more than ten lines longer than the
+reference finding's matches nothing. The hand-built fixture is expected to fail the
 gate. The reference directory holds protocol rounds from
 PRs #602–#637 and has no candidates, so the gate fails closed. Exit 2
 is a fixture that does not parse, including one that is not UTF-8 or
@@ -2100,8 +2172,8 @@ golden comment's span, never marker-word grepping. On a mixed set
 correct/incorrect attribution; on a positive-only set it reads recall.
 A finding the golden set cannot grade is named unattributed, never
 judged. Every row the scorer leaves out is named with the reason -- the
-scored slice's scope (Python first), a left-side span, no line span --
-and the per-review cost readout (dollars, tokens, wall time) comes from
+scored slice's scope (Python first), a left-side span, no line span, a
+comment made at another commit than the run reviewed -- and the per-review cost readout (dollars, tokens, wall time) comes from
 the run file's own recorded usage. Exit 2 is a run or row file that does
 not parse, or an empty `REVISION` file beside the rows (below); every
 report exits 0.
@@ -2153,8 +2225,9 @@ reservation), and `input_tokens` and `output_tokens`, the counts the
 replies reported (a call that reported none adds nothing). The vendor
 section's cover that dataset version's judge calls, a failed run's
 included. All three are `null` when no live provider
-exists. When the ceiling left the live verify step no room, `cost_usd` is
-`0.0`. The token counts are also `null` when no call reported any. The verify step
+exists. When the ceiling left the live verify step no room, or no row of a
+dataset version was annotated at the commit the run reviewed, so the live
+judge had nothing to match, `cost_usd` is `0.0`. The token counts are also `null` when no call reported any. The verify step
 feeds the golden comments
 through the quote check and the merge/verify call as if lenses had
 reported them, and scores what survives against the labels; a refused
@@ -2651,7 +2724,10 @@ are sent once, because it answers GitHub within seconds. The error that is left 
 a permission, or not serving a diff that large; a mint lost this way shows on
 the pull request as "GitHub did not answer", not as refused credentials.
 
-**CI evidence ingestion** (`gather.py`, `archive.py`). Every GitHub list
+**CI evidence ingestion** (`gather.py`, `archive.py`). Check runs and GitHub
+Actions are read; commit statuses, the older API that Jenkins and some other
+CI services report through, are not, and the evidence block says so in a note
+(#1481). Every GitHub list
 (check runs, workflow runs, the PR's commits, jobs, artifacts) follows
 `Link: rel="next"` up to 10 pages. Workflow runs listed by branch name are
 kept only at the PR's own commits (GitHub lists at most 250), so a
@@ -2957,7 +3033,12 @@ admission-class keys by name (`review_base_include:`,
 from the default branch), so a repo that narrows its admission draws no
 false note, and it skips fenced code blocks, so a policy file's
 documented example of a future key is not read as an attempt to
-configure it. The
+configure it. A known key in a form no parser reads (a leading space, a
+list bullet, a hyphen in the key, a space before the colon) is named the
+same way, and its value is not applied (#1447). The scan reads the merge
+base's copy only: it knows the default-branch keys too, but a line that is
+wrong on the default branch alone is not named, and one that was corrected
+there is still named until the branch holds the correction. The
 override is recorded in the Lens selection
 note whenever it is present, "nothing needed changing" when the picks
 already satisfy it, so an operator can tell applied-and-satisfied from
@@ -2994,11 +3075,18 @@ lockfiles, and common generated-code suffixes such as `*.min.js`,
 `*.map`, `*.pb.go`, `*_pb2.py`, `*.generated.*`, `*.snap`); a repo's own
 include and exclude patterns override it (an include match wins over the
 heuristic, an exclude match wins over an include). Patterns are
-glob-lite: `*` and `?` over letters, digits, `/`, `_`, `.`, `-` and
-space, matched case-insensitively like the risk tiers, with `*` crossing
+glob-lite: `*` and `?` over letters, digits, spaces and
+`/ _ . - @ + ( ) [ ]`, matched case-insensitively like the risk tiers, with `*` crossing
 `/` (fnmatch's semantics, so `src/**` and `src/*` name the same set);
 bracket classes are outside the grammar, and a pattern with no wildcard
-must match the whole path exactly -- write `dist/**`, not `dist/`. A
+must match the whole path exactly -- write `dist/**`, not `dist/`. An
+entry that can match no file (a leading `/` or `./`, a trailing `/`, a
+directory of the merge base without `/**`, or brackets that name nothing in
+the merge base, as in `src/*.[ch]`) is named by its position
+(#1448). The same grammar and notes hold for `review_strong_paths:`,
+`review_deep_paths:`, `review_risk_paths:` and `review_fast_paths:`; the
+first three can only raise a review's depth, so one bad entry there leaves
+the others in force. A
 pattern itself never reaches
 a model -- only the order it produces does -- and a note in the draft
 records the re-ranking, naming what each setting deprioritized (the
@@ -3238,7 +3326,8 @@ this rule: it is about files only.
   | 9 | `agentic-review` only: the source tree is outside the archive limits |
   | 10 | `agentic-review` only: a source archive is over the upload cap |
 
-  No other exit is a review result. An uncaught crash exits 1, a
+  No other exit is a review result. An error no command expected exits 11
+  with one scrubbed line on stderr that names where it was raised, a
   malformed command line exits 2 from `argparse` itself, the same code as
   the usage errors above, and a stop ends the process on SIGINT (130 in a
   shell).
@@ -4194,8 +4283,8 @@ D41 records the 2026-11-12 probe that did.
     finding represents it with every lens attribution, and a proposal is
     an annotation on the finding's line (`Merge: …`), never a deletion
     and never verdict input. A `## Synthesis merge` section names what
-    the call did; a call the review's limits refused, or a reply that
-    does not reconcile, fails the review closed — REVIEW INCOMPLETE, the
+    the call did; a call the review's limits refused, or a reply the contract
+    refuses even after one repair turn, fails the review closed — REVIEW INCOMPLETE, the
     findings stand unmerged, and the section names the cause. One entry
     that is wrong on its own is ignored, or repaired when its meaning is
     plain, and named in the section (D1287, #1376); only a reply that is
@@ -4250,7 +4339,7 @@ D41 records the 2026-11-12 probe that did.
 | `threads.py` | the pull request's existing review comments and review threads, parsed at the boundary into typed values, for the inline comments' own hygiene (issue #889): the bot's own overlapping prior comment that suppresses a repeat, and the stale-thread report's lines -- report-only, resolving nothing | no |
 | `reassess.py` | the reused settled lens's D73 re-assessment: the evidence-snapshot digest (`snapshot_digest`), the one bounded no-tools call's prompts and reply shape (`reassess_system`, `reassess_turn`, `parse_reassess_reply`, `judge`), and the effective result composed from the settled outcome plus the recorded re-assessments (`effective_outcome`) | no |
 | `verify_tools.py` | the merge call's read-only head-tree tools (D1300): `read_file`, a fixed-string `grep` and `list_files` over the head tarball the quote gate already read, run by the controller (nothing extracted to disk, no model string used as a path or regex), every result bounded and every failure a plain-text gap | no |
-| `synthesis.py` | the per-review merge/verify call (the plan's step 7, issues #822 and #823): one bounded call over the deduped findings, the review's context and the prior rounds, with read-only head-tree tools (`verify_tools.py`) for up to `ATLAS_MERGE_TOOL_TURNS` turns and a tool-less fallback; the reply's clusters and downgrade/drop dispositions validated (`parse_merge_reply`) and reconciled against the findings the controller holds (`reconcile`) — a cluster's strongest finding represents it with every lens attribution, and a downgrade or drop stays an annotation the verdict is never lowered by; a reply that does not reconcile, and a call the review's limits refuse, fail the review closed (REVIEW INCOMPLETE) with the cause named | no |
+| `synthesis.py` | the per-review merge/verify call (the plan's step 7, issues #822 and #823): one bounded call over the deduped findings, the review's context and the prior rounds, with read-only head-tree tools (`verify_tools.py`) for up to `ATLAS_MERGE_TOOL_TURNS` turns and a tool-less fallback; the reply's clusters and downgrade/drop dispositions validated (`parse_merge_reply`) and reconciled against the findings the controller holds (`reconcile`) — a cluster's strongest finding represents it with every lens attribution, and a downgrade or drop stays an annotation the verdict is never lowered by; a reply the contract refuses even after one repair turn, and a call the review's limits refuse, fail the review closed (REVIEW INCOMPLETE) with the cause named | no |
 | `attestation.py` | lens-body delivery and acknowledgement checks, attempt outcomes and lens states, the append-only attempt ledger (`AttemptLedger`), the retry-once policy (`next_step`) and the verified-findings merge a settle carries (#691, reused by D64's in-session quote repair) | writes the ledger file |
 | `lens_loop.py` | the agentic limits (the $5 reservation is D43; the other four are Brandon's provisional defaults, 2026-11-11; per-call bounds from the model; the quote-repair bound and window are D64; the shared diff prefix's share of the input room is D65; D68 adds the per-lens derivation knobs and the ceiling, and the `Derivation` record a derived limit stop reads), the `LensModel` port and its messages, tool schemas built from `bridge_args.TOOLS`, the paged lens system prompt and the shared-prefix builders (`lens_skill`, `shared_system`, `diff_prefix_for`), the spend tracker, one lens attempt (`run_attempt`) with its follow-up turns (D44's contract repair, D58's unread and no-progress nudges (the unread nudge names each file's next unread byte offset, and a continuation's chain starts where the lens stopped, D1130), D64's quote repair, and the zero-call nudge a call-less final reply earns once, D1028) | via `Bridge`, `LensModel` |
 | `repo_config.py` | the reviewed repo's merge-base `REVIEW.md` config parse (D81's S1): the D68 ceiling line, the D69 lens-preference lines and the S5 path-ranking lines (`review_path_include:`, `review_path_exclude:`, `review_generated_files:`), read bounded (`MAX_CHECKED_BYTES`, 64 KiB, not parsed cut over the bound) and fail-open with named notes; unknown `review_`-namespaced keys parse as unsupported with a named note that names the key, the condition and the default that stands and never echoes the rejected value; the file name is one constant (`REVIEW_MD`), not a design commitment; the whole-file parse is `read_repo_config`, the per-line reads its windows; the schema also carries the service's two post-window keys (`review_severity_floor:`, `review_post_verbosity:`, S3) parsed by `parse_post_config` from the default-branch text the service fetches at post time, never from the merge-base, and the S7 execution-tool allow-list proposals (`review_test_commands:`) parsed by `parse_run_proposals` from the same default-branch window | no |
@@ -4268,6 +4357,7 @@ D41 records the 2026-11-12 probe that did.
 | `ports.py` | the adapter interfaces (`GitHubReader`, `SpritesApi`, `ModelProvider`, `ReviewHarness`, `RunnerLedger`, `Clock`); the agentic `LensModel` port is in `lens_loop.py` | no |
 | `runner.py` | disposable-runner lifecycle (create → deny-all → verify → tool check → resolve interpreter → upload → unpack → tools → destroy), `probe_runner`, `run_session` (a `Session` on the same lifecycle), the one exec wrapper (`exec_argv`, minimal `env -i` environment) | via `SpritesApi` |
 | `interpreter.py` | the resolve script, `choose_python` (accepts only the pyenv-versions and `/usr/bin/python3` path shapes), `{python}` substitution, the probe-only diagnostic scripts and output summary | no |
+| `credentials.py` | the one list of environment variables that hold a credential, and `secret_values`, which the command line's, the service log's and the poster's scrubbers all read (#1389) | no |
 | `gather.py` | CI evidence labelled by SHA: check runs at the head and other PR commits, workflow runs, job logs for every ingested run's jobs, artifact contents at the head, omissions | via `GitHubReader` |
 | `ci_citations.py` | the `ci-evidence` block's citations section (issue #972, D113): the run ids and commit SHAs the PR body and the lineage commits' subjects cite that the gathered evidence does not back, extracted, judged and rendered pure; data for a lens, never a finding | no |
 | `snapshot.py` | the read-only PR snapshot builder behind the parity anchors' eval fixtures (`snapshot-build`): the anchor's lineage commits, the remarks posted before the anchor push, the CI at the retained commits with the jobs' logs, the trees as the exact tarball bytes GitHub serves, the diff, and the self-contained `history.bundle` with its `history-base.txt`; the build step's GitHub reads go through `gh api`, the fixture is committed and offline afterward | via `gh api` subprocesses and the local git |
@@ -4285,7 +4375,7 @@ D41 records the 2026-11-12 probe that did.
 | `delta.py` | the delta review a kept head's follow-up runs (#702, D83): the delta scope — what is new and the resolution gate, not a lens scope — the coordinator's per-lens re-run/reuse decision, the incremental-diff highlight block, the prior findings parsed from the round record, the carry-forward turn's pieces and the composition | GitHub (the range comparison) |
 | `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
 | `uninstall_check.py` | ask GitHub, as the App, whether an installation is gone, before the retention sweep deletes its record | GitHub (`/app`, `/app/installations/{id}`) |
-| `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
+| `service_redeliver.py` | at boot and hourly, ask GitHub to redeliver deliveries that failed (D1223) | `redelivered.json` |
 | `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
 | `service_dispatch.py` | review runs handed to worker processes through Postgres behind `ATLAS_REVIEW_DISPATCH=postgres` (D1230): the coordinator's `RemoteRunner`, the worker loop, and the run files streamed back as chunks | the `atlas_runs` and `atlas_run_chunks` tables |
 | `service_jobinputs.py` | the run inputs a worker gets from the coordinator (D1232): the resolver, the registry keyed by run token, the private `POST /inputs` listener and the worker's fetch | the coordinator's second port (`ATLAS_JOB_INPUTS_PORT`, default 8081) |

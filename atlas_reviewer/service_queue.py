@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import threading
 import time
 from collections.abc import Callable
@@ -28,7 +27,7 @@ from pathlib import Path
 from typing import Protocol
 
 from atlas_reviewer.domain import InvalidEventError, PrEvent
-from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.ledger import make_private_dirs, write_private_json
 
 
 class Enqueue(StrEnum):
@@ -1410,18 +1409,7 @@ class FileStore:
     def write(self, doc: dict[str, object]) -> None:
         path = self.path
         make_private_dirs(path.parent)
-        tmp = path.with_name(path.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(doc, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        write_private_json(path, doc)
 
 
 def _load(

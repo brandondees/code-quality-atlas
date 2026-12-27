@@ -3,6 +3,7 @@
 Majors, and the loader that refuses a bad record."""
 
 import json
+from dataclasses import replace
 from itertools import count
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from atlas_reviewer.parity_key import (
     LOST,
     PARTIAL,
     CitedFinding,
+    FindingGrades,
     KeyFinding,
     Span,
     expand_siblings,
@@ -568,6 +570,24 @@ def test_one_defect_posted_twice_counts_a_duplicate_and_merged_counts_none():
     assert grade_findings([finding], [_cite(queue, 1), _cite(queue, 2)]).duplicates == 0
 
 
+@pytest.mark.parametrize("line", [(390, 420), (353, 353)])
+def test_a_finding_whose_merged_location_took_the_key_finding_is_no_extra(line):
+    """One posted finding, one key finding recovered. Mutant: only the
+    finding's own location marks it used, which counts it as an extra Major
+    and, where its own lines overlap the key's, a duplicate of itself."""
+    key = replace(_span_finding("a", 400, 404), encloses=())
+    other = _cite("a.py", 402)
+    merged = replace(
+        _cite("a.py", line[0], end_line=line[1], severity="major"),
+        also_cited=(other,),
+    )
+    alone = grade_findings([key], [merged])
+    assert alone == FindingGrades((FOUND,), 0, 0, 0)
+    # A second posted finding on the same key finding still counts.
+    twice = grade_findings([key], [merged, _cite("a.py", 700), other])
+    assert (twice.grades, twice.extras, twice.duplicates) == ((FOUND,), 2, 1)
+
+
 def test_two_lenses_on_one_span_count_once_and_a_blocker_is_not_a_major():
     finding = _key("640-m1")
     queue = "atlas_reviewer/service_queue.py"
@@ -914,3 +934,63 @@ def test_a_sibling_inside_the_findings_own_cited_range_is_not_a_new_candidate():
 def test_sibling_credit_is_marked_and_not_independently_verified():
     (_, sibling) = expand_siblings([_noted("line 267", line=1)])
     assert (sibling.source, sibling.quote) == ("sibling", "")
+
+
+@pytest.mark.parametrize(
+    ("note", "lines"),
+    [
+        (
+            "None of the other call sites guard it: lines 40, 52, 60 share the bug",
+            {40, 52, 60},
+        ),
+        ("No other site is guarded. See lines 40 and 52", {40, 52}),
+        ("lines 10-12 and 60", {10, 11, 12, 60}),
+        ("lines 40, 52-53, and 60", {40, 52, 53, 60}),
+        ("Hits: :40, :52-90", {40, 52, 53, 54, 55, 56}),
+        ("none", set()),
+        ("Nothing beyond line 40", set()),
+        ("none found in funding.py", set()),
+        ("None in foo.py: searched lines 3, 4", set()),
+        ("none; checked lines 10, 20 and 30, all guarded", set()),
+        ("No other site. I checked foo.py:3 and lines 10-12.", set()),
+        ("none; lines 10 and 20 are guarded", set()),
+        ("none; lines 10 and 20 are already guarded.", set()),
+        ("none; lines 10 and 20 are guarded by the check above", set()),
+        ("none; guarded at lines 10 and 20", set()),
+        ("none; searched: app.py:40, app.py:52", set()),
+        ("none; checked lines 10 and 20 for the same bug", set()),
+        ("none; checked lines 10 and 20, no bugs", set()),
+        ("none; checked lines 10 and 20, nothing missing", set()),
+        ("none; checked lines 10, 20, neither has the same problem", set()),
+        ("None elsewhere; checked lines 40 and 52, both share the bug", {40, 52}),
+        ("None else; checked lines 40 and 52, which aren't guarded", {40, 52}),
+        ("None else is safe: lines 40 and 52 are never guarded", {40, 52}),
+        ("None else is safe: lines 40 and 52 aren't guarded", {40, 52}),
+        ("No other caller does it: lines 40, 52 are not yet guarded", {40, 52}),
+        ("None do: lines 40, 52 share the bug, unlike the guarded one", {40, 52}),
+        ("none unguarded; checked line 10; line 40 is not guarded", {40}),
+        ("Checked every caller, lines 40 and 52 share it", {40, 52}),
+    ],
+)
+def test_a_note_names_every_line_it_lists(note, lines):
+    """Issue #1441: a note that opened with "none" lost every line it went on
+    to name, and a number after a range was dropped."""
+    expanded = expand_siblings([_noted(note)])
+    assert {item.line for item in expanded[1:]} == lines
+    assert {item.path for item in expanded} == {_FUNDING}
+
+
+def test_a_finding_about_removed_lines_has_no_place_on_the_new_side():
+    """Issue #1441: its line numbers are the old file's, so it was credited
+    with whatever key finding sits at that number now. The same number in a
+    note is the new file's, and is a candidate of its own. Mutant: the
+    source check dropped, which grades `found` and `partial`."""
+    finding = _span_finding("a", 10, 20)
+    here = _cite("a.py", 12)
+    removed = replace(here, source="removed lines")
+    assert grade_findings([finding], [here]).grades == (FOUND,)
+    assert grade_findings([finding], [removed]).grades == (LOST,)
+    wide = replace(removed, line=5, end_line=30)
+    assert grade_findings([finding], [wide]).grades == (LOST,)
+    noted = replace(removed, siblings="line 12")
+    assert grade_findings([finding], [noted]).grades == (FOUND,)

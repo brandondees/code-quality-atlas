@@ -7,6 +7,7 @@ read bound stands. Offline: fakes only, no model, network or secret."""
 from decimal import Decimal
 from pathlib import Path
 
+from atlas_reviewer import repo_config
 from atlas_reviewer.diffs import PathRanks
 from atlas_reviewer.picker import LensPreferences
 from atlas_reviewer.repo_config import (
@@ -79,6 +80,32 @@ def test_an_unusable_ceiling_value_is_ignored_not_refused():
         assert read.value is None, raw
         assert "review_ceiling_usd" in read.note
         assert "ignored" in read.note
+
+
+def test_only_a_plain_dollar_amount_is_a_ceiling():
+    """#1449: `1E+999999` parsed, and the clamp's note was a million
+    characters long. `1_000` and full-width digits parsed as well."""
+    for raw in (
+        "1E+999999",
+        "1_000",
+        "\uff12\uff15",
+        "-1",
+        "+5",
+        "0",
+        "0.00",
+        ".",
+        "NaN",
+    ):
+        read = review_md_ceiling(
+            _tarball({"REVIEW.md": f"review_ceiling_usd: {raw}\n".encode()})
+        )
+        assert read.value is None, raw
+        assert "not a positive dollar amount" in read.note, raw
+    for raw in ("25", "25.5", "0.50", ".50", ".5", "5.", "10.000"):
+        read = review_md_ceiling(
+            _tarball({"REVIEW.md": f"review_ceiling_usd: {raw}\n".encode()})
+        )
+        assert (read.value, read.note) == (Decimal(raw), "")
 
 
 def test_an_oversized_review_md_is_not_parsed_cut():
@@ -268,6 +295,119 @@ def test_an_oversized_review_md_names_the_bound_on_both_reads():
     # out of the fragment either.
     assert config.unsupported_notes == ()
     assert MAX_CHECKED_BYTES == 64 * 1024
+
+
+def test_an_over_bound_file_names_every_merge_base_key_as_unread():
+    """#1447: six keys were in no over-bound note, so a repo that requires
+    the merge verdict's status got none, and no hint. The loop runs over the
+    module's own table, and the table with the default-branch keys is the
+    whole known set, so a new key cannot be left out of both."""
+    from atlas_reviewer.repo_config import (
+        _DEFAULT_BRANCH_KEYS,
+        _KNOWN_KEYS,
+        _MERGE_BASE_KEYS,
+    )
+
+    big = b"review_merge_verdict: on\n" + b"x" * (80 * 1024)
+    config = read_repo_config(_tarball({"REVIEW.md": big}))
+    # The whole read's text: every note the over-bound read leaves is in it.
+    notes = repr(config)
+    for key in _MERGE_BASE_KEYS:
+        assert f"{key}:" in notes, key
+    assert _MERGE_BASE_KEYS.keys() | _DEFAULT_BRANCH_KEYS == _KNOWN_KEYS
+    assert not _MERGE_BASE_KEYS.keys() & _DEFAULT_BRANCH_KEYS
+
+
+# --------------------------------------------------- near misses (#1447)
+
+
+def test_a_known_key_in_a_form_that_is_not_read_is_named():
+    """A leading space, a list bullet, a space before the colon or a hyphen
+    in the key made the line prose, so an opt-out from sending package names
+    was ignored and nothing said so. The value is still not applied."""
+    for line in (
+        " review_dependency_advisories: off",
+        "\treview_dependency_advisories: off",
+        "- review_dependency_advisories: off",
+        "  * review_dependency_advisories: off",
+        "review_dependency_advisories : off",
+        "review-dependency-advisories: off",
+    ):
+        config = read_repo_config(_tarball({"REVIEW.md": f"{line}\n".encode()}))
+        assert config.model_tier.dependency_advisories is None, line
+        assert len(config.unsupported_notes) == 1, line
+        note = config.unsupported_notes[0]
+        assert "review_dependency_advisories:" in note, line
+        assert "ignored" in note and "off" not in note, line
+
+
+def test_near_misses_share_one_note_beside_the_unsupported_keys_note():
+    text = b"- review_mode: deep\n- review_mode: quick\n review_ceiling_usd: 5\nreview_foo: 1\n"
+    near, unsupported = read_repo_config(
+        _tarball({"REVIEW.md": text})
+    ).unsupported_notes
+    assert near.count("review_mode:") == 1 and "review_ceiling_usd:" in near
+    assert "review_foo:" in unsupported and "review_mode" not in unsupported
+
+
+def test_prose_examples_and_unknown_names_are_no_near_miss():
+    """A line that starts with a backtick or a word is prose, a fenced line
+    is an example, and only a name the build carries can be a near miss."""
+    for text in (
+        "`review_mode:` picks the mode\n",
+        "Set review_mode: deep for this\n",
+        "- `review_mode: deep`\n",
+        "# review_mode: deep\n",
+        "```text\n review_mode: deep\n```\n",
+        "- review_notes: read these\n",
+        " REVIEW_MODE: deep\n",
+    ):
+        config = read_repo_config(_tarball({"REVIEW.md": text.encode()}))
+        assert config.unsupported_notes == (), text
+
+
+def test_neither_shipped_review_md_draws_a_near_miss_note():
+    root = Path(__file__).resolve().parents[2]
+    for rel in ("REVIEW.md", "templates/REVIEW.md"):
+        data = (root / rel).read_bytes()
+        assert read_repo_config(_tarball({"REVIEW.md": data})).unsupported_notes == ()
+
+
+def test_a_byte_order_mark_hides_no_first_line():
+    """#1447: some Windows editors write one, and the admission parse already
+    strips it. Every reader of the file's text does now."""
+    from atlas_reviewer.repo_config import (
+        parse_post_config,
+        parse_run_proposals,
+        parse_setup_commands,
+        parse_verify_commands,
+    )
+
+    bom = "\ufeff"
+    tarball = _tarball({"REVIEW.md": f"{bom}review_ceiling_usd: 5\n".encode()})
+    assert read_repo_config(tarball).ceiling.value == Decimal(5)
+    unknown = _tarball({"REVIEW.md": f"{bom}review_foo: 5\n".encode()})
+    assert "review_foo:" in read_repo_config(unknown).unsupported_notes[0]
+    assert parse_post_config(f"{bom}review_post_verbosity: brief").verbosity == "brief"
+    assert parse_run_proposals(f"{bom}review_test_commands: npm test").proposals
+    assert parse_setup_commands(f"{bom}review_setup_commands: npm ci").commands
+    assert parse_verify_commands(f"{bom}review_verify_commands: npm test").commands
+
+
+def test_fixed_words_are_read_without_regard_to_case():
+    """`review_mode: Deep` worked and `review_severity_floor: Major`, the
+    spelling the file's own prose uses, did not (#1447)."""
+    from atlas_reviewer.lens_contract import Severity
+    from atlas_reviewer.repo_config import parse_post_config
+
+    read = parse_post_config(
+        "review_severity_floor: Major\nreview_post_verbosity: Brief\n"
+    )
+    assert (read.floor, read.verbosity, read.notes) == (Severity.MAJOR, "brief", ())
+    ranks = review_md_path_ranks(
+        _tarball({"REVIEW.md": b"review_generated_files: Deprioritize\n"})
+    )
+    assert ranks == type(ranks)(PathRanks(generated=True), "")
 
 
 # ------------------------------------------------------- unsupported keys
@@ -601,14 +741,14 @@ def test_an_explicit_full_verbosity_is_the_default_made_plain():
 
 def test_an_unusable_floor_line_fails_open_and_is_named():
     """A floor value outside the closed set -- an unknown severity, a
-    protocol-style capitalized name, no value at all -- leaves the
+    misspelled one, no value at all -- leaves the
     default standing and is named: the key, the condition, the default
     that stands, and never the rejected value."""
     from atlas_reviewer.repo_config import parse_post_config
 
     for raw in (
         "review_severity_floor: important\n",
-        "review_severity_floor: Major\n",
+        "review_severity_floor: Majors\n",
         "review_severity_floor:\n",
         "review_severity_floor:   \n",
         "review_severity_floor: blocker\nreview_severity_floor: major\n",
@@ -687,7 +827,7 @@ def test_the_reviewed_repos_review_md_ranks_paths():
         {
             "REVIEW.md": (
                 b"# policy\n\nreview_path_include: src/**, auth/*\n"
-                b"review_path_exclude: dist/, *.min.js  # build output\n"
+                b"review_path_exclude: dist/**, *.min.js  # build output\n"
                 b"review_generated_files: deprioritize\n"
             )
         }
@@ -695,7 +835,7 @@ def test_the_reviewed_repos_review_md_ranks_paths():
     read = review_md_path_ranks(tarball)
     assert read.ranks == PathRanks(
         include=("src/**", "auth/*"),
-        exclude=("dist/", "*.min.js"),
+        exclude=("dist/**", "*.min.js"),
         generated=True,
     )
     assert read.note == ""
@@ -749,7 +889,7 @@ def test_an_unusable_ranking_line_is_ignored_not_refused():
 def test_an_unusable_ranking_note_names_each_offending_key_and_its_condition():
     """Two keys fail in one file: the note names each with its own
     condition, and the rejected values stay out of it."""
-    files = b"review_path_include: src/[a]\nreview_generated_files: sometimes\n"
+    files = b"review_path_include: src/[a-z]\nreview_generated_files: sometimes\n"
     read = review_md_path_ranks(_tarball({"REVIEW.md": files}))
     assert read.ranks is None
     assert "review_path_include:" in read.note
@@ -836,6 +976,123 @@ def test_repeated_patterns_deduplicate_in_file_order():
         _tarball({"REVIEW.md": b"review_path_include: src/**, src/**, docs/\n"})
     )
     assert read.ranks == PathRanks(include=("src/**", "docs/"))
+
+
+# ------------------------------------------------ path patterns (#1448)
+
+_DEPTH_KEYS = ("review_strong_paths", "review_deep_paths", "review_risk_paths")
+
+
+def _pattern_read(
+    key: str, value: str, path: str = "src/payments/x.py"
+) -> tuple[tuple[str, ...], str]:
+    """One path-list key's usable patterns and its note, read against a tree
+    that holds `path`."""
+    files = {"REVIEW.md": f"{key}: {value}\n".encode(), path: b""}
+    config = read_repo_config(_tarball(files))
+    if key == "review_risk_paths":
+        return config.risk.paths, config.risk.note
+    if key == "review_path_include":
+        ranks = config.ranks.ranks
+        return (ranks.include if ranks else ()), config.ranks.note
+    return getattr(config.model_tier, key.removeprefix("review_")), (
+        config.model_tier.note
+    )
+
+
+def test_a_pattern_that_can_match_no_file_is_named_by_key_and_position():
+    """The shapes a CODEOWNERS or .gitignore file uses were accepted and
+    matched nothing, so changes to the payment code were treated like any
+    other. The matching rule stays D85's; the note is new."""
+    for key in (*_DEPTH_KEYS, "review_fast_paths", "review_path_include"):
+        for shape in (
+            "/src/payments/**",
+            "./src/payments/**",
+            "src/payments/",
+            "src/payments",
+            "SRC/Payments",
+        ):
+            paths, note = _pattern_read(key, f"docs/**, {shape}")
+            assert paths == ("docs/**", shape), (key, shape)
+            assert f"entry 2 of its {key}: line" in note, (key, shape)
+            assert "can match no file" in note and shape not in note
+        for shape in ("src/payments/**", "src/payments/x.py", "Makefile"):
+            assert _pattern_read(key, shape) == ((shape,), ""), (key, shape)
+
+
+def test_framework_path_characters_stand_for_themselves():
+    from atlas_reviewer.model_tier import matching_paths
+
+    for shape, path in (
+        ("app/[slug]/**", "app/[slug]/page.tsx"),
+        ("app/[[...slug]]/*", "app/[[...slug]]/page.tsx"),
+        ("app/(auth)/**", "app/(auth)/login.tsx"),
+        ("packages/@acme/**", "packages/@acme/a.ts"),
+        ("src/+page.svelte", "src/+page.svelte"),
+    ):
+        patterns, note = _pattern_read("review_risk_paths", shape, path)
+        assert note == "", shape
+        assert matching_paths([path], patterns) == 1, shape
+        assert matching_paths(["app/s/page.tsx"], patterns) == 0, shape
+
+
+def test_a_bracket_that_names_nothing_in_the_tree_is_named():
+    """A class such as `*.[ch]` was taken as literal text, matched nothing
+    and drew no note, so the path the owner thought sensitive was not."""
+    keys = (*_DEPTH_KEYS, "review_fast_paths", "review_path_include")
+    for key in keys:
+        for shape in ("src/*.[ch]", "lib/*.[abc]", "x/[a-z0-9_]*.py"):
+            _, note = _pattern_read(key, f"docs/**, {shape}", "src/a.c")
+            assert f"entry 2 of its {key}: line is" in note, (key, shape)
+            assert shape not in note
+        for shape, path in (
+            ("app/[slug]/**", "app/[Slug]/page.tsx"),
+            ("app/[slug]*page.tsx", "app/[slug]/deep/page.tsx"),
+            ("**[id]/x.ts", "app/[id]/y.ts"),
+            ("app/[*]/**", "app/[id]/y.ts"),
+            ("a/foo]b.py", "a/foo]b.py"),
+        ):
+            assert _pattern_read(key, shape, path)[1] == "", (key, shape)
+    # The entry still applies to a folder that the change itself adds.
+    patterns, note = _pattern_read("review_risk_paths", "app/[slug]/**")
+    assert patterns == ("app/[[]slug]/**",) and "names no file or directory" in note
+
+
+def test_a_repeated_bracket_entry_is_looked_up_once(monkeypatch):
+    """4,000 copies of one entry searched the whole tree 4,000 times."""
+    looked = []
+    names = repo_config._BaseTree.names
+    monkeypatch.setattr(
+        repo_config._BaseTree,
+        "names",
+        lambda self, part: looked.append(part) or names(self, part),
+    )
+    _, note = _pattern_read("review_risk_paths", ", ".join(["app/[id]/**"] * 40))
+    assert len(looked) == 1 and "entries 1, 2, 3" in note
+
+
+def test_the_notes_of_one_line_and_of_several_do_not_run_together():
+    text = b"review_fast_paths: app/[a-z]/**\nreview_deep_paths: {x}\nreview_mode: no\n"
+    note = read_repo_config(_tarball({"REVIEW.md": text})).model_tier.note
+    assert note.count("the reviewed repo's") == 5
+    assert note.count("; the reviewed repo's") == 4
+    text = b"review_risk_paths: {x}\nreview_ci_bypass: maybe\n"
+    note = read_repo_config(_tarball({"REVIEW.md": text})).risk.note
+    assert note.count("the reviewed repo's") == 3
+    assert note.count("; the reviewed repo's") == 2
+
+
+def test_a_bad_entry_keeps_the_good_ones_only_where_a_match_adds_depth():
+    for key in _DEPTH_KEYS:
+        paths, note = _pattern_read(key, "src/payments/**, app/{id}/**, src/[a-z]*")
+        assert paths == ("src/payments/**",), key
+        assert f"entries 2, 3 of its {key}: line are each not a path pattern" in note
+        assert "{id}" not in note and "a-z" not in note
+    # A low-risk or ranking line lowers something, so it still fails whole.
+    for key in ("review_fast_paths", "review_path_include"):
+        paths, note = _pattern_read(key, "docs/**, app/{id}/**")
+        assert paths == (), key
+        assert "ignored" in note and f"entry 2 of its {key}: line" in note, key
 
 
 # ------------------------------------------------------------- wall (D1165)
@@ -984,7 +1241,7 @@ def test_an_unusable_tier_line_is_ignored_and_keeps_a_usable_path_list():
         assert read.tier is None, raw
         assert read.strong_paths == ("auth/*",)
         assert "review_model_tier:" in read.note
-        assert "standard model tier stands" in read.note
+        assert "next tier setting that applies stands" in read.note
         for echoed in ("opus", "vendor"):
             assert echoed not in read.note
 

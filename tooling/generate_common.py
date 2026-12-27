@@ -248,6 +248,19 @@ def primary_owners(manifest: Manifest) -> dict[int, str]:
     return owners
 
 
+def write_generated_md(directory: Path, files: dict[str, str]) -> None:
+    """Write `files` (name -> text) as the whole Markdown content of a
+    generator-owned directory. Any other *.md there is an orphan, such as the
+    rubric of a renamed artifact slug: nothing links it, and neither `drift`
+    nor a clean regenerate would show it (#382, #1546)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (directory / name).write_text(text, encoding="utf-8")
+    for path in directory.glob("*.md"):
+        if path.name not in files:
+            path.unlink()
+
+
 def _strip_leading_frontmatter_and_going_deeper(full: str, source: str) -> str:
     """Strips a generated SKILL.md's leading YAML frontmatter block and its
     trailing "## Going deeper" section, for reuse as a bundled reference file

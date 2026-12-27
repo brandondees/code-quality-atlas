@@ -190,7 +190,7 @@ def load_lens_script(path: Path) -> LensScript:
     re-assessment entry must parse under the re-assessment reply's shape."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LensScriptError(f"cannot read lens script {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise LensScriptError(f"lens script {path} must hold a JSON object")

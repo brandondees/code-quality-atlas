@@ -11,7 +11,7 @@ description: >-
   (brandondees/code-quality-atlas) docs/runbooks/pr-review-automation.md
   ("Model B") for when to pick this over the event-triggered design.
 argument-hint: "<repo, or comma-separated repo list> [label/author filter] — a repo scope is required, not optional. A scheduled routine sweeping a dynamically-attached repo set should read that set from its own session/system-prompt repo-scope declaration each tick and pass it through explicitly (see body) rather than omitting this argument."
-allowed-tools: Task, Skill, Read, Grep, Glob, Bash, mcp__github__list_pull_requests, mcp__github__pull_request_read, mcp__github__get_file_contents, mcp__github__get_commit, mcp__github__list_commits, mcp__github__get_me, mcp__github__update_pull_request_branch, mcp__github__add_comment_to_pending_review, mcp__github__pull_request_review_write, mcp__github__add_issue_comment, mcp__github__add_reply_to_pull_request_comment, mcp__github__resolve_review_thread
+allowed-tools: Task, Skill, Read, Grep, Glob, Bash, mcp__github__list_pull_requests, mcp__github__pull_request_read, mcp__github__issue_read, mcp__github__search_issues, mcp__github__issue_write, mcp__github__get_file_contents, mcp__github__get_commit, mcp__github__list_commits, mcp__github__get_me, mcp__github__update_pull_request_branch, mcp__github__add_comment_to_pending_review, mcp__github__pull_request_review_write, mcp__github__add_issue_comment, mcp__github__add_reply_to_pull_request_comment, mcp__github__resolve_review_thread
 ---
 
 **`allowed-tools` above is intended to cover both the top-level sweep and every
@@ -273,9 +273,19 @@ mean live contention, not staleness this pass already missed.
   reviewed**: re-review — spawn a review subagent (below).
 - **HEAD matches the last head you reviewed**: nothing to do.
 
+**Find the review command first, once per sweep, in this session.** It is a
+file of the plugin, not of the repo under review. Use
+`${CLAUDE_PLUGIN_ROOT}/commands/atlas-review-pr.md` when that path opens. When
+it does not (a web or routine session with no plugin), fetch
+`commands/atlas-review-pr.md` with `mcp__github__get_file_contents` (`owner:
+brandondees`, `repo: code-quality-atlas`, `ref: refs/heads/main`). If neither
+works, spawn no review subagent and report the actual error in step 5: a
+review written from the command's name alone is not that review.
+
 **Review subagent** (`Task` tool, the strongest model your platform offers,
-one per PR): tell it to read and follow
-`commands/atlas-review-pr.md` exactly for that specific PR, and — critically —
+one per PR): give it the absolute path that opened, or the fetched text, since
+a subagent may not have `${CLAUDE_PLUGIN_ROOT}`. Tell it to read and follow
+that command exactly for that specific PR, and — critically —
 to **re-derive the round and ack status itself from GitHub**, not trust
 anything the calling session reports, since the triage pass may be stale by
 the time it runs. It follows that command, including the restack-only

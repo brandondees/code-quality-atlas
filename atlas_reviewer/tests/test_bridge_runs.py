@@ -13,6 +13,7 @@ import base64
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from atlas_reviewer.bridge import (
     SWEEP_RUN_BOUND_S,
     SWEEP_SPEC_CHUNK_BUDGET_S,
     MutantOutcome,
+    MutationRecord,
     RunRecord,
     SessionLimits,
     Status,
@@ -59,6 +61,7 @@ from atlas_reviewer.bridge import (
     parse_sweep_baseline,
     parse_sweep_spec,
     render,
+    restage_script,
     run_bridge,
     run_probe_script,
     run_test_script,
@@ -85,6 +88,7 @@ from atlas_reviewer.bridge_staging import (
     parse_collection,
     parse_history,
     restage_stale,
+    stage_copy,
     stage_copy_steps,
 )
 from atlas_reviewer.domain import CleanupStatus, RunnerStatus
@@ -101,6 +105,7 @@ from atlas_reviewer.local_runner import LocalSprites
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import parse_run_proposals
+from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.telemetry import Telemetry
 
 from .helpers import HEAD, OLD, FakeClock, ast_with_parse, source_tarball
@@ -7241,6 +7246,114 @@ def test_every_guarded_script_declares_the_copy_a_safe_directory():
     for name, script in scripts.items():
         assert 'GIT_CONFIG_VALUE_0="*"' not in script, name
         assert "GIT_CONFIG_VALUE_0=*" not in script, name
+
+
+def _head_repository(root: Path, files: dict[str, str]) -> str:
+    """A staged repository at ``root`` whose objects are loose files; its
+    head commit's id."""
+    work = root.parent / "work"
+    for name, text in files.items():
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text(text)
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+           "GIT_DIR": str(root / "repo.git"), "GIT_WORK_TREE": str(work)}  # fmt: skip
+    work.mkdir(exist_ok=True)
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", "--bare", str(root / "repo.git")], check=True)
+    for argv in (
+        ("add", "-A"),
+        ("commit", "-q", "--allow-empty", "-m", "head"),
+    ):
+        subprocess.run(["git", *argv], cwd=work, env=env, check=True)
+    done = subprocess.run(
+        ["git", "rev-parse", "HEAD"], env=env, check=True, capture_output=True, text=True
+    )  # fmt: skip
+    return done.stdout.strip()
+
+
+def _copy_scripts(root: Path, head: str) -> dict[str, str]:
+    """Every script that runs something on a copy of the head tree."""
+    python = TrustedPython(SYSTEM_PYTHON, "3.12.3")
+    staged = Staged(
+        str(root), "/usr/bin/git", MappingProxyType({Rev.HEAD: head}),
+        pytest=python, shim_python=python,
+    )  # fmt: skip
+    limits = ToolLimits(16 * 1024, 60)
+    spec = SweepSpec("calc.py", 1, "negate-condition")
+    group = SweepGroup("calc.py", ("test_b.py",), (spec,))
+    probe = {"content": "def test_x():\n    pass\n"}
+    mutation = {"path": "calc.py", "line": 1, "operator": "negate-condition"}
+
+    def call(tool, args):
+        return validate(tool, args, frozenset(Rev))
+
+    return {
+        "bash": bash_script(staged, call("bash", {"command": "echo hi"}), limits),
+        "run_tests": run_test_script(staged, call("run_tests", {}), limits),
+        "run_probe": run_probe_script(staged, call("run_probe", probe), limits),
+        "mutate": mutate_script(staged, call("mutate", mutation), limits),
+        "collection": collection_script(
+            str(root), "/usr/bin/git", staged.scratch, head, python
+        ),
+        "sweep baseline": sweep_baseline_script(staged, group, limits),
+        "sweep spec": sweep_spec_script(staged, group, spec, limits),
+    }
+
+
+@pytest.mark.parametrize("fault", ["a missing blob", "no repository"])
+def test_a_copy_that_could_not_be_built_runs_nothing(tmp_path, fault):
+    """#1516: the staging's status was its last step's, an `echo` that
+    always works, so a copy without the failing test passed as evidence."""
+    root = tmp_path / "bridge"
+    head = _head_repository(
+        root,
+        {"calc.py": "if 1:\n    pass\n", "test_b.py": "def test_b():\n    assert 0\n"},
+    )
+    repo = root / "repo.git"
+    if fault == "no repository":
+        shutil.rmtree(repo)
+    else:
+        blob = subprocess.run(
+            ["git", f"--git-dir={repo}", "rev-parse", "HEAD:test_b.py"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
+        (repo / "objects" / blob[:2] / blob[2:]).unlink()
+    for name, script in _copy_scripts(root, head).items():
+        done = subprocess.run(
+            ["/bin/sh", "-c", script], capture_output=True, text=True, check=False
+        )
+        said = [line for line in done.stdout.splitlines() if "atlas" in line.lower()]
+        if name == "collection":
+            assert said == ["atlas-collect:-1:"], done.stdout
+        elif name.startswith("sweep"):
+            assert said == [], done.stdout
+        else:
+            (line,) = said
+            assert re.fullmatch(r"__ATLAS_STAGE__ [1-9]\d*", line), (name, line)
+
+
+def test_an_empty_head_tree_still_stages(tmp_path):
+    root = tmp_path / "bridge"
+    head = _head_repository(root, {})
+    for name in ("bash", "run_probe"):
+        script = _copy_scripts(root, head)[name]
+        done = subprocess.run(
+            ["/bin/sh", "-c", script], capture_output=True, text=True, check=False
+        )
+        assert done.stdout.startswith("__ATLAS_STAGE__ 0\n"), (name, done)
+
+
+def test_a_restaged_mutant_is_made_only_on_a_whole_copy():
+    python = TrustedPython(SYSTEM_PYTHON, "3.12.3")
+    staged = Staged(
+        "/tmp/bridge", "/usr/bin/git", MappingProxyType({Rev.HEAD: "h" * 40}),
+        pytest=python, shim_python=python,
+    )  # fmt: skip
+    mutation = MutationRecord("negate-condition", "calc.py", 1, "a", "b", "c" * 40)
+    script = restage_script(staged, mutation, UnpackLimits(), {Rev.HEAD: "0" * 64})
+    copy = stage_copy("/tmp/bridge", "/usr/bin/git", staged.scratch, "h" * 40)
+    assert f"{copy} && \\\n  ( cd /tmp/bridge/scratch/work; exec timeout" in script
 
 
 def test_guarded_env_exports_quotes_its_own_path():

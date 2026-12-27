@@ -13,6 +13,8 @@ produces."""
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+import pytest
+
 from atlas_reviewer.bridge import Status, run_bridge
 from atlas_reviewer.bridge_args import Call
 from atlas_reviewer.bridge_staging import SourceTrees
@@ -193,7 +195,46 @@ UNUSABLE_NOTE = (
 def test_an_unusable_setup_line_fails_open_to_no_setup_with_the_named_note():
     read = parse("make check && curl http://evil.example")
     assert read.commands == ()
-    assert read.notes == (UNUSABLE_NOTE,)
+    problem = "command 1, token 3: a character outside A-Z a-z 0-9 _ . + / -"
+    assert read.notes == (f"{UNUSABLE_NOTE}. The first problem is in {problem}",)
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ("", "the line: it names no command"),
+        ("npm ci,, make", "command 2: no program"),
+        ("a, b, c, d, e", "the line: more than 4 commands"),
+        ("npm ci, {python} a b c d e f g h", "command 2: more than 8 tokens"),
+        (
+            "{python} -m pip install pytest==8.1",
+            "command 1, token 5: a character outside A-Z a-z 0-9 _ . + / -",
+        ),
+        ("npm ci, {python} -m pip install -e .", "command 2, token 6: a bare . or .."),
+        ("make -C /srv/app", "command 1, token 3: an absolute path"),
+        ("/srv/app/run", "command 1, token 1: an absolute path"),
+        (
+            "make -C a/../b",
+            "command 1, token 3: too long, or not a plain relative path",
+        ),
+        ("a/../b", "command 1, token 1: not a plain relative program path"),
+        ("{python} {uv}", "command 1, token 2: {uv} can only be the program"),
+        ("npm ci, npm ci", "command 2: the same command twice"),
+    ],
+)
+def test_the_note_says_where_and_why_a_command_was_refused(value, problem):
+    """#1446: someone who wrote a version pin was told only that the line is
+    a comma-separated list. The rejected token is still not in the note."""
+    from atlas_reviewer.repo_config import parse_verify_commands
+
+    for read in (
+        parse(value),
+        parse_verify_commands(f"review_verify_commands: {value}\n"),
+    ):
+        assert read.commands == ()
+        assert read.notes[0].endswith(f"The first problem is in {problem}"), value
+        for token in ("pytest==8.1", "/srv", "a/../b"):
+            assert token not in read.notes[0]
 
 
 def test_a_second_setup_line_fails_open_to_no_setup():

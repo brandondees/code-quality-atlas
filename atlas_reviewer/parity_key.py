@@ -20,11 +20,12 @@ import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
 from atlas_reviewer.eval_harness import EvalFormatError
+from atlas_reviewer.quotes import QuoteSource
 
 KEY_DIR = Path(__file__).resolve().parent / "fixtures" / "parity-key"
 BODY = "pull_request.body"
@@ -145,14 +146,59 @@ class CitedFinding:
     defect shape turned up -- or `None` when the run file omitted it. The
     grader reads it through `expand_siblings`: a line the note names in
     the finding's file is a candidate of its own."""
+    also_cited: tuple[CitedFinding, ...] = ()
+    """The locations of the findings the merge step folded into this one,
+    each quote-checked under its own id (the draft's "Also cited", D1210).
+    Empty for a run file recorded before the field existed."""
+
+    @property
+    def places(self) -> tuple[CitedFinding, ...]:
+        """Everywhere the finding was verified: itself, then each location
+        it also cites. One posted finding, however many places it has."""
+        return (self, *self.also_cited)
+
+    @property
+    def head_span(self) -> tuple[int | None, int | None]:
+        """The finding's lines in the reviewed tree, which is what every
+        reference span names. A quote of removed lines has none: its numbers
+        are the old file's (#1441)."""
+        if self.source == QuoteSource.REMOVED.value:
+            return None, None
+        return self.line, self.end_line
 
 
-_SIBLING_NONE = re.compile(r"^\W*(none|no (other|further)|nothing)\b", re.IGNORECASE)
-_SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")
-_SIBLING_LINE_RANGE = re.compile(r"\blines?\s+(\d+)\s*[-\u2013]\s*(\d+)")
-_SIBLING_LINE = re.compile(
-    r"(?:\blines?\s+|(?<![\w./-]):)(\d+(?:\s*(?:,|and)\s*:?\d+)*)"
+# The clause a note opens with when the sweep found nothing: a line inside it
+# ("none beyond line 267") names no sibling, and one after it does (#1441),
+# unless its own clause says where the sweep looked or what is safe.
+_SIBLING_NONE = re.compile(r"\W*(?:none|no (?:other|further)|nothing)\b", re.IGNORECASE)
+_SIBLING_CLAUSE = re.compile(r"[:;.](?=\s)")
+_LOOKED = r"\b(?:checked|searched|swept|scanned|reviewed|read|looked)\b"
+# "searched: app.py:40, app.py:52" is one clause.
+_SIBLING_LOOKED_LABEL = re.compile(rf"({_LOOKED}):(?=\s)", re.IGNORECASE)
+_SIBLING_LOOKED = re.compile(
+    rf"^\W*(?:(?:i|we|also|only)\s+)?{_LOOKED}"
+    # "checked lines 40 and 52, both share the bug" names two siblings, and
+    # "checked lines 40 and 52 for the same bug" or ", no bugs" none.
+    r"(?!(?:(?!\b(?:for|no|none|nothing|neither)\b).)*\b(?:same|shares?|bugs?|broken|unguarded|missing|lacks?"
+    r"|fails?|(?:not|never)\s+(?:yet\s+)?guarded|(?:is|are)n['\u2019]t\s+guarded)\b)"
+    # "lines 10 and 20 are guarded", and never "are never guarded".
+    r"|^(?!.*(?:\b(?:not|never|none|neither|nor|no)\b|n['\u2019]t\b))"
+    r".*(?:\b(?:all|both|each|is|are)(?:\s+\w+)?\s+|^\W*)"
+    r"guarded(?:\s+(?:by|at|in|with)\b.*)?\W*$",
+    re.IGNORECASE | re.DOTALL,
 )
+_SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")
+_SIBLING_RANGE = re.compile(r"(\d+)(?:\s*[-\u2013]\s*(\d+))?")
+_SIBLING_LINES = re.compile(
+    r"(?:\blines?\s+|(?<![\w./-]):)"
+    rf"({_SIBLING_RANGE.pattern}(?:\s*(?:,\s*and\b|,|and\b)\s*:?{_SIBLING_RANGE.pattern})*)"
+)
+
+
+def _five(span: Sequence[str | None]) -> range:
+    """A range's first five lines, or the one line of a bare number."""
+    start = int(span[0] or 0)
+    return range(start, min(int(span[1] or start), start + 4) + 1)
 
 
 def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
@@ -161,8 +207,10 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
     A sibling inherits the finding's severity, verification, and lens, and
     carries ``source`` "sibling". ``path:line`` names a line in that path;
     a bare ``line N``, ``lines N, M`` or ``:N`` names one in the finding's
-    own file; ``lines A-B`` and ``path:A-B`` name up to five lines. A note
-    that opens with "none" adds nothing, and a line inside the finding's
+    own file; a range, such as ``lines A-B`` or ``path:A-B``, names up to
+    five lines, also inside a list. In a note that opens "none", that clause
+    adds nothing, nor does a later one that says where the sweep looked
+    ("checked lines 10, 20") or what is guarded. A line inside the finding's
     own cited range is not repeated. This reads free text, so a note that
     names a line it did not mean to cite adds an extra, which the gate
     never fails on. A sibling inherits ``verified`` from its finding but
@@ -173,30 +221,28 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
     """
     expanded = list(candidates)
     for item in candidates:
-        note = item.siblings
-        if not note or _SIBLING_NONE.match(note):
+        if not item.siblings:
             continue
+        note = item.siblings
+        if _SIBLING_NONE.match(note):
+            note = _SIBLING_LOOKED_LABEL.sub(r"\1", note)
+            clauses = _SIBLING_CLAUSE.split(note)[1:]
+            note = "; ".join(c for c in clauses if not _SIBLING_LOOKED.search(c))
         seen: set[tuple[str, int]] = set()
         hits: list[tuple[str, int]] = []
-        for match in _SIBLING_LINE_RANGE.finditer(note):
-            first, last = int(match.group(1)), int(match.group(2))
-            hits.extend((item.path, n) for n in range(first, min(last, first + 4) + 1))
-        note = _SIBLING_LINE_RANGE.sub(" ", note)
+
         for match in _SIBLING_PATH_LINE.finditer(note):
-            first = int(match.group(2))
-            last = int(match.group(3) or first)
-            hits.extend(
-                (match.group(1), n) for n in range(first, min(last, first + 4) + 1)
-            )
-        bare = _SIBLING_PATH_LINE.sub(" ", note)
-        for match in _SIBLING_LINE.finditer(bare):
-            hits.extend(
-                (item.path, int(number))
-                for number in re.findall(r"\d+", match.group(1))
-            )
+            hits.extend((match.group(1), n) for n in _five(match.group(2, 3)))
+        for match in _SIBLING_LINES.finditer(_SIBLING_PATH_LINE.sub(" ", note)):
+            for spans in _SIBLING_RANGE.finditer(match.group(1)):
+                hits.extend((item.path, n) for n in _five(spans.groups()))
+        own_start, own_end = item.head_span
         for path, line in hits:
-            own = item.line is not None and path == item.path
-            if own and item.line <= line <= (item.end_line or item.line):  # type: ignore[operator]
+            if (
+                path == item.path
+                and own_start is not None
+                and own_start <= line <= (own_end or own_start)
+            ):
                 continue
             if line < 1 or (path, line) in seen:
                 continue
@@ -487,20 +533,31 @@ def grade_findings(
     verified citation that sits inside the defect span. A citation of the
     whole function overlaps and is partial. ``extra_majors`` counts unused
     majors only, in any capitalization. ``duplicates`` counts unused
-    candidates that cite a key finding another candidate already took.
+    candidates that cite a key finding another candidate already took. A
+    location a merged finding also cites is a candidate too, and never an
+    extra or a duplicate: the finding that carries it is the one posted. That
+    finding is used, and so neither one itself, when such a location is.
     """
-    candidates = expand_siblings(candidates)
+    posted = expand_siblings(candidates)
+    # The findings themselves come first in `posted`, in their own order.
+    merged = [(i, place) for i, f in enumerate(candidates) for place in f.also_cited]
+    candidates = [*posted, *(place for _owner, place in merged)]
     used: set[int] = set()
     grades = [LOST for _finding in findings]
     _assign(findings, candidates, grades, used, FOUND, _is_found)
     _assign(findings, candidates, grades, used, PARTIAL, _is_partial)
-    unused = [
-        candidates[index] for index in range(len(candidates)) if index not in used
-    ]
+    used |= {
+        owner for at, (owner, _place) in enumerate(merged, len(posted)) if at in used
+    }
+    unused = [item for index, item in enumerate(posted) if index not in used]
     majors = sum(_rank(item) == _RANK["major"] for item in unused)
     taken = [finding for finding, grade in zip(findings, grades) if grade != LOST]
     duplicates = sum(
-        any(_is_found(f, item) or _is_partial(f, item) for f in taken)
+        any(
+            _is_found(f, place) or _is_partial(f, place)
+            for f in taken
+            for place in item.places
+        )
         for item in unused
     )
     return FindingGrades(tuple(grades), len(unused), majors, duplicates)
@@ -586,7 +643,7 @@ def span_contains(
 def _contains(span: Span, candidate: CitedFinding) -> bool:
     if not _overlaps(span, candidate):
         return False
-    return span_contains(span, candidate.path, candidate.line, candidate.end_line)
+    return span_contains(span, candidate.path, *candidate.head_span)
 
 
 def _overlaps_any(spans: Sequence[Span], candidate: CitedFinding) -> bool:
@@ -594,13 +651,14 @@ def _overlaps_any(spans: Sequence[Span], candidate: CitedFinding) -> bool:
 
 
 def _overlaps(span: Span, candidate: CitedFinding) -> bool:
-    if span.path != candidate.path or span.line_start is None or candidate.line is None:
+    line, end = candidate.head_span
+    if span.path != candidate.path or span.line_start is None or line is None:
         return False
-    cand_end = candidate.line if candidate.end_line is None else candidate.end_line
-    if cand_end < candidate.line:
+    cand_end = line if end is None else end
+    if cand_end < line:
         return False
     return span.line_start - SPAN_SLACK <= cand_end and (
-        candidate.line <= cast(int, span.line_end) + SPAN_SLACK
+        line <= cast(int, span.line_end) + SPAN_SLACK
     )
 
 
@@ -903,8 +961,10 @@ _CANDIDATE_KEYS = frozenset(
         "message",
         "source",
         "siblings",
+        "also_cited",
     }
 )
+_ALSO_CITED_KEYS = frozenset({"id", "path", "line", "end_line", "message", "source"})
 
 
 def load_runs(path: Path) -> tuple[ParityRun, ...]:
@@ -996,10 +1056,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
     quote = body.get("quote")
     if not isinstance(quote, str):
         raise EvalFormatError(f"{name} quote must be a string")
-    line = _optional_line(body.get("line"), f"{name} line")
-    end = _optional_line(body.get("end_line"), f"{name} end_line")
-    if end is not None and (line is None or end < line):
-        raise EvalFormatError(f"{name} end_line must be at or after line")
+    line, end = _line_range(body, name)
     lens_value = body.get("lens")
     lens = None if lens_value is None else _text(lens_value, f"{name} lens")
     confidence = _optional_confidence(body, "confidence", name)
@@ -1011,7 +1068,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
     siblings = (
         None if siblings_value is None else _text(siblings_value, f"{name} siblings")
     )
-    return CitedFinding(
+    finding = CitedFinding(
         _text(body.get("path"), f"{name} path"),
         quote,
         severity,
@@ -1024,6 +1081,49 @@ def _candidate(value: object, name: str) -> CitedFinding:
         source,
         siblings,
     )
+    return replace(finding, also_cited=_also_cited(body, finding, name))
+
+
+def _line_range(body: Mapping[str, object], name: str) -> tuple[int | None, int | None]:
+    line = _optional_line(body.get("line"), f"{name} line")
+    end = _optional_line(body.get("end_line"), f"{name} end_line")
+    if end is not None and (line is None or end < line):
+        raise EvalFormatError(f"{name} end_line must be at or after line")
+    return line, end
+
+
+def _also_cited(
+    body: Mapping[str, object], finding: CitedFinding, name: str
+) -> tuple[CitedFinding, ...]:
+    """The finding's `also_cited` entries: optional, so a run file from
+    before the field loads. An entry has no severity, lens or verified flag
+    of its own: a merge joins findings of one standing (D1287)."""
+    raw = body.get("also_cited", [])
+    if not isinstance(raw, list):
+        raise EvalFormatError(f"{name} also_cited must be a list")
+    places = []
+    for index, value in enumerate(raw):
+        where = f"{name} also_cited[{index}]"
+        entry = _object(value, where)
+        _unknown(entry, _ALSO_CITED_KEYS, where)
+        _text(entry.get("id"), f"{where} id")
+        line, end = _line_range(entry, where)
+        source = entry.get("source")
+        places.append(
+            CitedFinding(
+                _text(entry.get("path"), f"{where} path"),
+                "",
+                finding.severity,
+                finding.verified,
+                line,
+                end,
+                finding.lens,
+                finding.confidence,
+                _text(entry.get("message"), f"{where} message"),
+                None if source is None else _text(source, f"{where} source"),
+            )
+        )
+    return tuple(places)
 
 
 def _json_files(path: Path, kind: str) -> list[Path]:

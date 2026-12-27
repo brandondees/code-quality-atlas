@@ -25,6 +25,7 @@ the exact data it was computed from.
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
 from pathlib import Path
 from typing import Protocol
@@ -121,7 +122,10 @@ def fetch_dataset(
     version, not per directory -- ``v1.json`` and ``v2.json`` can
     coexist in one scratch directory, and a second fetch of a version
     that is already there reuses it only through the caller's own
-    decision to reuse the directory's file. All three files are
+    decision to reuse the directory's file. The directory has one revision
+    marker, so a version fetched at another revision than today's pin, or
+    with no marker, refuses the fetch: it would be reported at the pin too.
+    All three files are
     downloaded, and the annotation file parsed, before any is written,
     so a fetch that fails partway leaves the directory untouched rather
     than half-complete."""
@@ -131,6 +135,7 @@ def fetch_dataset(
             f"{path} already holds {version}; use a fresh scratch directory "
             "or score the file that is there"
         )
+    _check_destination(dest)
     getter = reader if reader is not None else UrlReader()
     payload = _download(getter, resolve_url(version, _data_name(version)))
     try:
@@ -142,7 +147,6 @@ def fetch_dataset(
     alongside = {
         name: _download(getter, resolve_url(version, name)) for name in _KEEP_ALONGSIDE
     }
-    dest.mkdir(parents=True, exist_ok=True)
     # The companions and the revision marker are written first, and the
     # annotation last: the annotation file is the one the overwrite
     # refusal keys on -- the published artifact -- so a failed companion
@@ -151,6 +155,7 @@ def fetch_dataset(
     # error, and leaves nothing published: the annotation goes out
     # last, after the companions and the marker.
     try:
+        dest.mkdir(parents=True, exist_ok=True)
         for name, body in alongside.items():
             (dest / name).write_bytes(body)
         (dest / _REVISION_FILE).write_text(f"{REVISION}\n", encoding="utf-8")
@@ -160,6 +165,28 @@ def fetch_dataset(
             f"the {version} annotation file could not be written to {dest}: {exc}"
         ) from exc
     return path
+
+
+def _check_destination(dest: Path) -> None:
+    """Refuse, before the download, a destination that cannot be a
+    directory, or one whose rows the new marker would relabel."""
+    existing = dest
+    while not os.path.lexists(existing):
+        existing = existing.parent
+    if not existing.is_dir():
+        raise EvalFormatError(f"{dest} cannot be a directory: {existing} is not one")
+    held = [f"{name}.json" for name in VERSIONS if (dest / f"{name}.json").is_file()]
+    if not held:
+        return
+    try:
+        marked = (dest / _REVISION_FILE).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        marked = ""
+    if marked != REVISION:
+        raise EvalFormatError(
+            f"{dest} holds {', '.join(held)} at revision {marked or 'unknown'}, and "
+            f"this fetch is pinned to {REVISION}: use a fresh scratch directory"
+        )
 
 
 def supplied_revision(rows_dir: Path) -> str:

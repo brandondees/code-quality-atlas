@@ -13,7 +13,8 @@ This module only converts. A recorded run (the eval-run run file's
 shape, loaded by `parity_key.load_run`) is matched to its benchmark
 pull request by head commit in the benchmark's own corpus manifest,
 since the run file records the head but not the repository or base.
-Only verified findings are exported, one entry per finding. A finding
+Only verified findings are exported, one entry per finding, and one for
+each location a merged finding also cites. A finding
 the format cannot carry is not exported and is named with its reason:
 no line span (the format requires one), a quote verified on removed
 lines (its span is on the base side, and the format's spans are head
@@ -138,7 +139,12 @@ def load_fixture_heads(
         raise EvalFormatError(f"fixtures are not a directory: {path}")
     wanted: dict[str, set[str]] = {}
     for run in runs:
-        paths = {f.path.removeprefix("./") for f in run.findings if _whole_file(f)}
+        paths = {
+            place.path.removeprefix("./")
+            for finding in run.findings
+            for place in finding.places
+            if _whole_file(place)
+        }
         if paths:
             wanted.setdefault(run.head_sha, set()).update(paths)
     heads: dict[str, HeadFiles] = {}
@@ -196,7 +202,8 @@ def export_run(
         )
     findings: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    for index, finding in enumerate(run.findings):
+    cited = [(i, place) for i, f in enumerate(run.findings) for place in f.places]
+    for index, finding in cited:
         carried = _carried(finding, head)
         if isinstance(carried, str):
             skipped.append({"finding": index, "path": finding.path, "reason": carried})

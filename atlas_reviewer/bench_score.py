@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from atlas_reviewer.aacr import skip_reason
-from atlas_reviewer.bench_key import CORRECT, BenchRow, hits
+from atlas_reviewer.bench_key import CORRECT, BenchRow, hits, other_head_reason, ratio
 from atlas_reviewer.parity_key import CitedFinding, ParityRun
 
 GATE_POLICY = "none -- external benchmark results never gate a merge"
@@ -106,8 +106,8 @@ def score_run(run: BenchRun, rows: Sequence[BenchRow], version: str) -> dict[str
             # set's precision is not a zero. Recall is row-based: a
             # golden is covered when at least one finding sits inside
             # it, however many findings did.
-            "precision_on_graded": _ratio(len(correct_hits), graded),
-            "recall_on_correct": _ratio(correct_covered, len(correct)),
+            "precision_on_graded": ratio(len(correct_hits), graded),
+            "recall_on_correct": ratio(correct_covered, len(correct)),
         },
         "rows_scored": [row.row_id for row in in_scope],
         "rows_skipped": [
@@ -198,12 +198,7 @@ def _split_rows(
     in_scope: list[BenchRow] = []
     skipped: list[tuple[BenchRow, str]] = []
     for row in rows:
-        reason = skip_reason(row)
-        if reason is None and row.head_commit and row.head_commit != run.head_sha:
-            reason = (
-                f"the golden was annotated at {row.head_commit}, the run "
-                f"reviewed {run.head_sha}"
-            )
+        reason = skip_reason(row) or other_head_reason(row, run.head_sha)
         if reason is None:
             in_scope.append(row)
         else:
@@ -214,7 +209,8 @@ def _split_rows(
 def _grade(
     rows: Sequence[BenchRow], findings: Sequence[CitedFinding]
 ) -> tuple[tuple[int, ...], int]:
-    """One label's grade: every verified finding whose span sits inside
+    """One label's grade: every verified finding whose span, or a span it
+    also cites, sits inside
     any of the label's golden spans is a hit on that label -- several
     findings inside one golden are several hits, not one -- and a
     golden with at least one hit is covered, which is what recall
@@ -230,7 +226,7 @@ def _grade(
             index
             for index, finding in enumerate(findings)
             if finding.verified
-            and hits(row, finding.path, finding.line, finding.end_line)
+            and any(hits(row, p.path, *p.head_span) for p in finding.places)
         ]
         if row_hits:
             covered += 1
@@ -245,12 +241,6 @@ def _unattributed(
 ) -> int:
     claimed = set(correct_hits) | set(incorrect_hits)
     return len(findings) - len(claimed)
-
-
-def _ratio(numerator: int, denominator: int) -> float | None:
-    if denominator == 0:
-        return None
-    return round(numerator / denominator, 4)
 
 
 def _mean(values: Sequence[float]) -> float | None:

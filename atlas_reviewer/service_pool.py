@@ -16,7 +16,8 @@ runs, so neither is a setting here.
 
 The scaler is advisory. A start that fails is logged and tried again at
 the next wake; a run no worker claims still fails at the claim wait
-(D1230), exactly as with no scaler.
+(D1230), exactly as with no scaler. While workers are busy with other runs
+that wait does not count (#1522).
 """
 
 from __future__ import annotations
@@ -138,6 +139,21 @@ class PoolScaler:
         self._short: tuple[int, int] | None = None
         self._thread_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+
+    def compare(self, concurrency: int) -> None:
+        """Name a service that reviews more at once than the pool has
+        Machines: the reviews past that number wait for one (#1522)."""
+        try:
+            size = len(self._api.machines())
+        except PoolError as exc:
+            self._log(f"atlas-reviewer: the worker pool was not sized: {exc}")
+            return
+        if concurrency > size:
+            self._log(
+                f"atlas-reviewer: ATLAS_REVIEW_CONCURRENCY is {concurrency} and the"
+                f" worker pool has {size} Machine(s): a review past the"
+                f" first {size} waits until a worker is free"
+            )
 
     def nudge(self) -> None:
         """`wake` on a background thread, so the caller (a run's poll
