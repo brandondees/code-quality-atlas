@@ -2213,3 +2213,47 @@ def test_no_test_module_calls_load_manifest_with_a_bare_relative_path():
         "bare CWD-relative load_manifest(...) call(s) found -- anchor on "
         f"ROOT instead, the same fix applied for #390/#409/#438: {offenders}"
     )
+
+
+# --- the identity rules the router, synthesizer and pre-pass share ---
+
+from tooling.manifest import Prepass
+
+
+def _identity_manifest(section: str, name: str, description: str) -> Manifest:
+    return Manifest(
+        "v0.2",
+        [_skill(picker="p")],
+        router=Router(name=name, description=description, routes=[])
+        if section == "router"
+        else None,
+        synthesizer=_synth(name=name, description=description, tensions=[])
+        if section == "synthesizer"
+        else None,
+        prepass=Prepass(name, description, [], [], [], [])
+        if section == "prepass"
+        else None,
+    )
+
+
+@pytest.mark.parametrize("section", ["router", "synthesizer", "prepass"])
+@pytest.mark.parametrize(
+    "name",
+    ["Bad Name", "x" * 65, "hunting-silent-failures"],
+    ids=["bad", "long", "dup"],
+)
+def test_one_off_skill_name_must_be_valid_and_unused(section, name):
+    with pytest.raises(
+        ValidationError, match=f"^{section}: invalid or duplicate name '{name}'$"
+    ):
+        validate(_identity_manifest(section, name, "d"))
+
+
+@pytest.mark.parametrize("section", ["router", "synthesizer", "prepass"])
+@pytest.mark.parametrize("description", ["", "x" * 1025], ids=["empty", "long"])
+def test_one_off_skill_description_must_be_bounded(section, description):
+    with pytest.raises(
+        ValidationError,
+        match=f"^{section}: description must be non-empty and <=1024 chars$",
+    ):
+        validate(_identity_manifest(section, "one-off", description))

@@ -24,7 +24,7 @@ class Source:
         # research section with no error, rather than the loud, actionable
         # ValidationError every other malformed manifest field gets (see the
         # identical isinstance(..., bool) guard already applied to Skill.wave
-        # and Skill.eval_min in _load_skills, for the exact same reason).
+        # and Skill.eval_min in _load_skill_scalars, for the exact same reason).
         if not isinstance(self.category, int) or isinstance(self.category, bool):
             # ValueError, not TypeError, so _load_skills's existing `except
             # ValueError` wraps this into a ValidationError prefixed with
@@ -398,11 +398,21 @@ def _validate_skills(manifest: Manifest, docs_root: str) -> set[str]:
     return seen
 
 
+def _validate_section_identity(
+    section: str, name: str, description: str, seen: set[str]
+) -> None:
+    """The name and description rules of a one-off generated skill (router,
+    synthesizer, pre-pass), which share the lenses' namespace."""
+    if not _NAME_RE.match(name) or len(name) > 64 or name in seen:
+        raise ValidationError(f"{section}: invalid or duplicate name {name!r}")
+    if not description or len(description) > 1024:
+        raise ValidationError(
+            f"{section}: description must be non-empty and <=1024 chars"
+        )
+
+
 def _validate_router_identity(r: Router, seen: set[str]) -> None:
-    if not _NAME_RE.match(r.name) or len(r.name) > 64 or r.name in seen:
-        raise ValidationError(f"router: invalid or duplicate name {r.name!r}")
-    if not r.description or len(r.description) > 1024:
-        raise ValidationError("router: description must be non-empty and <=1024 chars")
+    _validate_section_identity("router", r.name, r.description, seen)
     if len(r.body) > 1024:
         raise ValidationError("router: body must be <=1024 chars")
 
@@ -464,12 +474,7 @@ def _validate_synthesizer(manifest: Manifest, seen: set[str]) -> None:
     if manifest.synthesizer is None:
         return
     sy = manifest.synthesizer
-    if not _NAME_RE.match(sy.name) or len(sy.name) > 64 or sy.name in seen:
-        raise ValidationError(f"synthesizer: invalid or duplicate name {sy.name!r}")
-    if not sy.description or len(sy.description) > 1024:
-        raise ValidationError(
-            "synthesizer: description must be non-empty and <=1024 chars"
-        )
+    _validate_section_identity("synthesizer", sy.name, sy.description, seen)
     if len(sy.severity_order) < 2:
         raise ValidationError("synthesizer: severity_order needs at least two levels")
     if len(sy.severity_order) != len(set(sy.severity_order)):
@@ -493,10 +498,7 @@ def _validate_synthesizer(manifest: Manifest, seen: set[str]) -> None:
 
 
 def _validate_prepass_identity(p: Prepass, seen: set[str]) -> None:
-    if not _NAME_RE.match(p.name) or len(p.name) > 64 or p.name in seen:
-        raise ValidationError(f"prepass: invalid or duplicate name {p.name!r}")
-    if not p.description or len(p.description) > 1024:
-        raise ValidationError("prepass: description must be non-empty and <=1024 chars")
+    _validate_section_identity("prepass", p.name, p.description, seen)
     if len(p.body) > 1024:
         raise ValidationError("prepass: body must be <=1024 chars")
 
@@ -854,24 +856,9 @@ def _optional_str_list(mapping: dict, key: str, where: str) -> list[str] | None:
     rather than normalizing to `[]` — for a field whose absence is itself
     meaningful (`Route.shapes`: `None` means "defaults to `['diff']`",
     distinct from an explicit, empty list)."""
-    if not isinstance(mapping, dict):
-        raise ValidationError(
-            f"{where}: must be a mapping, got {type(mapping).__name__}"
-        )
-    value = mapping.get(key)
-    if value is None:
+    if isinstance(mapping, dict) and mapping.get(key) is None:
         return None
-    if not isinstance(value, list):
-        raise ValidationError(
-            f"{where}: {key!r} must be a list, got {type(value).__name__}"
-        )
-    for item in value:
-        if not isinstance(item, str):
-            raise ValidationError(
-                f"{where}: every {key!r} entry must be a string, "
-                f"got {type(item).__name__} ({item!r})"
-            )
-    return list(value)
+    return _str_list(mapping, key, where)
 
 
 def _load_skill_scalars(s: dict, i: int) -> tuple[int, int | None, bool]:
@@ -906,6 +893,79 @@ def _load_skill_scalars(s: dict, i: int) -> tuple[int, int | None, bool]:
     return wave, eval_min, design
 
 
+def _load_built_from(raw_built: object, i: int) -> list[Source]:
+    if not isinstance(raw_built, list):
+        raise ValidationError(
+            f"skill #{i}: 'built_from' must be a list, got {type(raw_built).__name__}"
+        )
+    built = []
+    for b in raw_built:
+        # A built_from entry that isn't a mapping (e.g. a bare string
+        # or YAML null) would otherwise reach `b["category"]` below and
+        # raise an unwrapped TypeError ("string indices must be
+        # integers" / "'NoneType' object is not subscriptable") instead
+        # of a clear ValidationError -- the same malformed-input shape
+        # drift.py's check_drift was hardened against for its own
+        # built_from parse (issue #555), just one layer earlier, at
+        # manifest-load time.
+        if not isinstance(b, dict):
+            raise ValidationError(
+                f"skill #{i}: built_from entry must be a mapping, "
+                f"got {type(b).__name__} ({b!r})"
+            )
+        # A non-string/null `source` (e.g. `source: 5` or `source:
+        # null`) would otherwise reach Source.__post_init__'s `"#" not
+        # in self.source` check and raise an unwrapped TypeError
+        # ("argument of type 'int'/'NoneType' is not iterable")
+        # instead -- the sibling shape to the non-mapping check above.
+        if "source" in b and not isinstance(b["source"], str):
+            raise ValidationError(
+                f"skill #{i}: built_from entry 'source' must be a "
+                f"string, got {type(b['source']).__name__}"
+            )
+        built.append(Source(category=b["category"], source=b["source"]))
+    return built
+
+
+def _load_artifacts(s: dict, i: int) -> list[Artifact]:
+    artifacts = []
+    for a in _list_field(s, "artifacts", f"skill #{i}"):
+        # An artifacts entry that isn't a mapping (e.g. YAML null)
+        # would otherwise reach `a["rubric"]` below and raise an
+        # unwrapped TypeError ("'NoneType' object is not
+        # subscriptable") instead of a clear ValidationError -- the
+        # same malformed-input shape as the built_from guard above,
+        # just for the artifacts list.
+        if not isinstance(a, dict):
+            raise ValidationError(
+                f"skill #{i}: artifact entry must be a mapping, "
+                f"got {type(a).__name__} ({a!r})"
+            )
+        rubric = a["rubric"]
+        # Same bool-is-a-subtype-of-int gotcha as Source.category above:
+        # an unguarded `rubric` would let `rubric: true` silently match
+        # category 1 in _validate_skill_artifacts's `in built_cats` check
+        # instead of raising. Checked here (the parse boundary) rather
+        # than in the plain Artifact dataclass, mirroring how `wave`/
+        # `eval_min` are validated in _load_skill_scalars.
+        if not isinstance(rubric, int) or isinstance(rubric, bool):
+            raise ValidationError(
+                f"skill #{i}: artifact rubric must be an integer, "
+                f"got {type(rubric).__name__}"
+            )
+        artifacts.append(
+            Artifact(
+                name=_prose(a, "name", f"skill #{i} artifact"),
+                detect=_prose(a, "detect", f"skill #{i} artifact"),
+                rubric=rubric,
+                slug=_prose(
+                    a, "slug", f"skill #{i} artifact", null_ok=True, strip=False
+                ),
+            )
+        )
+    return artifacts
+
+
 def _load_skills(data: dict, path: str) -> list[Skill]:
     if not isinstance(data["skills"], list):
         raise ValidationError(
@@ -918,73 +978,8 @@ def _load_skills(data: dict, path: str) -> list[Skill]:
                 f"skill #{i}: must be a mapping, got {type(s).__name__}"
             )
         try:
-            raw_built = s["built_from"]
-            if not isinstance(raw_built, list):
-                raise ValidationError(
-                    f"skill #{i}: 'built_from' must be a list, "
-                    f"got {type(raw_built).__name__}"
-                )
-            built = []
-            for b in raw_built:
-                # A built_from entry that isn't a mapping (e.g. a bare string
-                # or YAML null) would otherwise reach `b["category"]` below and
-                # raise an unwrapped TypeError ("string indices must be
-                # integers" / "'NoneType' object is not subscriptable") instead
-                # of a clear ValidationError -- the same malformed-input shape
-                # drift.py's check_drift was hardened against for its own
-                # built_from parse (issue #555), just one layer earlier, at
-                # manifest-load time.
-                if not isinstance(b, dict):
-                    raise ValidationError(
-                        f"skill #{i}: built_from entry must be a mapping, "
-                        f"got {type(b).__name__} ({b!r})"
-                    )
-                # A non-string/null `source` (e.g. `source: 5` or `source:
-                # null`) would otherwise reach Source.__post_init__'s `"#" not
-                # in self.source` check and raise an unwrapped TypeError
-                # ("argument of type 'int'/'NoneType' is not iterable")
-                # instead -- the sibling shape to the non-mapping check above.
-                if "source" in b and not isinstance(b["source"], str):
-                    raise ValidationError(
-                        f"skill #{i}: built_from entry 'source' must be a "
-                        f"string, got {type(b['source']).__name__}"
-                    )
-                built.append(Source(category=b["category"], source=b["source"]))
-            artifacts = []
-            for a in _list_field(s, "artifacts", f"skill #{i}"):
-                # An artifacts entry that isn't a mapping (e.g. YAML null)
-                # would otherwise reach `a["rubric"]` below and raise an
-                # unwrapped TypeError ("'NoneType' object is not
-                # subscriptable") instead of a clear ValidationError -- the
-                # same malformed-input shape as the built_from guard above,
-                # just for the artifacts list.
-                if not isinstance(a, dict):
-                    raise ValidationError(
-                        f"skill #{i}: artifact entry must be a mapping, "
-                        f"got {type(a).__name__} ({a!r})"
-                    )
-                rubric = a["rubric"]
-                # Same bool-is-a-subtype-of-int gotcha as Source.category above:
-                # an unguarded `rubric` would let `rubric: true` silently match
-                # category 1 in _validate_skill_artifacts's `in built_cats` check
-                # instead of raising. Checked here (the parse boundary) rather
-                # than in the plain Artifact dataclass, mirroring how `wave`/
-                # `eval_min` are validated in this same function.
-                if not isinstance(rubric, int) or isinstance(rubric, bool):
-                    raise ValidationError(
-                        f"skill #{i}: artifact rubric must be an integer, "
-                        f"got {type(rubric).__name__}"
-                    )
-                artifacts.append(
-                    Artifact(
-                        name=_prose(a, "name", f"skill #{i} artifact"),
-                        detect=_prose(a, "detect", f"skill #{i} artifact"),
-                        rubric=rubric,
-                        slug=_prose(
-                            a, "slug", f"skill #{i} artifact", null_ok=True, strip=False
-                        ),
-                    )
-                )
+            built = _load_built_from(s["built_from"], i)
+            artifacts = _load_artifacts(s, i)
             wave, eval_min, design = _load_skill_scalars(s, i)
             skills.append(
                 Skill(
@@ -1123,45 +1118,38 @@ def _load_synthesizer(data: dict) -> Synthesizer | None:
 def _load_modes(data: dict, path: str) -> list[Mode]:
     modes: list[Mode] = []
     for i, raw_mode in enumerate(_list_field(data, "modes", path)):
+        where = f"modes[{i}] in {path}"
         try:
             modes.append(
                 Mode(
-                    name=_prose(raw_mode, "name", f"modes[{i}] in {path}", strip=False),
-                    breadth=_prose(
-                        raw_mode, "breadth", f"modes[{i}] in {path}", null_ok=True
-                    ),
-                    floor=_prose(raw_mode, "floor", f"modes[{i}] in {path}"),
-                    triggers=_str_list(raw_mode, "triggers", f"modes[{i}] in {path}"),
-                    note=_prose(
-                        raw_mode, "note", f"modes[{i}] in {path}", required=False
-                    ),
-                    lenses=_str_list(raw_mode, "lenses", f"modes[{i}] in {path}"),
+                    name=_prose(raw_mode, "name", where, strip=False),
+                    breadth=_prose(raw_mode, "breadth", where, null_ok=True),
+                    floor=_prose(raw_mode, "floor", where),
+                    triggers=_str_list(raw_mode, "triggers", where),
+                    note=_prose(raw_mode, "note", where, required=False),
+                    lenses=_str_list(raw_mode, "lenses", where),
                     repo_breadth=_prose(
-                        raw_mode,
-                        "repo_breadth",
-                        f"modes[{i}] in {path}",
-                        required=False,
+                        raw_mode, "repo_breadth", where, required=False
                     ),
-                    repo_note=_prose(
-                        raw_mode, "repo_note", f"modes[{i}] in {path}", required=False
-                    ),
+                    repo_note=_prose(raw_mode, "repo_note", where, required=False),
                 )
             )
         except (KeyError, TypeError) as e:
-            raise ValidationError(f"modes[{i}] in {path}: malformed mode ({e})") from e
+            raise ValidationError(f"{where}: malformed mode ({e})") from e
     return modes
 
 
 def _load_entrypoints(data: dict, path: str) -> list[Entrypoint]:
     entrypoints: list[Entrypoint] = []
     for i, raw_ep in enumerate(_list_field(data, "entrypoints", path)):
+        where = f"entrypoints[{i}] in {path}"
         try:
             shapes = raw_ep["shapes"]
             if not isinstance(shapes, list) or not all(
                 isinstance(x, str) for x in shapes
             ):
                 raise ValidationError(
-                    f"entrypoints[{i}] in {path}: 'shapes' must be a list of strings "
+                    f"{where}: 'shapes' must be a list of strings "
                     f"(got {shapes!r}) — use 'shapes: [diff]', not 'shapes: diff'"
                 )
             include_design = raw_ep.get("include_design", False)
@@ -1170,38 +1158,23 @@ def _load_entrypoints(data: dict, path: str) -> list[Entrypoint]:
             # entrypoint's membership the opposite way from what the author
             # wrote, instead of raising the same malformed-field ValidationError
             # every other boolean-shaped manifest field gets (see the sibling
-            # 'design' guard added to _load_skills above for the identical gap).
+            # 'design' guard in _load_skill_scalars above for the identical gap).
             if not isinstance(include_design, bool):
                 raise ValidationError(
-                    f"entrypoints[{i}] in {path}: 'include_design' must be a "
+                    f"{where}: 'include_design' must be a "
                     f"boolean, got {type(include_design).__name__}"
                 )
             entrypoints.append(
                 Entrypoint(
-                    name=_prose(
-                        raw_ep,
-                        "name",
-                        f"entrypoints[{i}] in {path}",
-                        null_ok=True,
-                        strip=False,
-                    ),
-                    description=_prose(
-                        raw_ep,
-                        "description",
-                        f"entrypoints[{i}] in {path}",
-                        null_ok=True,
-                    ),
+                    name=_prose(raw_ep, "name", where, null_ok=True, strip=False),
+                    description=_prose(raw_ep, "description", where, null_ok=True),
                     shapes=list(shapes),
                     include_design=include_design,
-                    body=_prose(
-                        raw_ep, "body", f"entrypoints[{i}] in {path}", required=False
-                    ),
+                    body=_prose(raw_ep, "body", where, required=False),
                 )
             )
         except (KeyError, TypeError) as e:
-            raise ValidationError(
-                f"entrypoints[{i}] in {path}: malformed entrypoint ({e})"
-            ) from e
+            raise ValidationError(f"{where}: malformed entrypoint ({e})") from e
     return entrypoints
 
 
