@@ -3048,6 +3048,72 @@ def test_a_rejected_inline_comment_retries_once_as_body_only(tmp_path):
     assert poster.post(EVENT, _inline_report(PLACED, UNPLACED)) is True
 
 
+class _Refusing(GitHub):
+    """GitHub, refusing one read or the first review with comments."""
+
+    def __init__(self, step: str, status: int) -> None:
+        super().__init__(diff=SERVICE_DIFF)
+        self.step, self.status = step, status
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        steps = {
+            "diff-read": headers.get("Accept") == "application/vnd.github.diff",
+            "prior-comments": url.endswith("/comments?per_page=100"),
+            "review-threads": url.endswith("/graphql"),
+            "inline-refused": bool(body) and bool(json.loads(body).get("comments")),
+        }
+        if steps[self.step]:
+            return HttpResponse(self.status, {}, b"SECRET-MARKER")
+        return super().request(method, url, headers, body, timeout_s, max_bytes)
+
+
+@pytest.mark.parametrize(
+    ("step", "status"),
+    [
+        ("diff-read", 406),
+        ("prior-comments", 500),
+        ("review-threads", 502),
+        ("inline-refused", 422),
+    ],
+)
+def test_a_post_that_loses_an_inline_feature_says_so_once(
+    tmp_path, capsys, step, status
+):
+    """#1385: the review still posts, so nothing else shows the feature is
+    off."""
+    poster, github = _poster(tmp_path, _Refusing(step, status))
+    assert poster.post(EVENT, _inline_report(PLACED, UNPLACED)) is False
+    assert len(github.reviews) == 1
+    err = capsys.readouterr().err
+    (line,) = [x for x in err.splitlines() if "inline comments degraded" in x]
+    assert f": {step} " in line and f" http={status} " in line
+    assert f"repo={REPO} pr=7 sha={SHA[:12]}" in line
+    assert ("dropped=1" in line) == (step == "inline-refused")
+    assert "SECRET-MARKER" not in err
+
+
+def test_a_read_that_never_answers_is_named_without_its_text(tmp_path, capsys):
+    class Down(_Refusing):
+        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+            if headers.get("Accept") == "application/vnd.github.diff":
+                raise OSError("SECRET-MARKER")
+            return super().request(method, url, headers, body, timeout_s, max_bytes)
+
+    poster, github = _poster(tmp_path, Down("inline-refused", 422))
+    poster.post(EVENT, _inline_report(PLACED))
+    assert len(github.reviews) == 1
+    err = capsys.readouterr().err
+    assert "degraded: diff-read " in err and "http=" not in err
+    assert "SECRET-MARKER" not in err
+
+
+@pytest.mark.parametrize("findings", [(), (PLACED,), (UNPLACED,)])
+def test_a_healthy_post_logs_no_degradation(tmp_path, capsys, findings):
+    poster, _ = _poster(tmp_path, GitHub(diff=SERVICE_DIFF))
+    poster.post(EVENT, _inline_report(*findings))
+    assert "degraded" not in capsys.readouterr().err
+
+
 def test_a_review_rejected_without_comments_is_not_retried(tmp_path):
     github = GitHub(post_status=422, diff=SERVICE_DIFF)
     poster, _ = _poster(tmp_path, github)

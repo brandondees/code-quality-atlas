@@ -398,12 +398,9 @@ CONTROL_RETRY_MAX_S = 8.0
 # it gives up and the runner fails -- a brownout worth waiting out is
 # waited out, and one worth re-provisioning is handed to the coordinator's
 # fresh runner sooner than minutes would. Every wait is bounded by the
-# review's remaining deadline first. The exec path runs these waits while
-# holding the lock the keepalive refreshes through: the refresh runs
-# every REFRESH_S (60s) against a hold expiry of about five minutes and
-# a stuck refresh holding the lock at most its own 15s budget, so a
-# schedule that delays one refresh by at most its 45s plus that 15s
-# budget still lands the next refresh minutes inside the hold's expiry.
+# review's remaining deadline first. A 429's Retry-After can make a wait
+# much longer (up to 120s each), so the exec path lets go of the lock the
+# keepalive refreshes through while it waits (#1514).
 VERDICT_RETRIES = 6
 VERDICT_BACKOFF_BASE_S = 1.0
 VERDICT_BACKOFF_CAP_S = 15.0
@@ -3756,14 +3753,9 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
     non-idempotent exec never retries here. The deadline bounds the loop,
     checked before and after every wait, and each attempt gets its own
     window from what is left."""
-    # The schedule's own waits are spent while holding the exec lock the
-    # keepalive refreshes through: the refresh runs every REFRESH_S (60s)
-    # against a hold expiry of about five minutes, and a stuck refresh
-    # holds the lock at most its own 15s budget (HOLD_BUDGET_S). The
-    # verdict schedule's whole 45s of waits delays at most one refresh
-    # by that much, so the next refresh still lands minutes inside the
-    # hold's expiry; a schedule that grows past that margin must re-check
-    # these numbers before it lands here.
+    # Each attempt holds the exec lock the keepalive refreshes through; the
+    # waits between them do not. Six honored Retry-After waits come to 12
+    # minutes, and the hold expires five after its last refresh (#1514).
     if not step.idempotent:
         return _exec_once(run, step)
     return _retry_losses(
@@ -3777,9 +3769,15 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
 
 
 def _exec_once(run: _Run, step: _Exec) -> bytes:
-    """One attempt of an exec: its own window from what the deadline has
-    left, the first-frame window grown by a stdin body's floor-rate send
-    time, and the send recorded in the run's events."""
+    """One attempt of an exec, alone on this runner while it lasts: its own
+    window from what the deadline has left, the first-frame window grown by a
+    stdin body's floor-rate send time, and the send recorded in the run's
+    events."""
+    with run.exec_lock:
+        return _exec_attempt(run, step)
+
+
+def _exec_attempt(run: _Run, step: _Exec) -> bytes:
     left = run.deadline.check(step.purpose)
     timeout = left if step.budget_s is None else min(left, step.budget_s)
     # The first-frame window covers the exec's whole exchange up to
@@ -4311,14 +4309,14 @@ def _detached_wait(
 
 
 def _exec(run: _Run, step: _Exec) -> tuple[int | None, str]:
-    """One exec at a time on this runner. The lens keepalive refreshes from
-    its own thread, and a tool call must not share the stream with it. An
+    """One exec at a time on this runner (`_exec_once` takes the lock). The
+    lens keepalive refreshes from its own thread, and a tool call must not
+    share the stream with it. An
     exec budgeted past the gateway window (`_is_detached`) runs launched-
     and-polled instead, and takes the lock per request only."""
     if _is_detached(step):
         return _exec_detached(run, step)
-    with run.exec_lock:
-        return parse_exit(strip_start(decode_exec_output(_raw_exec(run, step))))
+    return parse_exit(strip_start(decode_exec_output(_raw_exec(run, step))))
 
 
 Availability = dict[str, bool] | ExecFailed

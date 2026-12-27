@@ -329,7 +329,7 @@ def test_a_boot_step_that_fails_leaves_no_thread_behind(tmp_path, _workers):
 def test_a_stop_signal_during_the_boot_drains_and_exits(
     tmp_path, _workers, monkeypatch
 ):
-    def interrupted(*args):
+    def interrupted(*args, **kwargs):
         raise KeyboardInterrupt
 
     before = _lasting_threads()
@@ -503,3 +503,17 @@ def test_wait_idle_main_exits_0_and_refuses_bad_arguments(monkeypatch):
     with pytest.raises(SystemExit) as zero:
         service_wait_idle.main(["--url", URL, "--timeout", "0"])
     assert zero.value.code == 2
+
+
+def test_the_redelivery_passes_stop_with_the_service(tmp_path, _workers, monkeypatch):
+    """#1524: the passes repeat, so the service has to end them."""
+    given: list[threading.Event] = []
+
+    def interrupted(*args, stop):
+        given.append(stop)
+        assert not stop.is_set()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(service_module, "start_redelivery", interrupted)
+    assert _boot(tmp_path) == 0
+    assert given[0].is_set()

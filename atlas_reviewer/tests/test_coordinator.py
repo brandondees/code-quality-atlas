@@ -3,6 +3,7 @@
 bridge (`LocalSprites`), a scripted model, verification and the draft. No
 model, Sprite or GitHub call is made."""
 
+import itertools
 import json
 import re
 import sys
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from atlas_reviewer import coordinator
 from atlas_reviewer.attestation import (
     AttemptLedger,
     AttemptOutcome,
@@ -87,6 +89,7 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.service_run import section
 from atlas_reviewer.source_archive import UnpackLimits
+from atlas_reviewer.sprite_gate import SpriteQueueExhausted
 from atlas_reviewer.sprites_api import parse_retry_after
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
 from atlas_reviewer.tool_model import OpenRouterLensModel
@@ -4559,6 +4562,121 @@ def test_the_single_lens_reprovision_s_unverified_delete_still_blocks(
     assert "sweep --runner" in draft
 
 
+@pytest.mark.parametrize("second", ["refused", "queued out", "halted"])
+def test_an_unverified_delete_is_named_once_without_a_second_runner(
+    tmp_path, monkeypatch, second
+):
+    """#1507: an outage that fails the upload, the delete and the next create
+    dropped the first runner's report, so its Sprite, still up and billed,
+    was named nowhere. With no second create tried it was named twice."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    nonces = itertools.chain(["aaaa"], (f"{n:04x}" for n in itertools.count()))
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(nonces))
+    spends: list[Spend] = []
+    note = coordinator._re_provision_note
+
+    def failed(*args):
+        if second == "halted":
+            spends[0].halt("model key out of credit")
+        return note(*args)
+
+    provisioned = coordinator._provisioned_report
+
+    def seen(*args, **kwargs):
+        spends.append(kwargs["spend"])
+        return provisioned(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "_re_provision_note", failed)
+    monkeypatch.setattr(coordinator, "_provisioned_report", seen)
+
+    class Outage(UnverifiedFirstDelete):
+        def create(self, name):
+            if not name.endswith("-aaaa"):
+                if second == "queued out":
+                    raise SpriteQueueExhausted("no slot in time")
+                raise RefusedError("Sprites HTTP 409 for POST /v1/sprites")
+            super().create(name)
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=Outage(),
+    )  # fmt: skip
+    assert result.lenses[0].state is LensState.NOT_RUN
+    left = [r.runner_name for r in result.runners if r.runner_name.endswith("-aaaa")]
+    assert len(left) == 1
+    draft = render_draft(result, Redactor())
+    assert f"Runner delete NOT verified for `{left[0]}`" in draft
+    assert not result.coverage_complete
+    line = next(x for x in draft.splitlines() if x.startswith(f"- L1 {LENS}"))
+    assert ("; re-provision skipped: " in line) == (second == "halted")
+    assert ("; re-provisioned: " in line) == (second != "halted")
+
+
+@pytest.mark.parametrize("deleted", [True, False])
+def test_a_continuation_recovers_a_lens_whose_re_provision_was_refused(
+    tmp_path, monkeypatch, deleted
+):
+    """The kept report of the first runner (#1507) must not hold back a
+    review whose lens then read everything on a fresh Sprite. Its Sprite
+    that may still be up does."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    nonces = itertools.chain(["aaaa"], (f"{n:04x}" for n in itertools.count()))
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(nonces))
+
+    class Outage(RefusedWriteOnce if deleted else UnverifiedFirstDelete):
+        creates = 0
+
+        def create(self, name):
+            self.creates += 1
+            if self.creates == 2:
+                raise RefusedError("Sprites HTTP 409 for POST /v1/sprites")
+            super().create(name)
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=Outage(),
+    )  # fmt: skip
+    states = [lens.state for lens in result.lenses]
+    assert states == [LensState.NOT_RUN, LensState.CLEAN]
+    assert result.runners[0].status is RunnerStatus.FAILED
+    assert result.coverage_complete is deleted
+    assert result.event is (ReviewEvent.APPROVE if deleted else ReviewEvent.COMMENT)
+
+
+def test_what_the_first_runner_masked_outlives_a_refused_re_provision(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    secret = object()
+
+    class Session(coordinator._Session):
+        def __init__(self):
+            super().__init__(secrets=[secret])
+
+        def flagged(self):
+            return ("flagged",)
+
+    class Outage(RefusedWriteOnce):
+        def create(self, name):
+            if any(call[0] == "create" for call in self.calls):
+                raise RefusedError("Sprites HTTP 409 for POST /v1/sprites")
+            super().create(name)
+
+    kept = []
+    refused = coordinator._refused_lens_run
+
+    def seen(*args):
+        kept.append(refused(*args))
+        return replace(kept[-1], secrets=[], flagged=())
+
+    monkeypatch.setattr(coordinator, "_Session", Session)
+    monkeypatch.setattr(coordinator, "_refused_lens_run", seen)
+    _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]), sprites=Outage()
+    )
+    assert (kept[0].secrets, kept[0].flagged) == ([secret], ("flagged",))
+
+
 def test_the_not_run_line_names_the_refused_re_provision(tmp_path, monkeypatch):
     """The re-provision's own create was refused: the lens is NOT RUN and
     its line still names the re-provision, in wording true of what
@@ -5460,6 +5578,13 @@ def test_a_base_failure_repeated_by_the_fallbacks_is_bounded_to_one_round(
     assert {e.fields["lens"] for e in skipped} == set(PLAN)
     continued = [e for e in telemetry.events if e.step == "continuation skipped"]
     assert {e.fields["lens"] for e in continued} == set(PLAN)
+    # Each lens's one runner is listed once (#1507), and its line does not
+    # say that it was provisioned again.
+    names = [report.runner_name for report in result.runners]
+    assert len(names) == len(set(names)) == len(PLAN)
+    draft = render_draft(result, Redactor())
+    assert draft.count("; re-provision skipped: ") == len(PLAN)
+    assert "re-provisioned" not in draft
 
 
 def test_a_repeated_fallback_failure_trips_the_breaker_and_bounds_the_rounds(

@@ -109,6 +109,12 @@ MIGRATIONS: tuple[tuple[int, str | tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        # The lenses an earlier run of the head finished (#1526). NULL from a
+        # coordinator of before this column, which refuses the file back.
+        3,
+        "ALTER TABLE atlas_runs ADD COLUMN IF NOT EXISTS lens_ledger bytea",
+    ),
 )
 
 
