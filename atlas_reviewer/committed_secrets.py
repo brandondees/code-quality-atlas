@@ -10,13 +10,10 @@ is removed from the diff, and no finding carries the matched value.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 
-from atlas_reviewer.diffs import split_files
+from atlas_reviewer.diffs import HUNK_HEADER, split_files
 from atlas_reviewer.redact import detect_secrets
-
-_HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 @dataclass(frozen=True)
@@ -61,9 +58,9 @@ def _file_lines(text: str) -> list[tuple[str, int | None]]:
     old = new = 0
     in_hunk = False
     for line in text.split("\n"):
-        hunk = _HUNK.match(line)
+        hunk = HUNK_HEADER.match(line)
         if hunk:
-            old, new, in_hunk = int(hunk.group(1)), int(hunk.group(2)), True
+            old, new, in_hunk = int(hunk["old"]), int(hunk["new"]), True
             out.append(("header", None))
         elif not in_hunk or line.startswith("\\"):
             out.append(("header", None))

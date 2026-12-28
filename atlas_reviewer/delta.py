@@ -79,6 +79,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from atlas_reviewer.attestation import CheckedFinding
+from atlas_reviewer.diffs import HUNK_HEADER
 from atlas_reviewer.domain import Omission, PrEvent
 from atlas_reviewer.head_change import COMPARE_FILES_CAP, diverged, range_paths
 from atlas_reviewer.lens_contract import (
@@ -588,9 +589,6 @@ def _range_moves(compare: Json) -> Mapping[str, FileMove]:
     return moves
 
 
-_HUNK_SPANS = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-
-
 def _patch_hunks(patch: str) -> tuple[_Hunk, ...] | None:
     """The patch's hunks, or None when it holds none or one whose lines do
     not match its header's counts: a cut patch moves nothing."""
@@ -598,15 +596,15 @@ def _patch_hunks(patch: str) -> tuple[_Hunk, ...] | None:
     lines = iter(patch.split("\n"))
     line = next(lines, None)
     while line is not None:
-        header = _HUNK_SPANS.match(line)
+        header = HUNK_HEADER.match(line)
         line = next(lines, None)
         if header is None:
             continue
-        count = int(header[2] or 1)
-        added = int(header[4] or 1)
+        count = int(header["old_count"] or 1)
+        added = int(header["new_count"] or 1)
         # A side with no lines names the line before it.
-        first = old = int(header[1]) + (count == 0)
-        new = int(header[3]) + (added == 0)
+        first = old = int(header["old"]) + (count == 0)
+        new = int(header["new"]) + (added == 0)
         old_end, new_end = old + count, new + added
         kept: dict[int, int] = {}
         while line is not None and (old < old_end or new < new_end):

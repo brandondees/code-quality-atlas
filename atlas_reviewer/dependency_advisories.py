@@ -49,7 +49,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from atlas_reviewer.diffs import is_requirements_file, split_files
+from atlas_reviewer.diffs import HUNK_HEADER, is_requirements_file, split_files
 from atlas_reviewer.http import StreamingTransport, StreamWindow
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
@@ -89,7 +89,6 @@ one over an unrated one."""
 ID_CHARS = 60
 FIXED_CHARS = 40
 MAX_ALIASES = 10
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _REQ = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*"
     r"([A-Za-z0-9!+_-]+(?:\.[A-Za-z0-9!+_-]+)*)(?=[\s;,]|$)"
@@ -205,9 +204,9 @@ def _new_side(text: str) -> list[tuple[bool, str, int]]:
     new = 0
     in_hunk = False
     for raw in text.split("\n"):
-        hunk = _HUNK.match(raw)
+        hunk = HUNK_HEADER.match(raw)
         if hunk:
-            new, in_hunk = int(hunk.group(1)), True
+            new, in_hunk = int(hunk["new"]), True
             out.append((False, raw[hunk.end() :].strip(), 0))
         elif in_hunk and not raw.startswith(("\\", "-")):
             out.append((raw.startswith("+"), raw[1:], new))
