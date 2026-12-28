@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # tooling/generate_common.py
 """Helpers shared by the generate_skill / generate_router / generate_synthesizer /
-generate_collapsed modules: SKILL.md and reference-file assembly,
-table-cell escaping, the diff/repo/decision/artifact scope line, depth-mode rendering, and category
-ownership. Split out of tooling/generate.py so each generation concern's edits
-land in the file that owns it.
+generate_collapsed modules: SKILL.md and reference-file assembly, table-cell
+escaping, the diff/repo/decision/artifact scope line, depth-mode rendering, and
+category ownership. Split out of tooling/generate.py so each generation concern's
+edits land in the file that owns it.
 
 The leading underscore on names here (`_KIND_TITLE`, `_escape_table_cell`,
 `_TOOLING_PREAMBLE`, `_scope_line`) marks them internal to skill generation,
