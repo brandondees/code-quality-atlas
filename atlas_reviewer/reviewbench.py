@@ -45,7 +45,12 @@ from typing import Any
 
 from atlas_reviewer.eval_harness import EvalFormatError
 from atlas_reviewer.parity_key import CitedFinding, ParityRun, load_run
-from atlas_reviewer.quotes import MIN_FRAGMENT_CHARS, QuoteSource, read_sources
+from atlas_reviewer.quotes import (
+    QuoteSource,
+    _fragment_of,
+    _squash,
+    read_sources,
+)
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -366,13 +371,7 @@ def _quote_span(quote: str | None, lines: tuple[str, ...]) -> tuple[int, int] | 
         return None
     squashed = [_squash(line) for line in lines]
     if len(wanted) == 1:
-        fragment = wanted[0]
-        long_enough = len(fragment.replace(" ", "")) >= MIN_FRAGMENT_CHARS
-        hits = [
-            i
-            for i, line in enumerate(squashed)
-            if line == fragment or (long_enough and fragment in line)
-        ]
+        hits = [i for i, line in enumerate(squashed) if _fragment_of(wanted[0], line)]
     else:
         size = len(wanted)
         hits = [
@@ -383,10 +382,6 @@ def _quote_span(quote: str | None, lines: tuple[str, ...]) -> tuple[int, int] | 
     if len(hits) != 1:
         return None
     return hits[0] + 1, hits[0] + len(wanted)
-
-
-def _squash(line: str) -> str:
-    return " ".join(line.split())
 
 
 def _pull(value: object, name: str) -> CorpusPull:
