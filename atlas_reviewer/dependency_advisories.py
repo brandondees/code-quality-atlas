@@ -124,6 +124,9 @@ _HASHED = re.compile(r'hash\s*=\s*"sha256:')
 _FOREIGN = re.compile(r"^(?:\[package\.source\]|(?:url|path|git|editable)\s*=)")
 """poetry.lock's `[package.source]` table, or pdm.lock's own `url`, `path`,
 `git` or `editable` key: a package from somewhere other than the index."""
+_OTHER_SERVER = re.compile(r'\burl\s*=\s*"(?!https://files\.pythonhosted\.org/)')
+"""On a hashed file's line: `pdm lock --static-urls` writes the file's
+address, and this one is not PyPI's."""
 _NEXT_PACKAGE = re.compile(r"^\[\[package\]\]|^\[metadata\]")
 _NPM_PUBLIC = re.compile(
     r'^\s*"resolved"\s*:\s*"https://registry\.(?:npmjs\.org|yarnpkg\.com)/'
@@ -420,22 +423,26 @@ def _whole_block_pins(
     These files name a registry package by omission (no `[package.source]`
     table, no `url`/`path`/`git` key), and a URL or file package can list
     hashed files too, so a package is sent only when its whole block is in
-    the hunk: from its `name` line to the next `[[package]]` or
+    the hunk: from its `[[package]]` header to the next `[[package]]` or
     `[metadata]` header, or to the end of a new file, with a hashed file
     and no foreign source. One whose block the hunk cuts, or that lists no
-    hashed file, is held, unless the part in view shows a foreign source."""
+    hashed file, is held, unless the part in view shows a foreign source.
+    pdm.lock names a private index only in the file addresses that
+    `--static-urls` adds, so without them its package is sent (D1321)."""
     public: list[tuple[str, str, int]] = []
     held: list[tuple[str, str, int]] = []
     pending: list[tuple[str, str, int]] = []
     current = ""
-    hashed = foreign = False
+    opened = hashed = foreign = False
 
     def end(whole: bool) -> None:
-        nonlocal current
+        nonlocal current, opened, hashed, foreign
         if not foreign:
-            (public if whole and hashed else held).extend(pending)
+            (public if opened and whole and hashed else held).extend(pending)
         pending.clear()
+        # TOML keys have no order: a source above the `name` line counts too.
         current = ""
+        opened = hashed = foreign = False
 
     for added, raw, n in lines:
         line = raw.strip()
@@ -443,12 +450,14 @@ def _whole_block_pins(
             end(whole=False)
         elif _NEXT_PACKAGE.match(line):
             end(whole=True)
+            opened = True
         elif _FOREIGN.match(line):
             foreign = True
         elif _HASHED.search(line):
             hashed = True
+            foreign = foreign or _OTHER_SERVER.search(line) is not None
         elif (m := _TOML_NAME.match(line)) and not current:
-            current, hashed, foreign = m.group(1), False, False
+            current = m.group(1)
         elif added and current and (m := _TOML_VERSION.match(line)):
             pending.append((current, m.group(1), n))
     end(whole=whole_file)

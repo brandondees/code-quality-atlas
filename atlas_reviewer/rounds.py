@@ -577,7 +577,10 @@ def _parse(line: str) -> RoundRecord | None:
         return None
     # A damaged list of either kind reads as absent, for the reason below.
     decisions = _strings(data.get("decisions")) or ()
-    attributions = _strings(data.get("attributions")) or ()
+    attributions = _strings(data.get("attributions", []))
+    # So does a non-empty attribution list that is not parallel to the findings.
+    if attributions and len(attributions) != len(findings):
+        attributions = None
     # `clean_lenses` absent reads as None (a record from before the
     # field); present-but-malformed reads as absent too, falling back to
     # the lens list, because refusing the whole record over a damaged
@@ -604,6 +607,11 @@ def _parse(line: str) -> RoundRecord | None:
     # A damaged dropped list can't say which lens to run again, so every
     # lens of the round is taken as having dropped one: they all run again.
     dropped = _strings(data.get("dropped_lenses", []))
+    # The same goes for damaged attributions: the findings stay, but a reused
+    # lens could not tell which of them are its own to check again. With no
+    # clean list either, the lens list would stand in for it, so it is empty.
+    if attributions is None:
+        attributions, clean_lenses, dropped = (), (), None
     if dropped is None:
         dropped = tuple(
             name.strip() for name in data["lens"].split(",") if name.strip()
