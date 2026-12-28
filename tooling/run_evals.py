@@ -498,7 +498,7 @@ def _positive_int(value: str) -> int:
     return n
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="run-evals")
     ap.add_argument("--skill", required=True)
     ap.add_argument("--skills-root", default="skills")
@@ -549,13 +549,46 @@ def main(argv: list[str] | None = None) -> int:
         "generation cut off by either is treated as a hard failure, never "
         "graded as a real answer",
     )
+    return ap
+
+
+def _print_runs(model: str, runs: list[ScenarioRun]) -> None:
+    for i, r in enumerate(runs, 1):
+        print(f"\n{'=' * 72}\nSCENARIO {i}")
+        print(f"QUERY:\n{r.query}\n")
+        if r.error is not None:
+            print(f"--- {model} REQUEST FAILED ---\n{r.error}\n")
+        else:
+            print(f"--- {model} RESPONSE ---\n{r.response}\n")
+        print("EXPECTED BEHAVIOR:")
+        for b in r.expected_behavior:
+            print(f"  - {b}")
+
+
+def _report_failures(runs: list[ScenarioRun]) -> int:
+    """Name the scenarios that failed to run and return the exit status."""
+    # `is not None`, not truthiness: `error` is the presence flag, and an
+    # empty-message exception would make a failed scenario read as a clean
+    # one — the exact silent-failure this guard exists to prevent.
+    failed = [i for i, r in enumerate(runs, 1) if r.error is not None]
+    if not failed:
+        return 0
+    # Non-zero so a partial run can't be graded as if it were complete —
+    # the failed scenarios' empty responses look exactly like "no findings".
+    print(f"\n{len(failed)}/{len(runs)} scenarios FAILED to run: {failed}")
+    print("This run is incomplete — do not grade it as a model result.")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_parser()
     args = ap.parse_args(argv)
 
     if args.api != "ollama" and args.num_ctx is not None:
         # An explicit `None` default (like --think's) distinguishes "the
         # user passed --num-ctx" from "the untouched default applies" --
-        # a concrete int default here would silently accept
-        # `--num-ctx <the current OLLAMA_NUM_CTX value>` as if it were the
+        # a concrete int default for it in `_build_parser` would silently
+        # accept `--num-ctx <the current OLLAMA_NUM_CTX value>` as if it were the
         # untouched default, defeating this very check for the one value
         # that value happens to coincide with (round-1 review finding).
         # OLLAMA_NUM_CTX has no OpenAI-compatible equivalent request field at
@@ -599,28 +632,8 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         max_tokens=args.max_tokens,
     )
-    for i, r in enumerate(runs, 1):
-        print(f"\n{'=' * 72}\nSCENARIO {i}")
-        print(f"QUERY:\n{r.query}\n")
-        if r.error is not None:
-            print(f"--- {args.model} REQUEST FAILED ---\n{r.error}\n")
-        else:
-            print(f"--- {args.model} RESPONSE ---\n{r.response}\n")
-        print("EXPECTED BEHAVIOR:")
-        for b in r.expected_behavior:
-            print(f"  - {b}")
-
-    # `is not None`, not truthiness: `error` is the presence flag, and an
-    # empty-message exception would make a failed scenario read as a clean
-    # one — the exact silent-failure this guard exists to prevent.
-    failed = [i for i, r in enumerate(runs, 1) if r.error is not None]
-    if failed:
-        # Non-zero so a partial run can't be graded as if it were complete —
-        # the failed scenarios' empty responses look exactly like "no findings".
-        print(f"\n{len(failed)}/{len(runs)} scenarios FAILED to run: {failed}")
-        print("This run is incomplete — do not grade it as a model result.")
-        return 1
-    return 0
+    _print_runs(args.model, runs)
+    return _report_failures(runs)
 
 
 if __name__ == "__main__":  # pragma: no cover
