@@ -183,11 +183,18 @@ def _traces_url(endpoint: str) -> str:
 
 
 def _headers(raw: str) -> dict[str, str]:
-    headers = {name: unquote(value) for name, value in _raw_headers(raw).items()}
+    headers = {name: _decoded(value) for name, value in _raw_headers(raw).items()}
     if any(map(UNSENDABLE.search, headers.values())):
         # Refused here in fixed text: the HTTP client's error prints the value.
         raise ValueError("ATLAS_OTEL_HEADERS has a value that cannot be sent")
     return headers
+
+
+def _decoded(value: str) -> str:
+    """The value as it is sent. The whitespace a `%20` or `%0A` decodes to is
+    dropped at both ends, as OTel's own parser does: `requests` refuses a value
+    that starts with whitespace, and its error prints the value."""
+    return unquote(value).strip()
 
 
 def _raw_headers(raw: str) -> dict[str, str]:
@@ -1109,7 +1116,7 @@ def header_values(env: Mapping[str, str]) -> tuple[str, ...]:
     except ValueError:
         return ()
     found: list[str] = []
-    for value in (*raw, *map(unquote, raw)):
+    for value in (*raw, *map(_decoded, raw)):
         if len(value) >= _MIN_SECRET:
             found.append(value)
         scheme = re.match(r"(?i)^(bearer|basic|token)\s+(\S+)$", value.strip())

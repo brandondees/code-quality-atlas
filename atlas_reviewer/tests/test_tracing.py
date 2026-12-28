@@ -815,6 +815,20 @@ def test_a_header_value_that_cannot_be_sent_is_refused_without_echoing_it(code):
     assert SECRET not in str(caught.value)
 
 
+@pytest.mark.parametrize("space", ["%20", "%09", "%0A", "%C2%A0"])
+def test_whitespace_around_a_decoded_header_value_is_dropped(space):
+    """`requests` refuses a value that starts with whitespace, and its error,
+    which the exporter logs, prints the whole value."""
+    env = {
+        "ATLAS_OTEL_ENDPOINT": "https://phoenix.internal",
+        "ATLAS_OTEL_HEADERS": f"X-Api-Key={space}{SECRET}{space}",
+    }
+    plan = export_plan(env)
+    assert plan is not None
+    assert plan.headers == {"X-Api-Key": SECRET}
+    assert SECRET in header_values(env)
+
+
 def test_trace_from_env_hands_the_endpoint_to_the_exporter(monkeypatch):
     import opentelemetry.exporter.otlp.proto.http.trace_exporter as exporter_mod
 
