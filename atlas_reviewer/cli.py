@@ -3927,6 +3927,10 @@ def _add_agentic_review_args(p: argparse.ArgumentParser) -> None:
     )
 
 
+# What `add_subparsers` returns; argparse gives the type no public name.
+type _Subparsers = argparse._SubParsersAction[argparse.ArgumentParser]
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atlas_reviewer",
@@ -3942,6 +3946,26 @@ def build_parser() -> argparse.ArgumentParser:
         tenant_factory=_live_tenant,
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    _add_review_command(sub)
+    _add_agentic_review_command(sub)
+    _add_eval_run_command(sub)
+    _add_sweep_command(sub)
+    _add_eval_command(sub)
+    _add_eval_parity_command(sub)
+    _add_eval_bench_command(sub)
+    _add_bench_export_reviewbench_command(sub)
+    _add_bench_fetch_command(sub)
+    _add_bench_probe_command(sub)
+    _add_probe_runner_command(sub)
+    _add_funding_spend_command(sub)
+    _add_audit_plan_command(sub)
+    _add_audit_fixture_command(sub)
+    _add_snapshot_build_command(sub)
+    _add_bake_toolchain_command(sub)
+    return parser
+
+
+def _add_review_command(sub: _Subparsers) -> None:
     rev = sub.add_parser("review", help="review one PR event and write a draft")
     rev.add_argument(
         "--event", required=True, help="JSON file with repo, pr_number, head_sha"
@@ -4010,12 +4034,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _first_frame_arg(rev)
     rev.set_defaults(handler=_cmd_review)
+
+
+def _add_agentic_review_command(sub: _Subparsers) -> None:
     ag = sub.add_parser(
         "agentic-review",
         help="review one PR with every selected lens and write one draft",
     )
     _add_agentic_review_args(ag)
     ag.set_defaults(handler=_cmd_agentic_review)
+
+
+def _add_eval_run_command(sub: _Subparsers) -> None:
     evr = sub.add_parser(
         "eval-run",
         help=(
@@ -4077,6 +4107,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     evr.set_defaults(handler=_cmd_eval_run)
+
+
+def _add_sweep_command(sub: _Subparsers) -> None:
     swp = sub.add_parser(
         "sweep", help="destroy runners a crashed review left in the ledger"
     )
@@ -4097,6 +4130,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="required to delete anything: you checked no review using it runs",
     )
     swp.set_defaults(handler=_cmd_sweep)
+
+
+def _add_eval_command(sub: _Subparsers) -> None:
     ev = sub.add_parser(
         "eval",
         help="score recorded reviews against reference fixtures (offline)",
@@ -4117,6 +4153,9 @@ def build_parser() -> argparse.ArgumentParser:
         "and one records over_context_window",
     )
     ev.set_defaults(handler=_cmd_eval)
+
+
+def _add_eval_parity_command(sub: _Subparsers) -> None:
     parity = sub.add_parser(
         "eval-parity",
         help="score recorded runs against the parity key (offline)",
@@ -4131,6 +4170,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="parity key directory (default: the checked-in key)",
     )
     parity.set_defaults(handler=_cmd_eval_parity)
+
+
+def _add_eval_bench_command(sub: _Subparsers) -> None:
     bench = sub.add_parser(
         "eval-bench",
         help="score recorded runs against a benchmark's golden rows "
@@ -4152,6 +4194,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="score one dataset version only (default: every version the rows carry)",
     )
     bench.set_defaults(handler=_cmd_eval_bench)
+
+
+def _add_bench_export_reviewbench_command(sub: _Subparsers) -> None:
     export = sub.add_parser(
         "bench-export-reviewbench",
         help="write recorded runs as ReviewBench judging input "
@@ -4187,6 +4232,9 @@ def build_parser() -> argparse.ArgumentParser:
         "Without it they are left out",
     )
     export.set_defaults(handler=_cmd_bench_export_reviewbench)
+
+
+def _add_bench_fetch_command(sub: _Subparsers) -> None:
     fetch = sub.add_parser(
         "bench-fetch",
         help="fetch one AACR-Bench version into a scratch directory, "
@@ -4204,6 +4252,9 @@ def build_parser() -> argparse.ArgumentParser:
         "hold the version's file",
     )
     fetch.set_defaults(handler=_cmd_bench_fetch)
+
+
+def _add_bench_probe_command(sub: _Subparsers) -> None:
     probe = sub.add_parser(
         "bench-probe",
         help="one benchmark pull request end to end -- the review, the "
@@ -4304,6 +4355,9 @@ def build_parser() -> argparse.ArgumentParser:
         "review's default); needs --allow-live-inference",
     )
     probe.set_defaults(handler=_cmd_bench_probe)
+
+
+def _add_probe_runner_command(sub: _Subparsers) -> None:
     probe = sub.add_parser(
         "probe-runner",
         help=(
@@ -4374,6 +4428,9 @@ def build_parser() -> argparse.ArgumentParser:
     _events_arg(probe)
     _first_frame_arg(probe)
     probe.set_defaults(handler=_cmd_probe)
+
+
+def _add_funding_spend_command(sub: _Subparsers) -> None:
     funding = sub.add_parser(
         "funding-spend",
         help="print one day's settled spend by funding source",
@@ -4385,6 +4442,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     funding.set_defaults(handler=_cmd_funding_spend)
 
+
+def _add_audit_plan_command(sub: _Subparsers) -> None:
     aplan = sub.add_parser(
         "audit-plan",
         help="print what a full repo audit would cover and cost (no model calls)",
@@ -4408,6 +4467,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     aplan.set_defaults(handler=_cmd_audit_plan)
 
+
+def _add_audit_fixture_command(sub: _Subparsers) -> None:
     afix = sub.add_parser(
         "audit-fixture",
         help="write one planned repo-audit shard as an eval fixture (no model calls)",
@@ -4427,6 +4488,9 @@ def build_parser() -> argparse.ArgumentParser:
         "is written, so a lower value given to eval-run later does not apply",
     )
     afix.set_defaults(handler=_cmd_audit_fixture)
+
+
+def _add_snapshot_build_command(sub: _Subparsers) -> None:
     snap = sub.add_parser(
         "snapshot-build",
         help="build a recorded eval fixture at a PR's anchor head "
@@ -4484,6 +4548,9 @@ def build_parser() -> argparse.ArgumentParser:
         "directory; the anchor commits are fetched into it when absent)",
     )
     snap.set_defaults(handler=_cmd_snapshot_build)
+
+
+def _add_bake_toolchain_command(sub: _Subparsers) -> None:
     bake = sub.add_parser(
         "bake-toolchain",
         help="bake a repo's toolchain archive from its setup spec (offline)",
@@ -4529,7 +4596,6 @@ def build_parser() -> argparse.ArgumentParser:
         "crosses into the commands",
     )
     bake.set_defaults(handler=_cmd_bake_toolchain)
-    return parser
 
 
 def _first_frame_arg(parser: argparse.ArgumentParser) -> None:
