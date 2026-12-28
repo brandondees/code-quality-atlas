@@ -4410,6 +4410,9 @@ class _LoggingSink:
             line += _lens_summary_text(event.fields)
         if event.step == REVIEW_EVENT_STEP:
             line += _child_event_text(event.fields)
+        for key in _STEP_LINE_FIELDS.get(event.step, ()):
+            if event.fields.get(key, "") != "":
+                line += f" {key}={_log_value(event.fields[key])}"
         if event.error:
             line += f" error={event.error}"
         with contextlib.suppress(OSError, ValueError):
@@ -4424,6 +4427,11 @@ class _LoggingSink:
                 )
 
 
+# What an operator reads these steps for, printed on their log lines.
+_STEP_LINE_FIELDS = {
+    "review cost": ("calls", "billed_usd", "held_usd", "measured"),
+    "runners left": ("runners",),
+}
 REVIEW_EVENT_STEP = "review event"
 _CHILD_PREFIX = "child_"
 

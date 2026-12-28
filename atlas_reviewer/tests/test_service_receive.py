@@ -5734,6 +5734,36 @@ def test_another_step_does_not_print_lens_summary_keys():
     assert lines == ["atlas-reviewer: review cost status=ok pr=7 sha=aaaaaaaaaaaa"]
 
 
+@pytest.mark.parametrize(
+    ("step", "fields", "printed"),
+    [
+        (
+            "review cost",
+            {"calls": 52, "billed_usd": "9.84", "held_usd": "0.7",
+             "measured": "final", "committed_usd": "10.54"},
+            " calls=52 billed_usd=9.84 held_usd=0.7 measured=final",
+        ),
+        (
+            "runners left",
+            {"runners": "cqa-rev-aaa cqa-rev-bbb"},
+            ' runners="cqa-rev-aaa cqa-rev-bbb"',
+        ),
+    ],
+)  # fmt: skip
+def test_the_operator_log_line_says_what_was_spent_and_left_behind(
+    step, fields, printed
+):
+    """Issue #1413: both were only in the file, which needs a shell on the
+    Machine."""
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.telemetry import NullSink
+
+    lines: list[str] = []
+    telemetry = Telemetry(SystemClock(), _LoggingSink(NullSink(), lines.append), str)
+    telemetry.record("service", step, {"pr": 7, "sha12": "a" * 12, **fields})
+    assert lines == [f"atlas-reviewer: {step} status=ok pr=7 sha={'a' * 12}{printed}"]
+
+
 def test_the_admission_read_shares_the_handlers_read_budget(tmp_path, monkeypatch):
     """Minor 2 (round-1 review of #756): the admission read and the
     head-change classification share one handler read budget, so the two

@@ -31,6 +31,8 @@ from atlas_reviewer.service_admit import (
 from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
 from atlas_reviewer.telemetry import Telemetry
 
+from .helpers import FakeClock
+
 SECRET = "webhook-secret-value"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -484,21 +486,14 @@ def test_a_head_read_past_the_budget_is_ignored_with_the_gap(tmp_path, monkeypat
 
 
 def test_a_spend_refusal_costs_no_head_read(tmp_path):
-    class _Clock:
-        def __init__(self) -> None:
-            self.now = 100.0
-
-        def monotonic(self) -> float:
-            return self.now
-
-    clock = _Clock()
+    clock = FakeClock(start=100.0)
     telemetry = Telemetry(clock)
     spend = DailySpend(tmp_path, Decimal(10), cap_for=no_installation_cap)
     spend.record(REPO, Decimal(100), 4)
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
     seen: list[tuple[str, int]] = []
-    clock.now = 105.0
+    clock.advance(5.0)
     result = _deliver(
         config,
         board,
@@ -507,7 +502,7 @@ def test_a_spend_refusal_costs_no_head_read(tmp_path):
         telemetry=telemetry,
         spend=spend,
     )
-    clock.now = 106.0
+    clock.advance(1.0)
     assert result.detail.startswith("ignored:")
     assert seen == []
     assert board.states() == ()

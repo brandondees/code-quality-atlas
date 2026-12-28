@@ -534,7 +534,11 @@ flyp ssh console --app "$APP" -C "tail -n 200 /data/service.jsonl"
 The service writes each event to its own log (`flyp logs`) first and to
 `service.jsonl` second. A write to the file that fails, on a full volume
 for example, costs no review: the log then has a line that the event "is
-missing from the service log file", with the cause.
+missing from the service log file", with the cause. Each event in the file
+has an `at` field, its time in UTC: `seq` and `start_s` start again in every
+process, and all processes write to one file. The log line of a `review cost`
+event also shows its calls and dollars, and that of a `runners left` event the
+names of the runners to remove.
 
 If `flyp checks list` shows `/health` critical while the Machine is
 started, read the log. A 503 there means a worker or the intake thread died,

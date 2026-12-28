@@ -49,6 +49,20 @@ def test_a_span_records_its_fields_result_fields_and_duration():
     assert event.fields == {"timeout_s": 60, "bytes": 3}
 
 
+def test_an_event_says_when_it_was_written(tmp_path):
+    """Issue #1413: `seq` and `start_s` start again in every process, and all
+    of them append to one file."""
+    clock = FakeClock(start=1.25)
+    path = tmp_path / "service.jsonl"
+    with JsonlSink(path) as sink:
+        telemetry = Telemetry(clock, sink, str)
+        clock.advance(60.0)
+        event = telemetry.record("service", "queued", {"pr": 7})
+    assert event.at == "2026-11-06T23:01:01.250Z"
+    (line,) = path.read_text(encoding="utf-8").splitlines()
+    assert json.loads(line)["at"] == event.at
+
+
 def _sprites_shaped_error() -> BoundaryError:
     """A failure the Sprites adapter raises: the endpoint, the status and
     the request id are on the error, the way `_mark` leaves them."""
