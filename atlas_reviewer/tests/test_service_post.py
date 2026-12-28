@@ -55,7 +55,6 @@ from atlas_reviewer.service_post import (
     RefusedReviewEvent,
     ReviewPoster,
     _created_id,
-    _marked,
     comment_only,
     comment_payload,
     error_marker_for,
@@ -74,6 +73,7 @@ from atlas_reviewer.service_run import (
     run_dir,
     summarize_draft,
 )
+from atlas_reviewer.service_status import app_review_id
 from atlas_reviewer.telemetry import Telemetry
 from atlas_reviewer.threads import finding_marker
 from atlas_reviewer.verdict import STATUS_PREFIX
@@ -272,7 +272,7 @@ def test_a_non_bot_review_does_not_count_as_this_apps_post():
         "id": 9,
         "user": {"login": "code-quality-atlas[bot]", "type": "User"},
     }
-    assert _marked(item, marker, SHA, "code-quality-atlas[bot]") is None
+    assert app_review_id(item, (marker,), SHA, "code-quality-atlas[bot]") is None
 
 
 def test_a_repeat_post_is_logged_as_already_posted(tmp_path):

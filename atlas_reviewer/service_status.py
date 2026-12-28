@@ -223,8 +223,10 @@ class _CheckRun(NamedTuple):
 
 
 def status_key(event: PrEvent) -> str:
-    """The status idempotency key, the poster's own ``repo#pr#sha`` shape,
-    with the poster's own suffix for a review asked for again (#1112)."""
+    """The status idempotency key, ``repo#pr#sha``, the poster's
+    `post_key` too. A review the requester asked for again on an
+    already-reviewed head (#1112) has its own key, named by the comment
+    that asked, so the head's first post does not answer for it."""
     key = f"{event.repo}#{event.pr_number}#{event.head_sha}"
     return f"{key}#rerun-{event.rerun}" if event.rerun else key
 
@@ -879,7 +881,7 @@ class StatusPublisher:
             if not isinstance(items, list):
                 raise BoundaryError("the status review list returned a non-array")
             for item in items:
-                found = _bot_review(item, markers, event.head_sha, self._bot_login)
+                found = app_review_id(item, markers, event.head_sha, self._bot_login)
                 if found is not None:
                     return found
             pages += 1
@@ -961,13 +963,15 @@ def _review_payload(event: PrEvent, body: str) -> dict[str, object]:
     return {"commit_id": event.head_sha, "body": body, "event": "COMMENT"}
 
 
-def _bot_review(
+def app_review_id(
     item: object, markers: tuple[str, ...], sha: str, bot_login: str
 ) -> int | None:
     """The review id when `item` is this App's review of this head carrying
-    one of the markers, or None. The same rule the review dedupe reads its
-    own posts by; it is written here rather than imported because
-    `service_post` imports `service`, and `service` imports this module."""
+    one of the markers, or None. A review a person wrote, one from another
+    App, or one attached to another commit does not count, so planting a
+    marker suppresses nothing. The review dedupe in `service_post` reads its
+    own posts by this rule too; it lives here because `service_post` imports
+    `service`, and `service` imports this module."""
     if not bot_login or not isinstance(item, dict) or item.get("commit_id") != sha:
         return None
     user = item.get("user")
