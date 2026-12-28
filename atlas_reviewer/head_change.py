@@ -572,33 +572,27 @@ def decide(
     spend_fraction = _spend_fraction(progress)
     if posting:
         return Decision(False, "the review was already posting its comment", 1.0, 1.0)
+
+    def keep(reason: str) -> Decision:
+        return Decision(False, reason, lens_fraction, spend_fraction)
+
     if push is None:
-        return Decision(
-            False,
+        return keep(
             "the push could not be classified; the review was kept and "
-            "the follow-up will review the new head",
-            lens_fraction,
-            spend_fraction,
+            "the follow-up will review the new head"
         )
     reading = progress.reading if progress else frozenset()
     cut = progress is not None and progress.reading_truncated
     if push.kind is PushKind.MERGE_ONLY:
-        return Decision(
-            False, f"the push was a {push.kind.value}", lens_fraction, spend_fraction
-        )
+        return keep(f"the push was a {push.kind.value}")
     if push.kind is PushKind.DOCS_TESTS:
-        return Decision(
-            False, f"the push was {push.kind.value}", lens_fraction, spend_fraction
-        )
+        return keep(f"the push was {push.kind.value}")
     if (reading or cut) and not (set(push.paths) & reading):
-        return Decision(
-            False,
+        return keep(
             "it is not known whether the push touched a file the review was "
             "still reading: the recorded list of them is cut"
             if cut
-            else "the push touched no file the review was still reading",
-            lens_fraction,
-            spend_fraction,
+            else "the push touched no file the review was still reading"
         )
     early = lens_fraction < threshold and spend_fraction < threshold
     if early:
@@ -611,12 +605,7 @@ def decide(
             lens_fraction,
             spend_fraction,
         )
-    return Decision(
-        False,
-        "the review was past the early threshold; a delta review follows it",
-        lens_fraction,
-        spend_fraction,
-    )
+    return keep("the review was past the early threshold; a delta review follows it")
 
 
 def _fraction(done: int, total: int) -> float:

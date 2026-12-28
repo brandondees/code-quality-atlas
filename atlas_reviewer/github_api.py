@@ -18,6 +18,7 @@ process, which answers GitHub within seconds, does not.
 from __future__ import annotations
 
 import json
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 from atlas_reviewer.http import (
@@ -128,9 +129,7 @@ class GitHubClient:
                 else _object(resp.body, path).get(key)
             )
             if not isinstance(entries, list):
-                raise BoundaryError(
-                    f"GitHub list {path.split('?', 1)[0]} has no {key!r} array"
-                )
+                raise BoundaryError(f"GitHub list {_route(path)} has no {key!r} array")
             items.extend(entries)
             pages += 1
             url = self._same_api(next_link(resp.header("Link")))
@@ -257,25 +256,29 @@ class GitHubClient:
         )
 
 
-def _object(body: bytes, path: str) -> Json:
-    path = path.split("?", 1)[0]
+def _route(path: str) -> str:
+    """The path without its query, as error messages name it."""
+    return path.split("?", 1)[0]
+
+
+def _decoded(body: bytes, path: str) -> Any:
     try:
-        data = json.loads(body)
+        return json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise BoundaryError(f"GitHub returned non-JSON for {path}") from exc
+        raise BoundaryError(f"GitHub returned non-JSON for {_route(path)}") from exc
+
+
+def _object(body: bytes, path: str) -> Json:
+    data = _decoded(body, path)
     if not isinstance(data, dict):
-        raise BoundaryError(f"GitHub returned a non-object for {path}")
+        raise BoundaryError(f"GitHub returned a non-object for {_route(path)}")
     return data
 
 
 def _array(body: bytes, path: str) -> list[Json]:
-    path = path.split("?", 1)[0]
-    try:
-        data = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise BoundaryError(f"GitHub returned non-JSON for {path}") from exc
+    data = _decoded(body, path)
     if not isinstance(data, list):
-        raise BoundaryError(f"GitHub returned a non-array for {path}")
+        raise BoundaryError(f"GitHub returned a non-array for {_route(path)}")
     return data
 
 

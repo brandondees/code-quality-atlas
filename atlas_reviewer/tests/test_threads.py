@@ -559,3 +559,23 @@ def test_an_empty_claim_never_suppresses():
     prior = parse_comments([comment(body="no spans in here")])
     assert covering(POSITION, prior, BOT, "") is None
     assert covering(POSITION, prior, BOT, "   ") is None
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (None, "GitHub GraphQL returned non-JSON"),
+        ({"errors": ["x"]}, "GitHub GraphQL returned errors"),
+        ({}, "GitHub GraphQL response has no data object"),
+        ({"data": {}}, "GitHub GraphQL response has no repository"),
+        ({"data": {"repository": {}}}, "GitHub GraphQL response has no pull request"),
+        (
+            {"data": {"repository": {"pullRequest": {}}}},
+            "GitHub GraphQL response has no reviewThreads page",
+        ),
+    ],
+)
+def test_each_unreadable_level_of_a_page_is_named(data, message):
+    with pytest.raises(BoundaryError) as refused:
+        threads_page(data)
+    assert str(refused.value) == message
