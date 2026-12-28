@@ -192,76 +192,61 @@ def bundle_from_repository(
         if token
         else ()
     )
-    fetch_env = _git_env(*credential)
-    try:
-        init = subprocess.run(
-            ["git", "init", "-q", str(repo)],
-            capture_output=True,
-            check=False,
-            timeout=HISTORY_GIT_TIMEOUT_S,
-            env=_git_env(),
-        )
-    except subprocess.TimeoutExpired:
-        note(TIMED_OUT)
+
+    def run(
+        *argv: str,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_s: float = HISTORY_GIT_TIMEOUT_S,
+        timed_out: str = TIMED_OUT,
+    ) -> subprocess.CompletedProcess[bytes] | None:
+        """One bounded git call. None when it ran past its bound -- the
+        timeout is already noted, and the caller must not name it again."""
+        try:
+            return subprocess.run(
+                ["git", *argv],
+                cwd=cwd,
+                capture_output=True,
+                check=False,
+                timeout=timeout_s,
+                env=_git_env() if env is None else env,
+            )
+        except subprocess.TimeoutExpired:
+            note(timed_out)
+            return None
+
+    init = run("init", "-q", str(repo))
+    if init is None:
         return None
     if init.returncode != 0:
         note(INIT_FAILED)
         return None
 
     def git(*argv: str) -> bool | None:
-        """False on a failure the caller names; None when the call ran
-        past its bound -- the timeout is already noted, and the caller
-        must not name it again."""
-        try:
-            done = subprocess.run(
-                ["git", *argv],
-                cwd=repo,
-                capture_output=True,
-                check=False,
-                timeout=HISTORY_GIT_TIMEOUT_S,
-                env=_git_env(),
-            )
-        except subprocess.TimeoutExpired:
-            note(TIMED_OUT)
-            return None
-        return done.returncode == 0
+        """False on a failure the caller names; None as `run` has it."""
+        done = run(*argv, cwd=repo)
+        return None if done is None else done.returncode == 0
 
-    try:
-        fetch = subprocess.run(
-            [
-                "git",
-                "fetch",
-                "-q",
-                "--no-tags",
-                url,
-                f"+{head_ref}:refs/history/head",
-            ],
-            cwd=repo,
-            capture_output=True,
-            check=False,
-            timeout=HISTORY_FETCH_TIMEOUT_S,
-            env=fetch_env,
-        )
-    except subprocess.TimeoutExpired:
-        note(FETCH_TIMED_OUT)
+    fetch = run(
+        "fetch",
+        "-q",
+        "--no-tags",
+        url,
+        f"+{head_ref}:refs/history/head",
+        cwd=repo,
+        env=_git_env(*credential),
+        timeout_s=HISTORY_FETCH_TIMEOUT_S,
+        timed_out=FETCH_TIMED_OUT,
+    )
+    if fetch is None:
         return None
     if fetch.returncode != 0:
         note(FETCH_REFUSED if _auth_refused(fetch.stderr) else FETCH_FAILED)
         return None
-    try:
-        fetched = subprocess.run(
-            ["git", "rev-parse", "refs/history/head"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=HISTORY_GIT_TIMEOUT_S,
-            env=_git_env(),
-        )
-    except subprocess.TimeoutExpired:
-        note(TIMED_OUT)
+    fetched = run("rev-parse", "refs/history/head", cwd=repo)
+    if fetched is None:
         return None
-    if fetched.returncode != 0 or fetched.stdout.strip() != head_sha:
+    if fetched.returncode != 0 or fetched.stdout.strip() != head_sha.encode():
         note(HEAD_MOVED)
         return None
     ran = git("update-ref", ATLAS_HISTORY_REF, head_sha)

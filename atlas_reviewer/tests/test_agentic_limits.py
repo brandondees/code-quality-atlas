@@ -8,13 +8,19 @@ from decimal import Decimal
 
 import pytest
 
-from atlas_reviewer.agentic_config import _apply, load_agentic_limits
+from atlas_reviewer.agentic_config import (
+    _PARSERS,
+    ENV,
+    _apply,
+    load_agentic_limits,
+)
 from atlas_reviewer.attestation import AttemptLedger, Cause, LensState
 from atlas_reviewer.bridge import SessionLimits
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.coordinator import status_line, synthesize
 from atlas_reviewer.lens_loop import (
     _LIMIT_CAUSES,
+    LENS_FRAMINGS,
     AgenticLimits,
     Spend,
     _cause_for,
@@ -1031,3 +1037,47 @@ def test_the_page_mask_token_cap_is_configurable_and_zero_leaves_the_room_alone(
         AgenticLimits(page_mask_tokens=-5).resolve()
     with pytest.raises(ValueError, match="page_mask_tokens"):
         AgenticLimits(page_mask_tokens=True).resolve()
+
+
+def test_every_limit_has_a_parser():
+    assert set(_PARSERS) == set(ENV)
+
+
+# Each limit's raw setting and the value its field must hold. The parser
+# table is typed `Any`, so a limit wired to another type's parser is caught
+# here and not by mypy.
+_PARSED: dict[str, tuple[str, object]] = {
+    "reservation_usd": ("2", Decimal(2)),
+    "max_calls": ("2", 2),
+    "max_turns": ("2", 2),
+    "lens_wall_s": ("2", 2.0),
+    "review_wall_s": ("2", 2.0),
+    "no_progress_turns": ("2", 2),
+    "duplicate_calls": ("2", 2),
+    "quote_repairs": ("2", 2),
+    "quote_tolerance": ("2", 2),
+    "second_looks": ("1", 1),
+    "max_input_tokens": ("2", 2),
+    "max_output_tokens": ("2", 2),
+    "reasoning_max_tokens": ("2", 2),
+    "reasoning_effort": ("low", "low"),
+    "pool_size": ("2", 2),
+    "diff_prefix_share": ("1", 1.0),
+    "page_mask_share": ("1", 1.0),
+    "page_mask_tokens": ("2", 2),
+    "create_retries": ("2", 2),
+    "create_concurrency": ("2", 2),
+    "per_lens_calls": ("2", 2),
+    "per_lens_usd": ("2", Decimal(2)),
+    "review_ceiling_usd": ("2", Decimal(2)),
+    "call_retries": ("2", 2),
+    "min_output_tokens": ("2", 2),
+    "lens_framing": (LENS_FRAMINGS[-1], LENS_FRAMINGS[-1]),
+}
+
+
+@pytest.mark.parametrize("name", ENV)
+def test_every_limit_is_parsed_as_its_field_s_type(name):
+    raw, expected = _PARSED[name]
+    value = getattr(_apply(AgenticLimits(), name, raw), name)
+    assert (type(value), value) == (type(expected), expected)
