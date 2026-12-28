@@ -87,6 +87,33 @@ def test_a_fenced_example_beside_the_live_line_is_not_named():
     assert len(parse_repo_admission(fenced + fenced).notes) == 1
 
 
+def test_a_sentence_that_starts_with_triple_backticks_opens_no_fence():
+    """Issue #1528: CommonMark allows no backtick in a backtick fence's info
+    string, and every setting after such a sentence was ignored."""
+    admission = parse_repo_admission(
+        "```review_skip_events``` is a key\nreview_requesters: user:ada\n"
+    )
+    assert admission.requesters == ("user:ada",)
+    assert admission.notes == ()
+    # A tilde fence's info string may hold backticks.
+    tildes = parse_repo_admission("~~~ `x`\nreview_requesters: user:ada\n~~~\n")
+    assert tildes.requesters == ()
+
+
+def test_the_longest_team_name_is_usable_on_both_lines():
+    """Issue #1528: GitHub allows an org of 39 characters and a slug of 255."""
+    team = "o" * 39 + "/" + "s" * 255
+    admission = parse_repo_admission(
+        f"review_request_teams: {team}, acme/core\nreview_requesters: team:{team}\n"
+    )
+    assert admission.request_teams == (("o" * 39, "s" * 255), ("acme", "core"))
+    assert admission.requesters == (f"team:{team}",)
+    assert admission.notes == ()
+    # The other entries keep the short limit, and a longer team none at all.
+    for line in (f"review_base_include: {'b' * 65}", f"review_request_teams: {team}s"):
+        assert len(parse_repo_admission(line + "\n").notes) == 1
+
+
 def test_following_the_templates_instruction_turns_each_example_on():
     """Every commented example, copied below its block without the `# `,
     is read by the parser that owns it, with nothing to note."""

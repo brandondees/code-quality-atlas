@@ -27,6 +27,7 @@ from atlas_reviewer.service_queue import Board, JobState
 from atlas_reviewer.service_run import ReviewReport, ReviewRun
 from atlas_reviewer.service_wait_idle import wait_for_idle
 from atlas_reviewer.telemetry import Telemetry
+from atlas_reviewer.tests.helpers import FakeClock
 from atlas_reviewer.tests.test_service_receive import _config
 
 REPO = "brandondees/code-quality-atlas"
@@ -78,6 +79,23 @@ def test_a_drain_lets_the_running_review_finish(tmp_path):
         worker.stop(timeout=2)
     assert cancelled == []
     assert board.states() == ((SHA_A, JobState.DONE),)
+
+
+def test_the_stop_wait_is_one_budget_for_every_worker_thread(tmp_path, monkeypatch):
+    """Issue #1528: a full wait per thread would outlast Fly's kill timeout."""
+    clock = FakeClock()
+    monkeypatch.setattr(service_module, "_monotonic", clock.monotonic)
+    waits: list[float] = []
+
+    class Stuck:
+        def join(self, timeout: float) -> None:
+            waits.append(timeout)
+            clock.advance(60.0)
+
+    worker = _worker(Board(tmp_path / "queue.json"), lambda e, c: None, tmp_path)
+    worker._threads = [Stuck(), Stuck(), Stuck()]
+    worker.stop(timeout=100.0)
+    assert waits == [100.0, 40.0, 0]
 
 
 def test_a_spent_drain_budget_leaves_the_review_to_stop(tmp_path):

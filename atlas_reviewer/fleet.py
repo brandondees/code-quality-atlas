@@ -47,6 +47,7 @@ from atlas_reviewer.runner import (
     Telemetry,
     control_retries,
     prepare_sprite,
+    rate_limit_retries,
     seal_before_checkpoint,
     toolchain_python,
 )
@@ -61,8 +62,9 @@ if TYPE_CHECKING:
 # base can never be forked by mistake -- and a checkpoint that read back
 # absent is the prepare's failure, not a fork's.
 CHECKPOINT_ID = "review"
-# The checkpoint call's own window: measured around a second on the beta,
-# bounded here and by the review's deadline beyond it.
+# The checkpoint's own window, its read-back and every wait after a 429
+# included: measured around a second on the beta, bounded here and by the
+# review's deadline beyond it.
 CHECKPOINT_BUDGET_S = 60.0
 
 
@@ -252,17 +254,21 @@ class ReviewFleet:
         waits for it here, so what the prepare made is what the dispose
         ends -- nothing is left to the review wall's watchdog that the
         caller's own teardown could have caught. A prepare that failed
-        destroyed its own runner already, so this is the completed base's
-        teardown. Returns the destroy's report so the caller can name an
-        unverified delete, or None when there is no base left to end (a
-        prepare that failed, or a second dispose)."""
+        destroyed its own runner already, so only one whose delete was not
+        verified is destroyed again here. Returns the destroy's report so the
+        caller can name an unverified delete, or None when there is no base
+        left to end (a failed prepare whose runner is gone, or a second
+        dispose)."""
         if self._thread is not None:
             self._done.wait()
         report: RunnerReport | None = None
         try:
-            if self._prepared is not None:
-                report = self._prepared.dispose()
-                self._prepared = None
+            prepared = self._prepared
+            if prepared is not None and (
+                prepared.status is RunnerStatus.COMPLETED or prepared.left_behind
+            ):
+                report = prepared.dispose()
+            self._prepared = None
         finally:
             self._release_slot()
         return report
@@ -396,7 +402,13 @@ class ReviewFleet:
             # the seal clears them, after the PR's collection, or fails
             # the base closed (D1217).
             seal_before_checkpoint(run)
-            self.api.checkpoint(run.name, CHECKPOINT_ID, CHECKPOINT_BUDGET_S)
+            rate_limit_retries(
+                run,
+                "checkpoint",
+                "checkpoint the base",
+                lambda left_s: self.api.checkpoint(run.name, CHECKPOINT_ID, left_s),
+                CHECKPOINT_BUDGET_S,
+            )
             # The base's lease rides the verdict schedule like every
             # control-plane call: a 5xx or a lost answer is retried, and
             # a base whose lease still cannot be had is the prepare's

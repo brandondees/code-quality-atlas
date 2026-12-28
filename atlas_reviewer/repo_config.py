@@ -1955,13 +1955,14 @@ _UNSUPPORTED_KEYS_NAMED = 8
 
 # A fenced code block's edge, the simple CommonMark subset the
 # unsupported scan walks: up to three leading spaces, then at least
-# three backticks or tildes. A closing fence is the same character at at
+# three backticks or tildes. A backtick later on a backtick line makes it a
+# sentence that starts with a code span, not a fence. A closing fence is the same character at at
 # least the open fence's length, carries no info string, and sits inside
 # the same indent bound; a 4-space-indented marker is an indented code
 # block, not a fence. `service_admit.parse_repo_admission` skips fenced
 # lines by this rule too: a fenced ``review_requesters:`` example read as
 # live config would widen who may ask for a paid review.
-FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})")
 
 
 def closes_fence(line: str, fence: str) -> bool:

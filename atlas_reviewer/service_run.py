@@ -391,7 +391,9 @@ SERVICE_MODE_ENV = "ATLAS_SERVICE_MODE"
 MODE_AGENTIC = "agentic"
 MODE_ONESHOT = "oneshot"
 DEFAULT_SERVICE_MODE = MODE_AGENTIC
-_DEADLINE_EXIT = -1
+# Not an exit code: a process returns 0 to 255, or a killing signal's number
+# below zero, and SIGHUP's is -1.
+_DEADLINE_EXIT = -1000
 # The CLI's review exits. 4 is incomplete file coverage and 5 is a finished
 # review that requests changes. Both still wrote a draft.
 POSTABLE_EXITS = frozenset({0, 4, 5})
@@ -410,6 +412,10 @@ _EXIT_REASONS = {
 _SPRITE_CALL_S = 30.0
 CLEANUP_WAIT_S = CLEANUP_BUDGET_S + _SPRITE_CALL_S
 _KILL_WAIT_S = 5.0
+# How long a stop waits for the worker threads: a cancelled review's thread
+# waits out both of the above (`_stop`) and then writes the review's last log
+# lines, before the service closes its log.
+STOP_WAIT_S = CLEANUP_WAIT_S + _KILL_WAIT_S + 5.0
 # The review child's scheduling niceness. The webhook handler shares the
 # Machine's one shared vCPU with every running review child. Two
 # concurrent reviews starved it until a comment's head read overran its
@@ -419,8 +425,8 @@ _KILL_WAIT_S = 5.0
 # runnable, and an idle parent costs a review nothing. Processes the child
 # starts, the agentic lens workers included, inherit the value.
 CHILD_NICE = 10
-# What the parent's deadline must leave after a size-scaled review wall
-# (D1163): at the wall the child still has to end its lenses and write
+# What the parent's deadline must leave after the review's wall, configured
+# or size-scaled (D1163): at the wall the child still has to end its lenses and write
 # its draft before it exits, and a wall equal to the deadline races the
 # SIGTERM. The figure is the cleanup wait, the one measured bound this
 # module has for a child winding down; how long a draft takes after a
@@ -534,10 +540,11 @@ def service_deadline(
     D68's dollar ceiling are what stop a review. A plan's derived wall
     can reach ``ATLAS_LENS_WALL_S`` x ceil(planned / pool); an operator
     who expects such plans sets ``ATLAS_SERVICE_DEADLINE_S`` to cover
-    them -- an explicit value below the *configured* child wall refuses
-    at boot, because a shorter parent wall SIGTERMs a healthy review into
-    a silent no-post, and a configured wall above the ceiling refuses
-    too, because no in-bounds value can cover it. A value outside the
+    them -- an explicit value less than ``WALL_CAP_HEADROOM_S`` above the
+    *configured* child wall refuses at boot, because such a parent wall
+    SIGTERMs a healthy review into a silent no-post, and a configured wall
+    less than that below the ceiling refuses too, because no in-bounds
+    value can cover it. A value outside the
     bounds or not a number raises
     in both modes, so a mistyped setting stops the service instead of
     silently clipping or unbounding every review."""
@@ -546,14 +553,15 @@ def service_deadline(
         # Read the child's wall even when the default does not need it:
         # an invalid limit variable the one-shot child would have ignored
         # is a boot refusal here, with the variable named, not a review
-        # that dies at run time. A configured wall above the ceiling is
-        # the same refusal: no deadline value inside the bounds can cover
-        # it, so booting would guarantee the silent undercut the
-        # below-wall refusal exists to prevent.
+        # that dies at run time. A configured wall the ceiling leaves no
+        # headroom above is the same refusal: no deadline value inside the
+        # bounds can cover it, so booting would guarantee the silent
+        # undercut the refusal below exists to prevent.
         wall = agentic_child_wall_s(env)
-        if wall > MAX_SERVICE_DEADLINE_S:
+        if wall + WALL_CAP_HEADROOM_S > MAX_SERVICE_DEADLINE_S:
             raise ValueError(
-                f"ATLAS_REVIEW_WALL_S is {wall:.0f} s, above the "
+                f"ATLAS_REVIEW_WALL_S is {wall:.0f} s, not at least "
+                f"{WALL_CAP_HEADROOM_S:.0f} s below the "
                 f"{MAX_SERVICE_DEADLINE_S:.0f} s deadline ceiling, so no "
                 f"{SERVICE_DEADLINE_ENV} value can cover a review this "
                 "child would run; lower ATLAS_REVIEW_WALL_S"
@@ -564,12 +572,13 @@ def service_deadline(
         if not raw:
             _wall_cap_within(env, value)
             return value
-        if value < wall:
+        if value < wall + WALL_CAP_HEADROOM_S:
             raise ValueError(
-                f"{SERVICE_DEADLINE_ENV} must be at least the agentic "
-                f"child's configured review wall ({wall:.0f} s, "
-                f"ATLAS_REVIEW_WALL_S), not {raw!r}: a shorter parent wall "
-                "SIGTERMs a healthy review and posts no review"
+                f"{SERVICE_DEADLINE_ENV} must be at least "
+                f"{WALL_CAP_HEADROOM_S:.0f} s above the agentic child's "
+                f"configured review wall ({wall:.0f} s, ATLAS_REVIEW_WALL_S), "
+                f"not {raw!r}: a shorter parent wall SIGTERMs a healthy "
+                "review and posts no review"
             )
         if value > MAX_SERVICE_DEADLINE_S:
             raise ValueError(_deadline_bounds_message(raw))

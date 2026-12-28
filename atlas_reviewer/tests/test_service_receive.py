@@ -60,6 +60,8 @@ from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
 from atlas_reviewer.service_run import APP_KEY_ENV, ReviewReport, ReviewRun, run_dir
 from atlas_reviewer.telemetry import JsonlSink, Telemetry
 
+from .helpers import UNREADABLE_BODIES
+
 SECRET = "webhook-secret-value"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -2680,10 +2682,10 @@ def test_a_claim_save_error_names_the_job(tmp_path, monkeypatch):
     assert errors[0].fields["sha12"] == SHA_A[:12]
 
 
-def test_a_deeply_nested_body_is_ignored(tmp_path):
+@pytest.mark.parametrize("body", [b"[" * 10_000 + b"]" * 10_000, *UNREADABLE_BODIES])
+def test_a_body_the_parser_refuses_is_ignored(tmp_path, body):
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
-    body = b"[" * 10_000 + b"]" * 10_000
     result = _deliver(config, board, body)
     assert result.status == 202
     assert board.states() == ()
@@ -5730,6 +5732,36 @@ def test_another_step_does_not_print_lens_summary_keys():
         )
     )
     assert lines == ["atlas-reviewer: review cost status=ok pr=7 sha=aaaaaaaaaaaa"]
+
+
+@pytest.mark.parametrize(
+    ("step", "fields", "printed"),
+    [
+        (
+            "review cost",
+            {"calls": 52, "billed_usd": "9.84", "held_usd": "0.7",
+             "measured": "final", "committed_usd": "10.54"},
+            " calls=52 billed_usd=9.84 held_usd=0.7 measured=final",
+        ),
+        (
+            "runners left",
+            {"runners": "cqa-rev-aaa cqa-rev-bbb"},
+            ' runners="cqa-rev-aaa cqa-rev-bbb"',
+        ),
+    ],
+)  # fmt: skip
+def test_the_operator_log_line_says_what_was_spent_and_left_behind(
+    step, fields, printed
+):
+    """Issue #1413: both were only in the file, which needs a shell on the
+    Machine."""
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.telemetry import NullSink
+
+    lines: list[str] = []
+    telemetry = Telemetry(SystemClock(), _LoggingSink(NullSink(), lines.append), str)
+    telemetry.record("service", step, {"pr": 7, "sha12": "a" * 12, **fields})
+    assert lines == [f"atlas-reviewer: {step} status=ok pr=7 sha={'a' * 12}{printed}"]
 
 
 def test_the_admission_read_shares_the_handlers_read_budget(tmp_path, monkeypatch):

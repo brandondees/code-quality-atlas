@@ -15,7 +15,7 @@ from atlas_reviewer.ports import (
 )
 from atlas_reviewer.retry import RetryingTransport
 
-from .helpers import HEAD, Recorder, cut_answer, fake_token, ok
+from .helpers import HEAD, UNREADABLE_BODIES, Recorder, cut_answer, fake_token, ok
 
 TOKEN = fake_token("ghs_")
 API = "https://api.github.com"
@@ -472,3 +472,11 @@ def test_an_unreadable_body_names_the_route_without_its_query(body, method, mess
     with pytest.raises(BoundaryError) as refused:
         getattr(github(Recorder(ok(body=body))), method)("o/r", 1)
     assert str(refused.value) == f"GitHub returned {message}"
+
+
+@pytest.mark.parametrize("method", ["get_pull", "list_reviews"])
+@pytest.mark.parametrize("body", UNREADABLE_BODIES, ids=["deep", "long-integer"])
+def test_a_body_the_parser_refuses_is_a_boundary_error(body, method):
+    """Issue #1612: neither one is a `JSONDecodeError`."""
+    with pytest.raises(BoundaryError, match="GitHub returned non-JSON for "):
+        getattr(github(Recorder(ok(body=body))), method)("o/r", 1)

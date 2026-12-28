@@ -750,7 +750,7 @@ class StatusPublisher:
             )
             try:
                 data = json.loads(response.body)
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            except (ValueError, RecursionError) as exc:
                 raise BoundaryError("the check-run list returned non-JSON") from exc
             runs = data.get("check_runs") if isinstance(data, dict) else None
             if not isinstance(runs, list):
@@ -874,7 +874,7 @@ class StatusPublisher:
             response = self._request("GET", page_url, self._tokens.token(), None)
             try:
                 items = json.loads(response.body)
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            except (ValueError, RecursionError) as exc:
                 raise BoundaryError("the status review list returned non-JSON") from exc
             if not isinstance(items, list):
                 raise BoundaryError("the status review list returned a non-array")

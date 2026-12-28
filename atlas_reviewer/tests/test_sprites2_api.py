@@ -10,7 +10,13 @@ import subprocess
 
 import pytest
 
-from atlas_reviewer.ports import BoundaryError, NotFoundError, RateLimitedError
+from atlas_reviewer.clock import SystemClock
+from atlas_reviewer.ports import (
+    BoundaryError,
+    NotFoundError,
+    RateLimitedError,
+    RefusedError,
+)
 from atlas_reviewer.runner import (
     _DIGEST_RE,
     DENY_ALL,
@@ -22,7 +28,7 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.sprites2 import Sprites2Client
 
-from .helpers import Recorder, ok
+from .helpers import UNREADABLE_BODIES, FakeClock, Recorder, ok
 
 API_S = "https://api.sprites.dev"
 NAME = "cqa-rev-20261207-220000-abcdef"
@@ -200,6 +206,32 @@ def test_a_non_json_stream_line_fails_closed():
         pass
     else:
         raise AssertionError("the garbage line did not raise")
+
+
+@pytest.mark.parametrize("body", UNREADABLE_BODIES, ids=["deep", "long-integer"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda client: client.exec(NAME, ("true",), b"", 5.0),
+        lambda client: client.delete(NAME),
+    ],
+    ids=["exec", "delete"],
+)
+def test_a_stream_line_the_parser_refuses_fails_closed(call, body):
+    """Issue #1530: neither line raises a `JSONDecodeError`."""
+    t = Recorder(ok(body=body, headers={"Content-Type": "application/x-ndjson"}))
+    with pytest.raises(BoundaryError, match="is not JSON"):
+        call(Sprites2Client(t, "t"))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [*UNREADABLE_BODIES, b'{"config": {"max_ram_gb": 1' + b"0" * 400 + b"}}"],
+    ids=["deep", "long-integer", "past-a-float"],
+)
+def test_an_unreadable_memory_record_fails_closed(body):
+    with pytest.raises(BoundaryError, match="GiB"):
+        Sprites2Client(Recorder(ok(body=body)), "t").set_memory_limit(NAME, 1024)
 
 
 def test_a_rate_limited_create_carries_its_retry_after():
@@ -465,6 +497,105 @@ def test_a_checkpoint_error_in_the_stream_fails():
         assert "checkpoint_busy" in str(exc)
     else:
         raise AssertionError("the checkpoint error did not raise")
+
+
+@pytest.mark.parametrize("lost", ["dropped", 502])
+def test_a_checkpoint_whose_answer_was_lost_is_read_back_and_not_resent(lost):
+    """Issue #1530: the server may have made it before the answer was lost."""
+    absent = ok({"id": "review"}, status=404)
+    for read_back, found in ((ok({"id": "review"}), True), (absent, False)):
+        t = Recorder(*([] if lost == "dropped" else [ok(status=lost)]), read_back)
+        if lost == "dropped":
+            t.stream = _drops(t)
+        client = Sprites2Client(t, "t")
+        if found:
+            assert client.checkpoint(NAME, "review", 60.0) == "review"
+        else:
+            with pytest.raises(BoundaryError) as failed:
+                client.checkpoint(NAME, "review", 60.0)
+            # The lost answer is the failure, not the read-back's 404.
+            assert type(failed.value) is BoundaryError
+            assert failed.value.endpoint.startswith("POST ")
+        assert [request[0] for request in t.requests] == ["POST", "GET"]
+
+
+def _drops(t):
+    """The transport `t`, with every POST sent and its answer lost."""
+    answered = t.stream
+
+    def stream(method, url, headers, body, window, max_bytes=None):
+        if method != "POST":
+            return answered(method, url, headers, body, window, max_bytes)
+        t.requests.append((method, url, dict(headers), body, window, max_bytes))
+        raise BoundaryError("the connection dropped")
+
+    return stream
+
+
+def test_a_refused_checkpoint_is_not_read_back():
+    for status, error in ((429, RateLimitedError), (403, RefusedError)):
+        t = Recorder(ok(status=status))
+        with pytest.raises(error):
+            Sprites2Client(t, "t").checkpoint(NAME, "review", 60.0)
+        assert len(t.requests) == 1
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The adapter's clock, which every retry's wait moves."""
+    clock = FakeClock()
+    monkeypatch.setattr(SystemClock, "monotonic", lambda self: clock.t)
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", clock.advance)
+    return clock
+
+
+def _made():
+    return ndjson({"type": "complete", "data": "done"})
+
+
+@pytest.mark.parametrize("sent", [200, 502])
+@pytest.mark.parametrize("busy", [429, 502])
+def test_a_busy_read_back_is_read_again_and_the_checkpoint_kept(clock, sent, busy):
+    """Issue #1530: one busy answer here also threw the prepared base away."""
+    answer = _made() if sent == 200 else ok(status=sent)
+    t = Recorder(answer, ok(status=busy), ok({"id": "review"}))
+    assert Sprites2Client(t, "t").checkpoint(NAME, "review", 60.0) == "review"
+    assert [request[0] for request in t.requests] == ["POST", "GET", "GET"]
+
+
+def test_the_read_back_stays_inside_the_checkpoints_own_window(clock):
+    """The send may use up its whole window, and the read-back still has a turn."""
+    t = Recorder(
+        ok(status=502), ok(status=429, headers={"Retry-After": "5"}), ok(status=404)
+    )
+    answered = t.stream
+
+    def slow(method, url, headers, body, window, max_bytes=None):
+        clock.advance(window.total_s if method == "POST" else 1.0)
+        return answered(method, url, headers, body, window, max_bytes)
+
+    t.stream = slow
+    with pytest.raises(BoundaryError):
+        Sprites2Client(t, "t").checkpoint(NAME, "review", 60.0)
+    send, first, second = (request[4].total_s for request in t.requests)
+    assert send < 60.0
+    assert first == 60.0 - send
+    assert 0 < second <= first - 6.0
+
+
+@pytest.mark.parametrize("retry_after", ["1", "60"])
+def test_a_rate_limited_read_back_does_not_ask_for_a_second_checkpoint(
+    clock, retry_after
+):
+    """A 429 tells the caller that nothing was done, and here it was."""
+    busy = ok(status=429, headers={"Retry-After": retry_after})
+    t = Recorder(_made(), *[busy] * 20)
+    with pytest.raises(BoundaryError) as failed:
+        Sprites2Client(t, "t").checkpoint(NAME, "review", 60.0)
+    assert not isinstance(failed.value, RateLimitedError)
+    assert failed.value.http_status == 429
+    assert [request[0] for request in t.requests].count("POST") == 1
+    assert clock.t < 60.0
 
 
 def test_a_checkpoint_that_read_back_absent_fails_closed():

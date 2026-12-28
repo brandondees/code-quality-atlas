@@ -349,14 +349,15 @@ def test_the_kill_timeout_covers_sprite_cleanup():
 
     from atlas_reviewer.runner import CLEANUP_BUDGET_S
     from atlas_reviewer.service import Worker
-    from atlas_reviewer.service_run import CLEANUP_WAIT_S
+    from atlas_reviewer.service_run import _KILL_WAIT_S, CLEANUP_WAIT_S, STOP_WAIT_S
     from atlas_reviewer.sprites_api import SpritesClient
 
     window = inspect.signature(SpritesClient.__init__).parameters["timeout_s"].default
     assert CLEANUP_WAIT_S >= CLEANUP_BUDGET_S + window
-    assert (
-        inspect.signature(Worker.stop).parameters["timeout"].default == CLEANUP_WAIT_S
-    )
+    assert inspect.signature(Worker.stop).parameters["timeout"].default == STOP_WAIT_S
+    # The worker's thread waits the cleanup out, kills, waits again, and only
+    # then writes the review's last lines (issue #1528).
+    assert STOP_WAIT_S > CLEANUP_WAIT_S + _KILL_WAIT_S
     number = SERVICE["kill_timeout"]
     assert number.endswith("s")
     assert int(number[:-1]) >= CLEANUP_WAIT_S
@@ -367,12 +368,13 @@ def test_the_kill_timeout_covers_the_drain_then_the_cleanup():
     parent exits. All three fit inside Fly's kill_timeout, whose maximum
     is 300 seconds."""
     from atlas_reviewer.service import SHUTDOWN_DRAIN_S
-    from atlas_reviewer.service_run import CLEANUP_WAIT_S
+    from atlas_reviewer.service_run import CLEANUP_WAIT_S, STOP_WAIT_S
 
     seconds = int(SERVICE["kill_timeout"].removesuffix("s"))
     assert seconds <= 300
     assert SHUTDOWN_DRAIN_S > 0
     assert SHUTDOWN_DRAIN_S + CLEANUP_WAIT_S + 30 <= seconds
+    assert SHUTDOWN_DRAIN_S + STOP_WAIT_S + 20 <= seconds
 
 
 def test_the_release_command_waits_for_the_service_to_go_idle():

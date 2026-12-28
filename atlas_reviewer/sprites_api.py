@@ -315,7 +315,7 @@ def _read_back(resp: HttpResponse, what: str) -> Json:
     """The JSON object a read-back answers with; anything else is refused."""
     try:
         data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise BoundaryError(f"Sprites {what} read-back is not JSON") from exc
     if not isinstance(data, dict):
         raise BoundaryError(f"Sprites {what} read-back is not an object")

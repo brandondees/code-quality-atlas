@@ -264,7 +264,7 @@ def _route(path: str) -> str:
 def _decoded(body: bytes, path: str) -> Any:
     try:
         return json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise BoundaryError(f"GitHub returned non-JSON for {_route(path)}") from exc
 
 

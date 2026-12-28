@@ -33,6 +33,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, Self, TextIO
 
@@ -59,6 +60,9 @@ class Event:
     duration_s: float
     fields: Fields = field(default_factory=dict)
     error: str = ""
+    at: str = ""
+    """When it was recorded, in UTC as RFC 3339. `seq` and `start_s` start
+    again in every process, and the service's processes share one file."""
 
     def as_json(self) -> dict[str, FieldValue]:
         head: dict[str, FieldValue] = {
@@ -68,6 +72,7 @@ class Event:
             "status": self.status,
             "start_s": self.start_s,
             "duration_s": self.duration_s,
+            **({"at": self.at} if self.at else {}),
         }
         return {**head, **self.fields, **({"error": self.error} if self.error else {})}
 
@@ -204,6 +209,11 @@ def _stderr_failure_line(
         pass  # a closed stderr is not a review failure
 
 
+def _rfc3339(moment: datetime) -> str:
+    utc = moment.astimezone(UTC).isoformat(timespec="milliseconds")
+    return utc.replace("+00:00", "Z")
+
+
 def _no_fields(_result: object) -> Fields:
     return {}
 
@@ -285,6 +295,7 @@ class Telemetry:
                 round(duration, 3),
                 clean,
                 self._scrub(error),
+                _rfc3339(self._clock.now()),
             )
             self._events.append(event)
             if len(self._events) > self._max_kept:

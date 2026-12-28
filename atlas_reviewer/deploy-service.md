@@ -194,11 +194,12 @@ upper bound, because there the parent deadline is a backstop, not the
 real limit — the child's own derived wall and D68's dollar ceiling are
 what stop a review. A plan's derived wall can reach
 `ATLAS_LENS_WALL_S × ⌈planned lenses ÷ pool⌉`; an explicit deadline
-must cover the plans you expect (a value below the child's *configured*
-wall refuses to start), and at pool 1, plans of 13 or more lenses
+must cover the plans you expect (a value less than 90 seconds above the
+child's *configured* wall refuses to start: the child needs that time to
+write its draft), and at pool 1, plans of 13 or more lenses
 exceed even 14,400 seconds — raise `ATLAS_POOL_SIZE` or lower
 `ATLAS_LENS_WALL_S` for those, and a configured `ATLAS_REVIEW_WALL_S`
-above that ceiling refuses to start, since no in-bounds deadline can
+less than 90 seconds below that ceiling refuses to start, since no in-bounds deadline can
 cover it. A review the parent kills at the deadline posts no review: the job fails,
 the failure is a telemetry event, the status layer (issue #910) names the
 deadline class on the pull request, and the child's own stop has already
@@ -316,9 +317,11 @@ reference, `kill_timeout`, read 2026-12-10). The stop first drains
 the volume, and the review in flight gets up to 180 seconds to finish.
 A review still running after that is cancelled: its child is signalled
 SIGTERM and the parent waits 90 seconds, the 60 second Sprite cleanup
-budget plus one 30 second Sprites call, before SIGKILL. The last 30
-seconds is the parent exiting after that wait. A shorter `kill_timeout`
-kills the process while the Sprite is still being destroyed.
+budget plus one 30 second Sprites call, before SIGKILL. The stop allows
+10 seconds more, for the killed child to end and the review's last log
+lines, so it waits 100 seconds in all. The last 20 seconds is the parent
+exiting after that wait. A shorter `kill_timeout` kills the process while
+the Sprite is still being destroyed.
 
 ### Deploying while a review runs (#1142)
 
@@ -645,7 +648,11 @@ flyp ssh console --app "$APP" -C "tail -n 200 /data/service.jsonl"
 The service writes each event to its own log (`flyp logs`) first and to
 `service.jsonl` second. A write to the file that fails, on a full volume
 for example, costs no review: the log then has a line that the event "is
-missing from the service log file", with the cause.
+missing from the service log file", with the cause. Each event in the file
+has an `at` field, its time in UTC: `seq` and `start_s` start again in every
+process, and all processes write to one file. The log line of a `review cost`
+event also shows its calls and dollars, and that of a `runners left` event the
+names of the runners to remove.
 
 If `flyp checks list` shows `/health` critical while the Machine is
 started, read the log. A 503 there means a worker or the intake thread died,

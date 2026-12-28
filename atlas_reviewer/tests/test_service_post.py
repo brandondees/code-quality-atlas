@@ -54,6 +54,7 @@ from atlas_reviewer.service_post import (
     PostLedger,
     RefusedReviewEvent,
     ReviewPoster,
+    _created_id,
     _marked,
     comment_only,
     comment_payload,
@@ -76,6 +77,8 @@ from atlas_reviewer.service_run import (
 from atlas_reviewer.telemetry import Telemetry
 from atlas_reviewer.threads import finding_marker
 from atlas_reviewer.verdict import STATUS_PREFIX
+
+from .helpers import UNREADABLE_BODIES
 
 SECRET = "webhook-secret-value"
 SHA = "d" * 40
@@ -1420,6 +1423,30 @@ def _create_answers(github: GitHub, status: int, body: bytes) -> None:
         return HttpResponse(status, {}, body)
 
     github.request = request
+
+
+@pytest.mark.parametrize("body", UNREADABLE_BODIES, ids=["deep", "long-integer"])
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda poster: poster._prior_comments(EVENT),
+        lambda poster: poster._graphql(EVENT, None),
+        lambda poster: poster._pull_head(EVENT),
+        lambda poster: poster._pull_base(EVENT),
+        lambda poster: poster._create(EVENT, {"event": "COMMENT"}),
+        lambda poster: poster._find(EVENT, "marker"),
+        lambda poster: _created_id(poster._request("GET", "url", None), "comment"),
+    ],
+    ids=["comments", "graphql", "head", "base", "create", "find", "created-id"],
+)
+def test_a_reply_the_parser_refuses_is_a_boundary_error(
+    tmp_path, monkeypatch, read, body
+):
+    """Issue #1612: neither body raises a `JSONDecodeError`."""
+    poster, _ = _poster(tmp_path)
+    monkeypatch.setattr(poster, "_request", lambda *a, **k: HttpResponse(200, {}, body))
+    with pytest.raises(BoundaryError, match="returned non-JSON"):
+        read(poster)
 
 
 def test_a_401_that_mentions_a_secondary_limit_is_an_auth_error(tmp_path):

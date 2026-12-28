@@ -59,6 +59,7 @@ UNREADABLE_JSON = {
 """JSON text `json.loads` refuses with something other than
 `JSONDecodeError`: a `RecursionError` and a plain `ValueError` (issue
 #1377)."""
+UNREADABLE_BODIES = [text.encode() for text in UNREADABLE_JSON.values()]
 
 CUT_REPLIES = {
     "200, chunked, cut": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nhello",

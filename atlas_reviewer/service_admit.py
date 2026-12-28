@@ -136,7 +136,7 @@ def parse_delivery(body: bytes) -> Any | None:
     """The JSON value, or None when the body is not a JSON object."""
     try:
         data = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -732,11 +732,11 @@ def _entries(key: str, raw: str | None) -> tuple[str, ...] | None:
 def _entry_ok(key: str, entry: str) -> bool:
     if not entry or not entry.isprintable():
         return False
-    limit = (
-        _MAX_TEAM_ENTRY_CHARS
-        if entry.startswith(REQUESTER_TEAM_PREFIX)
-        else _MAX_ENTRY_CHARS
-    )
+    limit = _MAX_ENTRY_CHARS
+    if key == "review_request_teams":
+        limit = _MAX_TEAM_ENTRY_CHARS
+    elif key == "review_requesters" and entry.startswith(REQUESTER_TEAM_PREFIX):
+        limit = len(REQUESTER_TEAM_PREFIX) + _MAX_TEAM_ENTRY_CHARS
     if len(entry) > limit:
         return False
     if key == "review_skip_events":
