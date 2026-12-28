@@ -26,13 +26,13 @@ current tree:
   `isascii()` on the same value (`and`, or its `not ... or not` form): both are true for '²' or '½',
   which `int()` rejects, so the check a boundary relies on lets a crash
   through.
-- CQA007 (D<PR>): a `subprocess` call that runs `git` with no `env=`, so it inherits
+- CQA007 (D1651): a `subprocess` call that runs `git` with no `env=`, so it inherits
   `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the other
   repository-location variables. Run from a git hook, a worktree or another
   repository's session, it then reads that repository instead of the one its
   `-C` or `cwd` names. Pass an environment without them
   (`tooling.git_env.git_env()`, or `atlas_reviewer.snapshot.checkout_git_env()`).
-- CQA008 (D<PR>): a `git` command that lists paths (`ls-files`, `ls-tree`, `status
+- CQA008 (D1651): a `git` command that lists paths (`ls-files`, `ls-tree`, `status
   --porcelain` or `--short`, or any command with `--name-only` /
   `--name-status`) without `-z`. Without it git quotes a path holding a
   newline, a tab, a quote or a non-ASCII byte, so splitting the output on

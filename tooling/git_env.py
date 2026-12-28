@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # tooling/git_env.py
 """The environment for a git subprocess that names its own repository
-(D<PR>): the caller's, minus the variables that point git at another
+(D1651): the caller's, minus the variables that point git at another
 repository, index or object store. Run from a git hook, a linked worktree or
 another repository's session, `git -C <root>` or `cwd=<root>` alone still
 obeys an inherited `GIT_DIR` or `GIT_INDEX_FILE`, so the command reads that
