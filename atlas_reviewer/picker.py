@@ -967,19 +967,9 @@ def _preferenced_fallback(
     if depth is Depth.TRIAGE:
         return selection
     note = selection.note + _shapes_note(shapes)
-    covered = {choice.name for choice in selection.choices}
-    if preferences is None:
-        auto = tuple(
-            choice
-            for choice in _auto_choices(auto_includes, None)
-            if choice.name not in covered
-        )
-        note += _auto_note(tuple(choice.name for choice in auto))
-        return LensSelection(
-            selection.choices + auto, note, selection.used_call,
-            selection.skipped,
-        )  # fmt: skip
-    drop = set(preferences.exclude) - set(FLOOR_TIER)
+    exclude = preferences.exclude if preferences is not None else ()
+    include = preferences.include if preferences is not None else ()
+    drop = set(exclude) - set(FLOOR_TIER)
     # A fallback has no picks, so the only excludable choice here is the
     # controller-added hygiene lens: it is recorded once, as the
     # controller-added drop (`hygiene_dropped`), never as a dropped pick
@@ -1000,8 +990,8 @@ def _preferenced_fallback(
     covered |= {choice.name for choice in auto}
     includes = tuple(
         LensChoice(n, _INCLUDE_WHY)
-        for n in preferences.include
-        if n not in preferences.exclude and n not in covered
+        for n in include
+        if n not in exclude and n not in covered
     )
     if dropped or includes:
         note = note.replace(

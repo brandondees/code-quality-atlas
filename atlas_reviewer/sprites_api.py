@@ -223,13 +223,21 @@ def _body_retryable(resp: HttpResponse) -> bool | None:
     shape -- no body, a truncated one, a plain-text error, a body nested
     too deep for the parser -- is None, and the caller's status-based
     read stays in charge."""
-    try:
-        data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
-        return None
-    if isinstance(data, dict) and isinstance(data.get("retryable"), bool):
+    data = _tolerant_object(resp)
+    if data is not None and isinstance(data.get("retryable"), bool):
         return data["retryable"]
     return None
+
+
+def _tolerant_object(resp: HttpResponse) -> Json | None:
+    """The body as a JSON object, or None for any other body: none, a
+    truncated one, plain text, JSON that is not an object, or one the
+    parser refuses (nested too deep, a number too long)."""
+    try:
+        data = json.loads(resp.body)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _rate_limit_body(resp: HttpResponse) -> tuple[str | None, float | None]:
@@ -250,11 +258,8 @@ def _rate_limit_body(resp: HttpResponse) -> tuple[str | None, float | None]:
     finite value, however large, is passed through as the server named
     it; what bounds the wait it becomes is the caller's own cap, not
     this read."""
-    try:
-        data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
-        return None, None
-    if not isinstance(data, dict):
+    data = _tolerant_object(resp)
+    if data is None:
         return None, None
     code = data.get("error")
     seconds = data.get("retry_after_seconds")
@@ -306,6 +311,17 @@ def checked_response(method: str, url: str, resp: HttpResponse) -> HttpResponse:
     return resp
 
 
+def _read_back(resp: HttpResponse, what: str) -> Json:
+    """The JSON object a read-back answers with; anything else is refused."""
+    try:
+        data = json.loads(resp.body)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+        raise BoundaryError(f"Sprites {what} read-back is not JSON") from exc
+    if not isinstance(data, dict):
+        raise BoundaryError(f"Sprites {what} read-back is not an object")
+    return data
+
+
 def _write_response_size(resp: HttpResponse) -> int | None:
     """The `size` the write endpoint's 200 body reports (the documented
     `WriteResponse`), or None when the body is not one: a JSON object
@@ -313,11 +329,8 @@ def _write_response_size(resp: HttpResponse) -> int | None:
     and neither is a negative one. Any other shape -- an empty body, a
     proxy page, a truncated response -- is unreadable, not a size, and
     the caller's digest gate is what verifies the write."""
-    try:
-        data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
-        return None
-    size = data.get("size") if isinstance(data, dict) else None
+    data = _tolerant_object(resp)
+    size = data.get("size") if data is not None else None
     return size if type(size) is int and size >= 0 else None
 
 
@@ -435,13 +448,7 @@ class SpritesClient:
 
     def get_network_policy(self, name: str) -> Json:
         resp = self._call("GET", f"{self._path(name)}/policy/network")
-        try:
-            data = json.loads(resp.body)
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
-            raise BoundaryError("Sprites network policy read-back is not JSON") from exc
-        if not isinstance(data, dict):
-            raise BoundaryError("Sprites network policy read-back is not an object")
-        return data
+        return _read_back(resp, "network policy")
 
     def set_memory_limit(self, name: str, limit_mb: int) -> None:
         self._call(
@@ -587,11 +594,4 @@ class SpritesClient:
         same `BoundaryError` every unreadable read-back here raises, so
         a caller that cannot trust the read falls back to its own
         setting instead of capping on a guess."""
-        resp = self._call("GET", "/v1/sprites")
-        try:
-            data = json.loads(resp.body)
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
-            raise BoundaryError("Sprites org limits read-back is not JSON") from exc
-        if not isinstance(data, dict):
-            raise BoundaryError("Sprites org limits read-back is not an object")
-        return data
+        return _read_back(self._call("GET", "/v1/sprites"), "org limits")
