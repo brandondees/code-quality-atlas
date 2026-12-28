@@ -90,6 +90,10 @@ _GIT_VALUE_OPTIONS = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 )
 
+# Short options of the listing commands whose value can be attached in the
+# same word (`-Ssize`, `-U3`, `-xpattern`): letters after one are its value.
+_GIT_SHORT_VALUE_LETTERS = frozenset("SGOUlMCBnxXe")
+
 # Subcommands whose output is a path listing even without a flag saying so.
 _GIT_LISTING_COMMANDS = frozenset({"ls-files", "ls-tree"})
 
@@ -412,18 +416,29 @@ def _is_isascii(node: ast.expr, receiver: str, *, negated: bool) -> bool:
     )
 
 
-def _git_argv(node: ast.Call) -> list[ast.expr] | None:
+def _subprocess_names(tree: ast.AST) -> frozenset[str]:
+    """The local names `from subprocess import run [as x]` binds to one of
+    the subprocess functions, so a bare call is read as subprocess's only
+    when the module imported it from there."""
+    return frozenset(
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "subprocess"
+        for alias in node.names
+        if alias.name in _SUBPROCESS_CALLS
+    )
+
+
+def _git_argv(node: ast.Call, bare: frozenset[str]) -> list[ast.expr] | None:
     """The argv elements of a `subprocess.run(["git", ...])`-shaped call
     whose first argument is a list or tuple literal starting with "git",
-    else None."""
-    if not isinstance(node.func, (ast.Attribute, ast.Name)):
-        return None
-    if _base_name(node.func) not in _SUBPROCESS_CALLS:
-        return None
-    if (
-        isinstance(node.func, ast.Attribute)
-        and _base_name(node.func.value) != "subprocess"
-    ):
+    else None. A bare name counts only when it is in `bare`."""
+    if isinstance(node.func, ast.Attribute):
+        if node.func.attr not in _SUBPROCESS_CALLS:
+            return None
+        if _base_name(node.func.value) != "subprocess":
+            return None
+    elif not (isinstance(node.func, ast.Name) and node.func.id in bare):
         return None
     if not node.args or not isinstance(node.args[0], (ast.List, ast.Tuple)):
         return None
@@ -437,8 +452,9 @@ def _git_argv(node: ast.Call) -> list[ast.expr] | None:
 def _git_without_env(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
     """CQA007: a git subprocess given no `env` keyword (nor `**kwargs` that
     could carry one)."""
+    bare = _subprocess_names(tree)
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or _git_argv(node) is None:
+        if not isinstance(node, ast.Call) or _git_argv(node, bare) is None:
             continue
         if any(kw.arg in ("env", None) for kw in node.keywords):
             continue
@@ -452,13 +468,50 @@ def _git_without_env(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
         )
 
 
+def _git_options(
+    words: list[str | None],
+) -> tuple[str | None, set[str], set[str]]:
+    """Split a git argv (after "git") into its subcommand, the long options
+    after it (name only, before any `=`) and the letters of its short
+    options. Global options' values are skipped; reading stops at `--`, so
+    a path operand is never read as a flag; a short cluster stops at a
+    letter whose value is attached (`-Ssize` gives only `S`). A word that is
+    not a literal is skipped."""
+    rest = iter(words)
+    subcommand = None
+    for word in rest:
+        if word in _GIT_VALUE_OPTIONS:
+            next(rest, None)
+            continue
+        if word is None or word.startswith("-"):
+            continue
+        subcommand = word
+        break
+    long: set[str] = set()
+    letters: set[str] = set()
+    for word in rest:
+        if word == "--":
+            break
+        if word is None or not word.startswith("-") or word == "-":
+            continue
+        if word.startswith("--"):
+            long.add(word.split("=", 1)[0])
+            continue
+        for letter in word[1:]:
+            letters.add(letter)
+            if letter in _GIT_SHORT_VALUE_LETTERS:
+                break
+    return subcommand, long, letters
+
+
 def _git_listing_without_z(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
     """CQA008: a git argv literal that lists paths and has no `-z`. An argv
     with a `*args` splice is skipped: the flag may be inside it."""
+    bare = _subprocess_names(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        elts = _git_argv(node)
+        elts = _git_argv(node, bare)
         if elts is None or any(isinstance(e, ast.Starred) for e in elts):
             continue
         words: list[str | None] = [
@@ -467,42 +520,15 @@ def _git_listing_without_z(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
             else None
             for e in elts[1:]
         ]
-        # Single-dash flags bundle (`-sz`, `-sb`): read each letter.
-        letters = {
-            letter
-            for w in words
-            if w is not None and w.startswith("-") and not w.startswith("--")
-            for letter in w[1:]
-        }
-        if "z" in letters:
+        subcommand, long, letters = _git_options(words)
+        if "z" in letters or "--null" in long:
             continue
-        subcommand = None
-        skip = False
-        for word in words:
-            if skip:
-                skip = False
-                continue
-            if word in _GIT_VALUE_OPTIONS:
-                skip = True
-                continue
-            if word is None or word.startswith("-"):
-                continue
-            subcommand = word
-            break
         listing = (
             subcommand in _GIT_LISTING_COMMANDS
-            or "--name-only" in words
-            or "--name-status" in words
+            or bool(long & {"--name-only", "--name-status"})
             or (
                 subcommand == "status"
-                and (
-                    "s" in letters
-                    or any(
-                        w is not None
-                        and (w.startswith("--porcelain") or w == "--short")
-                        for w in words
-                    )
-                )
+                and ("s" in letters or bool(long & {"--porcelain", "--short"}))
             )
         )
         if listing:

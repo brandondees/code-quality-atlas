@@ -278,8 +278,25 @@ def test_a_git_subprocess_with_env_or_kwargs_passes() -> None:
     subprocess.run(["ls", "-l"])
     subprocess.run(argv)
     other.run(["git", "log"])
+    run(["git", "log"])
     """
     assert _codes(source) == []
+
+
+def test_a_bare_run_imported_from_elsewhere_is_not_subprocess() -> None:
+    source = """
+    from tooling.reviewer_deploy import run
+    run(["git", "rev-parse", "HEAD"])
+    """
+    assert _codes(source) == []
+
+
+def test_a_renamed_subprocess_import_counts() -> None:
+    source = """
+    from subprocess import check_output as out
+    out(["git", "rev-parse", "HEAD"])
+    """
+    assert _codes(source) == [(3, "CQA007")]
 
 
 def test_a_bare_imported_run_counts_too() -> None:
@@ -312,6 +329,8 @@ def test_test_modules_may_run_git_without_env() -> None:
         '["git", "status", "--porcelain=v2"]',
         '["git", "status", "-s"]',
         '["git", "status", "-sb"]',
+        '["git", "diff", "--name-only", "-Ssize"]',
+        '["git", "ls-files", "--", "-fizz"]',
     ],
 )
 def test_a_path_listing_without_z_is_flagged(argv: str) -> None:
@@ -333,6 +352,8 @@ def test_a_path_listing_without_z_is_flagged(argv: str) -> None:
         '["git", "log", "--oneline"]',
         '["git", "-C", "ls-files", "log"]',
         '["git", *args, "ls-files"]',
+        '["git", "add", "--", "--name-only"]',
+        '["git", "grep", "--null", "--name-only", "x"]',
     ],
 )
 def test_a_listing_with_z_or_no_listing_passes(argv: str) -> None:

@@ -34,6 +34,7 @@ Two escape hatches found in review (#390) are closed here:
 """
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -76,6 +77,12 @@ _EXPECTED_BUCKET = {
 _MIT_BUCKET_MARKER = "**Code — MIT.**"
 
 
+def _nul_paths(out: bytes) -> list[str]:
+    """`ls-files -z` output as paths: read as bytes, since text mode would
+    turn a `\\r` in a name into `\\n` and fail on a non-UTF-8 one."""
+    return [os.fsdecode(raw) for raw in out.split(b"\0") if raw]
+
+
 def _top_level_dirs() -> list[str]:
     """Derived from git-tracked paths, not the live filesystem: an untracked
     top-level directory (e.g. a build artifact) must never spuriously
@@ -84,11 +91,10 @@ def _top_level_dirs() -> list[str]:
         ["git", "ls-files", "-z"],
         cwd=ROOT,
         capture_output=True,
-        text=True,
         timeout=10,
         check=True,
     )
-    names = {line.split("/", 1)[0] for line in result.stdout.split("\0") if "/" in line}
+    names = {path.split("/", 1)[0] for path in _nul_paths(result.stdout) if "/" in path}
     return sorted(names - _EXEMPT)
 
 
@@ -107,11 +113,10 @@ def _tracked_files_under(prefix: str) -> list[Path]:
         ["git", "ls-files", "-z", prefix],
         cwd=ROOT,
         capture_output=True,
-        text=True,
         timeout=10,
         check=True,
     )
-    return [ROOT / line for line in result.stdout.split("\0") if line]
+    return [ROOT / path for path in _nul_paths(result.stdout)]
 
 
 def test_nested_mit_exceptions_still_hold():
