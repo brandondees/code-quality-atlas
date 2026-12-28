@@ -278,6 +278,13 @@ def test_a_gate_step_keeps_its_condition_and_its_commands(
     assert set(commands.splitlines()) <= set(_commands(step))
 
 
+def test_the_dry_run_ends_on_the_check_that_nothing_was_approved() -> None:
+    """`set -e` ignores a command after `!`, so it fails the step only as the
+    script's last one."""
+    step = _step("lint", "reviewer service dry run (offline fixture PR event)")
+    assert _commands(step)[-1].startswith("! grep -q '\"review_event\"")
+
+
 def test_the_generated_tree_step_keeps_its_whole_script() -> None:
     """Its last line alone is not enough: with the `generate` line, a diff or an
     `ok=0` gone, the step passes on a stale tree. Only the messages may change."""
