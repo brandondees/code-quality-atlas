@@ -9,6 +9,7 @@ test states a situation and checks what the script did to it."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -1065,6 +1066,19 @@ def test_fly_binary_prefers_flyctl(
     assert rd._fly_binary() == "fly"
     monkeypatch.setenv("PATH", "")
     assert rd._fly_binary() == "flyctl"
+
+
+def test_fly_binary_ignores_empty_path_entries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    installed, here = tmp_path / "bin", tmp_path / "checkout"
+    for tool in (installed / "fly", here / "flyctl"):
+        tool.parent.mkdir()
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("PATH", f"{os.pathsep}{installed}")
+    assert rd._fly_binary() == "fly"
 
 
 def test_http_helpers_fail_closed() -> None:
