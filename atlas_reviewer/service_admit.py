@@ -23,7 +23,7 @@ from datetime import datetime
 from typing import Any
 
 from atlas_reviewer.domain import InvalidEventError, PrEvent
-from atlas_reviewer.repo_config import FENCE_MARKER, closes_fence
+from atlas_reviewer.repo_config import FENCE_MARKER, closes_fence, setting_line
 
 ACCEPTED_ACTIONS = frozenset({"opened", "synchronize", "ready_for_review"})
 # The one ``edited`` delivery admission takes: a base change, the
@@ -480,10 +480,7 @@ _ADMISSION_KEYS = (
     "review_request_actions",
     "review_request_teams",
 )
-_KEY_LINES = {
-    key: re.compile(rf"^{key}:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-    for key in _ADMISSION_KEYS
-}
+_KEY_LINES = {key: setting_line(key) for key in _ADMISSION_KEYS}
 
 # This schema's own bounds, not GitHub's: a branch or login entry is at
 # most 64 characters, and a line carries at most 32 entries. Team
