@@ -18,13 +18,13 @@ from tooling.generate_common import (
     _skill_md,
     build_reference,
     mechanizing_and_process_notes,
+    read_section,
     reviewer_discipline_intro,
     write_generated_md,
 )
 from tooling.manifest import Artifact, Skill
 from tooling.sections import (
     extract_bullets,
-    extract_section,
     extract_subsection,
     is_priority,
     section_hash,
@@ -41,9 +41,8 @@ def top_checks(skill: Skill, docs_root: str = ".") -> list[str]:
     (shared) categories are capped so the lens's own categories dominate."""
     per_cat = []
     for src in skill.built_from:
-        text = Path(docs_root, src.path).read_text(encoding="utf-8")
         bullets = extract_bullets(
-            extract_subsection(extract_section(text, src.section), "heuristics")
+            extract_subsection(read_section(src, docs_root), "heuristics")
         )
         per_cat.append((src.section, bullets))
     primaries = [b for n, b in per_cat if n not in skill.cross_ref]
@@ -96,9 +95,8 @@ def _all_heuristics_bullets(skill: Skill, docs_root: str = ".") -> list[str]:
     is a verbatim duplicate of `## Top checks`, not a deeper disclosure level."""
     bullets: list[str] = []
     for src in skill.built_from:
-        text = Path(docs_root, src.path).read_text(encoding="utf-8")
         body = strip_priority(
-            extract_subsection(extract_section(text, src.section), "heuristics").strip()
+            extract_subsection(read_section(src, docs_root), "heuristics").strip()
         )
         bullets.extend(extract_bullets(body))
     return bullets
@@ -109,8 +107,7 @@ def _heuristics_beyond_bullets(skill: Skill, docs_root: str = ".") -> bool:
     bullets, such as a closing sub-section. `## Top checks` inlines bullets
     only, so that text would ship nowhere (#1546)."""
     for src in skill.built_from:
-        text = Path(docs_root, src.path).read_text(encoding="utf-8")
-        section = extract_subsection(extract_section(text, src.section), "heuristics")
+        section = extract_subsection(read_section(src, docs_root), "heuristics")
         _heading, _, rest = section.strip().partition("\n")
         rest = rest.strip().removesuffix("---")
         bullets = " ".join(f"- {b}" for b in extract_bullets(section))
@@ -236,9 +233,7 @@ def build_artifact_rubric(
     on a presence hit. Subsection headings are promoted ### → ## so the file's
     heading levels increment by one (H1 title → H2 sections)."""
     src = next(s for s in skill.built_from if s.section == artifact.rubric)
-    section = extract_section(
-        Path(docs_root, src.path).read_text(encoding="utf-8"), src.section
-    )
+    section = read_section(src, docs_root)
 
     def block(kind: str) -> str:
         body = strip_priority(extract_subsection(section, kind).strip())

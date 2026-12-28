@@ -19,7 +19,7 @@ from pathlib import Path
 
 import yaml
 
-from tooling.manifest import Manifest, Skill
+from tooling.manifest import Manifest, Skill, Source
 from tooling.sections import extract_section, extract_subsection, strip_priority
 
 _KIND_TITLE = {
@@ -173,6 +173,12 @@ def _rubric_links(skill: Skill, link_dir: str = "") -> str:
     )
 
 
+def read_section(src: Source, docs_root: str = ".") -> str:
+    """The research section `src` points at, read from its file."""
+    text = Path(docs_root, src.path).read_text(encoding="utf-8")
+    return extract_section(text, src.section)
+
+
 def build_reference(skill: Skill, kind: str, docs_root: str = ".") -> str:
     """Concatenate the `kind` subsection from each source category into one
     reference file, each under a `## From category #n` header, with a ToC."""
@@ -180,9 +186,8 @@ def build_reference(skill: Skill, kind: str, docs_root: str = ".") -> str:
         raise ValueError(f"unknown kind {kind!r}; must be one of {list(_KIND_TITLE)}")
     entries = []
     for src in skill.built_from:
-        text = Path(docs_root, src.path).read_text(encoding="utf-8")
         body = strip_priority(
-            extract_subsection(extract_section(text, src.section), kind).strip()
+            extract_subsection(read_section(src, docs_root), kind).strip()
         )
         if body:
             entries.append((src.section, body))

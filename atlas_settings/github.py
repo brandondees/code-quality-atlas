@@ -169,7 +169,7 @@ class GitHubClient:
         query = "&".join(
             f"{name}={_urlquote(value)}"
             for name, value in (
-                ("client_id", self._client_id()),
+                ("client_id", self.client_id),
                 ("redirect_uri", redirect_uri),
                 ("state", challenge.state),
                 (
@@ -195,8 +195,8 @@ class GitHubClient:
 
     def _exchange(self, code: str, verifier: str, redirect_uri: str) -> str:
         body = {
-            "client_id": self._client_id(),
-            "client_secret": self._secret(),
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
             "code": code,
             "redirect_uri": redirect_uri,
             "code_verifier": verifier,
@@ -367,12 +367,6 @@ class GitHubClient:
             raise GitHubRefused(
                 f"the App's identity could not be established ({type(exc).__name__})"
             ) from None
-
-    def _client_id(self) -> str:
-        return self.client_id
-
-    def _secret(self) -> str:
-        return self.client_secret
 
     def _post(self, url: str, form: dict[str, str]) -> HttpResponse:
         encoded = "&".join(

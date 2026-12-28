@@ -196,29 +196,21 @@ def settings_page(
     field it is about, in the page's order."""
     typed = typed or {}
     errors = errors or {}
-    sections: list[str] = [
+    sections = [
         _installation_section(
             installation_id, account_login, account_type, allowlisted_repo_count
-        )
-    ]
-    sections.append(_credentials_section(credentials))
-    sections.append(_consent_section(consent_acknowledged_at, csrf, errors))
-    sections.append(_cap_section(daily_cap_usd, csrf, typed, errors))
-    sections.append(
-        _limits_section(review_ceiling_usd, review_wall_s, csrf, typed, errors)
-    )
-    sections.append(_tier_floor_section(model_tier_floor, csrf, served_tiers, errors))
-    sections.append(_mode_cap_section(review_mode_cap, csrf, errors))
-    sections.append(
+        ),
+        _credentials_section(credentials),
+        _consent_section(consent_acknowledged_at, csrf, errors),
+        _cap_section(daily_cap_usd, csrf, typed, errors),
+        _limits_section(review_ceiling_usd, review_wall_s, csrf, typed, errors),
+        _tier_floor_section(model_tier_floor, csrf, served_tiers, errors),
+        _mode_cap_section(review_mode_cap, csrf, errors),
         _credentials_form_section(
-            csrf,
-            credentials,
-            consent_acknowledged_at,
-            typed,
-            errors,
-        )
-    )
-    sections.append(_danger_section(csrf, credentials is not None, errors))
+            csrf, credentials, consent_acknowledged_at, typed, errors
+        ),
+        _danger_section(csrf, credentials is not None, errors),
+    ]
     return layout(
         "Installation settings",
         "\n".join(sections),
@@ -339,9 +331,19 @@ def _limits_section(
 </section>"""
 
 
+def _options(choices: tuple[str, ...], current: str, none_label: str) -> str:
+    """The `<option>`s of a closed-list setting: the empty value, which clears
+    the setting and reads `none_label`, then `choices`. `current` is selected."""
+    return "".join(
+        f'<option value="{option}"{" selected" if option == current else ""}>'
+        f"{option or none_label}</option>"
+        for option in ("", *choices)
+    )
+
+
 # Fast is the lowest tier, so a fast floor raises nothing: the page
 # offers only the floors that bind, and shows a stored fast as no floor.
-_TIER_OPTIONS = ("", *TIERS[1:])
+_BINDING_FLOORS = TIERS[1:]
 
 
 def _tier_floor_section(
@@ -354,12 +356,8 @@ def _tier_floor_section(
     renders a stored value it did not offer. D1178: the section names
     the tiers this page's configuration has a model for, and warns when
     the current floor is not one of them."""
-    current = model_tier_floor if model_tier_floor in _TIER_OPTIONS else ""
-    options = "".join(
-        f'<option value="{option}"{" selected" if option == current else ""}>'
-        f"{option or 'no floor'}</option>"
-        for option in _TIER_OPTIONS
-    )
+    current = model_tier_floor if model_tier_floor in _BINDING_FLOORS else ""
+    options = _options(_BINDING_FLOORS, current, "no floor")
     own = [tier for tier in (FAST, STRONG) if tier in served_tiers]
     models = (
         f"Tiers with a model of their own: {', '.join(own)}."
@@ -391,11 +389,7 @@ def _mode_cap_section(
     """The review-mode cap (D1304): a closed list, so the page never
     renders a stored value it did not offer."""
     current = review_mode_cap if review_mode_cap in MODES else ""
-    options = "".join(
-        f'<option value="{option}"{" selected" if option == current else ""}>'
-        f"{option or 'no cap'}</option>"
-        for option in ("", *MODES)
-    )
+    options = _options(MODES, current, "no cap")
     return f"""<section id="mode-cap">
 <h2>Review mode cap</h2>
 <p>Current cap: {current or "none set"}</p>

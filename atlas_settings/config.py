@@ -183,25 +183,14 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
     base_url = environ[ENV_BASE_URL].strip()
     _check_base_url(base_url)
     installation = environ[ENV_INSTALLATION].strip()
-    # ASCII digits only, the store's own id rule's shape (`str.isdigit`
-    # accepts Unicode digits, and a non-ASCII id is both unusable as a
-    # store file name and a crash in `int` for some inputs).
-    if (
-        _ASCII_DIGITS.fullmatch(installation) is None
-        or len(installation) > _MAX_ID_DIGITS
-        or int(installation) < 1
-    ):
+    if not _is_positive_id(installation):
         raise SettingsConfigError(
             f"{ENV_INSTALLATION} must be a positive integer of at most "
             f"{_MAX_ID_DIGITS} ASCII digits, the App installation this "
             "deployment reviews for"
         )
     app_id = environ[ENV_APP_ID].strip()
-    if (
-        _ASCII_DIGITS.fullmatch(app_id) is None
-        or len(app_id) > _MAX_ID_DIGITS
-        or int(app_id) < 1
-    ):
+    if not _is_positive_id(app_id):
         raise SettingsConfigError(
             f"{ENV_APP_ID} must be the App's numeric id, a positive "
             f"integer of at most {_MAX_ID_DIGITS} ASCII digits"
@@ -239,6 +228,18 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
         allowlist=_allowlist(environ),
         served_tiers=served_tiers,
         client_ip_header=client_ip_header,
+    )
+
+
+def _is_positive_id(text: str) -> bool:
+    """Whether `text` is a numeric id: ASCII digits only, at most
+    `_MAX_ID_DIGITS` of them, and not zero. The store's own id rule's shape
+    (`str.isdigit` accepts Unicode digits, and a non-ASCII id is both unusable
+    as a store file name and a crash in `int` for some inputs)."""
+    return (
+        _ASCII_DIGITS.fullmatch(text) is not None
+        and len(text) <= _MAX_ID_DIGITS
+        and int(text) >= 1
     )
 
 
@@ -291,12 +292,18 @@ def parse_daily_cap(raw: str) -> Decimal | None:
     text = raw.strip()
     if text == "":
         return None
-    if _CAP_RE.fullmatch(text) is None:
-        raise CapRejectedError(CAP_REFUSED)
-    cap = Decimal(text)
-    if cap <= 0 or cap > MAX_CAP_USD:
+    cap = _dollar_amount(text)
+    if cap is None:
         raise CapRejectedError(CAP_REFUSED)
     return cap
+
+
+def _dollar_amount(text: str) -> Decimal | None:
+    """`text` as a dollar amount in the cap's grammar and bounds, or None."""
+    if _CAP_RE.fullmatch(text) is None:
+        return None
+    amount = Decimal(text)
+    return amount if 0 < amount <= MAX_CAP_USD else None
 
 
 def parse_review_limits(
@@ -311,9 +318,8 @@ def parse_review_limits(
     ceiling: Decimal | None = None
     refused: dict[str, str] = {}
     if ceiling_text:
-        if _CAP_RE.fullmatch(ceiling_text) is not None:
-            ceiling = Decimal(ceiling_text)
-        if ceiling is None or not 0 < ceiling <= MAX_CAP_USD:
+        ceiling = _dollar_amount(ceiling_text)
+        if ceiling is None:
             refused["ceiling_usd"] = CEILING_REFUSED
     wall: int | None = None
     if wall_text:
