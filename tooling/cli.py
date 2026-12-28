@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from tooling.drift import DriftError, check_drift
+from tooling.drift import DriftError, check_drift, unsourced_skills
 from tooling.evals import D8_MIN_SCENARIOS, EvalError, load_evals, validate_evals
 from tooling.generate_collapsed import CollapsedOverlapError, generate_collapsed
 from tooling.generate_common import primary_owners
@@ -53,6 +53,12 @@ def _add_drift_subparser(sub: argparse._SubParsersAction) -> None:
         "--docs-root",
         default=".",
         help="repo root each skill's source research resolves against",
+    )
+    d.add_argument(
+        "--manifest",
+        default="skills/manifest.yaml",
+        help="read when a skill names no sources, to tell a composition skill "
+        "(which has none) from a lens that lost its own",
     )
 
 
@@ -141,30 +147,46 @@ def _run_drift(args: argparse.Namespace) -> int:
     # check_drift's own glob (*/SKILL.md) would silently return [] for a
     # nonexistent or empty --skills-root, reporting "No drift" — a rename
     # or typo would turn a required CI gate into a green no-op (#367).
-    # Counted here (rather than inside check_drift) so the same number
-    # can also report how many skills were actually checked.
     skill_mds = sorted(Path(args.skills_root).glob("*/SKILL.md"))
     if not skill_mds:
         print(f"ERROR: no skills found under {args.skills_root}")
         return 1
     try:
         reports = check_drift(skills_root=args.skills_root, docs_root=args.docs_root)
-    except DriftError as exc:
+        unsourced = unsourced_skills(args.skills_root)
+        # Only the manifest tells a composition skill from a lens that lost
+        # its sources, and it is needed only when some skill has none.
+        lenses = (
+            {s.name for s in load_manifest(args.manifest).skills}
+            if unsourced
+            else set()
+        )
+    except (OSError, DriftError, ValidationError) as exc:
         print(f"ERROR: {exc}")
         return 1
-    if not reports:
-        if len(skill_mds) == 1:
-            print("No drift: 1 skill is in sync with its source research.")
-        else:
-            print(
-                f"No drift: all {len(skill_mds)} skills are in sync with "
-                "their source research."
-            )
-        return 0
     for r in reports:
         secs = ", ".join(f"#{s.section}" for s in r.changed)
         print(f"DRIFT: {r.skill} — changed sources: {secs}")
-    return 1
+    emptied = [name for name in unsourced if name in lenses]
+    for name in emptied:
+        print(f"ERROR: {name}: this lens names no source in provenance.built_from")
+    if reports or emptied:
+        return 1
+    # Only a skill with sources was checked, so only those are counted.
+    checked = len(skill_mds) - len(unsourced)
+    if not checked:
+        print(f"ERROR: no skill under {args.skills_root} names a source to check")
+        return 1
+    if checked == 1:
+        verdict = "No drift: 1 skill is in sync with its source research"
+    else:
+        verdict = (
+            f"No drift: all {checked} skills are in sync with their source research"
+        )
+    print(
+        f"{verdict} ({len(unsourced)} more have none)." if unsourced else f"{verdict}."
+    )
+    return 0
 
 
 def _eval_skill_dirs(args: argparse.Namespace) -> list[Path] | None:

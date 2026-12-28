@@ -22,7 +22,11 @@ counts. The regenerate-and-diff CI gate (`.github/workflows/ci.yml`, the
 regenerating; this test is the local/pre-commit equivalent of that gate for
 these files specifically."""
 
+import subprocess
+import sys
 from pathlib import Path
+
+import yaml
 
 from tooling.generate_doc_counts import _TEMPLATE, compute_counts
 from tooling.manifest import load_manifest
@@ -66,3 +70,25 @@ def test_documented_counts_match_manifest():
         "documented count(s) out of sync with the manifest -- run "
         "`python -m tooling.cli generate` and commit:\n" + "\n".join(failures)
     )
+
+
+def test_the_ci_step_reads_the_managed_files_from_the_generator():
+    """A list kept by hand in the workflow missed three managed files
+    (#1504)."""
+    listed = subprocess.run(
+        [sys.executable, "-m", "tooling.generate_doc_counts"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert sorted(listed) == sorted({occ.path for occ in _TEMPLATE})
+
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    step = next(
+        step
+        for step in yaml.safe_load(workflow)["jobs"]["lint"]["steps"]
+        if step.get("name") == "Generated trees are in sync"
+    )
+    assert 'counted="$(python -m tooling.generate_doc_counts)"' in step["run"]
+    assert 'git diff --exit-code -- "${rendered[@]}"' in step["run"]

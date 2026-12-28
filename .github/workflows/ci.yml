@@ -744,7 +744,13 @@ jobs:
           git add -A -- skills/ collapsed/
           git diff --cached --exit-code -- skills/    || { git diff --cached --stat -- skills/;    echo "::error::standalone skills/ drifted — regenerate and commit"; ok=0; }
           git diff --cached --exit-code -- collapsed/ || { git diff --cached --stat -- collapsed/; echo "::error::collapsed/ drifted — regenerate and commit"; ok=0; }
-          git diff --exit-code -- README.md docs/distribution.md docs/install.md docs/collapsed-entrypoints-and-depth-modes.md docs/review-depth-modes.md .claude-plugin/plugin.json .claude-plugin/marketplace.json || { git diff --stat -- README.md docs/distribution.md docs/install.md docs/collapsed-entrypoints-and-depth-modes.md docs/review-depth-modes.md .claude-plugin/plugin.json .claude-plugin/marketplace.json; echo "::error::documented counts drifted — regenerate and commit"; ok=0; }
+          # The files whose counts `generate` renders, as the generator lists
+          # them (#1504), and the lens list it writes outside the two trees.
+          # An assignment, so a listing that fails also fails the step.
+          counted="$(python -m tooling.generate_doc_counts)"
+          mapfile -t rendered <<<"$counted"
+          rendered+=(hooks/lens-coverage/lenses.txt)
+          git diff --exit-code -- "${rendered[@]}" || { git diff --stat -- "${rendered[@]}"; echo "::error::documented counts or the lens list drifted — regenerate and commit"; ok=0; }
           [ "$ok" -eq 1 ]
       - name: license compatibility
         # #472: pip-audit (below) gates CVEs, but nothing previously checked

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tooling.cli import main
 from tooling.drift import DriftError, DriftReport, check_drift
 from tooling.generate_skill import generate_skill
 from tooling.manifest import Skill, Source
@@ -396,3 +397,73 @@ def test_malformed_built_from_type_matrix_raises_drift_error(
         check_drift(skills_root=str(tmp_path), docs_root=str(ROOT))
     assert "broken" in str(exc.value)
     assert expected_substring in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"# broken\n\nno frontmatter here\n",
+        b"---\nname: [unclosed\n---\n\nbody\n",
+        b"---\nname: broken\n---\n\nbody\n",
+        b"\xff\xfe\x00bad",
+    ],
+    ids=["no-frontmatter", "bad-yaml", "no-provenance", "not-utf8"],
+)
+def test_cli_drift_names_a_skill_md_it_cannot_read(tmp_path, capsys, content):
+    """Broken frontmatter ends in one ERROR line naming the file, not in a
+    traceback (#1504)."""
+    skill_md = tmp_path / "broken" / "SKILL.md"
+    skill_md.parent.mkdir()
+    skill_md.write_bytes(content)
+    rc = main(["drift", "--skills-root", str(tmp_path), "--docs-root", str(ROOT)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert out.startswith("ERROR: ")
+    assert str(skill_md) in out
+
+
+def _write_unsourced_skill(skills_root, name):
+    (skills_root / name).mkdir()
+    (skills_root / name / "SKILL.md").write_text(
+        f"---\nname: {name}\nprovenance:\n  built_from: []\n---\n\nbody\n"
+    )
+
+
+def _drift(skills_root):
+    return main(
+        [
+            "drift",
+            "--skills-root",
+            str(skills_root),
+            "--docs-root",
+            str(ROOT),
+            "--manifest",
+            str(ROOT / "tests" / "fixtures" / "manifest_sample.yaml"),
+        ]
+    )
+
+
+def test_cli_drift_counts_only_the_skills_it_checked(tmp_path, capsys):
+    """A composition skill has no sources, so it is not "in sync" (#1504)."""
+    generate_skill(_skill(), "v0.2", docs_root=str(ROOT), skills_root=str(tmp_path))
+    _write_unsourced_skill(tmp_path, "choosing-review-lenses")
+    assert _drift(tmp_path) == 0
+    assert capsys.readouterr().out == (
+        "No drift: 1 skill is in sync with its source research (1 more have none).\n"
+    )
+
+
+def test_cli_drift_fails_for_a_lens_that_lost_its_sources(tmp_path, capsys):
+    """`hunting-silent-failures` is a lens in the manifest: with an empty
+    `built_from` nothing about it was checked (#1504)."""
+    _write_unsourced_skill(tmp_path, "hunting-silent-failures")
+    assert _drift(tmp_path) == 1
+    out = capsys.readouterr().out
+    assert "ERROR: hunting-silent-failures" in out
+    assert "No drift" not in out
+
+
+def test_cli_drift_fails_when_no_skill_has_a_source(tmp_path, capsys):
+    _write_unsourced_skill(tmp_path, "choosing-review-lenses")
+    assert _drift(tmp_path) == 1
+    assert "No drift" not in capsys.readouterr().out
