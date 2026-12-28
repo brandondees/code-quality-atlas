@@ -317,9 +317,11 @@ reference, `kill_timeout`, read 2026-12-10). The stop first drains
 the volume, and the review in flight gets up to 180 seconds to finish.
 A review still running after that is cancelled: its child is signalled
 SIGTERM and the parent waits 90 seconds, the 60 second Sprite cleanup
-budget plus one 30 second Sprites call, before SIGKILL. The last 30
-seconds is the parent exiting after that wait. A shorter `kill_timeout`
-kills the process while the Sprite is still being destroyed.
+budget plus one 30 second Sprites call, before SIGKILL. The stop allows
+10 seconds more, for the killed child to end and the review's last log
+lines, so it waits 100 seconds in all. The last 20 seconds is the parent
+exiting after that wait. A shorter `kill_timeout` kills the process while
+the Sprite is still being destroyed.
 
 ### Deploying while a review runs (#1142)
 
