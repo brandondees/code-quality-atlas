@@ -59,7 +59,7 @@ skill invocation and session end regardless of what the session asked for.
   `lens-coverage/` pair) stay identical between the two. `route.sh` is the
   deliberate exception — its steering message differs because the
   collapsed plugin installs only the 4 collapsed entrypoints, not the
-  standalone's 44 skills/router/commands, and
+  standalone's 49 skills/router/commands, and
   `test_collapsed_route_hook_names_collapsed_entrypoints_not_standalone_surface`
   checks the collapsed copy names the right surface instead.
 

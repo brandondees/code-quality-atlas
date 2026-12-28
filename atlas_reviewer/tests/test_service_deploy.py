@@ -99,8 +99,15 @@ def test_the_org_and_the_single_machine_flag_are_on_the_commands():
     assert "ORG=personal" in commands.splitlines()
     assert 'flyp apps list --org "$ORG" --quiet | grep -qx "$APP" ||' in commands
     assert 'flyp apps create "$APP" --org "$ORG"' in commands
-    deploys = [line.strip() for line in commands.splitlines() if "flyp deploy" in line]
-    assert deploys == ['flyp deploy -c fly.service.toml --app "$APP" --ha=false']
+    joined = commands.replace("\\\n", " ").splitlines()
+    deploys = [" ".join(line.split()) for line in joined if "flyp deploy" in line]
+    # The first release, then both apps of a rollback by hand.
+    assert deploys == ['flyp deploy -c fly.service.toml --app "$APP" --ha=false'] + [
+        f"flyp deploy -c /tmp/fly.{app}.toml --app atlas-reviewer-{app} --ha=false"
+        " --depot=false --yes --wait-timeout 10m"
+        f' --image "registry.fly.io/atlas-reviewer-{app}:main-$GOOD"'
+        for app in ("service", "workers")
+    ]
     assert (
         'flyp ssh console --app "$APP" -C "tail -n 200 /data/service.jsonl"' in commands
     )

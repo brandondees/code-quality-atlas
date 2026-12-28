@@ -2339,8 +2339,9 @@ export on. The value is an `https` URL, or `http` to loopback
 `https://phoenix.internal:6006` is sent as
 `https://phoenix.internal:6006/v1/traces`. `ATLAS_OTEL_HEADERS` is
 comma-separated `name=value` pairs (an `Authorization` header belongs
-here). The service parent passes all three settings through to the
-review child's environment allowlist, so an agentic review exports its
+here). Each value is percent-decoded, as in `OTEL_EXPORTER_OTLP_HEADERS`,
+so write a `%` or a comma in a value as `%25` or `%2C`. The service parent
+passes all three settings through to the review child's environment allowlist, so an agentic review exports its
 spans when the operator sets them on the deployment (D105's stack).
 Those values are scrubbed like the other controller credentials — the
 parent's scrubber holds what the child holds before the child starts:

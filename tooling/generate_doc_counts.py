@@ -18,8 +18,8 @@ location. A regenerate-and-diff CI gate (mirroring the one already guarding
 already caught elsewhere — no detector left to fool.
 
 Scope is deliberately the 7 files issue #372 names plus the 3 issue #420
-added, not every doc that mentions a count — see the file list on
-`_TEMPLATE` below. docs/session-log.md, docs/plans/**, and docs/taxonomy.md
+and the 2 issue #1504 added, not every doc that mentions a count — see the
+file list on `_TEMPLATE` below. docs/session-log.md, docs/plans/**, and docs/taxonomy.md
 stay hand-authored narrative logs that intentionally freeze *past* counts,
 the same way the old sweep's own file scope excluded them.
 
@@ -37,7 +37,10 @@ words-to-digits round trip for one call site, the doc itself was changed to
 the digit form ("11"), which is also what every other `_TEMPLATE` occurrence
 already uses. Q8's now-inert `<!-- doc-counts:live -->` marker (a leftover
 from the old sweep that nothing has read since #372) was removed rather than
-kept as a second, redundant source of truth alongside the anchor entry."""
+kept as a second, redundant source of truth alongside the anchor entry.
+
+Run as a module, it prints the managed files, one a line: CI's "Generated
+trees are in sync" step reads the list from here instead of keeping its own."""
 
 from __future__ import annotations
 
@@ -209,7 +212,13 @@ _TEMPLATE: tuple[CountOccurrence, ...] = (
         "docs/distribution.md",
         "total",
         "`.claude/skills/` carries a self-vendored copy of its ",
-        " lenses (`tooling/",
+        " skills (`tooling/",
+    ),
+    CountOccurrence(
+        "docs/distribution.md",
+        "total",
+        "Before committing to this at the full\n~",
+        "-skill scale,",
     ),
     CountOccurrence(
         "docs/distribution.md",
@@ -313,6 +322,20 @@ _TEMPLATE: tuple[CountOccurrence, ...] = (
         "                 of the ",
         " standalone skills (skills/)",
     ),
+    # -- collapsed/hooks/route.sh (issue #1504) --
+    CountOccurrence(
+        "collapsed/hooks/route.sh",
+        "total",
+        "instead of the standalone plugin's ",
+        " skills, router,",
+    ),
+    # -- docs/map/objects/hook.md (issue #1504) --
+    CountOccurrence(
+        "docs/map/objects/hook.md",
+        "total",
+        "standalone's ",
+        " skills/router/commands,",
+    ),
     # -- docs/open-questions.md (issue #420) --
     CountOccurrence(
         "docs/open-questions.md",
@@ -325,6 +348,11 @@ _TEMPLATE: tuple[CountOccurrence, ...] = (
 # docs/review-depth-modes.md is in the issue's file list but, verified, quotes
 # no skill/lens/audit count today (only unrelated 2-4/3-8 depth-breadth
 # figures) -- no template entries needed for it.
+
+
+def doc_count_files() -> list[str]:
+    """The files `_TEMPLATE` manages, each once, repo-relative."""
+    return sorted({occ.path for occ in _TEMPLATE})
 
 
 def sync_doc_counts(manifest: Manifest, docs_root: str = ".") -> list[Path]:
@@ -381,3 +409,7 @@ def sync_doc_counts(manifest: Manifest, docs_root: str = ".") -> list[Path]:
     for file_path, text in to_write.items():
         file_path.write_text(text, encoding="utf-8")
     return list(to_write)
+
+
+if __name__ == "__main__":
+    print("\n".join(doc_count_files()))

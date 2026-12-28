@@ -9,7 +9,8 @@ OTLP HTTP base (``https://host:6006``) or the traces URL
 argument as the full traces URL and does not append ``/v1/traces``, so
 this module appends that path when the URL has none.
 ``ATLAS_OTEL_HEADERS`` is ``name=value`` pairs separated by commas, the
-same shape as ``OTEL_EXPORTER_OTLP_HEADERS``. It is handed to the
+same shape as ``OTEL_EXPORTER_OTLP_HEADERS``, so each value is
+percent-decoded (``Bearer%20abc``). It is handed to the
 exporter and is not stored on the trace object. Prompt and completion
 bodies are span attributes only when ``ATLAS_OTEL_EXPORT_BODIES`` is
 ``1``. Every string attribute goes through ``scrub`` first.
@@ -52,7 +53,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import Status, StatusCode, Tracer
@@ -78,6 +79,7 @@ from atlas_reviewer.call_facts import (
     take_timeout_retries,
     usage_sink,
 )
+from atlas_reviewer.http import UNSENDABLE
 from atlas_reviewer.lens_loop import (
     FinalReply,
     LensModel,
@@ -181,6 +183,22 @@ def _traces_url(endpoint: str) -> str:
 
 
 def _headers(raw: str) -> dict[str, str]:
+    headers = {name: _decoded(value) for name, value in _raw_headers(raw).items()}
+    if any(map(UNSENDABLE.search, headers.values())):
+        # Refused here in fixed text: the HTTP client's error prints the value.
+        raise ValueError("ATLAS_OTEL_HEADERS has a value that cannot be sent")
+    return headers
+
+
+def _decoded(value: str) -> str:
+    """The value as it is sent. The whitespace a `%20` or `%0A` decodes to is
+    dropped at both ends, as OTel's own parser does: `requests` refuses a value
+    that starts with whitespace, and its error prints the value."""
+    return unquote(value).strip()
+
+
+def _raw_headers(raw: str) -> dict[str, str]:
+    """Each header's value as the setting spells it, not yet decoded."""
     headers: dict[str, str] = {}
     if not raw.strip():
         return headers
@@ -1090,14 +1108,15 @@ def validate_export(env: Mapping[str, str]) -> ExportPlan | None:
 
 
 def header_values(env: Mapping[str, str]) -> tuple[str, ...]:
-    """Collector header values long enough to scrub. A bad header line
-    yields none; ``validate_export`` is what refuses it."""
+    """Collector header values long enough to scrub, as the setting spells
+    them and as they are sent. A bad header line yields none;
+    ``validate_export`` is what refuses it."""
     try:
-        parsed = _headers(env.get(HEADERS, ""))
+        raw = _raw_headers(env.get(HEADERS, "")).values()
     except ValueError:
         return ()
     found: list[str] = []
-    for value in parsed.values():
+    for value in (*raw, *map(_decoded, raw)):
         if len(value) >= _MIN_SECRET:
             found.append(value)
         scheme = re.match(r"(?i)^(bearer|basic|token)\s+(\S+)$", value.strip())

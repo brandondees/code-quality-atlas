@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from atlas_reviewer import rounds
+from atlas_reviewer.coordinator import _reuse_eligible
 from atlas_reviewer.rounds import (
     PRIOR_ROUND_CHARS,
     RECORD_CHARS,
@@ -769,6 +770,41 @@ def test_a_damaged_slow_command_list_reads_as_absent_and_keeps_the_record(damage
     assert parsed.grounding_slow is None
     assert parsed.grounding_skipped == ()
     assert parsed.grounding_ran == ()
+
+
+@pytest.mark.parametrize("name", ["decisions", "attributions"])
+@pytest.mark.parametrize("damage", [[1], "text", None])
+def test_a_damaged_decision_or_attribution_list_keeps_the_record(name, damage):
+    """Issue #1387: one damaged optional list lost the round's findings."""
+    data = {**_dump(record(decisions=("d",), attributions=("a",))), name: damage}
+    parsed = _parse(json.dumps(data))
+    assert parsed is not None
+    assert parsed.findings == record().findings
+    assert getattr(parsed, name) == ()
+
+
+@pytest.mark.parametrize("damage", [[1], "text", None, ["a", "b"]])
+@pytest.mark.parametrize("clean", [["a", "b"], None, [1]])
+def test_a_damaged_attribution_list_lets_no_lens_of_the_round_be_reused(damage, clean):
+    """Its findings stay, but nothing says whose they are, so a reused lens
+    could not re-check its own. A list of the wrong length is damaged too."""
+    whole = _dump(record(lens="a, b", attributions=("a",)))
+    if clean is not None:
+        whole["clean_lenses"] = clean
+    intact = _parse(json.dumps(whole))
+    assert _reuse_eligible([intact]) == {"a", "b"}
+    parsed = _parse(json.dumps({**whole, "attributions": damage}))
+    assert parsed.findings == record().findings
+    assert parsed.attributions == ()
+    assert _reuse_eligible([parsed]) == frozenset()
+    assert _reuse_eligible([intact, parsed]) == frozenset()
+
+
+def test_a_record_from_before_the_attributions_can_still_be_reused():
+    old = _dump(record(lens="a, b"))
+    assert _reuse_eligible([_parse(json.dumps(old))]) == {"a", "b"}
+    del old["attributions"]
+    assert _reuse_eligible([_parse(json.dumps(old))]) == {"a", "b"}
 
 
 def test_a_record_cut_to_fit_keeps_its_slow_commands():

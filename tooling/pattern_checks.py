@@ -11,12 +11,13 @@ current tree:
 
 - CQA001: a name imported and then deleted with `del` in the same body --
   an unused import kept alive to silence the linter.
-- CQA002: an HTTP request handler class with no class-level `timeout`, so
-  a client that opens a connection and stops sending holds a handler
-  thread forever (slowloris).
+- CQA002: an HTTP request handler class with no class-level `timeout`, or
+  with `timeout = None`, so a client that opens a connection and stops
+  sending holds a handler thread forever (slowloris).
 - CQA003: a stdlib network call (`urlopen`, `HTTPConnection`,
-  `HTTPSConnection`, `socket.create_connection`) with no timeout, which
-  blocks for as long as the peer likes. ruff's S113 covers `requests`.
+  `HTTPSConnection`, `socket.create_connection`) with no timeout, or with
+  a literal `None`, which blocks for as long as the peer likes. ruff's S113
+  covers `requests`.
 - CQA004: an `assert` that cannot fail -- an `or` with a truthy constant
   operand (`assert x or True`) or a bare truthy constant.
 - CQA005: two adjacent `except` handlers of one `try` with the same body
@@ -32,13 +33,15 @@ inputs rather than a boundary's. A hit is silenced on its own line with
 `# noqa: CQA00N` plus a reason; ruff treats the CQA prefix as external
 (`lint.external` in pyproject.toml), so RUF100 leaves those markers alone.
 
-Run over the tracked Python files, or the paths given:
+Run over the tracked Python files, or the paths given (a directory means
+the tracked Python files under it, and a file that is not Python is skipped):
 
     python -m tooling.pattern_checks [path ...]
 
 Each hit prints as `path:line: CODE message`, the shape the review's
-grounding pass reads. Exit 0: no hits. Exit 1: hits. Exit 2: a file that
-cannot be read or parsed."""
+grounding pass reads. Exit 0: no hits, with a note on stderr when no file was
+left to check. Exit 1: hits. Exit 2: a path that does not exist, or a file
+that cannot be read or parsed."""
 
 from __future__ import annotations
 
@@ -126,7 +129,9 @@ def check_source(text: str, path: str) -> list[Hit]:
         found.extend(_unguarded_digit_checks(tree, parents))
     found.extend(_vacuous_asserts(tree))
     found.extend(_duplicate_handlers(tree))
-    lines = text.splitlines()
+    # Not `splitlines()`: it also breaks at a form feed or U+2028, which `ast`
+    # does not count as a line end, so a `noqa` would be read off its line.
+    lines = text.split("\n")
     return [
         Hit(path, line, code, message)
         for line, code, message in sorted(set(found))
@@ -185,9 +190,14 @@ def _base_name(node: ast.expr) -> str:
     return ""
 
 
+def _is_none(node: ast.expr | None) -> bool:
+    """A literal `None`, which as a timeout means wait forever."""
+    return isinstance(node, ast.Constant) and node.value is None
+
+
 def _handlers_without_timeout(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
     """CQA002: a direct subclass of a stdlib request handler whose class
-    body never assigns `timeout`."""
+    body never assigns `timeout` a value other than `None`."""
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef):
             continue
@@ -212,12 +222,15 @@ def _assigns_timeout(stmt: ast.stmt) -> bool:
         targets = [stmt.target]
     else:
         return False
-    return any(isinstance(t, ast.Name) and t.id == "timeout" for t in targets)
+    return not _is_none(stmt.value) and any(
+        isinstance(t, ast.Name) and t.id == "timeout" for t in targets
+    )
 
 
 def _calls_without_timeout(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
     """CQA003: a tabled network call given neither a `timeout` keyword,
-    a positional timeout, nor `**kwargs` that could carry one."""
+    a positional timeout, nor `**kwargs` that could carry one. A literal
+    `None` counts as no timeout."""
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -232,11 +245,14 @@ def _calls_without_timeout(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
             # asyncio's `loop.create_connection(factory, host, port)`
             # takes no timeout; only the socket module's call is tabled.
             continue
-        if any(kw.arg in ("timeout", None) for kw in node.keywords):
+        if any(
+            kw.arg is None or (kw.arg == "timeout" and not _is_none(kw.value))
+            for kw in node.keywords
+        ):
             continue
         position = _TIMEOUT_POSITION[name]
         if position is not None and (
-            len(node.args) >= position
+            (len(node.args) >= position and not _is_none(node.args[position - 1]))
             or any(isinstance(arg, ast.Starred) for arg in node.args)
         ):
             continue
@@ -365,15 +381,32 @@ def _is_isascii(node: ast.expr, receiver: str, *, negated: bool) -> bool:
     )
 
 
-def tracked_python_files(root: Path = ROOT) -> list[str]:
-    """Every tracked `.py` path, relative to the repo root."""
+def tracked_python_files(root: Path = ROOT, within: str = ".") -> list[str]:
+    """Every tracked `.py` path under the directory `within`, relative to the
+    repo root."""
     result = subprocess.run(
-        ["git", "ls-files", "-z", "--", "*.py"],
+        ["git", "--literal-pathspecs", "ls-files", "-z", "--", within],
         cwd=root,
         capture_output=True,
         check=True,
     )
-    return [p for p in result.stdout.decode("utf-8").split("\0") if p]
+    return [p for p in result.stdout.decode("utf-8").split("\0") if p.endswith(".py")]
+
+
+def _python_files(args: Sequence[str], root: Path) -> list[str]:
+    """The Python files the given paths name: a directory stands for the
+    tracked ones under it. Raises FileNotFoundError for a path that does not
+    exist, since a mistyped name would otherwise read as clean."""
+    paths: list[str] = []
+    for arg in args:
+        target = root / arg
+        if target.is_dir():
+            paths.extend(tracked_python_files(root, arg))
+        elif not target.exists():
+            raise FileNotFoundError(f"no such file or directory: {arg}")
+        elif arg.endswith(".py"):
+            paths.append(arg)
+    return list(dict.fromkeys(paths))
 
 
 def check_paths(paths: Sequence[str], root: Path = ROOT) -> list[Hit]:
@@ -389,11 +422,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     root = ROOT
     try:
-        paths = (
-            [p for p in args if p.endswith(".py")]
-            if args
-            else tracked_python_files(root)
-        )
+        paths = _python_files(args, root) if args else tracked_python_files(root)
         hits = check_paths(paths, root)
     except (
         OSError,
@@ -403,6 +432,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ) as exc:
         print(f"pattern_checks: cannot check: {exc}", file=sys.stderr)
         return 2
+    if not paths:
+        print("pattern_checks: no Python file to check", file=sys.stderr)
     for hit in hits:
         print(hit)
     return 1 if hits else 0

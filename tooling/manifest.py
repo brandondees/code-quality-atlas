@@ -266,7 +266,8 @@ class Manifest:
     entrypoints: list[Entrypoint] = field(default_factory=list)
 
 
-_NAME_RE = re.compile(r"^[a-z0-9-]+$")
+# For `fullmatch` only: with `match`, a `$` would let a final newline through.
+_NAME_RE = re.compile(r"[a-z0-9-]+")
 _RESERVED = ("anthropic", "claude")
 _SHAPES = ("diff", "repo", "decision", "artifact")
 
@@ -276,7 +277,7 @@ class ValidationError(Exception):
 
 
 def _validate_skill_identity(s: Skill, seen: set[str]) -> None:
-    if not _NAME_RE.match(s.name) or len(s.name) > 64:
+    if not _NAME_RE.fullmatch(s.name) or len(s.name) > 64:
         raise ValidationError(f"invalid name: {s.name!r} (lowercase/hyphen, <=64)")
     if any(w in s.name for w in _RESERVED):
         raise ValidationError(f"name uses reserved word: {s.name!r}")
@@ -318,7 +319,7 @@ def _validate_skill_artifacts(s: Skill) -> None:
                 raise ValidationError(
                     f"{s.name}: each artifact needs `name` and `detect`"
                 )
-            if not _NAME_RE.match(a.slug):
+            if not _NAME_RE.fullmatch(a.slug):
                 raise ValidationError(
                     f"{s.name}: artifact slug must be lowercase/hyphen, got {a.slug!r}"
                 )
@@ -403,7 +404,7 @@ def _validate_section_identity(
 ) -> None:
     """The name and description rules of a one-off generated skill (router,
     synthesizer, pre-pass), which share the lenses' namespace."""
-    if not _NAME_RE.match(name) or len(name) > 64 or name in seen:
+    if not _NAME_RE.fullmatch(name) or len(name) > 64 or name in seen:
         raise ValidationError(f"{section}: invalid or duplicate name {name!r}")
     if not description or len(description) > 1024:
         raise ValidationError(
@@ -597,7 +598,7 @@ def _validate_modes(manifest: Manifest) -> None:
     lens_names = {s.name for s in manifest.skills}
     seen_modes: set[str] = set()
     for mode in manifest.modes:
-        if not mode.name or not _NAME_RE.match(mode.name):
+        if not mode.name or not _NAME_RE.fullmatch(mode.name):
             raise ValidationError(f"invalid mode name: {mode.name!r}")
         if mode.name in seen_modes:
             raise ValidationError(f"duplicate mode name: {mode.name}")

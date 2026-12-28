@@ -323,7 +323,7 @@ def test_the_gate_requires_the_shards_and_the_combine_job():
     )
     condition = " ".join((fail_step.get("if") or "").split())
     for result in ("failure", "cancelled"):
-        assert f"needs.reviewer-coverage.result == '{result}'" in condition, (
+        assert f"contains(needs.*.result, '{result}')" in condition, (
             f"the gate's fail-check ignores a {result} reviewer-coverage "
             "job -- a coverage-floor regression would not fail the gate"
         )
