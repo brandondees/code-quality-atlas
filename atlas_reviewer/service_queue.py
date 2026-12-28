@@ -1415,7 +1415,7 @@ def _load(
         if lone_running and job.state is JobState.RUNNING:
             job.interruptions += 1
         job.state = _RELOAD.get(job.state, job.state)
-        if job.superseded and job.state in {JobState.QUEUED, JobState.POST_PENDING}:
+        if job.superseded and job.state in _WAITING:
             job.state = JobState.SUPERSEDED
         if job.superseded:
             job.cancel.set()
