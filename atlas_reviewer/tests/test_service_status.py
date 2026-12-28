@@ -69,6 +69,8 @@ from atlas_reviewer.service_status import (
 )
 from atlas_reviewer.telemetry import Telemetry
 
+from .helpers import UNREADABLE_BODIES
+
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 REPO = "brandondees/code-quality-atlas"
@@ -1180,8 +1182,9 @@ def test_a_covered_refusal_with_the_tier_off_adds_no_entry(monkeypatch):
 # -------------------------------- the defensive reads
 
 
-def test_a_non_json_check_run_list_is_an_error_and_falls_back(monkeypatch):
-    github = GitHub(overrides={"/check-runs?": (200, {}, b"not json")})
+@pytest.mark.parametrize("body", [b"not json", *UNREADABLE_BODIES])
+def test_a_non_json_check_run_list_is_an_error_and_falls_back(monkeypatch, body):
+    github = GitHub(overrides={"/check-runs?": (200, {}, body)})
     publisher = _publisher(github, monkeypatch, tier="checks")
     # A refusal falls back to the comment path for this update; the
     # non-capability failure leaves the check tier up for the next one.
@@ -1337,8 +1340,9 @@ def test_a_failing_fallback_create_is_named_with_the_update(monkeypatch):
     assert len(github.reviews) == 1
 
 
-def test_a_non_json_review_list_is_an_error(monkeypatch):
-    github = GitHub(overrides={"/pulls/7/reviews": (200, {}, b"not json")})
+@pytest.mark.parametrize("body", [b"not json", *UNREADABLE_BODIES])
+def test_a_non_json_review_list_is_an_error(monkeypatch, body):
+    github = GitHub(overrides={"/pulls/7/reviews": (200, {}, body)})
     publisher = _publisher(github, monkeypatch)
     assert "non-JSON" in publisher.publish(EVENT, STARTED)
 

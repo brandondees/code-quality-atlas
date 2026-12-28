@@ -299,7 +299,7 @@ class AppInstallationTokens:
     def _parse(self, raw: bytes, permissions: Mapping[str, str]) -> _Cached:
         try:
             data = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, RecursionError):
             raise BoundaryError("GitHub App token mint returned non-JSON") from None
         if not isinstance(data, dict):
             raise BoundaryError("GitHub App token mint returned a non-object")

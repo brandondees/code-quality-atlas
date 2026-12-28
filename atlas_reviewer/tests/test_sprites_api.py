@@ -36,7 +36,7 @@ from atlas_reviewer.sprites_api import (
     exec_request,
 )
 
-from .helpers import SOURCE_TARBALL, Recorder, fake_token, ok
+from .helpers import SOURCE_TARBALL, UNREADABLE_BODIES, Recorder, fake_token, ok
 
 API_S = "https://api.sprites.dev"
 NAME = "cqa-rev-20261106-230000-abcdef"
@@ -354,7 +354,7 @@ def test_sprites_client_refuses_to_touch_sprites_it_did_not_name():
             call("web-terminal")
 
 
-@pytest.mark.parametrize("body", [b"nope", b"[]", b'{"a": "\xff"}'])
+@pytest.mark.parametrize("body", [b"nope", b"[]", b'{"a": "\xff"}', *UNREADABLE_BODIES])
 def test_sprites_policy_read_back_must_be_an_object(body):
     with pytest.raises(BoundaryError):
         SpritesClient(Recorder(ok(body=body)), "t").get_network_policy(NAME)

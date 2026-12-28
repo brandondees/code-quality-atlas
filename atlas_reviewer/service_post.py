@@ -1353,7 +1353,7 @@ class ReviewPoster:
             _raise_for_status(response, "GitHub review-comment list")
             try:
                 data = json.loads(response.body)
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            except (ValueError, RecursionError) as exc:
                 raise BoundaryError(
                     "GitHub review-comment list returned non-JSON"
                 ) from exc
@@ -1413,7 +1413,7 @@ class ReviewPoster:
         _raise_for_status(response, "GitHub review threads")
         try:
             data = json.loads(response.body)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise BoundaryError("GitHub GraphQL returned non-JSON") from exc
         return data
 
@@ -1512,7 +1512,7 @@ class ReviewPoster:
         _raise_for_status(response, "GitHub pull request")
         try:
             data = json.loads(response.body)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise BoundaryError("GitHub pull request returned non-JSON") from exc
         head = data.get("head") if isinstance(data, dict) else None
         sha = head.get("sha") if isinstance(head, dict) else None
@@ -1535,7 +1535,7 @@ class ReviewPoster:
         _raise_for_status(response, "GitHub pull request")
         try:
             data = json.loads(response.body)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise BoundaryError("GitHub pull request returned non-JSON") from exc
         base = data.get("base") if isinstance(data, dict) else None
         sha = base.get("sha") if isinstance(base, dict) else None
@@ -1550,7 +1550,7 @@ class ReviewPoster:
         _raise_for_status(response, "GitHub review post")
         try:
             data = json.loads(response.body)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise BoundaryError("GitHub review post returned non-JSON") from exc
         review_id = data.get("id") if isinstance(data, dict) else None
         if isinstance(review_id, bool) or not isinstance(review_id, int):
@@ -1565,7 +1565,7 @@ class ReviewPoster:
             _raise_for_status(response, "GitHub review list")
             try:
                 data = json.loads(response.body)
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            except (ValueError, RecursionError) as exc:
                 raise BoundaryError("GitHub review list returned non-JSON") from exc
             if not isinstance(data, list):
                 raise BoundaryError("GitHub review list returned a non-array")
@@ -1965,7 +1965,7 @@ class _ChannelRefused(Exception):
 def _created_id(response: HttpResponse, what: str) -> int:
     try:
         data = json.loads(response.body)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise BoundaryError(f"GitHub {what} create returned non-JSON") from exc
     value = data.get("id") if isinstance(data, dict) else None
     if not isinstance(value, int) or isinstance(value, bool):

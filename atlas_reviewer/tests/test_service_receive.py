@@ -60,6 +60,8 @@ from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
 from atlas_reviewer.service_run import APP_KEY_ENV, ReviewReport, ReviewRun, run_dir
 from atlas_reviewer.telemetry import JsonlSink, Telemetry
 
+from .helpers import UNREADABLE_BODIES
+
 SECRET = "webhook-secret-value"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -2680,10 +2682,10 @@ def test_a_claim_save_error_names_the_job(tmp_path, monkeypatch):
     assert errors[0].fields["sha12"] == SHA_A[:12]
 
 
-def test_a_deeply_nested_body_is_ignored(tmp_path):
+@pytest.mark.parametrize("body", [b"[" * 10_000 + b"]" * 10_000, *UNREADABLE_BODIES])
+def test_a_body_the_parser_refuses_is_ignored(tmp_path, body):
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
-    body = b"[" * 10_000 + b"]" * 10_000
     result = _deliver(config, board, body)
     assert result.status == 202
     assert board.states() == ()

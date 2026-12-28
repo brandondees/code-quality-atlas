@@ -17,7 +17,7 @@ from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.redact import Redactor
 
-from .helpers import NOW, FakeClock, cut_answer, fake_token
+from .helpers import NOW, UNREADABLE_BODIES, FakeClock, cut_answer, fake_token
 
 KEY = "-----BEGIN PRIVATE KEY-----\nfake-key-material\n-----END PRIVATE KEY-----"
 URL = "https://api.github.com/app/installations/42/access_tokens"
@@ -148,7 +148,9 @@ def test_mint_failures_are_refused(minter, match):
         tokens(Minter(clock, **minter), clock).token()
 
 
-@pytest.mark.parametrize("raw", [b"<html>", b"[]", b'{"a": "\xff"}'])
+@pytest.mark.parametrize(
+    "raw", [b"<html>", b"[]", b'{"a": "\xff"}', *UNREADABLE_BODIES]
+)
 def test_unparseable_mint_responses_are_refused(raw):
     class Raw:
         def request(self, *args, **kwargs):
