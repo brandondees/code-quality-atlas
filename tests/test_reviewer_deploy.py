@@ -220,7 +220,7 @@ def go(
     status=IDLE,
     health=HEALTHY,
     force=False,
-    failed_before=None,
+    failed_before=(),
     **waits,
 ):
     fly, git, w, report = make(world, **waits)
@@ -908,6 +908,23 @@ def test_a_failed_release_stays_recorded_when_another_one_passes(
     assert failing.run() == (1, HELD, [])
 
 
+def test_a_second_failed_release_does_not_lift_the_hold_on_the_first(
+    failing: Runs,
+) -> None:
+    failing.run()
+    failing.world.fail_deploy_after_change.add((SVC, "main-cccccccc"))
+    failing.world.head = NEWER
+    assert failing.run()[:2] == (1, "failed: rolled back")
+    for head in (NEW, NEWER, REVERT):
+        failing.world.head = head
+        assert failing.run() == (1, HELD, [])
+    # One that runs well after all leaves the other one recorded.
+    failing.world.fail_deploy_after_change.clear()
+    failing.world.head = NEWER
+    assert failing.run("--force")[:2] == (0, "deployed main-cccccccc")
+    assert failing.record.read_text() == NEW + "\n"
+
+
 def test_a_docs_commit_on_a_failed_release_is_held_too(failing: Runs) -> None:
     failing.run()
     failing.world.head = NEWER
@@ -953,7 +970,7 @@ def test_a_record_that_names_no_known_commit_holds_nothing(
 
 def test_a_held_run_still_checks_what_is_live() -> None:
     world = World()
-    code, report = go(world, failed_before=NEW, health=lambda url: False)
+    code, report = go(world, failed_before=[NEW], health=lambda url: False)
     assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
     assert any("not deploying it again" in line for line in report.lines)
     assert world.deploys() == []
