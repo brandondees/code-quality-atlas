@@ -12,10 +12,13 @@ rest of what a safe deploy needs:
    a newer commit is already live (a late run must never roll main back),
    or when nothing the image is built from changed since the live commit
    (the `COPY` sources in the Dockerfile, the Dockerfile, `.dockerignore`
-   and the two fly configs; `--force` waives only this last skip). What
-   is live is still checked healthy each time, and a failure there fails
-   the run. An app running mixed images or none has nothing single to
-   roll back to, so the run ends as `blocked`, forced or not.
+   and the two fly configs; of these skips `--force` waives only the
+   last). A release that failed before is not deployed again either: the
+   run ends as `blocked` until a commit changes the image or somebody uses
+   `--force`. What is live is still checked healthy each time, and a
+   failure there fails the run. An app running mixed images or none has
+   nothing single to roll back to, so the run ends as `blocked`, forced or
+   not.
 2. **Lock.** A release still in progress on either app (a deploy started
    by hand, outside the workflow) is waited out.
 3. **Drain.** The deploy starts only once the service's `/status` says
@@ -52,6 +55,10 @@ back or not; the log says), the live release is unhealthy, or the run is
 blocked until somebody repairs the live state by hand. Exit 2: bad
 arguments or an unreadable repository.
 
+A failed release is remembered in the file that
+`REVIEWER_DEPLOY_FAILED_FILE` names, which the workflow keeps from run to
+run; without the variable nothing is remembered.
+
 The fly tokens come from the environment: `FLY_DEPLOY_TOKEN_SERVICE` and
 `FLY_DEPLOY_TOKEN_WORKERS`, each scoped to its own app
 (`fly tokens create deploy -a <app>`). With either missing the run is
@@ -83,6 +90,8 @@ SERVICE_APP = "atlas-reviewer-service"
 WORKERS_APP = "atlas-reviewer-workers"
 SERVICE_CONFIG = "fly.service.toml"
 WORKERS_CONFIG = "fly.workers.toml"
+# The file that holds the commit of the last release that failed.
+FAILED_FILE_ENV = "REVIEWER_DEPLOY_FAILED_FILE"
 SERVICE_URL = "https://atlas-reviewer-service.fly.dev"
 REGISTRY = "registry.fly.io"
 TOKEN_ENV = {
@@ -146,6 +155,7 @@ class AppState:
 class Report:
     outcome: str = ""
     lines: list[str] = field(default_factory=list)
+    release_failed: bool = False
 
     def log(self, line: str) -> None:
         self.lines.append(line)
@@ -378,6 +388,7 @@ class Git:
 DEPLOY = "deploy"
 SKIP = "skip"
 LIVE = "live"
+HELD = "held"
 
 
 def decide(
@@ -428,6 +439,14 @@ def decide(
     else:
         report.log("no image input changed; deploying anyway (force)")
     return DEPLOY
+
+
+def same_release(failed: str, target: str, git: Git, patterns: Sequence[str]) -> bool:
+    """Whether `target` builds the release that failed at `failed`: nothing
+    the image is built from differs between them. A commit this repository
+    does not know matches nothing."""
+    known = git.resolve(failed)
+    return known is not None and not touches_image(git.changed(known, target), patterns)
 
 
 def fetch_status(url: str) -> dict[str, object]:
@@ -693,7 +712,10 @@ def release(
     health: Callable[[str], bool],
 ) -> int:
     """Deploy and verify the workers, then the service; roll both back if
-    either step fails. Sets the outcome and returns the exit code."""
+    either step fails. Sets the outcome and returns the exit code.
+
+    Any failure but an unreadable state counts against the release itself:
+    `release_failed` then keeps later runs from deploying it again."""
     try:
         report.log(f"deploying {label} to {WORKERS_APP}")
         fly.deploy(WORKERS_APP, WORKERS_CONFIG, label=label)
@@ -705,6 +727,7 @@ def release(
             raise DeployError("the service did not verify")
     except DeployError as exc:
         report.log(f"deploy failed: {exc}")
+        report.release_failed = not isinstance(exc, UnreadableError)
         restored = rollback(fly, before, configs, waits, report, health)
         report.outcome = (
             "failed: rolled back" if restored else "failed: rollback incomplete"
@@ -723,6 +746,7 @@ def deploy_target(
     report: Report,
     *,
     force: bool = False,
+    failed_before: str | None = None,
     status: Callable[[str], dict[str, object]] = fetch_status,
     health: Callable[[str], bool] = health_ok,
 ) -> int:
@@ -732,6 +756,18 @@ def deploy_target(
         return 0
     before = {app: fly.state(app) for app in (SERVICE_APP, WORKERS_APP)}
     choice = decide(target, before, git, patterns, report, force=force)
+    if (
+        choice == DEPLOY
+        and not force
+        and failed_before
+        and same_release(failed_before, target, git, patterns)
+    ):
+        choice = HELD
+        report.log(
+            f"{label} builds the release that failed at {failed_before[:8]}; not"
+            " deploying it again. Change the image on main, or run the workflow"
+            " with force to try it once more."
+        )
     unrestorable = [app for app, st in before.items() if st.image() is None]
     if unrestorable:
         report.outcome = "blocked: no single image to roll back to"
@@ -740,13 +776,16 @@ def deploy_target(
             " could not be undone. Put it on one image by hand first."
         )
         return 1
-    if choice in (SKIP, LIVE):
+    if choice in (SKIP, LIVE, HELD):
         # Nothing to deploy, but this run is also the only look at the apps
         # from outside. A run that failed and could not roll back leaves a
         # bad release live, and a docs-only commit on top of it (SKIP) must
         # not make the next run green any more than the same commit (LIVE).
         if not live_release_healthy(fly, before, waits, report, health):
             report.outcome = "failed: the live release is unhealthy"
+            return 1
+        if choice == HELD:
+            report.outcome = "blocked: this release failed before"
             return 1
         if choice == LIVE:
             report.outcome = "skipped: already live"
@@ -778,6 +817,29 @@ def _fly_binary() -> str:
     return next(found, "flyctl")
 
 
+def read_failed_release() -> str | None:
+    """The commit an earlier run left in the failed-release file, if any."""
+    path = os.environ.get(FAILED_FILE_ENV)
+    if not path:
+        return None
+    try:
+        sha = Path(path).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    return sha if _SHA_RE.match(sha) else None
+
+
+def write_failed_release(target: str) -> None:
+    """Leave `target` for later runs, and tell the workflow to keep it."""
+    path = os.environ.get(FAILED_FILE_ENV)
+    if path:
+        Path(path).write_text(target + "\n", encoding="utf-8")
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as handle:
+            handle.write("release_failed=true\n")
+
+
 def write_summary(report: Report, target: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
@@ -797,7 +859,9 @@ def main(
     parser = argparse.ArgumentParser(prog="python -m tooling.reviewer_deploy")
     parser.add_argument("--sha", required=True, help="the full commit SHA to deploy")
     parser.add_argument(
-        "--force", action="store_true", help="deploy even if nothing changed"
+        "--force",
+        action="store_true",
+        help="deploy even if nothing changed, or if this release failed before",
     )
     parser.add_argument("--idle-wait", type=float, default=DEFAULT_IDLE_WAIT_S)
     args = parser.parse_args(argv)
@@ -834,6 +898,7 @@ def main(
             waits,
             report,
             force=args.force,
+            failed_before=read_failed_release(),
             status=status,
             health=health,
         )
@@ -841,6 +906,8 @@ def main(
         report.outcome = "failed: could not read the live state"
         report.log(str(exc))
         code = 1
+    if report.release_failed:
+        write_failed_release(args.sha)
     report.log(f"outcome: {report.outcome}")
     write_summary(report, args.sha)
     return code

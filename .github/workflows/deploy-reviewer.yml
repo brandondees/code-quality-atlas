@@ -27,7 +27,7 @@ on:
         required: false
         default: ""
       force:
-        description: "Deploy even when nothing the image is built from changed"
+        description: "Deploy even when nothing the image is built from changed, or this release failed before"
         type: boolean
         default: false
 
@@ -132,9 +132,24 @@ jobs:
           tar -xzf /tmp/flyctl.tgz -C "$HOME/.fly/bin" flyctl
           echo "$HOME/.fly/bin" >> "$GITHUB_PATH"
 
+      # The commit of the last release that failed, so that the next hourly
+      # run does not deploy it again (#1340). A cache entry needs no extra
+      # permission, and a run on main reads only entries saved on main.
+      # Losing it costs one more try.
+      - name: Read the last failed release
+        if: steps.target.outputs.sha != ''
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/reviewer-deploy-failed
+          key: reviewer-deploy-failed-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: reviewer-deploy-failed-
+
       - name: Deploy
+        id: deploy
         if: steps.target.outputs.sha != ''
         env:
+          REVIEWER_DEPLOY_FAILED_FILE: ${{ runner.temp }}/reviewer-deploy-failed
           FLY_DEPLOY_TOKEN_SERVICE: ${{ secrets.FLY_DEPLOY_TOKEN_SERVICE }}
           FLY_DEPLOY_TOKEN_WORKERS: ${{ secrets.FLY_DEPLOY_TOKEN_WORKERS }}
           SHA: ${{ steps.target.outputs.sha }}
@@ -149,3 +164,10 @@ jobs:
           args=(--sha "$SHA")
           if [ "${FORCE:-false}" = "true" ]; then args+=(--force); fi
           python -m tooling.reviewer_deploy "${args[@]}"
+
+      - name: Keep the failed release for the next runs
+        if: failure() && steps.deploy.outputs.release_failed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/reviewer-deploy-failed
+          key: reviewer-deploy-failed-${{ github.run_id }}-${{ github.run_attempt }}

@@ -360,11 +360,20 @@ catch-up, and by hand from the Actions tab. It runs
   commit is already live, or when nothing the image is built from changed
   (the Dockerfile's `COPY` sources, the Dockerfile, `.dockerignore` and
   the two fly configs). `force` on a manual run skips only the last
-  check. In all three cases it still checks that what is live is healthy
+  check of these. In all three cases it still checks that what is live is healthy
   (starting a stopped service Machine once), and fails the run if not. To
   keep the service stopped, turn the automatic runs off first (below). An
   app on mixed images, or with no Machines, blocks the run, forced or
   not, since there would be no one image to roll back to.
+- does not deploy a release that failed before (#1340): neither the
+  commit that failed nor a later one that changes nothing the image is
+  built from. The run checks what is live and ends as `blocked`. The next
+  commit that changes the image is deployed as usual, and `force` on a
+  manual run tries the failed one once more, for a failure that was not
+  the commit's own (a builder outage, a missing secret). A rollback made
+  only because Fly could not be read does not count as a failure. The
+  workflow keeps the failed commit in the Actions cache; if GitHub drops
+  the entry, the release is tried once more.
 - waits out a release still in progress on either app (a hand deploy),
   then waits until `/status` says `idle` and no worker Machine is
   `started`. After 40 minutes of reviews it stops as `deferred` and the
@@ -413,8 +422,9 @@ usually stays red every hour until somebody acts:
 | `deferred: another release is in progress`, `deferred: reviews kept running` | green | nothing: the next hourly run tries again |
 | `blocked: no single image to roll back to` | red | an app runs mixed images or has no Machines: put it on one image by hand |
 | `blocked: no fly config to roll back to` | red | neither Fly nor the live image's commit gave a config: deploy that app once by hand |
+| `blocked: this release failed before` | red | an earlier run rolled it back, and the image has not changed since: fix it on main, or start a manual run with `force` if the commit was not at fault |
 | `failed: the live release is unhealthy` | red | nothing was deployed; look at the app's Machines and logs |
-| `failed: rolled back` | red | the earlier images are back and healthy; find out why the commit failed |
+| `failed: rolled back` | red | the earlier images are back and healthy; find out why the commit failed. Later runs do not try it again |
 | `failed: rollback incomplete` | red | the service may be down: look at both apps now |
 | `failed: could not read the live state` | red | Fly's API did not answer or refused the token; if the next run fails too, check the tokens |
 

@@ -53,7 +53,10 @@ class World:
         self.in_progress = {SVC: False, WRK: False}
         # child -> parent; OLD <- NEW <- NEWER
         self.parents = {NEW: OLD, NEWER: NEW}
+        self.head = NEW
         self.changed: list[str] = ["atlas_reviewer/service.py"]
+        # (base, head) -> paths, where one pair differs from `changed`
+        self.changed_between: dict[tuple[str, str], list[str]] = {}
         self.calls: list[list[str]] = []
         self.tokens: list[str | None] = []
         self.fail_deploy: set[tuple[str, str]] = set()  # (app, label or image)
@@ -78,7 +81,7 @@ class World:
         if args[0] == "rev-parse":
             ref = args[-1].removesuffix("^{commit}")
             if ref == "HEAD":
-                return NEW + "\n"
+                return self.head + "\n"
             for sha in (OLD, NEW, NEWER):
                 if sha.startswith(ref):
                     return sha + "\n"
@@ -93,7 +96,11 @@ class World:
             raise rd.DeployError("not ancestor")
         if args[0] == "diff":
             assert "-z" in args
-            return "".join(path + "\0" for path in self.changed)
+            base, head = args[-2:]
+            changed = self.changed_between.get((base, head), self.changed)
+            if base == head:
+                return ""
+            return "".join(path + "\0" for path in changed)
         if args[0] == "show":
             sha, _, path = args[1].partition(":")
             if sha in self.configs_at:
@@ -212,11 +219,21 @@ def go(
     status=IDLE,
     health=HEALTHY,
     force=False,
+    failed_before=None,
     **waits,
 ):
     fly, git, w, report = make(world, **waits)
     code = rd.deploy_target(
-        target, fly, git, PATTERNS, w, report, force=force, status=status, health=health
+        target,
+        fly,
+        git,
+        PATTERNS,
+        w,
+        report,
+        force=force,
+        failed_before=failed_before,
+        status=status,
+        health=health,
     )
     return code, report
 
@@ -747,6 +764,119 @@ def test_rollback_that_cannot_read_state() -> None:
     assert rd.rollback(fly, before, configs, w, report, HEALTHY) is False
 
 
+# --- a release that failed before (#1340) -------------------------------------------
+
+
+class Runs:
+    """Successive workflow runs: `main` against one world, with the failed
+    release's record kept between them as the workflow's cache keeps it."""
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, world: World
+    ) -> None:
+        self.world = world
+        self.record = tmp_path / "failed"
+        self.output = tmp_path / "output"
+        self.summary = tmp_path / "summary.md"
+        monkeypatch.setenv("FLY_DEPLOY_TOKEN_SERVICE", "a")
+        monkeypatch.setenv("FLY_DEPLOY_TOKEN_WORKERS", "b")
+        monkeypatch.setenv("REVIEWER_DEPLOY_FAILED_FILE", str(self.record))
+        monkeypatch.setenv("GITHUB_OUTPUT", str(self.output))
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(self.summary))
+
+    def run(self, *flags: str) -> tuple[int, str, list[tuple[str, str]]]:
+        """The exit code, the outcome, and the deploys of one run."""
+        earlier = len(self.world.deploys())
+        self.summary.write_text("")
+        self.output.write_text("")
+        code = rd.main(
+            ["--sha", self.world.head, *flags],
+            runner=self.world,
+            status=IDLE,
+            health=HEALTHY,
+        )
+        outcome = self.summary.read_text().splitlines()[0].partition("`: ")[2]
+        return code, outcome, self.world.deploys()[earlier:]
+
+
+HELD = "blocked: this release failed before"
+
+
+@pytest.fixture
+def failing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Runs:
+    """NEW's service deploy fails after it has replaced the Machine."""
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    return Runs(monkeypatch, tmp_path, world)
+
+
+def test_a_failed_release_is_deployed_once_until_forced(failing: Runs) -> None:
+    code, outcome, deploys = failing.run()
+    assert (code, outcome, len(deploys)) == (1, "failed: rolled back", 4)
+    assert failing.record.read_text().strip() == NEW
+    assert failing.output.read_text() == "release_failed=true\n"
+    for _ in range(2):
+        assert failing.run() == (1, HELD, [])
+        # Nothing new to keep, so the workflow saves nothing.
+        assert failing.output.read_text() == ""
+
+    failing.world.fail_deploy_after_change.clear()
+    code, outcome, deploys = failing.run("--force")
+    assert (code, outcome, len(deploys)) == (0, "deployed main-bbbbbbbb", 2)
+    assert failing.run() == (0, "skipped: already live", [])
+
+
+def test_a_docs_commit_on_a_failed_release_is_held_too(failing: Runs) -> None:
+    failing.run()
+    failing.world.head = NEWER
+    failing.world.changed_between[NEW, NEWER] = ["docs/open-questions.md"]
+    assert failing.run() == (1, HELD, [])
+    # A commit that changes the image again is a new release.
+    failing.world.changed_between.clear()
+    code, outcome, _deploys = failing.run()
+    assert (code, outcome) == (0, "deployed main-cccccccc")
+
+
+def test_a_failed_release_left_half_way_is_held(failing: Runs) -> None:
+    failing.world.fail_deploy.add((SVC, image(SVC, OLD)))
+    assert failing.run()[:2] == (1, "failed: rollback incomplete")
+    assert failing.world.machines[SVC][0]["image"] == image(SVC, NEW)
+    assert failing.run() == (1, HELD, [])
+
+
+def test_a_release_rolled_back_because_fly_was_unreadable_is_tried_again(
+    failing: Runs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rd, "READ_RETRY_DELAYS_S", ())
+    failing.world.fail_deploy_after_change.clear()
+    fail_reads(
+        failing.world,
+        lambda args: (
+            lists(SVC)(args) and (SVC, "main-bbbbbbbb") in failing.world.deploys()
+        ),
+    )
+    assert failing.run()[:2] == (1, "failed: rolled back")
+    assert not failing.record.exists()
+    assert failing.run()[:2] == (0, "deployed main-bbbbbbbb")
+
+
+@pytest.mark.parametrize("record", ["", "not a commit", "d" * 40])
+def test_a_record_that_names_no_known_commit_holds_nothing(
+    failing: Runs, record: str
+) -> None:
+    failing.record.write_text(record)
+    failing.world.fail_deploy_after_change.clear()
+    assert failing.run()[:2] == (0, "deployed main-bbbbbbbb")
+
+
+def test_a_held_run_still_checks_what_is_live() -> None:
+    world = World()
+    code, report = go(world, failed_before=NEW, health=lambda url: False)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    assert any("not deploying it again" in line for line in report.lines)
+    assert world.deploys() == []
+
+
 # --- reads that fail --------------------------------------------------------------
 
 
@@ -1127,6 +1257,30 @@ def test_workflow_tokens_reach_only_the_deploy_step() -> None:
     steps = _workflow()["jobs"]["deploy"]["steps"]
     holders = [s.get("name") for s in steps if "secrets." in json.dumps(s)]
     assert holders == ["Deploy"]
+
+
+def test_workflow_keeps_the_failed_release_between_runs() -> None:
+    wf = _workflow()
+    steps = wf["jobs"]["deploy"]["steps"]
+    [restore] = [s for s in steps if "cache/restore@" in s.get("uses", "")]
+    [save] = [s for s in steps if "cache/save@" in s.get("uses", "")]
+    deploy = next(s for s in steps if s.get("name") == "Deploy")
+    assert steps.index(restore) < steps.index(deploy) < steps.index(save)
+    path = deploy["env"]["REVIEWER_DEPLOY_FAILED_FILE"]
+    assert restore["with"]["path"] == save["with"]["path"] == path
+    # Every save has its own key (a cache entry is never overwritten); the
+    # prefix finds the newest.
+    assert "github.run_id" in save["with"]["key"]
+    assert "github.run_attempt" in save["with"]["key"]
+    assert save["with"]["key"].startswith(restore["with"]["restore-keys"])
+    # A cache outage must not stop a deploy, and a failed step before the
+    # save must not skip it.
+    assert restore["continue-on-error"] is True
+    assert save["if"].startswith("failure() && ")
+    assert f"steps.{deploy['id']}.outputs.release_failed" in save["if"]
+    # None of this needs more than the run could do before.
+    assert wf["permissions"] == {"contents": "read", "actions": "read"}
+    assert "permissions" not in wf["jobs"]["deploy"]
 
 
 def test_workflow_deploys_only_commits_on_main() -> None:
