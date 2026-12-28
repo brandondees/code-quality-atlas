@@ -21,6 +21,8 @@ from atlas_reviewer.attestation import (
     RunAttempt,
     Settled,
     ToolUse,
+    _outcome_from,
+    _outcome_json,
     body_digest,
     check_acknowledgement,
     check_delivery,
@@ -432,6 +434,37 @@ def test_a_boolean_count_in_the_ledger_is_abandoned(tmp_path):
         again = ledger_path(tmp_path / "state" / f"bool-{field}.jsonl")
         (attempt,) = again.attempts(KEY)
         assert attempt.outcome is ABANDONED, field
+
+
+# Outcome fields the ledger reader checks, each with a value it must refuse
+# and the message that names the field.
+_REFUSED_FIELDS = [
+    ("turns", True, "turns must be an integer"),
+    ("turns", "1", "turns must be an integer"),
+    ("unread", "a.py", "unread must be a list of strings"),
+    ("unread", [1], "unread must be a list of strings"),
+    ("resume", [["a.py", 0]], "resume must be a list of [path, positive offset] pairs"),
+    ("changed_files", -1, "changed_files must be an integer"),
+    ("changed_files", "1", "changed_files must be an integer"),
+    ("test_runs", -1, "test_runs must be a non-negative integer"),
+    ("mutants_survived", None, "mutants_survived must be a non-negative integer"),
+    ("nudges", [None], "nudges must be a list of strings"),
+    ("noted_tools", [""], "noted_tools must be a list of non-empty strings"),
+    ("timed_out_tools", "x", "timed_out_tools must be a list of non-empty strings"),
+    ("diff_prefix", None, "diff_prefix must be a string"),
+    ("page_masks", 2, "page_masks must be a string"),
+    ("setup_failed", 1, "setup_failed must be a boolean"),
+    ("dropped", "note", "dropped must be a list of strings"),
+    ("dropped", [1], "dropped must be a list of strings"),
+]
+
+
+@pytest.mark.parametrize(("field", "value", "message"), _REFUSED_FIELDS)
+def test_the_reader_names_the_field_it_refuses(field, value, message):
+    data = {**_outcome_json(outcome(), str), field: value}
+    with pytest.raises(TypeError) as refused:
+        _outcome_from(data)
+    assert str(refused.value) == message
 
 
 def test_the_ledger_file_is_private_and_holds_the_key_and_head(tmp_path):
