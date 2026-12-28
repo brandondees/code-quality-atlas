@@ -23,6 +23,7 @@ from datetime import datetime
 from typing import Any
 
 from atlas_reviewer.domain import InvalidEventError, PrEvent
+from atlas_reviewer.repo_config import FENCE_MARKER, closes_fence
 
 ACCEPTED_ACTIONS = frozenset({"opened", "synchronize", "ready_for_review"})
 # The one ``edited`` delivery admission takes: a base change, the
@@ -75,17 +76,6 @@ SKIPPABLE_EVENTS = ACCEPTED_ACTIONS | {RETARGET_ACTION}
 SIGNATURE_HEADER = "X-Hub-Signature-256"
 EVENT_HEADER = "X-GitHub-Event"
 DELIVERY_HEADER = "X-GitHub-Delivery"
-# A fenced code block's edge, the simple CommonMark subset the
-# review-side parse's unsupported scan walks (`repo_config._FENCE_MARKER`,
-# the same shape): up to three leading spaces, then at least three
-# backticks or tildes. A closing fence is the same character at at
-# least the open fence's length and carries no info string; a
-# 4-space-indented marker is an indented code block, not a fence. The
-# admission parse skips fenced lines so a documented example of a key
-# is never live config -- for ``review_requesters`` that is not a
-# cosmetic difference: a fenced example would otherwise widen who may
-# ask for a paid review.
-_FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _SHA256_PREFIX = "sha256="
 _DIGEST_CHARS = 64
 
@@ -613,14 +603,9 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
     seen: set[str] = set()
     fence: str | None = None
     for line in text.removeprefix("\ufeff").splitlines():
-        marker = _FENCE_MARKER.match(line)
+        marker = FENCE_MARKER.match(line)
         if fence is not None:
-            if (
-                marker is not None
-                and marker.group(1)[0] == fence[0]
-                and len(marker.group(1)) >= len(fence)
-                and not line[marker.end() :].strip()
-            ):
+            if closes_fence(line, fence):
                 fence = None
             elif (inside := _matching_key(line)) is not None:
                 fenced.append(inside[0])
