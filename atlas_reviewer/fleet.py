@@ -62,9 +62,9 @@ if TYPE_CHECKING:
 # base can never be forked by mistake -- and a checkpoint that read back
 # absent is the prepare's failure, not a fork's.
 CHECKPOINT_ID = "review"
-# The checkpoint call's own window, its waits after a 429 included:
-# measured around a second on the beta, bounded here and by the review's
-# deadline beyond it.
+# The checkpoint's own window, its read-back and every wait after a 429
+# included: measured around a second on the beta, bounded here and by the
+# review's deadline beyond it.
 CHECKPOINT_BUDGET_S = 60.0
 
 

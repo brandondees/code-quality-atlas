@@ -70,6 +70,7 @@ import json
 from collections.abc import Sequence
 from urllib.parse import quote
 
+from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.http import HttpResponse, StreamWindow
 from atlas_reviewer.ports import (
     WAKEFULNESS_LEASE,
@@ -77,7 +78,7 @@ from atlas_reviewer.ports import (
     Json,
     RateLimitedError,
 )
-from atlas_reviewer.runner import EXIT_MARKER
+from atlas_reviewer.runner import EXIT_MARKER, read_retries
 from atlas_reviewer.sprites_api import (
     REQUEST_ID_MAX_CHARS,
     SpritesClient,
@@ -115,6 +116,9 @@ RAM_TOLERANCE_GB = 0.001
 # destroy declared unverified while its re-checks still see the Sprite
 # keeps its ledger record for the sweep.
 DELETE_SETTLE_RECHECKS = 3
+# The share of a checkpoint's window its one POST may use. The rest is kept
+# for the read-back, which has to answer for a POST that ran out of time.
+CHECKPOINT_SEND_SHARE = 0.75
 
 
 class Sprites2Client(SpritesClient):
@@ -307,17 +311,22 @@ class Sprites2Client(SpritesClient):
         inside the 200 fails after the whole stream is read. A lost answer
         or a 5xx does not say whether the checkpoint was made, so the
         read-back decides that too, and the lost answer is raised when it
-        finds none. A `RateLimitedError` from here always means that nothing
-        was done: the caller may send the same request again."""
+        finds none. The read-back is safe to repeat, so a 429 or a lost
+        answer to it is retried; `timeout_s` bounds both requests and those
+        waits together. A `RateLimitedError` from here always means that
+        nothing was done: the caller may send the same request again."""
         self._path(name)
+        clock = SystemClock()
+        ends = clock.monotonic() + timeout_s
         url = f"{self._api_url}{self._path(name)}/checkpoint"
         headers = {**self._headers(), "Content-Type": "application/json"}
         body = json.dumps({"id": checkpoint_id}).encode()
         lost: BoundaryError | None = None
         try:
             resp = self._transport.stream(
-                "POST", url, headers, body, StreamWindow(timeout_s)
-            )
+                "POST", url, headers, body,
+                StreamWindow(timeout_s * CHECKPOINT_SEND_SHARE),
+            )  # fmt: skip
         except BoundaryError as exc:
             lost = mark_failure(exc, "POST", url, None)
         else:
@@ -329,9 +338,15 @@ class Sprites2Client(SpritesClient):
                 lost = exc
             else:
                 _stream_events(resp.body, "POST", url, resp)
+        made = f"{self._path(name)}/checkpoints/{quote(checkpoint_id, safe='')}"
         try:
-            self._call(
-                "GET", f"{self._path(name)}/checkpoints/{quote(checkpoint_id, safe='')}"
+            read_retries(
+                "checkpoint",
+                "read the checkpoint back",
+                lambda left_s: self._call(
+                    "GET", made, timeout_s=min(left_s, self._timeout_s)
+                ),
+                ends - clock.monotonic(),
             )
         except BoundaryError as exc:
             if lost is not None:

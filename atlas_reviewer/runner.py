@@ -1337,18 +1337,29 @@ def runners_named(api: SpritesApi, prefix: str) -> tuple[str, ...]:
     """Every Sprite of the organization whose name starts with `prefix`. Like
     a cleanup's calls, a 429 or a lost answer is retried on
     `VERDICT_BACKOFF`, within `CLEANUP_BUDGET_S`."""
+    return read_retries(
+        "sweep", "Sprites list", lambda left_s: api.names(prefix), CLEANUP_BUDGET_S
+    )
+
+
+def read_retries[T](
+    stage: str, purpose: str, call: Callable[[float], T], budget_s: float
+) -> T:
+    """One read outside a run's own deadline: a 429 or a lost answer is
+    retried on `VERDICT_BACKOFF`. `call` is given what is left of
+    `budget_s`, and a wait that would use it up ends the retries."""
     clock = SystemClock()
-    until = clock.monotonic() + CLEANUP_BUDGET_S
+    until = clock.monotonic() + budget_s
 
     def pause(delay: float) -> bool:
         if clock.monotonic() + delay >= until:
             return False
         _sleep(delay)
-        return True
+        return clock.monotonic() < until
 
     return _retrying(
-        _quiet(), VERDICT_BACKOFF, lambda: api.names(prefix), stage="sweep",
-        purpose="Sprites list", lost=_is_verdict_loss, pause=pause,
+        _quiet(), VERDICT_BACKOFF, lambda: call(until - clock.monotonic()),
+        stage=stage, purpose=purpose, lost=_is_verdict_loss, pause=pause,
     )  # fmt: skip
 
 
