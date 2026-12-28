@@ -36,8 +36,12 @@ _OTHER_CONDITION = {
 }
 
 
+def _workflow() -> dict:
+    return yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
+
+
 def _jobs() -> dict:
-    return yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]
+    return _workflow()["jobs"]
 
 
 def _flat(expression: str) -> str:
@@ -75,6 +79,17 @@ def _skippable_on_a_push(jobs: dict) -> list[str]:
     return [name for name, gate in gates if always.isdisjoint(_arms(str(gate)))]
 
 
+def test_every_push_to_main_and_every_pull_request_starts_a_run() -> None:
+    # PyYAML reads the bare `on:` key as True. No `paths:` here (#339), and
+    # the two schedules are the audit and the liveness run no diff starts.
+    assert _workflow()[True] == {
+        "pull_request": None,
+        "push": {"branches": ["main"]},
+        "schedule": [{"cron": "0 6 * * 1"}, {"cron": "30 6 * * *"}],
+        "workflow_dispatch": None,
+    }
+
+
 def test_no_path_filter_skips_a_job_or_step_on_a_push_to_main() -> None:
     assert _skippable_on_a_push(_jobs()) == []
 
@@ -109,7 +124,7 @@ _SHARD = (
     "--shard=${{ matrix.shard }}/6"
 )
 
-# By job and the step's whole `if`: each step, and a line its script must hold.
+# By job and the step's whole `if`: each step, and the lines its script must hold.
 _GATE_STEPS = {
     ("lint", _PYTHON): {
         "dependency vulnerability audit": "pip-audit --requirement requirements.txt",
@@ -117,14 +132,24 @@ _GATE_STEPS = {
         "format (ruff)": "ruff format --check .",
         "lint (ruff preview rules)": "ruff check --preview --select RUF027 .",
         "type-check (mypy)": "mypy",
-        "reviewer service dry run (offline fixture PR event)": 'test "$code" -eq 4',
+        "reviewer service dry run (offline fixture PR event)": (
+            'test "$code" -eq 4\n'
+            'grep -q \'"coverage_complete": false\' <<<"$status"\n'
+            '! grep -q \'"review_event": "APPROVE"\' <<<"$status"'
+        ),
         "eval structure (all skills)": "python -m tooling.cli eval",
         "eval structure (collapsed entrypoints)": (
             "python -m tooling.cli eval --skills-root collapsed/skills"
         ),
         "provenance drift": "python -m tooling.cli drift",
         "Generated trees are in sync": '[ "$ok" -eq 1 ]',
-        "requirements.txt is in sync with requirements.in": "exit 1",
+        "requirements.txt is in sync with requirements.in": (
+            '( cd "$work" && pip-compile --generate-hashes '
+            "--output-file=requirements.txt requirements.in )\n"
+            "diff -u <(grep -v '^#' requirements.txt) "
+            "<(grep -v '^#' \"$work/requirements.txt\") || {\n"
+            "exit 1"
+        ),
     },
     (
         "lint",
@@ -214,9 +239,13 @@ def test_the_gate_fails_with_any_other_job() -> None:
 
 
 def test_nothing_shrugs_off_a_failure() -> None:
+    # A `shell:` of its own can drop the `-e` that stops a script at its first
+    # failure; `defaults` sets one for a whole job or the whole workflow.
+    assert "defaults" not in _workflow()
     for job_name, job in _jobs().items():
-        assert "continue-on-error" not in job, job_name
+        assert job.keys().isdisjoint({"continue-on-error", "defaults"}), job_name
         for step in job["steps"]:
+            assert "shell" not in step, f"{job_name}: {step}"
             # The marker lookup may fail: a miss only means a full run.
             assert ("continue-on-error" in step) == (step.get("id") == "pass-marker"), (
                 f"{job_name}: {step}"
@@ -234,25 +263,52 @@ def test_a_job_opens_for_every_path_it_checks(job: str, outputs: set[str]) -> No
 
 
 @pytest.mark.parametrize(
-    ("job", "condition", "name", "command"),
+    ("job", "condition", "name", "commands"),
     [
-        (job, condition, name, command)
+        (job, condition, name, commands)
         for (job, condition), steps in _GATE_STEPS.items()
-        for name, command in steps.items()
+        for name, commands in steps.items()
     ],
 )
-def test_a_gate_step_keeps_its_condition_and_its_command(
-    job: str, condition: str, name: str, command: str
+def test_a_gate_step_keeps_its_condition_and_its_commands(
+    job: str, condition: str, name: str, commands: str
 ) -> None:
     step = _step(job, name)
     assert _flat(str(step.get("if", ""))) == condition
-    assert command in _commands(step)
+    assert set(commands.splitlines()) <= set(_commands(step))
 
 
-def test_the_generated_tree_step_ends_on_its_verdict() -> None:
-    assert _commands(_step("lint", "Generated trees are in sync"))[-1] == (
-        '[ "$ok" -eq 1 ]'
-    )
+def test_the_generated_tree_step_keeps_its_whole_script() -> None:
+    """Its last line alone is not enough: with the `generate` line, a diff or an
+    `ok=0` gone, the step passes on a stale tree. Only the messages may change."""
+    script = [
+        re.sub(r'"::error::[^"]*"', '"..."', command)
+        for command in _commands(_step("lint", "Generated trees are in sync"))
+    ]
+    assert script == [
+        (
+            "python -m tooling.cli generate --manifest skills/manifest.yaml "
+            "--docs-root . --skills-root skills --collapsed-root collapsed"
+        ),
+        "ok=1",
+        "git add -A -- skills/ collapsed/",
+        (
+            "git diff --cached --exit-code -- skills/ || "
+            '{ git diff --cached --stat -- skills/; echo "..."; ok=0; }'
+        ),
+        (
+            "git diff --cached --exit-code -- collapsed/ || "
+            '{ git diff --cached --stat -- collapsed/; echo "..."; ok=0; }'
+        ),
+        'counted="$(python -m tooling.generate_doc_counts)"',
+        'mapfile -t rendered <<<"$counted"',
+        "rendered+=(hooks/lens-coverage/lenses.txt)",
+        (
+            'git diff --exit-code -- "${rendered[@]}" || '
+            '{ git diff --stat -- "${rendered[@]}"; echo "..."; ok=0; }'
+        ),
+        '[ "$ok" -eq 1 ]',
+    ]
 
 
 def test_markdownlint_reads_every_markdown_file() -> None:
