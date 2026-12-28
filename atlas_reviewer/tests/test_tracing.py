@@ -519,9 +519,9 @@ def test_a_shutdown_whose_export_is_stuck_writes_one_stderr_line(capsys):
     export that did not finish (issue #670).
 
     A `shutdown` that only bounded the wait, without reporting, would
-    write nothing in either case. One that only timed the outer join would write nothing
-    in the first: the batch shutdown returns at once there, with its
-    worker still exporting."""
+    write nothing in either case. One that only timed the outer join
+    would write nothing in the first: the batch shutdown returns at once
+    there, with its worker still exporting."""
     import threading
 
     released = threading.Event()
