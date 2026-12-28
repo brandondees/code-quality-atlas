@@ -556,6 +556,18 @@ def _check_in_range(limits: Limits, name: str, low: int, high: int) -> None:
         raise ValueError(f"{name} must be an integer from {low} to {high}")
 
 
+def _check_positive_int(limits: Limits, name: str) -> None:
+    value = getattr(limits, name)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+
+
+def _check_positive_usd(limits: Limits, name: str) -> None:
+    value = getattr(limits, name)
+    if not (isinstance(value, Decimal) and value.is_finite() and value > 0):
+        raise ValueError(f"{name} must be a positive Decimal")
+
+
 def _check_diff_prefix_share(limits: Limits) -> None:
     """The shared diff prefix's share of the model's input room (D65): a
     number from 0 to 1, where 0 turns the shared prefix off and every
@@ -616,16 +628,9 @@ def _check_min_output_tokens(limits: Limits) -> None:
 
 
 def _check_limits(limits: Limits, *, cross_limits: bool = True) -> None:
-    if not (
-        isinstance(limits.reservation_usd, Decimal)
-        and limits.reservation_usd.is_finite()
-        and limits.reservation_usd > 0
-    ):
-        raise ValueError("reservation_usd must be a positive Decimal")
+    _check_positive_usd(limits, "reservation_usd")
     for name in ("max_calls", "max_turns", "no_progress_turns", "duplicate_calls"):
-        value = getattr(limits, name)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise ValueError(f"{name} must be a positive integer")
+        _check_positive_int(limits, name)
     for name in ("lens_wall_s", "review_wall_s"):
         value = getattr(limits, name)
         if (
@@ -639,12 +644,7 @@ def _check_limits(limits: Limits, *, cross_limits: bool = True) -> None:
         _check_cross_limits(limits)
     if isinstance(limits.retries, bool) or limits.retries not in range(2):
         raise ValueError("retries must be 0 or 1")
-    if (
-        isinstance(limits.pool_size, bool)
-        or not isinstance(limits.pool_size, int)
-        or not 1 <= limits.pool_size <= 16
-    ):
-        raise ValueError("pool_size must be an integer from 1 to 16")
+    _check_in_range(limits, "pool_size", 1, 16)
     _check_diff_prefix_share(limits)
     _check_page_mask_share(limits)
     _check_page_mask_tokens(limits)
@@ -656,11 +656,8 @@ def _check_limits(limits: Limits, *, cross_limits: bool = True) -> None:
         _check_in_range(limits, name, low, high)
     _check_min_output_tokens(limits)
     for name in _DERIVED:
-        value = getattr(limits, name)
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise ValueError(f"{name} must be a positive integer")
+        if getattr(limits, name) is not None:
+            _check_positive_int(limits, name)
     if (
         limits.max_output_tokens is not None
         and limits.reasoning_max_tokens is not None
@@ -683,17 +680,11 @@ def _check_review_wide(limits: Limits) -> None:
             f"lens_framing must be one of {', '.join(LENS_FRAMINGS)}, "
             f"not {limits.lens_framing!r}"
         )
-    calls = limits.per_lens_calls
-    if calls is not None and (
-        isinstance(calls, bool) or not isinstance(calls, int) or calls < 1
-    ):
-        raise ValueError("per_lens_calls must be a positive integer")
+    if limits.per_lens_calls is not None:
+        _check_positive_int(limits, "per_lens_calls")
     for name in ("per_lens_usd", "review_ceiling_usd"):
-        value = getattr(limits, name)
-        if value is not None and not (
-            isinstance(value, Decimal) and value.is_finite() and value > 0
-        ):
-            raise ValueError(f"{name} must be a positive Decimal")
+        if getattr(limits, name) is not None:
+            _check_positive_usd(limits, name)
 
 
 def _check_cross_limits(limits: Limits) -> None:
@@ -715,13 +706,7 @@ def _check_quote_limits(limits: Limits) -> None:
     prevent. A non-int -- a float passes `in range(...)` -- is refused
     here, before it can break the window search mid-review."""
     for name, hi in (("quote_repairs", 3), ("quote_tolerance", 8), ("second_looks", 1)):
-        value = getattr(limits, name)
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not 0 <= value <= hi
-        ):
-            raise ValueError(f"{name} must be an integer from 0 to {hi}")
+        _check_in_range(limits, name, 0, hi)
 
 
 @dataclass(frozen=True)

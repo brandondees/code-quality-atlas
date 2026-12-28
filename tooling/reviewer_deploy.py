@@ -95,7 +95,6 @@ WORKERS_CONFIG = "fly.workers.toml"
 # The file that holds the commits of the releases that failed, one a line.
 FAILED_FILE_ENV = "REVIEWER_DEPLOY_FAILED_FILE"
 SERVICE_URL = "https://atlas-reviewer-service.fly.dev"
-REGISTRY = "registry.fly.io"
 TOKEN_ENV = {
     SERVICE_APP: "FLY_DEPLOY_TOKEN_SERVICE",
     WORKERS_APP: "FLY_DEPLOY_TOKEN_WORKERS",

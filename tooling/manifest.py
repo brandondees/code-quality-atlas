@@ -836,13 +836,7 @@ def _str_list(mapping: dict, key: str, where: str) -> list[str]:
         raise ValidationError(
             f"{where}: must be a mapping, got {type(mapping).__name__}"
         )
-    value = mapping.get(key)
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise ValidationError(
-            f"{where}: {key!r} must be a list, got {type(value).__name__}"
-        )
+    value = _list_field(mapping, key, where)
     for item in value:
         if not isinstance(item, str):
             raise ValidationError(
