@@ -1037,17 +1037,11 @@ def _candidate(value: object, name: str) -> CitedFinding:
     if not isinstance(quote, str):
         raise EvalFormatError(f"{name} quote must be a string")
     line, end = _line_range(body, name)
-    lens_value = body.get("lens")
-    lens = None if lens_value is None else _text(lens_value, f"{name} lens")
+    lens = _optional_text(body, "lens", name)
     confidence = _optional_confidence(body, "confidence", name)
-    message_value = body.get("message")
-    message = None if message_value is None else _text(message_value, f"{name} message")
-    source_value = body.get("source")
-    source = None if source_value is None else _text(source_value, f"{name} source")
-    siblings_value = body.get("siblings")
-    siblings = (
-        None if siblings_value is None else _text(siblings_value, f"{name} siblings")
-    )
+    message = _optional_text(body, "message", name)
+    source = _optional_text(body, "source", name)
+    siblings = _optional_text(body, "siblings", name)
     finding = CitedFinding(
         _text(body.get("path"), f"{name} path"),
         quote,
@@ -1088,7 +1082,6 @@ def _also_cited(
         _unknown(entry, _ALSO_CITED_KEYS, where)
         _text(entry.get("id"), f"{where} id")
         line, end = _line_range(entry, where)
-        source = entry.get("source")
         places.append(
             CitedFinding(
                 _text(entry.get("path"), f"{where} path"),
@@ -1100,7 +1093,7 @@ def _also_cited(
                 finding.lens,
                 finding.confidence,
                 _text(entry.get("message"), f"{where} message"),
-                None if source is None else _text(source, f"{where} source"),
+                _optional_text(entry, "source", where),
             )
         )
     return tuple(places)
@@ -1123,6 +1116,11 @@ def _json_files(path: Path, kind: str) -> list[Path]:
     except OSError as exc:
         raise EvalFormatError(f"{kind} cannot be read: {exc}") from exc
     return files
+
+
+def _optional_text(body: Mapping[str, object], key: str, name: str) -> str | None:
+    value = body.get(key)
+    return None if value is None else _text(value, f"{name} {key}")
 
 
 def _optional_count(body: Mapping[str, object], key: str, name: str) -> int | None:
@@ -1180,20 +1178,18 @@ def _number(value: object, name: str) -> float:
     never NaN/inf, so the same `OverflowError` the confidence fix avoided
     (#1218) can still come from the `float()` conversion itself. Guard
     that conversion explicitly instead of trying to rule it out by range."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise EvalFormatError(f"{name} must be a finite number that is at least 0")
-    if isinstance(value, float):
-        if not math.isfinite(value) or value < 0:
-            raise EvalFormatError(f"{name} must be a finite number that is at least 0")
-        return value
-    if value < 0:
-        raise EvalFormatError(f"{name} must be a finite number that is at least 0")
+    refusal = f"{name} must be a finite number that is at least 0"
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or value < 0
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
+        raise EvalFormatError(refusal)
     try:
         return float(value)
     except OverflowError as exc:
-        raise EvalFormatError(
-            f"{name} must be a finite number that is at least 0"
-        ) from exc
+        raise EvalFormatError(refusal) from exc
 
 
 def _bool(value: object, name: str) -> bool:
