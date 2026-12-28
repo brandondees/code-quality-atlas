@@ -112,7 +112,7 @@ def _base_fragment_texts() -> dict[str, str] | None:
         return None
     for ref in _base_refs(_under_ci()):
         listing = subprocess.run(
-            ["git", "ls-tree", "-r", "--name-only", ref, DECISIONS_DIR],
+            ["git", "ls-tree", "-r", "-z", "--name-only", ref, DECISIONS_DIR],
             capture_output=True,
             text=True,
             cwd=ROOT,
@@ -123,7 +123,7 @@ def _base_fragment_texts() -> dict[str, str] | None:
         texts: dict[str, str] = {}
         readable = True
         for path in [
-            line for line in listing.stdout.splitlines() if line.endswith(".md")
+            line for line in listing.stdout.split("\0") if line.endswith(".md")
         ]:
             text = _base_ref_file(ref, path)
             if text is None:
@@ -666,7 +666,7 @@ def test_an_unreadable_base_fragment_is_not_silently_dropped(
         calls.append(args)
         if args[:3] == ["git", "ls-tree", "-r"]:
             return SimpleNamespace(
-                returncode=0, stdout="docs/decisions/fabricated.md\n"
+                returncode=0, stdout="docs/decisions/fabricated.md\0"
             )
         if args[:2] == ["git", "show"] and args[2].endswith("fabricated.md"):
             return SimpleNamespace(returncode=1, stdout="", stderr="nope")

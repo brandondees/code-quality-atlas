@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""The deterministic pattern checks (tooling/pattern_checks.py, D1247):
+"""The deterministic pattern checks (tooling/pattern_checks.py, D1247;
+CQA007-CQA008 from D<PR>):
 each rule's hit and its near-miss, the noqa marker, the CLI, and the gate
 that keeps every tracked Python file clean, so a pattern the review lenses
 used to find by hand fails CI instead."""
@@ -255,6 +256,97 @@ def test_a_longer_chain_keeps_its_guard() -> None:
 
 def test_the_guard_must_name_the_same_value() -> None:
     assert _codes("ok = other.isascii() and raw.isdigit()") == [(1, "CQA006")]
+
+
+# --- CQA007: git subprocess inherits the repository-location variables ---
+
+
+def test_a_git_subprocess_without_env_is_flagged() -> None:
+    source = """
+    import subprocess
+    subprocess.run(["git", "-C", root, "log"], check=True)
+    subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=root)
+    """
+    assert _codes(source) == [(3, "CQA007"), (4, "CQA007")]
+
+
+def test_a_git_subprocess_with_env_or_kwargs_passes() -> None:
+    source = """
+    import subprocess
+    subprocess.run(["git", "log"], env=git_env())
+    subprocess.run(["git", "log"], **options)
+    subprocess.run(["ls", "-l"])
+    subprocess.run(argv)
+    other.run(["git", "log"])
+    """
+    assert _codes(source) == []
+
+
+def test_a_bare_imported_run_counts_too() -> None:
+    source = """
+    from subprocess import run
+    run(["git", "status", "-z", "--porcelain"])
+    """
+    assert _codes(source) == [(3, "CQA007")]
+
+
+def test_test_modules_may_run_git_without_env() -> None:
+    source = """
+    import subprocess
+    subprocess.run(["git", "init"], cwd=tmp)
+    """
+    assert _codes(source, "tests/test_x.py") == []
+
+
+# --- CQA008: git path listing without -z ---
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        '["git", "ls-files"]',
+        '["git", "-C", str(root), "ls-tree", "-r", "--name-only", ref]',
+        '["git", "diff", "--name-only", base]',
+        '["git", "log", "--name-status", "-1"]',
+        '["git", "status", "--porcelain"]',
+        '["git", "status", "--porcelain=v2"]',
+        '["git", "status", "-s"]',
+    ],
+)
+def test_a_path_listing_without_z_is_flagged(argv: str) -> None:
+    source = f"""
+    import subprocess
+    subprocess.run({argv}, env=env)
+    """
+    assert _codes(source) == [(3, "CQA008")]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        '["git", "ls-files", "-z"]',
+        '["git", "diff", "-z", "--name-only", base]',
+        '["git", "status", "--porcelain", "-z"]',
+        '["git", "status"]',
+        '["git", "log", "--oneline"]',
+        '["git", "-C", "ls-files", "log"]',
+        '["git", *args, "ls-files"]',
+    ],
+)
+def test_a_listing_with_z_or_no_listing_passes(argv: str) -> None:
+    source = f"""
+    import subprocess
+    subprocess.run({argv}, env=env)
+    """
+    assert _codes(source) == []
+
+
+def test_test_modules_are_held_to_z() -> None:
+    source = """
+    import subprocess
+    subprocess.run(["git", "ls-files"], cwd=root)
+    """
+    assert _codes(source, "tests/test_x.py") == [(3, "CQA008")]
 
 
 # --- noqa, paths, rendering ---

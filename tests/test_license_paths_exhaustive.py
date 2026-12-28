@@ -81,7 +81,7 @@ def _top_level_dirs() -> list[str]:
     top-level directory (e.g. a build artifact) must never spuriously
     require a LICENSE classification just for existing on disk."""
     result = subprocess.run(
-        ["git", "ls-files"],
+        ["git", "ls-files", "-z"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -89,7 +89,7 @@ def _top_level_dirs() -> list[str]:
         check=True,
     )
     names = {
-        line.split("/", 1)[0] for line in result.stdout.splitlines() if "/" in line
+        line.split("/", 1)[0] for line in result.stdout.split("\0") if "/" in line
     }
     return sorted(names - _EXEMPT)
 
@@ -106,14 +106,14 @@ def _names_in(text: str, name: str) -> bool:
 
 def _tracked_files_under(prefix: str) -> list[Path]:
     result = subprocess.run(
-        ["git", "ls-files", prefix],
+        ["git", "ls-files", "-z", prefix],
         cwd=ROOT,
         capture_output=True,
         text=True,
         timeout=10,
         check=True,
     )
-    return [ROOT / line for line in result.stdout.splitlines() if line]
+    return [ROOT / line for line in result.stdout.split("\0") if line]
 
 
 def test_nested_mit_exceptions_still_hold():
