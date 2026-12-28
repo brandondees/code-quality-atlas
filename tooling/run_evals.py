@@ -587,8 +587,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.api != "ollama" and args.num_ctx is not None:
         # An explicit `None` default (like --think's) distinguishes "the
         # user passed --num-ctx" from "the untouched default applies" --
-        # a concrete int default here would silently accept
-        # `--num-ctx <the current OLLAMA_NUM_CTX value>` as if it were the
+        # a concrete int default for it in `_build_parser` would silently
+        # accept `--num-ctx <the current OLLAMA_NUM_CTX value>` as if it were the
         # untouched default, defeating this very check for the one value
         # that value happens to coincide with (round-1 review finding).
         # OLLAMA_NUM_CTX has no OpenAI-compatible equivalent request field at
