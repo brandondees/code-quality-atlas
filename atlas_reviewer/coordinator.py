@@ -4799,15 +4799,6 @@ def _record_decisions(
 DECISION_PHASE = "delta review"
 
 
-class DecisionCallRefused(Exception):
-    """A decision call the review's own limits refused before it was
-    sent. The caller falls back to re-running every lens, and the
-    refusal's text is named in the draft."""
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(detail)
-
-
 def _decision_call(
     event: PrEvent,
     offered: Sequence[tuple[str, str | None, bool]],
@@ -4850,72 +4841,17 @@ def _decision_call(
         (),
         None,
     )  # fmt: skip
-    if clock.monotonic() >= deadline:
-        # The wall check before the reservation (the carry-forward's own
-        # rule, round-5 review of #748): a decision call that starts
-        # after the lens loop's deadline must not reserve -- let alone
-        # send -- a billable request; the fallback re-runs every lens.
-        raise DecisionCallRefused(
-            "the review's deadline passed before the lens decisions could be made"
-        )
-    reserved = _reserve_call(traced_model, request, spend, clock, deadline, fit=False)
-    if not isinstance(reserved, _Reserved):
-        raise DecisionCallRefused(reserved[1])
-    worst = reserved.worst
-    if clock.monotonic() >= deadline:
-        # The reservation is released (D92): the call was never sent, so
-        # nothing was held in flight and nothing was billed.
-        spend.settle_failure(worst, None)
-        report_call("decision", 0, 0.0, Decimal(0))
-        raise DecisionCallRefused(
-            "the review's deadline passed while the decision call "
-            "reserved; the call was not sent"
-        )
-    started = clock.monotonic()
-    try:
-        reply = traced_model.turn(request)
-    except KeyRefusedError as exc:
-        # A refused key is a review error, not a spend (D92): the review's
-        # spend halts with the fixed cause, and the decision fallback then
-        # re-runs lenses on a halted spend -- every one NOT RUN -- so the
-        # review renders and posts as the error the cause names.
-        spend.fail_and_halt(worst, None, exc.review_error)
-        report_call("decision", 0, clock.monotonic() - started, Decimal(0))
-        raise
-    except ByokRefusedError:
-        spend.settle(worst, None)
-        report_call("decision", 0, clock.monotonic() - started, worst)
-        spend.halt()
-        raise
-    except TransportError:
-        # A written request may still have been billed (D58 item 5,
-        # restored by D92's fix round): the reservation is kept, and it
-        # is a hold, not a bill (D93).
-        spend.hold(worst)
-        report_call("decision", 0, clock.monotonic() - started, Decimal(0), worst)
-        raise
-    except BoundaryError as exc:
-        # The settle reads what the exception carries (D92's fix round):
-        # a priced 200 the turn rejected settles at the parsed cost, a
-        # served response with no usable usage keeps the reservation
-        # (D43), and anything that never served a response releases at $0.
-        reported = exc.reported_cost
-        if reported is not None and valid_cost(reported):
-            spend.settle(worst, reported)
-            report_call("decision", 0, clock.monotonic() - started, reported)
-        elif reported is not None:
-            spend.settle(worst, None)
-            report_call("decision", 0, clock.monotonic() - started, worst)
-        else:
-            spend.settle_failure(worst, None)
-            report_call("decision", 0, clock.monotonic() - started, Decimal(0))
-        raise
-    spend.settle(worst, reply.cost_usd)
-    report_call(
-        "decision",
-        0,
-        clock.monotonic() - started,
-        reply.cost_usd if valid_cost(reply.cost_usd) else worst,
+    reply = _reserved_model_turn(
+        traced_model,
+        request,
+        spend,
+        clock,
+        deadline,
+        fit=False,
+        what="the decision call",
+        usage_lens="decision",
+        refusal=DecisionCallRefused,
+        late_for="the lens decisions could be made",
     )
     if not isinstance(reply, FinalReply):
         raise ContractError("the decision reply was a tool call, and the turn has none")
@@ -5151,6 +5087,17 @@ class BoundedCallRefused(Exception):
         super().__init__(detail)
 
 
+class DecisionCallRefused(BoundedCallRefused):
+    """A refused decision call. The caller falls back to re-running every
+    lens, and the refusal's text is named in the draft."""
+
+
+class CarryCallRefused(BoundedCallRefused):
+    """A refused carry-forward call. The caller falls back to carrying
+    every prior finding as recorded, and the refusal's text is named in
+    the draft."""
+
+
 def _reserved_turn(
     model: LensModel,
     request: TurnRequest,
@@ -5161,6 +5108,7 @@ def _reserved_turn(
     fit: bool,
     what: str,
     usage_lens: str,
+    refusal: type[BoundedCallRefused] = BoundedCallRefused,
 ) -> FinalReply:
     """`_reserved_model_turn` for a call that carries no tools: a tool
     call in the reply is a contract error."""
@@ -5173,6 +5121,7 @@ def _reserved_turn(
         fit=fit,
         what=what,
         usage_lens=usage_lens,
+        refusal=refusal,
     )
     if not isinstance(reply, FinalReply):
         raise ContractError(
@@ -5191,25 +5140,28 @@ def _reserved_model_turn(
     fit: bool,
     what: str,
     usage_lens: str,
+    refusal: type[BoundedCallRefused] = BoundedCallRefused,
+    late_for: str = "",
 ) -> ModelTurn:
-    """One bounded controller-level call -- the carry-forward's, the
-    merge call's -- sent and settled exactly as a lens turn is: the wall
-    check before the reservation (round-5 review of #748), the
-    worst-case reservation against the review's shared spend (D68), the
-    settle paths D92's fix round settled, and the FinalReply contract
-    check. Raises `BoundedCallRefused` when the review's own limits
-    refused the call before it was sent; every other failure re-raises
+    """One bounded controller-level call -- the lens decisions', the
+    carry-forward's, the merge call's -- sent and settled exactly as a
+    lens turn is: the wall check before the reservation (round-5 review
+    of #748), the worst-case reservation against the review's shared
+    spend (D68), the settle paths D92's fix round settled, and the
+    FinalReply contract check. Raises `refusal` when the review's own
+    limits refused the call before it was sent (`late_for` words what a
+    passed deadline left no time for); every other failure re-raises
     after its settle, so the caller's fallback can name what happened
     while the spend stays honest. Each settled call is reported to the
     eval run's usage sink under `usage_lens`, when one is installed, so
     the run's log carries the controller's calls beside the lenses'."""
     if clock.monotonic() >= deadline:
-        raise BoundedCallRefused(
-            f"the review's deadline passed before {what} could run"
+        raise refusal(
+            f"the review's deadline passed before {late_for or f'{what} could run'}"
         )
     reserved = _reserve_call(model, request, spend, clock, deadline, fit=fit)
     if not isinstance(reserved, _Reserved):
-        raise BoundedCallRefused(reserved[1])
+        raise refusal(reserved[1])
     worst = reserved.worst
     if clock.monotonic() >= deadline:
         # The reservation fits immediately and never consults the clock,
@@ -5220,7 +5172,7 @@ def _reserved_model_turn(
         # in flight and nothing was billed.
         spend.settle_failure(worst, None)
         report_call(usage_lens, 0, 0.0, Decimal(0))
-        raise BoundedCallRefused(
+        raise refusal(
             f"the review's deadline passed while {what} reserved; the call was not sent"
         )
     started = clock.monotonic()
@@ -5336,19 +5288,17 @@ def _carry_call(
         (),
         None,
     )  # fmt: skip
-    try:
-        reply = _reserved_turn(
-            traced_model,
-            request,
-            spend,
-            clock,
-            deadline,
-            fit=False,
-            what="the carry-forward",
-            usage_lens="carry",
-        )
-    except BoundedCallRefused as exc:
-        raise CarryCallRefused(str(exc)) from None
+    reply = _reserved_turn(
+        traced_model,
+        request,
+        spend,
+        clock,
+        deadline,
+        fit=False,
+        what="the carry-forward",
+        usage_lens="carry",
+        refusal=CarryCallRefused,
+    )
     parsed = parse_carry_reply(reply.text)
     checked, revises = judged_carry(
         parsed, prior, sources, trees.head, resolved.quote_tolerance, pr_body, unpack
@@ -5378,15 +5328,6 @@ def _carry_call(
             dropped=parsed.dropped,
         )
     return result
-
-
-class CarryCallRefused(Exception):
-    """A carry-forward call the review's own limits refused before it was
-    sent. The caller falls back to carrying every prior finding as
-    recorded, and the refusal's text is named in the draft."""
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(detail)
 
 
 def _compose_carry(
