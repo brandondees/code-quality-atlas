@@ -159,8 +159,8 @@ MAX_BASH_CHARS = 2000
 # a few dozen lines; 16 KiB is generous headroom over that and matches the
 # run tools' output cap's order.
 MAX_PROBE_CHARS = 16 * 1024
-# What the bash command and the probe file may hold beyond printable text.
-PROBE_ALLOWED_CONTROLS = frozenset("\n\t\r")
+# The C0 controls the bash command and the probe file may hold.
+SCRIPT_ALLOWED_CONTROLS = frozenset("\n\t\r")
 
 
 def _utf8_byte_length(text: str) -> int:
@@ -241,7 +241,7 @@ def _bash_command(value: Any, _revs: frozenset[Rev]) -> str:
     text = _string(value)
     if _utf8_byte_length(text) > MAX_BASH_CHARS:
         raise RejectedError(INVALID, f"is over {MAX_BASH_CHARS} bytes")
-    if _has_control(text, PROBE_ALLOWED_CONTROLS):
+    if _has_control(text, SCRIPT_ALLOWED_CONTROLS):
         raise RejectedError(INVALID, "contains a control character")
     return text
 
@@ -265,7 +265,7 @@ def _probe_content(value: Any, _revs: frozenset[Rev]) -> str:
     text = _string(value)
     if _utf8_byte_length(text) > MAX_PROBE_CHARS:
         raise RejectedError(INVALID, f"is over {MAX_PROBE_CHARS} bytes")
-    if _has_control(text, PROBE_ALLOWED_CONTROLS):
+    if _has_control(text, SCRIPT_ALLOWED_CONTROLS):
         raise RejectedError(INVALID, "contains a control character")
     return text
 
