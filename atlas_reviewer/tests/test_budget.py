@@ -255,7 +255,7 @@ def test_the_total_is_compared_against_the_ledgers_own_budget(tmp_path):
 
 
 def _cap(caps: dict[str, Decimal]):
-    return lambda installation: caps.get(installation)
+    return caps.get
 
 
 def test_an_unset_cap_means_none_applies(tmp_path):

@@ -17,12 +17,7 @@ purpose; a derived guard would fail on that choice instead of pinning
 it. Widening or narrowing the filter means editing `_KNOWN_READS` in the
 same change."""
 
-from pathlib import Path
-
-import yaml
-
-ROOT = Path(__file__).resolve().parent.parent
-CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
+from tests.ci_filters import load_filter_globs
 
 _KNOWN_READS = (
     "atlas_reviewer/fixtures/parity-key/**",  # the key records
@@ -37,20 +32,11 @@ _KNOWN_READS = (
 )
 
 
-def _filters() -> dict:
-    """The `changes` job's dorny/paths-filter filter map, parsed out of
-    the step's embedded YAML string."""
-    ci = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
-    steps = ci["jobs"]["changes"]["steps"]
-    step = next(s for s in steps if "dorny/paths-filter" in str(s.get("uses", "")))
-    return yaml.safe_load(step["with"]["filters"])
-
-
 def test_the_liveness_filter_lists_every_known_read():
     """Each inventoried path is an entry of the `liveness` filter,
     compared as the literal filter string. Deleting any one of the nine
     lines from ci.yml fails here and names the missing path."""
-    listed = _filters()["liveness"]
+    listed = load_filter_globs()["liveness"]
     missing = [path for path in _KNOWN_READS if path not in listed]
     assert not missing, (
         f"ci.yml's `liveness` path filter no longer lists {missing}: a "

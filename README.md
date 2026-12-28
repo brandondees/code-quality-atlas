@@ -48,7 +48,8 @@ scenarios:
 
 The catalog lives in [`skills/manifest.yaml`](skills/manifest.yaml). For Claude
 Code, the plugin also adds slash commands, a side-effect-free `SessionStart` routing
-hook, opt-in self-improvement telemetry hooks (off by default), and routing templates.
+hook, opt-in hooks for self-improvement telemetry and for blocking a review that
+credits a lens it never loaded (both off by default), and routing templates.
 
 The point of the suite is to **supersede the generic built-in `/code-review`** (and
 framework reviews like BMAD) as the *primary* review path — with deeper,

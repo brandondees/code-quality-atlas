@@ -173,6 +173,13 @@ class CallLimits:
             if self.budget_usd > BUDGET_CEILING_USD:
                 raise ValueError(f"budget is capped at ${BUDGET_CEILING_USD}")
 
+    def attempts_for_one_call(self) -> int:
+        """How many attempts one completion's retry loop may make:
+        `attempts_per_call` where set, never more than the whole call cap."""
+        if self.attempts_per_call is None:
+            return self.max_calls
+        return min(self.max_calls, self.attempts_per_call)
+
 
 def input_token_bound(text: str) -> int:
     """Upper bound on prompt tokens, assuming no token encodes less than one

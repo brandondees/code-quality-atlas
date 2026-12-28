@@ -2,6 +2,9 @@
 # tests/test_generate.py
 from pathlib import Path
 
+import pytest
+
+from tooling.generate_collapsed import build_collapsed_synthesis, generate_lens_bundle
 from tooling.generate_common import build_reference, primary_owners
 from tooling.generate_skill import build_skill_md
 from tooling.manifest import Manifest, Mode, Route, Router, Skill, Source, load_manifest
@@ -202,6 +205,35 @@ def test_heuristics_is_duplicate_ignores_priority_reordering(tmp_path):
     assert heuristics_is_duplicate(skill, docs_root=str(tmp_path))
     md = build_skill_md(skill, taxonomy_version="v0.2", docs_root=str(tmp_path))
     assert "reference/heuristics.md" not in md
+
+
+def test_a_checklist_with_text_beside_its_bullets_keeps_its_reference_file(tmp_path):
+    """#1546: only the bullets were compared, so a closing sub-section was
+    left out of SKILL.md and of the reference file it said was not needed."""
+    skill = _research_short(tmp_path)
+    assert heuristics_is_duplicate(skill, docs_root=str(tmp_path))
+    research = tmp_path / "research.md"
+    research.write_text(
+        research.read_text(encoding="utf-8").rstrip("\n")
+        + "\n\n#### Finding emission\n\nUse `boundary:<from>→<to>`.\n\n---\n",
+        encoding="utf-8",
+    )
+    assert not heuristics_is_duplicate(skill, docs_root=str(tmp_path))
+    out = generate_skill(
+        skill, "v0.2", docs_root=str(tmp_path), skills_root=str(tmp_path / "out")
+    )
+    assert "boundary:<from>" in (out / "reference" / "heuristics.md").read_text()
+    assert "reference/heuristics.md" in (out / "SKILL.md").read_text()
+
+
+@pytest.mark.parametrize(
+    "lens",
+    ["reviewing-threat-model", "auditing-deployment-and-trust-boundaries"],
+)
+def test_the_security_lenses_ship_how_to_locate_a_design_finding(lens):
+    folder = ROOT / "skills" / lens
+    text = "".join(p.read_text(encoding="utf-8") for p in folder.rglob("*.md"))
+    assert "Finding emission (contract with the synthesizer)" in text
 
 
 def test_going_deeper_omits_heuristics_pointer_when_it_would_duplicate_top_checks(
@@ -557,6 +589,22 @@ def test_generate_skill_prunes_an_orphaned_artifact_rubric(tmp_path):
     assert (out / "reference" / "sources.md").exists()
 
 
+def test_lens_bundle_prunes_an_orphaned_artifact_rubric(tmp_path):
+    # The collapsed half of the #382 case above (#1546).
+    m = load_manifest(str(ROOT / "skills" / "manifest.yaml"))
+    lens = next(s for s in m.skills if s.name == "reviewing-artifact-conventions")
+    stale = tmp_path / lens.name / "renamed-away-slug.md"
+    stale.parent.mkdir()
+    stale.write_text("stale", encoding="utf-8")
+    out = generate_lens_bundle(
+        lens, tmp_path, docs_root=str(ROOT), skills_root=str(ROOT / "skills")
+    )
+    assert not stale.exists()
+    assert {"body.md", "skill-md.md", "tool-rules.md", "sources.md"} <= {
+        p.name for p in out.iterdir()
+    }
+
+
 def test_router_catalog_lists_artifact_shape():
     m = load_manifest(str(ROOT / "skills" / "manifest.yaml"))
     md = build_router_md(m)
@@ -747,14 +795,29 @@ def test_synthesizer_contract_carries_route_and_valence_axes():
     # and carries its two named bullets (not just the heading phrase).
     assert "Coverage & limitations" in md
     assert "always present" in md
-    assert "- Lenses run (body.md opened):" in md
+    assert "- Lenses run (SKILL.md opened):" in md
     assert "- Not verifiable from this diff:" in md
-    # issue #357: "ran" means body.md was actually opened, not merely selected,
+    # issue #357: "ran" means its own file was actually opened, not merely selected,
     # and a finding may only be attributed to a lens that was actually opened.
     assert "Selected but not opened" in md
     assert "Not selected" in md
     assert "Attribute a finding only to a lens whose bundle was actually opened" in md
     assert "drop the finding and report that lens under" in md
+
+
+def test_synthesizer_names_the_lens_file_its_own_form_has():
+    """A standalone lens has no body.md and its synthesizer no Lenses list
+    (#1546): taken literally, every finding was to be dropped."""
+    m = load_manifest(str(ROOT / "skills" / "manifest.yaml"))
+    standalone, collapsed = build_synthesizer_md(m), build_collapsed_synthesis(m)
+    assert "body.md" not in standalone
+    assert "Lenses list" not in standalone
+    assert "confirm that lens's `SKILL.md` was read" in standalone
+    assert "confirm that lens's `body.md` was read" in collapsed
+    assert "entrypoint's own Lenses list" in collapsed
+    for text in (standalone, collapsed):
+        step = text.index("the tensions table below")
+        assert step < text.index("| Tension | About | Default resolution |")
 
 
 def test_synthesizer_contract_carries_quote_the_line_evidence_field():

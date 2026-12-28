@@ -603,10 +603,34 @@ def reconcile(
     held = {f.id: f for f in findings}
     named: dict[str, str] = {}
     ignored = list(reply.ignored)
+    merged = _apply_clusters(held, named, reply.clusters, ignored)
+    proposals, downgrades, drops = _apply_dispositions(
+        held, named, reply.dispositions, ignored
+    )
+    away = {identifier for _, members in merged for identifier in members}
+    kept = tuple(held[f.id] for f in findings if f.id not in away)
+    return kept, MergeResult(
+        True,
+        clusters=len(merged),
+        merged=tuple(merged),
+        proposals=tuple(proposals),
+        downgrades=downgrades,
+        drops=drops,
+        ignored=tuple(ignored),
+    )
+
+
+def _apply_clusters(
+    held: dict[str, MintedFinding],
+    named: dict[str, str],
+    clusters: Sequence[MergeCluster],
+    ignored: list[str],
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Merge each cluster that holds up into its representative in `held`,
+    record its ids in `named`, and return each representative's id with the
+    ids merged into it."""
     merged: list[tuple[str, tuple[str, ...]]] = []
-    away: set[str] = set()
-    applied = 0
-    for cluster in reply.clusters:
+    for cluster in clusters:
         ids = _considered(held, named, cluster, ignored)
         if len(ids) < 2:
             ignored.append(
@@ -622,94 +646,112 @@ def reconcile(
                 )
             )
             continue
-        # A cluster's members must share the claim's shape -- the same
-        # verification standing, valence and attribution -- exactly what
-        # the mechanical dedupe requires before it clusters. Without the
-        # check, `stronger`'s severity-only ranking can seat an
-        # unverified member over a verified one (or a pre-existing or
-        # improvement member over the defect it claims to duplicate),
-        # and the verified finding the verdict reads is merged away on
-        # model say-so. Such a cluster is ignored and named; the findings
-        # stand separate and the rest of the reply applies.
-        first = held[ids[0]]
-        mismatched = next(
-            (
-                identifier
-                for identifier in ids[1:]
-                if held[identifier].verified != first.verified
-                or held[identifier].finding.valence is not first.finding.valence
-                or held[identifier].finding.attribution is not first.finding.attribution
-            ),
-            None,
-        )
-        if mismatched is not None:
-            ignored.append(
-                f"a cluster of {', '.join(ids)} is ignored -- {first.id} and "
-                f"{mismatched} do not share the claim's shape (the same "
-                "verification standing, valence and attribution), so the "
-                "controller cannot tell which reading the reply merged; "
-                "its findings stand separate"
-            )
+        representative_id = _merge_cluster(held, ids, ignored)
+        if representative_id is None:
             continue
-        representative = held[ids[0]]
-        for identifier in ids[1:]:
-            representative = stronger(representative, held[identifier])
-        uncarried = [
-            held[i]
-            for i in ids
-            if i != representative.id and not carries(representative, held[i])
-        ]
-        # A member the representative's lines carry is still a distinct
-        # claim when its statement says something the representative's
-        # does not (D1293): the model may have merged two defects on one
-        # line, and a merge must not drop what a reporter said. Its
-        # statement travels with the finding, the way an uncarried
-        # member's does.
-        distinct = [
-            held[i]
-            for i in ids
-            if i != representative.id
-            and held[i] not in uncarried
-            and _distinct_statement(representative, held[i])
-        ]
-        elsewhere = [
-            str(member.finding.location)
-            for member in uncarried
-            if not _same_file(representative.finding.location, member.finding.location)
-        ]
-        if elsewhere:
-            ignored.append(
-                f"a cluster of {', '.join(ids)} is ignored -- its "
-                f"representative cites {representative.finding.location}, which "
-                "does not carry every member's citation and is not in the same "
-                f"file as {', '.join(dict.fromkeys(elsewhere))}, and a merge "
-                "must not drop a citation"
-            )
-            continue
-        lenses: list[str] = []
-        for identifier in ids:
-            member = held[identifier]
-            lenses.extend(member.lenses or (member.lens,))
-        held[representative.id] = replace(
-            representative,
-            lenses=tuple(dict.fromkeys(lenses)),
-            also_cited=co_citations(
-                representative, [held[i] for i in ids], (*uncarried, *distinct)
-            ),
-        )
         merged.append(
-            (
-                representative.id,
-                tuple(i for i in ids if i != representative.id),
-            )
+            (representative_id, tuple(i for i in ids if i != representative_id))
         )
-        away.update(i for i in ids if i != representative.id)
         named.update((identifier, "a cluster") for identifier in ids)
-        applied += 1
+    return merged
+
+
+def _merge_cluster(
+    held: dict[str, MintedFinding], ids: list[str], ignored: list[str]
+) -> str | None:
+    """Replace the representative of `ids` (two or more) in `held` with the
+    merged finding and return its id, or name in `ignored` why the cluster
+    cannot be merged and return None."""
+    # A cluster's members must share the claim's shape -- the same
+    # verification standing, valence and attribution -- exactly what
+    # the mechanical dedupe requires before it clusters. Without the
+    # check, `stronger`'s severity-only ranking can seat an
+    # unverified member over a verified one (or a pre-existing or
+    # improvement member over the defect it claims to duplicate),
+    # and the verified finding the verdict reads is merged away on
+    # model say-so. Such a cluster is ignored and named; the findings
+    # stand separate and the rest of the reply applies.
+    first = held[ids[0]]
+    mismatched = next(
+        (
+            identifier
+            for identifier in ids[1:]
+            if held[identifier].verified != first.verified
+            or held[identifier].finding.valence is not first.finding.valence
+            or held[identifier].finding.attribution is not first.finding.attribution
+        ),
+        None,
+    )
+    if mismatched is not None:
+        ignored.append(
+            f"a cluster of {', '.join(ids)} is ignored -- {first.id} and "
+            f"{mismatched} do not share the claim's shape (the same "
+            "verification standing, valence and attribution), so the "
+            "controller cannot tell which reading the reply merged; "
+            "its findings stand separate"
+        )
+        return None
+    representative = held[ids[0]]
+    for identifier in ids[1:]:
+        representative = stronger(representative, held[identifier])
+    uncarried = [
+        held[i]
+        for i in ids
+        if i != representative.id and not carries(representative, held[i])
+    ]
+    # A member the representative's lines carry is still a distinct
+    # claim when its statement says something the representative's
+    # does not (D1293): the model may have merged two defects on one
+    # line, and a merge must not drop what a reporter said. Its
+    # statement travels with the finding, the way an uncarried
+    # member's does.
+    distinct = [
+        held[i]
+        for i in ids
+        if i != representative.id
+        and held[i] not in uncarried
+        and _distinct_statement(representative, held[i])
+    ]
+    elsewhere = [
+        str(member.finding.location)
+        for member in uncarried
+        if not _same_file(representative.finding.location, member.finding.location)
+    ]
+    if elsewhere:
+        ignored.append(
+            f"a cluster of {', '.join(ids)} is ignored -- its "
+            f"representative cites {representative.finding.location}, which "
+            "does not carry every member's citation and is not in the same "
+            f"file as {', '.join(dict.fromkeys(elsewhere))}, and a merge "
+            "must not drop a citation"
+        )
+        return None
+    lenses: list[str] = []
+    for identifier in ids:
+        member = held[identifier]
+        lenses.extend(member.lenses or (member.lens,))
+    held[representative.id] = replace(
+        representative,
+        lenses=tuple(dict.fromkeys(lenses)),
+        also_cited=co_citations(
+            representative, [held[i] for i in ids], (*uncarried, *distinct)
+        ),
+    )
+    return representative.id
+
+
+def _apply_dispositions(
+    held: dict[str, MintedFinding],
+    named: dict[str, str],
+    dispositions: Sequence[MergeDisposition],
+    ignored: list[str],
+) -> tuple[list[tuple[str, str]], int, int]:
+    """The downgrade and drop proposals that hold up, as (id, text) pairs,
+    with the count of each. Each applied id is recorded in `named`."""
     proposals: list[tuple[str, str]] = []
     downgrades = 0
     drops = 0
-    for disposition in reply.dispositions:
+    for disposition in dispositions:
         if disposition.id not in held:
             ignored.append(
                 f"a disposition names {disposition.id}, which names no "
@@ -741,16 +783,7 @@ def reconcile(
             text = f"{DROP_PROPOSAL_PREFIX} -- {disposition.reason}"
         named[disposition.id] = "a disposition"
         proposals.append((disposition.id, text))
-    kept = tuple(held[f.id] for f in findings if f.id not in away)
-    return kept, MergeResult(
-        True,
-        clusters=applied,
-        merged=tuple(merged),
-        proposals=tuple(proposals),
-        downgrades=downgrades,
-        drops=drops,
-        ignored=tuple(ignored),
-    )
+    return proposals, downgrades, drops
 
 
 def _considered(

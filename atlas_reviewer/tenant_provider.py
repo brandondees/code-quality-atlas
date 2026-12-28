@@ -353,18 +353,7 @@ class TenantEndpointProvider:
     def _attempts(self, prompt: Prompt, terms: ModelTerms, worst: Decimal) -> str:
         last: BoundaryError | None = None
         retry_after: str | None = None
-        # The same per-completion bound the OpenRouter provider's attempt
-        # loop applies: a step budget's `attempts_per_call` bounds one
-        # call's retries so they cannot spend a later planned call's
-        # slots, and a review's limits -- the field unset -- keep the
-        # whole call cap as the bound.
-        per_call = self.budget.limits.attempts_per_call
-        attempts = (
-            self.budget.limits.max_calls
-            if per_call is None
-            else min(self.budget.limits.max_calls, per_call)
-        )
-        for attempt in range(attempts):
+        for attempt in range(self.budget.limits.attempts_for_one_call()):
             if attempt:
                 self._sleep(_retry_wait(retry_after, attempt))
             try:

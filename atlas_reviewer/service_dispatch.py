@@ -59,7 +59,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -94,6 +94,7 @@ from atlas_reviewer.service_run import (
     ReviewRun,
     RunConfig,
     RunSecrets,
+    RunTrace,
     make_runner,
     round_log_path,
     run_dir,
@@ -137,9 +138,13 @@ LEDGER_CHECK_S = 1.0
 # How long after a failed renewal the next one goes. Waiting RENEW_S again
 # could let the lease lapse after the store is back.
 RENEW_RETRY_S = 5.0
-# How long a queued run may wait for a worker before the coordinator
-# gives it up, on top of the review's own deadline.
+# How long a queued run may wait for a worker, with no worker busy, before
+# the coordinator gives it up, on top of the review's own deadline.
 CLAIM_WAIT_S = 600.0
+# How long a queued run may wait in all, while the workers are busy with
+# other runs. Without it a run could hold one of the service's review
+# threads for as long as reviews keep coming.
+QUEUE_WAIT_S = 6 * 3600.0
 # The fewest times the coordinator tries a store call before it gives its
 # run up. Outside a cancel it also keeps trying for LEASE_S: until then the
 # worker holds the run and goes on with it.
@@ -155,13 +160,19 @@ CHUNK_BYTES = 512 * 1024
 POLL_CHUNKS = 200
 
 ROUND_LOG = "@round-log"
+# Which lenses of the head are finished, and with what (`attestation`).
+LENS_LEDGER = "state/attestation.ledger"
+# The largest one a claim carries. A run without it only pays again for the
+# lenses in it, and a row has to stay small enough to send.
+LENS_LEDGER_BYTES = 16 * 1024 * 1024
 # The run files the worker streams back, relative to the run directory.
 # An APPEND file keeps what the coordinator's copy already held from an
 # earlier attempt of the same head (the events trail, stderr and the
 # ledger are append-only there too); a REPLACE file is the worker's
-# whole file.
+# whole file. The round log and the lens ledger are replaced because the
+# claim hands the worker the coordinator's copy to go on from.
 APPEND_FILES = ("events.jsonl", "stderr.txt", f"state/{RUNNER_LEDGER}")
-REPLACE_FILES = ("draft.md", "events.jsonl.1", ROUND_LOG)
+REPLACE_FILES = ("draft.md", "events.jsonl.1", ROUND_LOG, LENS_LEDGER)
 RUN_FILES = APPEND_FILES + REPLACE_FILES
 
 WORKER_STOPPED = "the review worker was stopped"
@@ -197,6 +208,9 @@ class Claim:
     # The run's submit token: what the worker shows the coordinator to
     # get the run's inputs (D1232). A bearer credential: never repr'd.
     token: str = dataclasses.field(default="", repr=False)
+    # The lenses earlier runs of the head finished (#1526). None from a
+    # coordinator that does not take the file back.
+    lens_ledger: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -337,7 +351,9 @@ class PgDispatch:
 
     # coordinator side
 
-    def submit(self, event: PrEvent, round_log: bytes, token: str) -> int:
+    def submit(
+        self, event: PrEvent, round_log: bytes, token: str, lens_ledger: bytes = b""
+    ) -> int:
         """A new queued run. ``token`` is the caller's own id for it, so a
         submit whose reply was lost can still be found and cancelled
         (`cancel_token`)."""
@@ -352,9 +368,9 @@ class PgDispatch:
                 (DONE, ABANDONED, CLAIMED),
             )
             cur.execute(
-                "INSERT INTO atlas_runs (token, event, round_log)"
-                " VALUES (%s, %s::jsonb, %s) RETURNING id",
-                (token, json.dumps(event_to_json(event)), round_log),
+                "INSERT INTO atlas_runs (token, event, round_log, lens_ledger)"
+                " VALUES (%s, %s::jsonb, %s, %s) RETURNING id",
+                (token, json.dumps(event_to_json(event)), round_log, lens_ledger),
             )
             return int(cur.fetchone()[0])
 
@@ -412,6 +428,16 @@ class PgDispatch:
                 (QUEUED, CLAIMED),
             )
             return int(cur.fetchone()[0])
+
+    def busy(self) -> bool:
+        """Whether a worker holds any run now, under a live lease."""
+        with self._session("look for a busy worker") as cur:
+            cur.execute(
+                "SELECT 1 FROM atlas_runs WHERE state = %s"
+                " AND lease_until >= now() LIMIT 1",
+                (CLAIMED,),
+            )
+            return cur.fetchone() is not None
 
     def held(self, token: str) -> bool:
         """Whether the run with this submit token is claimed now, under a
@@ -483,7 +509,7 @@ class PgDispatch:
                 " AND o.event->>'pr_number' = r.event->>'pr_number'"
                 " AND o.event->>'head_sha' = r.event->>'head_sha')"
                 " ORDER BY r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED)"
-                " RETURNING id, lease_id, event, round_log, token",
+                " RETURNING id, lease_id, event, round_log, token, lens_ledger",
                 (CLAIMED, worker, uuid.uuid4().hex, lease_s, QUEUED, CLAIMED),
             )
             row = cur.fetchone()
@@ -495,6 +521,7 @@ class PgDispatch:
             event_from_json(row[2]),
             bytes(row[3]),
             str(row[4] or ""),
+            None if row[5] is None else bytes(row[5]),
         )
 
     def renew(
@@ -711,6 +738,20 @@ class RunMirror:
 # -- the coordinator side ---------------------------------------------------------
 
 
+def _lens_ledger(path: Path) -> bytes:
+    """What an interrupted run of the same head left finished, or nothing:
+    a file that cannot be read or sent costs those lenses, not the review.
+    One that cannot be read is removed: the worker's own goes there."""
+    try:
+        if os.stat(path).st_size > LENS_LEDGER_BYTES:
+            return b""
+        return path.read_bytes()
+    except OSError:
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+        return b""
+
+
 class RemoteRunner:
     """``make_runner``'s callable, run by a worker Machine instead of a
     child of this process (see the module docstring)."""
@@ -722,6 +763,7 @@ class RemoteRunner:
         *,
         deadline_s: float,
         claim_wait_s: float = CLAIM_WAIT_S,
+        queue_wait_s: float = QUEUE_WAIT_S,
         poll_s: float = POLL_S,
         outage_s: float = LEASE_S,
         clock: Callable[[], float] = time.monotonic,
@@ -748,6 +790,7 @@ class RemoteRunner:
         self._log = log
         self._wait_s = deadline_s + claim_wait_s
         self._claim_wait_s = claim_wait_s
+        self._queue_wait_s = queue_wait_s
         self._poll_s = poll_s
         self._outage_s = outage_s
         self._clock = clock
@@ -785,6 +828,7 @@ class RemoteRunner:
     def __call__(self, event: PrEvent, cancel: threading.Event) -> ReviewRun:
         mirror = RunMirror(self._state_root, event)
         make_private_dirs(run_dir(self._state_root, event))
+        trace = RunTrace(run_dir(self._state_root, event))
         try:
             round_log = mirror.path(ROUND_LOG).read_bytes()
         except FileNotFoundError:
@@ -808,7 +852,13 @@ class RemoteRunner:
             refresh = None if source is None else partial(source, event)
             self._registry.put(token, inputs, refresh)
         try:
-            return self._dispatch(event, cancel, mirror, round_log, token)
+            lens_ledger = _lens_ledger(mirror.path(LENS_LEDGER))
+            run = self._dispatch(event, cancel, mirror, round_log, token, lens_ledger)
+            if run.ok or run.stderr_tail or run.events_trail:
+                return run
+            # The worker's own account is lost with the worker: what it sent
+            # before that is in the copy here (#1378).
+            return trace.explain(run)
         finally:
             if self._registry is not None:
                 self._registry.drop(token)
@@ -820,13 +870,14 @@ class RemoteRunner:
         mirror: RunMirror,
         round_log: bytes,
         token: str,
+        lens_ledger: bytes,
     ) -> ReviewRun:
         submitted = False
         try:
             if not self._recovered:
                 self.recover()
             submitted = True
-            run_id = self._store.submit(event, round_log, token)
+            run_id = self._store.submit(event, round_log, token, lens_ledger)
             if self._wake is not None:
                 self._wake()
         except DispatchError as exc:
@@ -881,7 +932,7 @@ class RemoteRunner:
     def _wait(
         self, run_id: int, mirror: RunMirror, cancel: threading.Event
     ) -> ReviewRun:
-        started = self._clock()
+        submitted = started = self._clock()
         until = started + self._wait_s
         seq = 0
         cancelled = False
@@ -897,13 +948,7 @@ class RemoteRunner:
             if len(state.chunks) == POLL_CHUNKS:
                 continue
             if state.state == DONE:
-                run = run_from_json(state.result)
-                try:
-                    self._store.forget(run_id)
-                except DispatchError as exc:
-                    # The result is already read; the row is left for the
-                    # day-old purge rather than costing the review its post.
-                    self._log(f"atlas-reviewer: review run {run_id} not dropped: {exc}")
+                run = self._collect(run_id, state)
                 if cancelled and not run.ok:
                     return ReviewRun(
                         False,
@@ -918,14 +963,22 @@ class RemoteRunner:
                     error="superseded" if cancelled else WORKER_LOST,
                     reason=SUPERSEDED if cancelled else service_status.WORKER_LOST,
                 )
-            waited = self._clock() - started
+            now = self._clock()
+            overdue = now - submitted >= self._queue_wait_s
+            may_wait = state.state == QUEUED and not overdue
+            if may_wait and self._retrying(self._store.busy, until, cancel):
+                # The workers are alive and on other reviews (#1522): neither
+                # the wait for one nor the review's own time has begun.
+                started = now
+                until = started + self._wait_s
+            waited = now - started
             if state.state == CLAIMED and state.lapsed:
                 if self._store.abandon(run_id):
                     return ReviewRun(
                         False, error=WORKER_LOST, reason=service_status.WORKER_LOST
                     )
                 continue
-            if state.state == QUEUED and waited >= self._claim_wait_s:
+            if state.state == QUEUED and (overdue or waited >= self._claim_wait_s):
                 if self._store.abandon(run_id):
                     return ReviewRun(
                         False, error=NO_WORKER, reason=service_status.NO_WORKER
@@ -940,6 +993,17 @@ class RemoteRunner:
                 return ReviewRun(False, error="review deadline", reason=DEADLINE)
             # The last poll falls at the deadline, never after it.
             self._sleep(min(self._poll_s, max(0.0, until - self._clock())))
+
+    def _collect(self, run_id: int, state: RunState) -> ReviewRun:
+        """A finished run's result; its row is dropped."""
+        run = run_from_json(state.result)
+        try:
+            self._store.forget(run_id)
+        except DispatchError as exc:
+            # The result is already read; the row is left for the
+            # day-old purge rather than costing the review its post.
+            self._log(f"atlas-reviewer: review run {run_id} not dropped: {exc}")
+        return run
 
     def _retrying(
         self, call: Callable[[], Any], until: float, cancel: threading.Event
@@ -1063,17 +1127,12 @@ def run_claimed(
     directory = run_dir(state_root, event)
     round_log = round_log_path(state_root, event)
     tails = [
-        FileTail(directory / name, name) for name in RUN_FILES if name != ROUND_LOG
+        FileTail(directory / name, name)
+        for name in RUN_FILES
+        if name not in (ROUND_LOG, LENS_LEDGER)
     ]
     try:
-        # A worker's disk holds only the run in hand: a directory left by
-        # an earlier run of the same head on this Machine is not this run's.
-        shutil.rmtree(directory, ignore_errors=True)
-        make_private_dirs(directory)
-        make_private_dirs(round_log.parent)
-        fd = os.open(round_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(claim.round_log)
+        _set_up(directory, round_log, claim)
     except OSError as exc:
         failed = ReviewRun(
             False,
@@ -1084,6 +1143,9 @@ def run_claimed(
         _clean(directory, round_log)
         return
     tails.append(FileTail(round_log, ROUND_LOG, sent=len(claim.round_log)))
+    if claim.lens_ledger is not None:
+        path, given = directory / LENS_LEDGER, len(claim.lens_ledger)
+        tails.append(FileTail(path, LENS_LEDGER, sent=given))
     ledger = next(tail for tail in tails if tail.name == f"state/{RUNNER_LEDGER}")
     cancel = threading.Event()
     outcome: list[ReviewRun] = []
@@ -1153,6 +1215,23 @@ def run_claimed(
     if not lost:
         _finish(store, claim, run, tails, sleeper=sleeper, log=log)
     _clean(directory, round_log)
+
+
+def _set_up(directory: Path, round_log: Path, claim: Claim) -> None:
+    # A worker's disk holds only the run in hand: a directory left by
+    # an earlier run of the same head on this Machine is not this run's.
+    shutil.rmtree(directory, ignore_errors=True)
+    make_private_dirs(directory)
+    _write_private(round_log, claim.round_log)
+    if claim.lens_ledger:
+        _write_private(directory / LENS_LEDGER, claim.lens_ledger)
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    make_private_dirs(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
 
 
 def _clean(directory: Path, round_log: Path) -> None:

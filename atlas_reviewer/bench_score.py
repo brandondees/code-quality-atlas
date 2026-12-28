@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from atlas_reviewer.aacr import skip_reason
-from atlas_reviewer.bench_key import CORRECT, BenchRow, hits, other_head_reason
+from atlas_reviewer.bench_key import CORRECT, BenchRow, hits, other_head_reason, ratio
 from atlas_reviewer.parity_key import CitedFinding, ParityRun
 
 GATE_POLICY = "none -- external benchmark results never gate a merge"
@@ -106,8 +106,8 @@ def score_run(run: BenchRun, rows: Sequence[BenchRow], version: str) -> dict[str
             # set's precision is not a zero. Recall is row-based: a
             # golden is covered when at least one finding sits inside
             # it, however many findings did.
-            "precision_on_graded": _ratio(len(correct_hits), graded),
-            "recall_on_correct": _ratio(correct_covered, len(correct)),
+            "precision_on_graded": ratio(len(correct_hits), graded),
+            "recall_on_correct": ratio(correct_covered, len(correct)),
         },
         "rows_scored": [row.row_id for row in in_scope],
         "rows_skipped": [
@@ -241,12 +241,6 @@ def _unattributed(
 ) -> int:
     claimed = set(correct_hits) | set(incorrect_hits)
     return len(findings) - len(claimed)
-
-
-def _ratio(numerator: int, denominator: int) -> float | None:
-    if denominator == 0:
-        return None
-    return round(numerator / denominator, 4)
 
 
 def _mean(values: Sequence[float]) -> float | None:

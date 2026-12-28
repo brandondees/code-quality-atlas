@@ -137,6 +137,11 @@ def _cell(text: str) -> str:
     )
 
 
+def _row(cells: Iterable[str]) -> str:
+    """One table row, every cell escaped by `_cell`."""
+    return "| " + " | ".join(_cell(c) for c in cells) + " |"
+
+
 def _sort_key(e: Evidence) -> tuple[str, str]:
     key = evidence_key(e)
     return key.kind.value, key.name
@@ -255,10 +260,8 @@ def _lenses(uses: tuple[LensUse, ...], ran: bool) -> str:
         "RUN, and the table lists what was planned for the prompt."
     )
     rows = "\n".join(
-        "| "
-        + " | ".join(
-            _cell(c)
-            for c in (
+        _row(
+            (
                 u.name,
                 u.status.value if ran else LensStatus.NOT_RUN.value,
                 str(u.chars),
@@ -266,7 +269,6 @@ def _lenses(uses: tuple[LensUse, ...], ran: bool) -> str:
                 u.reason or ("" if ran else "no model call returned a review"),
             )
         )
-        + " |"
         for u in uses
     )
     return (
@@ -304,8 +306,7 @@ def _group_row(g: CheckGroup) -> str:
         f"{m.item.provenance.key.kind.value} {m.item.provenance.source_id}"
         for m in (*g.supporting, *g.context)
     )
-    cells = (label, key.kind.value, key.name, supporting or "none")
-    return "| " + " | ".join(_cell(c) for c in cells) + " |"
+    return _row((label, key.kind.value, key.name, supporting or "none"))
 
 
 def _at_head(evidence: Iterable[Evidence]) -> str:
@@ -330,7 +331,7 @@ def _matched_row(m: Matched) -> str:
         i.provenance.source_id,
         i.fetched_at.isoformat(timespec="seconds"),
     )
-    return "| " + " | ".join(_cell(c) for c in cells) + " |"
+    return _row(cells)
 
 
 def _outcome_label(m: Matched) -> str:
@@ -372,7 +373,7 @@ def _stale_row(e: Stale, position: dict[str, int], total: int) -> str:
         i.provenance.key.name,
         i.provenance.source_id,
     )
-    return "| " + " | ".join(_cell(c) for c in cells) + " |"
+    return _row(cells)
 
 
 def _unknowns(evidence: Iterable[Evidence]) -> str:
@@ -392,11 +393,7 @@ def _unknowns(evidence: Iterable[Evidence]) -> str:
 def _unknown_row(e: Evidence) -> str:
     key = evidence_key(e)
     status, why = _unknown_reason(e)
-    return (
-        "| "
-        + " | ".join(_cell(c) for c in (status, key.kind.value, key.name, why))
-        + " |"
-    )
+    return _row((status, key.kind.value, key.name, why))
 
 
 def _unknown_reason(e: Evidence) -> tuple[str, str]:
@@ -434,10 +431,8 @@ def _secrets(found: tuple[CommittedSecret, ...] | None) -> str:
     if not found:
         return f"{head}\n\nNone found."
     rows = "\n".join(
-        "| "
-        + " | ".join(
-            _cell(c)
-            for c in (
+        _row(
+            (
                 "HIGH",
                 s.path,
                 "-" if s.line is None else f"{s.line} ({s.side})",
@@ -445,7 +440,6 @@ def _secrets(found: tuple[CommittedSecret, ...] | None) -> str:
                 f"possible committed secret in {s.path}; rotate if real",
             )
         )
-        + " |"
         for s in found
     )
     return (
@@ -457,10 +451,7 @@ def _secrets(found: tuple[CommittedSecret, ...] | None) -> str:
 def _omissions(omissions: tuple[Omission, ...]) -> str:
     if not omissions:
         return "## Omissions and limits hit\n\nNone."
-    rows = "\n".join(
-        "| " + " | ".join(_cell(c) for c in (o.source, o.limit, o.detail)) + " |"
-        for o in omissions
-    )
+    rows = "\n".join(_row((o.source, o.limit, o.detail)) for o in omissions)
     return (
         "## Omissions and limits hit\n\n"
         "Not read in full; nothing here is counted as passing.\n\n"
@@ -521,9 +512,7 @@ def telemetry_section(events: tuple[Event, ...]) -> str:
 def _telemetry_table(events: tuple[Event, ...]) -> str:
     header = "| " + " | ".join(SUMMARY_HEADERS) + " |"
     rule = "| " + " | ".join("---" for _ in SUMMARY_HEADERS) + " |"
-    rows = "\n".join(
-        "| " + " | ".join(_cell(c) for c in row) + " |" for row in summary_rows(events)
-    )
+    rows = "\n".join(_row(row) for row in summary_rows(events))
     return (
         "## Lifecycle telemetry\n\n"
         "One row per step, timed by the controller in seconds from the start of the run. "

@@ -87,13 +87,14 @@ def test_a_failed_jwt_encoding_refuses_without_the_key(tmp_path: Path) -> None:
         raise ValueError("bad key")
 
     client.encode = broken_encode  # type: ignore[method-assign]
+    assert "PRIVATE KEY" in client.app_private_key
     with pytest.raises(GitHubRefused, match="identity"):
         client.installation_account()
     # The key is in no message.
     try:
         client.installation_account()
     except GitHubRefused as exc:
-        assert "fake-pem" not in str(exc)
+        assert "PRIVATE KEY" not in str(exc)
 
 
 def test_a_non_200_identity_read_refuses(tmp_path: Path) -> None:

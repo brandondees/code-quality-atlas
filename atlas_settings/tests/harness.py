@@ -24,6 +24,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
 
 from atlas_reviewer.egress import Pinned
 from atlas_reviewer.http import HttpResponse
@@ -63,6 +69,12 @@ GOOD_VALUES: dict[str, dict[str, str]] = {
     "delete": {"confirm": "DELETE"},
 }
 
+# Made for this run and known to no App.
+APP_KEY = (
+    rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    .private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    .decode("ascii")
+)
 STORE_KEY = Fernet.generate_key().decode("ascii")
 SESSION_KEY = "fake-session-signing-key-0123456789abcdef"
 
@@ -74,7 +86,7 @@ BASE_ENV: dict[str, str] = {
     "ATLAS_SETTINGS_SESSION_KEY": SESSION_KEY,
     "ATLAS_SETTINGS_BASE_URL": "https://settings.example.com",
     ENV_APP_ID: "12345",
-    "ATLAS_GITHUB_APP_PRIVATE_KEY": "fake-pem-not-a-key",
+    "ATLAS_GITHUB_APP_PRIVATE_KEY": APP_KEY,
     "ATLAS_GITHUB_INSTALLATION_ID": "42",
     "ATLAS_INSTALLATION_STORE_KEY": STORE_KEY,
     "ATLAS_REVIEW_REPOS": ALLOWLISTED_REPO,
@@ -408,6 +420,7 @@ def build_world(
             audit=AuditLog(config.state_dir / AUDIT_FILE_NAME, clock.now),
             resolve=default_resolve if resolve == "fake" else resolve,
             validate_model_fn=validate_model or _fake_model_table(),
+            log=logs.append,
         ),
         github=github,
         clock=clock,

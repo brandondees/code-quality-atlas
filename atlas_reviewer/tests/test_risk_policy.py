@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from atlas_reviewer.repo_config import RiskRead, _risk, read_repo_config
@@ -22,6 +24,7 @@ from atlas_reviewer.risk_policy import (
     assess_risk_from_diff,
     ci_bypass_decision,
     diff_line_counts,
+    is_security_path,
     org_ci_bypass,
 )
 
@@ -69,6 +72,127 @@ def test_docs_about_auth_are_not_security_code() -> None:
 
 def test_migration_is_elevated() -> None:
     assert assess_risk(["db/migrations/001.sql"], added=3).level == ELEVATED
+
+
+@pytest.mark.parametrize(
+    ("path", "security"),
+    [
+        ("src/processor.py", False),
+        ("lib/lesson.py", False),
+        ("app/authors.py", False),
+        ("models/oracle.py", False),
+        ("src/dataclass_utils.py", False),
+        ("ui/Accessor.java", False),
+        ("app/obsessions.rb", False),
+        ("src/tokenizer.py", False),
+        ("skills/reviewing-ai-authored-code/run.sh", False),
+        ("hooks/queue-session-retro.sh", True),
+        ("src/AuthService.ts", True),
+        ("src/authservice.ts", True),
+        ("src/auth_service.ts", True),
+        ("src/OAuth2Client.kt", True),
+        ("src/oauth2client.py", True),
+        ("src/SSOLogin.java", True),
+        ("app/LoginController.java", True),
+        ("app/loginform.tsx", True),
+        ("app/TokenStore.kt", True),
+        ("src/sso.py", True),
+        ("src/saml.py", True),
+        ("src/cors.go", True),
+        ("src/signing.py", True),
+        ("app/checkout.rb", True),
+        ("app/invoices.rb", True),
+        ("src/html_escape.py", True),
+    ],
+)
+def test_both_rankings_read_the_same_whole_security_words(path, security) -> None:
+    """#1450: the risk score matched inside a word ("sso" in "processor"),
+    and the audit's ranking lower-cased a camel-case name before it split
+    it, so the login code of a TypeScript or Java repo ranked as filler."""
+    from atlas_reviewer.repo_audit import file_risk
+
+    risk = assess_risk([path], added=1)
+    assert ("security-relevant" in risk.note) is security
+    assert risk.level == (ELEVATED if security else NORMAL)
+    assert (file_risk(path) >= 40) is security
+
+
+# What the risk score matched, anywhere in the lower-cased path, before #1450.
+_OLD_SECURITY = re.compile(
+    r"(auth|login|session|password|passwd|credential|secret|token|crypt|"
+    r"signing|permission|acl|rbac|oauth|jwt|sso|saml|csrf|cors|sanitiz|"
+    r"escape|payment|billing|checkout|invoice|webhook)"
+)
+
+
+_FLAGGED = """
+bcrypt.py scrypt.py webauthn.py unauthorized.py preauth.py authorise.py
+reauthenticate.py authorisation/ auths.py authutils.py authtoken.py
+apitoken.py jwtauth.py userlogin.py usersession.py signingkey.py
+mycrypto.py escapes.py authority.py authorigin.py authorg.py
+codesigning.py jobsession.rb secretarn.tf tokenissuer.go loginform.tsx
+loginfooter.tsx pretokenauth.py azuresso.py googlessoclient.py
+ssoprovider.py useraclservice.go networkacl.tf aclcheck.py myacls.py
+JWTs.py ACLs.py SSOs.ts JWThelper.ts SAMLresponse.java CORSmiddleware.go
+MyACLs.java CSRFtoken.ts WebAuthn.ts eventwebhooks.py prepayment.py
+selfcheckout.js einvoice.py autobilling.py userpermissions.py
+WebHook.java LogIn.java onLogIn.ts CheckOut.vue PassWord.cs webHooks.ts
+rbacrules.yaml dbpassword.py chpasswd.c awscredentials.py unescape.c
+htmlsanitizer.js processorauth.py authorauth.py
+"""
+
+
+@pytest.mark.parametrize("name", _FLAGGED.split())
+def test_a_security_name_the_old_pattern_flagged_still_is(name) -> None:
+    """Matching whole listed words dropped `webauthn.py` and `bcrypt.py`: a
+    joined name that no list knows is flagged now, not missed (#1450)."""
+    assert _OLD_SECURITY.search(name.lower()), "not a name the old pattern hit"
+    assert is_security_path(f"src/{name}")
+
+
+@pytest.mark.parametrize("shape", ["{}", "{}s", "my{}", "{}utils", "user{}service"])
+def test_every_old_stem_counts_inside_a_joined_name(shape) -> None:
+    stems = _OLD_SECURITY.pattern.strip("()").split("|")
+    missed = [stem for stem in stems if not is_security_path(shape.format(stem))]
+    assert missed == []
+
+
+_ORDINARY_NAMES = """
+preprocessor.py CompressorNode.ts lessons.py dissociate.py crossorigin.js
+CrossOrigin.ts AccessObject.java ClassOptions.java blossom.py espresso.kt
+coauthors.py authorship.py AuthorId.ts metaclass.py javaclient.py
+datacluster.py JavaClass.java miracle.py detokenize.py tokenizers.rs
+bloginfo.php loginfo.py logindex.go possessions.py assigning.py
+logoutput.py dialogoutput.py catalogoutput.py DialogOutput.ts BlogIndex.ts
+LogInfo.java blogIndex.ts CatalogOutlet.ts redesigning.py secretary.py landscape.py script.py corset.py
+"""
+
+
+@pytest.mark.parametrize("name", _ORDINARY_NAMES.split())
+def test_an_ordinary_word_that_holds_a_stem_is_no_security_name(name) -> None:
+    assert not is_security_path(f"src/{name}")
+
+
+@pytest.mark.parametrize(
+    ("text", "breaking"),
+    [
+        ("feat!: x", True),
+        ("feat(api)!: x", True),
+        ("Fix a thing\n\nrefactor(core)!: drop v1", True),
+        ("BREAKING CHANGE: y", True),
+        ("BREAKING-CHANGE: y", True),
+        ("breaking: y", True),
+        ("this has a breaking change in the API", True),
+        ("Squash\n\n- fix: y\n- feat!: drop x", True),
+        ("Squash\n\n  * feat(api)!: drop x", True),
+        ("oh wow!: x", False),
+        ("- oh wow!: x", False),
+        ("feat(api): not groundbreaking changes", False),
+    ],
+)
+def test_the_breaking_marker_is_read_in_every_form(text, breaking) -> None:
+    risk = assess_risk(["src/a.py"], added=3, pr_text=text)
+    assert (risk.level == ELEVATED) is breaking
 
 
 def test_repo_risk_paths_raise() -> None:

@@ -39,7 +39,7 @@ import builtins
 import io
 import re
 import tarfile
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from atlas_reviewer.diffs import UNPARSED_PATH, split_files
@@ -119,15 +119,42 @@ _COMMON = frozenset(
     }
 )
 _HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,\d+)? @@")
+_GENERIC = r"<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>"
+"""Type parameters or arguments, nested up to three deep."""
 _DEFINES = re.compile(
-    # A declaration keyword at any indent (methods sit indented), or a
-    # `const`/`let`/`var` binding at the start of the line only: an
-    # indented one is a function-local, not something other files use.
-    r"^(?:\s*(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
-    r"(?:def|class|function|func|fn|interface|type|struct|enum|trait|module|record)"
+    # A declaration keyword at any indent (methods sit indented) after any
+    # number of modifiers, or a `const`/`let`/`var` binding at the start of
+    # the line only: an indented one is a function-local, not something
+    # other files use. A Go receiver, a Kotlin type parameter and a Kotlin
+    # extension's receiver type stand between the keyword and the name.
+    r"^(?:\s*(?:(?:export|default|declare|pub(?:\([^)]*\))?|public|private"
+    r"|protected|internal|static|final|abstract|sealed|partial|open|data"
+    r"|override|suspend|inline|unsafe|async|const|readonly|ref)\s+)*"
+    r"(?:def|class|function|func|fn|(?P<kotlin>fun(?:\s+interface)?|object)"
+    r"|interface|type|struct|enum(?:\s+class)?|trait|module"
+    r"|record(?:\s+(?:struct|class))?)"
     r"|(?:export\s+)?(?:const|let|var))"
-    r"\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)"
+    rf"\s+(?:\([^)]*\)\s*|{_GENERIC}\s*)?(?:[A-Za-z_]\w*(?:{_GENERIC})?\??\.)*"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
 )
+_KOTLIN_SUFFIXES = (".kt", ".kts")
+"""`fun` and `object` open a definition in these files; elsewhere they are
+words of a sentence."""
+_MODIFIERS = (
+    r"public|private|protected|internal|static|final|abstract|synchronized"
+    r"|native|virtual|override|sealed|async|extern|unsafe|default|partial"
+)
+_METHOD = re.compile(
+    # A Java or C# method has no keyword: any modifiers, a type, the name,
+    # `(`. A word that opens a statement or a clause is not a type, and
+    # neither is a modifier, which would make a constructor a method.
+    rf"^\s*(?:(?:{_MODIFIERS})\s+)*(?:{_GENERIC}\s+)?"
+    rf"(?!(?:{_MODIFIERS}|return|new|throw|else|do|await|yield|assert|goto|case"
+    r"|in|is|as|out|and|or|not|on|by|let|when|where|select|from|join|orderby)\b)"
+    r"[A-Za-z_][\w.]*(?:<[^()=;]*>)?(?:\[\])*\??\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*\("
+)
+_METHOD_SUFFIXES = (".java", ".cs")
 _PY_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]*)?=(?!=)")
 """A module-level Python assignment: a name at the start of the line."""
 _HEADER = (
@@ -171,6 +198,20 @@ _DATA_SUFFIXES = (
 )  # fmt: skip
 _DATA_DIRS = ("fixtures/", "node_modules/", "vendor/", "third_party/", "dist/")
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
+_NO_CODE_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".icns",
+    ".tif", ".tiff", ".psd", ".heic", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".mp4", ".m4a", ".wav", ".ogg", ".flac", ".mov", ".webm", ".avi",
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".tar", ".jar",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods",
+    ".bin", ".dat", ".db", ".sqlite", ".sqlite3", ".parquet", ".npy", ".npz",
+    ".pkl", ".onnx", ".wasm", ".so", ".dll", ".dylib", ".exe", ".pyc", ".class",
+    ".html", ".htm", ".css", ".log",
+)  # fmt: skip
+"""Files that define no name the map could list. One that was not read is no
+gap in the map, and naming it as one would keep a review of such a change from
+approving. Any other unread file is named: a language missing from a list of
+code would be a silent gap."""
 
 
 def _is_data(path: str) -> bool:
@@ -201,6 +242,11 @@ def added_lines(diff: str) -> dict[str, frozenset[int]]:
     """Each changed file's added (head-side) line numbers. A file the
     diff deletes has none and is left out."""
     return _diff_lines(diff)[0]
+
+
+def changed_paths(diff: str) -> frozenset[str]:
+    """Every file the diff touches, by its head-side path."""
+    return frozenset(f.path for f in split_files(diff) if f.path != UNPARSED_PATH)
 
 
 def removed_lines(diff: str) -> dict[str, tuple[str, ...]]:
@@ -239,15 +285,27 @@ def _diff_lines(
     return added, removed
 
 
+def _defined(path: str, line: str) -> str | None:
+    """The name one source line of `path` defines, or None."""
+    lowered = path.lower()
+    match = _DEFINES.match(line)
+    if match and match["kotlin"] and not lowered.endswith(_KOTLIN_SUFFIXES):
+        match = None
+    if match is None and lowered.endswith(_METHOD_SUFFIXES):
+        match = _METHOD.match(line)
+    return match["name"] if match else None
+
+
 def removed_symbols(path: str, lines: tuple[str, ...]) -> tuple[str, ...]:
     """The names `path`'s removed `lines` defined, in order, deduplicated."""
     found: list[str] = []
     for text in lines:
-        match = _DEFINES.match(text)
-        if match is None and path.endswith(".py"):
+        name = _defined(path, text)
+        if name is None and path.endswith(".py"):
             match = _PY_ASSIGN.match(text)
-        if match:
-            found.append(match.group(1))
+            name = match.group(1) if match else None
+        if name is not None:
+            found.append(name)
     return tuple(dict.fromkeys(name for name in found if _useful(name)))
 
 
@@ -257,10 +315,10 @@ def defined_names(path: str, text: str) -> frozenset[str]:
     every = frozenset(range(1, text.count("\n") + 2))
     names = set(changed_symbols(path, text, every))
     names.update(
-        match.group(1)
+        name
         for line in text.split("\n")
-        for match in (_DEFINES.match(line),)
-        if match
+        for name in (_defined(path, line),)
+        if name is not None
     )
     return frozenset(names)
 
@@ -274,9 +332,9 @@ def changed_symbols(path: str, text: str, lines: frozenset[int]) -> tuple[str, .
         source = text.split("\n")
         for number in sorted(lines):
             if 0 < number <= len(source):
-                match = _DEFINES.match(source[number - 1])
-                if match:
-                    found.append(match.group(1))
+                name = _defined(path, source[number - 1])
+                if name is not None:
+                    found.append(name)
     return tuple(dict.fromkeys(name for name in found if _useful(name)))
 
 
@@ -318,8 +376,12 @@ def _useful(name: str) -> bool:
     )
 
 
-def build(diff: str, files: Mapping[str, str]) -> TouchMap:
-    """The map from the diff and the head tree's text files (path -> text)."""
+def build(
+    diff: str, files: Mapping[str, str], unread: Collection[str] = ()
+) -> TouchMap:
+    """The map from the diff and the head tree's text files (path -> text).
+    `unread` are the changed code files the head tree has but `files` does
+    not: what they define is unknown."""
     added, removed = _diff_lines(diff)
     symbols: list[tuple[str, str]] = []
     for path, lines in added.items():
@@ -336,12 +398,12 @@ def build(diff: str, files: Mapping[str, str]) -> TouchMap:
         ]
     cut = max(0, len(symbols) - MAX_SYMBOLS)
     symbols = symbols[:MAX_SYMBOLS]
-    gone = _gone(removed, added, files)
+    gone = _gone(removed, added, files, unread)
     cut += max(0, len(gone) - MAX_SYMBOLS)
     gone = gone[:MAX_SYMBOLS]
     # Every file the diff touches counts as changed, including one whose
     # hunks only remove lines; `added` stays the symbol source.
-    changed = {f.path for f in split_files(diff) if f.path != UNPARSED_PATH}
+    changed = changed_paths(diff)
     users_of: dict[str, list[str]] = {name: [] for _, name in (*symbols, *gone)}
     if users_of:
         names = sorted(users_of, key=len, reverse=True)
@@ -398,9 +460,14 @@ def _gone(
     removed: Mapping[str, tuple[str, ...]],
     added: Mapping[str, frozenset[int]],
     files: Mapping[str, str],
+    unread: Collection[str],
 ) -> list[tuple[str, str]]:
     """(file, name) for each name a removed line defined that no changed
-    file defines at head: deleted or renamed away, not moved or edited."""
+    file defines at head: deleted or renamed away, not moved or edited. None
+    when a changed file was not read: a name may be there still, or have moved
+    there (#1532)."""
+    if unread:
+        return []
     candidates = [
         (path, name)
         for path, lines in removed.items()
@@ -450,39 +517,60 @@ def _names(names: tuple[str, ...]) -> str:
     return f"{shown} and {more} more" if more > 0 else shown
 
 
+@dataclass(frozen=True)
+class HeadTexts:
+    """The head tree's text files (path -> text). `problem` is why none
+    could be read. `cut` says that `MAX_SCANNED_FILES` left files out.
+    `unread` are the changed files the tree has and `files` does not: over
+    the size cap, or not text."""
+
+    files: dict[str, str]
+    problem: str | None = None
+    cut: bool = False
+    unread: tuple[str, ...] = ()
+
+
 def head_texts(
-    head_tarball: bytes, limits: UnpackLimits = DEFAULT_UNPACK
-) -> tuple[dict[str, str], str | None, bool]:
+    head_tarball: bytes,
+    changed: Collection[str] = (),
+    limits: UnpackLimits = DEFAULT_UNPACK,
+) -> HeadTexts:
     """Every text file in the head tree under the size caps (the tarball's
-    one top-level directory dropped), or a reason none could be read, and
-    whether `MAX_SCANNED_FILES` stopped the scan before the tree's end.
-    The archive passes the same fail-closed check as an upload first.
-    Data, fixture and vendored files are skipped before they are read, so
-    they do not spend the file-count bound."""
+    one top-level directory dropped). The `changed` files are read past the
+    file-count bound: the map is about them. The archive passes the same
+    fail-closed check as an upload first. Data, fixture and vendored files
+    are skipped before they are read, so they do not spend that bound."""
     refused = refused_archive(head_tarball, limits)
     if refused is not None:
-        return {}, f"the head tree is refused: {refused}", False
+        return HeadTexts({}, f"the head tree is refused: {refused}")
     files: dict[str, str] = {}
+    unread: list[str] = []
+    cut = False
     try:
         with tarfile.open(fileobj=io.BytesIO(head_tarball), mode="r:gz") as archive:
             for member in archive:
-                if not member.isfile() or member.size > MAX_SCANNED_FILE_BYTES:
-                    continue
                 path = member.name.partition("/")[2]
-                if _is_data(path):
+                if not member.isfile() or _is_data(path):
                     continue
-                if len(files) >= MAX_SCANNED_FILES:
-                    return files, None, True
+                if member.size > MAX_SCANNED_FILE_BYTES:
+                    if path in changed:
+                        unread.append(path)
+                    continue
+                if len(files) >= MAX_SCANNED_FILES and path not in changed:
+                    cut = True
+                    continue
                 raw = archive.extractfile(member)
                 if raw is None:
                     continue
                 data = raw.read()
                 if b"\0" in data[:8192]:
+                    if path in changed:
+                        unread.append(path)
                     continue
                 files[path] = data.decode("utf-8", errors="replace")
     except (tarfile.TarError, OSError, EOFError) as exc:
-        return {}, f"the head tree is unreadable: {exc}", False
-    return files, None, False
+        return HeadTexts({}, f"the head tree is unreadable: {exc}")
+    return HeadTexts(files, None, cut, tuple(unread))
 
 
 def touch_map_block(
@@ -496,11 +584,29 @@ def touch_map_block(
     `room` is what the earlier context blocks left of the model's input
     room (None: no bound but the block's own cap). An empty map builds no
     block and names nothing: there is nothing to check."""
-    files, problem, scan_cut = head_texts(head_tarball, limits)
-    if problem is not None:
-        return None, (Omission(TOUCH_MAP_SOURCE, "head tree", problem),)
+    head = head_texts(head_tarball, changed_paths(diff), limits)
+    if head.problem is not None:
+        return None, (Omission(TOUCH_MAP_SOURCE, "head tree", head.problem),)
     omissions: list[Omission] = []
-    if scan_cut:
+    unread = [
+        path
+        for path in head.unread
+        if _kind(path) != 2 and not path.lower().endswith(_NO_CODE_SUFFIXES)
+    ]
+    if unread:
+        shown = ", ".join(unread[:NAMES_PER_LINE])
+        more = len(unread) - NAMES_PER_LINE
+        omissions.append(
+            Omission(
+                TOUCH_MAP_SOURCE,
+                f"{MAX_SCANNED_FILE_BYTES // 1024} KB of text per file",
+                f"changed file(s) not read, over the size or not text: {shown}"
+                + (f" and {more} more" if more > 0 else "")
+                + "; what they define, which files use it and which names the "
+                "change removed is not listed",
+            )
+        )
+    if head.cut:
         omissions.append(
             Omission(
                 TOUCH_MAP_SOURCE,
@@ -509,7 +615,7 @@ def touch_map_block(
                 "head tree; uses in later files are not listed",
             )
         )
-    touch = build(diff, files)
+    touch = build(diff, head.files, unread)
     if not touch.links and not touch.neighbors and not touch.stale:
         return None, tuple(omissions)
     text, dropped = _capped(render(touch), TOUCH_MAP_CHARS)

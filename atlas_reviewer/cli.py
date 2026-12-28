@@ -144,6 +144,7 @@ from atlas_reviewer.coordinator import (
     review_lenses,
     synthesize,
 )
+from atlas_reviewer.credentials import secret_values
 from atlas_reviewer.delta import (
     CARRY_TARGET_PREFIX,
     DeltaScope,
@@ -433,7 +434,6 @@ from atlas_reviewer.tracing import (
     TelemetrySpanSink,
     acquire_shared,
     export_plan,
-    header_values,
     opening_trace,
     release_shared,
     shared_trace,
@@ -503,13 +503,6 @@ PROBE_JUDGE_OUTPUT_FLOOR_TOKENS = 1_024
 # bounded at one plus this, so one call's burst of retryable failures
 # cannot spend a later planned call's slots.
 RETRY_ALLOWANCE_PER_CALL = 1
-SECRET_ENV = (
-    ENV_APP_KEY,
-    ENV_SPRITES_TOKEN,
-    ENV_SPRITES2_TOKEN,
-    ENV_OPENROUTER_KEY,
-    ENV_TENANT_MODEL_KEY,
-)
 
 EXIT_OK, EXIT_USAGE, EXIT_BOUNDARY, EXIT_INCOMPLETE = 0, 2, 3, 4
 EXIT_CHANGES_REQUESTED = 5
@@ -710,16 +703,8 @@ class _Credentials:
     a mint all lose the token."""
 
     def __init__(self, env: Mapping[str, str]) -> None:
-        values = [env.get(name, "") for name in SECRET_ENV]
-        values.append(normalize_pem_key(env.get(ENV_APP_KEY, "")))
-        values.append(env.get(ENV_INSTALLATION_TOKEN, ""))
-        values.extend(header_values(env))
-        # The self-test child also holds every funding source's key.
-        values.extend(entry.key for entry in _self_test_keys(env) or ())
         self._sources: list[Callable[[], Sequence[str]]] = []
-        self.redactor = Redactor(
-            tuple(dict.fromkeys(v for v in values if v)), sources=(self._minted,)
-        )
+        self.redactor = Redactor(secret_values(env), sources=(self._minted,))
 
     def register(self, source: Callable[[], Sequence[str]]) -> None:
         self._sources.append(source)
@@ -2711,7 +2696,7 @@ def _model_tier(
         )
         # D1304: a tier the mode alone raised, which no tier line, path rule
         # or installation floor asked for. If its endpoints cannot be read
-        # the review falls back to what it would have run on.
+        # the review falls back to what it would have run on, `base`.
         base = (
             choose_tier(
                 config.model_tier.tier,
@@ -2743,40 +2728,41 @@ def _model_tier(
     if provider is not None:
         standard = _price_pair(provider)
         original = provider.route
-        provider.configure(
-            model_route(
-                env,
-                model=tier.model,
-                providers=args.providers,
-                allow_safety_retention=args.allow_safety_retention,
-                require_zdr=False if args.no_require_zdr else None,
+
+        def switch(choice: TierChoice) -> tuple[Decimal, Decimal] | None:
+            provider.configure(
+                model_route(
+                    env,
+                    model=choice.model,
+                    providers=args.providers,
+                    allow_safety_retention=args.allow_safety_retention,
+                    require_zdr=False if args.no_require_zdr else None,
+                )
             )
-        )
-        raised = _price_pair(provider)
-        if raised is None and mode_raised and base.model is None:
+            return _price_pair(provider)
+
+        raised = switch(tier)
+        if raised is None and mode_raised:
             # D1304: the mode raised the tier, and its model's endpoints
-            # cannot be read or served on this route. Standard would have
-            # worked, so the review runs on it and says so.
-            provider.configure(original)
-            return (
-                replace(
-                    base,
-                    mode=mode.mode,
-                    note="; ".join(
-                        note
-                        for note in (
-                            mode.note,
-                            (
-                                f"the {tier.tier} tier's model endpoints could not "
-                                "be read on this review's providers, so the review "
-                                f"ran on the {base.tier} model"
-                            ),
-                        )
-                        if note
-                    ),
+            # cannot be read or served on this route. What the review would
+            # have run on without the mode would have worked, so it runs on
+            # that and says so (#1541: also when that is a tier's own model).
+            why = (
+                mode.note,
+                (
+                    f"the {tier.tier} tier's model endpoints could not "
+                    "be read on this review's providers, so the review "
+                    f"ran on the {base.tier} model"
                 ),
-                TierScale(),
+                base.note if base.model is not None else "",
             )
+            tier = replace(
+                base, mode=mode.mode, note="; ".join(note for note in why if note)
+            )
+            if tier.model is None:
+                provider.configure(original)
+                return tier, TierScale()
+            raised = switch(tier)
         usd, price_note = _tier_price_factor(standard, raised)
         if provider.route.providers != original.providers:
             price_note = "; ".join(

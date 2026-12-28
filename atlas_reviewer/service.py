@@ -53,6 +53,7 @@ from atlas_reviewer.budget import (
     skip_reason,
 )
 from atlas_reviewer.clock import SystemClock
+from atlas_reviewer.credentials import secret_values
 from atlas_reviewer.domain import InvalidEventError, PrEvent
 from atlas_reviewer.funding import (
     ENV_SELF_TEST_KEYS,
@@ -62,7 +63,6 @@ from atlas_reviewer.funding import (
     FundingSelector,
     active_choice,
     configured_model,
-    funding_key_values,
     key_probe,
     load_funding_sources,
     self_test_key_document,
@@ -93,7 +93,6 @@ from atlas_reviewer.installation_store import (
     CONSENT_REQUIRED,
     DEFAULT_RETENTION_DAYS,
     ENV_RETENTION_DAYS,
-    ENV_STORE_KEY,
     ConsentNotAcknowledgedError,
     InstallationStore,
     InstallationStoreError,
@@ -224,7 +223,6 @@ from atlas_reviewer.service_run import (
 from atlas_reviewer.stops import install_interrupts
 from atlas_reviewer.telemetry import ERROR, OK, Event, EventSink, JsonlSink, Telemetry
 from atlas_reviewer.tier_check import check_tier_routes
-from atlas_reviewer.tracing import header_values
 from atlas_reviewer.uninstall_check import UninstallCheck
 from atlas_reviewer.verdict import STATUS_PREFIX
 
@@ -1578,7 +1576,7 @@ def _installation_deleted(
     delivery again by itself (D1223). With the intake inbox on, the 500 is
     the inbox entry's outcome and the intake thread retries it for about
     34 minutes (`service_inbox.RETRY_DELAYS_S`); with it off, GitHub
-    records the failed delivery and the next boot's redelivery pass asks
+    records the failed delivery and the next redelivery pass asks
     for it again."""
     ident = _delivery_installation(payload)
     if not ident:
@@ -2613,9 +2611,10 @@ class Worker:
         )
 
     def _relay_stderr(self, run: ReviewRun, fields: dict[str, str | int]) -> None:
-        """A review that finished with no lens run posts as incomplete
-        and its draft names no cause; the child's stderr tail, scrubbed
-        on the way in, is the cause. Evidence, not a gate: a sink that
+        """A review that posts nothing, or finished with no lens run and
+        posts as incomplete, names no cause; the child's stderr tail and its
+        last events, scrubbed on the way in, do, and the run directory that
+        holds them is dropped. Evidence, not a gate: a sink that
         cannot take the record must not cost the review its outcome."""
         try:
             if run.stderr_tail:
@@ -4145,6 +4144,14 @@ def _remote_runner(
             " (ATLAS_WORKER_APP is unset): worker Machines must be started"
             " some other way"
         )
+    else:
+        # On its own thread: the Machines API must not hold up the boot.
+        threading.Thread(
+            target=scaler.compare,
+            args=(config.concurrency,),
+            name="atlas-pool-size",
+            daemon=True,
+        ).start()
     try:
         left = runner.recover()
     except DispatchError as exc:
@@ -4188,23 +4195,10 @@ def _installation_has_credentials(
 
 
 def _service_secrets(config: ServiceConfig, env: Mapping[str, str]) -> tuple[str, ...]:
-    """Values the service log must never write. The comment scrubber is
-    separate and also covers the App key and minted tokens."""
-    values = [config.secret]
-    for name in (
-        "ATLAS_SPRITES_TOKEN",
-        "ATLAS_SPRITES2_TOKEN",
-        "ATLAS_OPENROUTER_API_KEY",
-        ENV_STORE_KEY,
-        DATABASE_URL_ENV,
-    ):
-        value = env.get(name, "")
-        if value:
-            values.append(value)
-    for key in funding_key_values(env):
-        if key not in values:
-            values.append(key)
-    return tuple(values)
+    """Values the service log must never write: every credential this process
+    holds. The review child's stderr is recorded in that log too, and the
+    child holds no value that is not here, or registered per run."""
+    return tuple(dict.fromkeys((config.secret, *secret_values(env))))
 
 
 def _retention_sweep(
@@ -4699,12 +4693,14 @@ def serve(
                 f" ({post_config_reason})"
             )
 
+        stopping = threading.Event()
+
         def boot() -> None:
             worker.start()
             _start_intake(intake, server, log)
             # After the listener is built, so the redeliveries GitHub sends
             # land on it (slice 2 of the scale-out plan, D1223).
-            start_redelivery(redeliverer, log)
+            start_redelivery(redeliverer, log, stop=stopping)
             _start_retention_sweep(store, config, log, uninstall_check)
             _start_self_test(self_test, log)
             log(
@@ -4730,6 +4726,7 @@ def serve(
         try:
             _serve_until_stopped(server, worker, log, boot)
         finally:
+            stopping.set()
             _stop_intake(intake)
             self_test.stop()
     finally:
@@ -5319,36 +5316,6 @@ def _post_config_publisher(
     return posted
 
 
-def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
-    """Values the review child is allowed to hold. The service log has to
-    scrub them, because the child's stderr is recorded here."""
-    names = (
-        "ATLAS_SPRITES_TOKEN",
-        "ATLAS_SPRITES2_TOKEN",
-        "ATLAS_OPENROUTER_API_KEY",
-        "ATLAS_GITHUB_INSTALLATION_TOKEN",
-        # The OpenInference export's headers value (D105's stack): the
-        # collector credential the child now holds, so the parent's
-        # scrubber covers it wherever the child's stderr or a run record
-        # quotes it. The whole line alone is not enough -- a leak that
-        # quotes one pair, or a token with its scheme split off, would
-        # miss -- so `tracing.header_values` adds what the child's own
-        # exporter extracts: each pair's value and the credential a
-        # `Bearer`/`Basic`/`token` value carries (round-1 review of
-        # #955, M1). `atlas_reviewer.tracing.HEADERS` is the same name;
-        # the literal keeps this list import-free.
-        "ATLAS_OTEL_HEADERS",
-    )
-    held = [value for name in names if len(value := env.get(name, "")) >= 8]
-    for key in funding_key_values(env):
-        if key not in held:
-            held.append(key)
-    for value in header_values(env):
-        if value not in held:
-            held.append(value)
-    return tuple(held)
-
-
 def tier_routes_served(
     config: ServiceConfig,
     env: Mapping[str, str],
@@ -5376,7 +5343,7 @@ REDELIVER_ENV = "ATLAS_SERVICE_REDELIVER"
 
 
 def _redeliverer(config: ServiceConfig, env: Mapping[str, str]) -> Redeliverer | None:
-    """The boot pass that asks GitHub to redeliver what a restart missed
+    """The passes that ask GitHub to redeliver what the service missed
     (service_redeliver), signed with the App's own JWT. None without the
     App credentials, or with ``ATLAS_SERVICE_REDELIVER=off``."""
     from atlas_reviewer.http import UrllibTransport
@@ -5476,7 +5443,6 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             post_config_fetcher=post_config_fetcher,
             post_config_reason=post_config_reason,
             secret_sources=(
-                lambda: _child_secrets(env),
                 publisher.credential_secrets,
                 status.secrets,
             ),

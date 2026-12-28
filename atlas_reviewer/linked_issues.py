@@ -26,7 +26,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from atlas_reviewer.conversation import FENCE_OVERHEAD
+from atlas_reviewer.conversation import FENCE_OVERHEAD, _quote_lines
 from atlas_reviewer.domain import Omission, PrEvent
 from atlas_reviewer.evidence import (
     MAX_ISSUE_REFS,
@@ -89,10 +89,6 @@ class _Issue:
 
 def _value(text: str) -> str:
     return json.dumps(text, ensure_ascii=True)
-
-
-def _quote(text: str) -> str:
-    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
 
 
 def left_out_note(pull: PullInfo | None) -> str:
@@ -260,7 +256,7 @@ def _comments(
     for remark, role in remarks:
         body = redactor(remark.body, COMMENT_CHARS)
         cut += body.truncated_from is not None
-        text = _quote(body.text) if body.text else "> (no text)"
+        text = _quote_lines(body.text) if body.text else "> (no text)"
         author = redactor(remark.author).text
         rendered.append(
             f"### {remark.source_id} by {_value(author)} ({role}) at "
@@ -300,7 +296,7 @@ def _newest_within(blocks: Sequence[str], limit: int) -> list[str]:
 def _render(issues: Sequence[_Issue], comments: Sequence[Sequence[str]]) -> str:
     parts = [_HEADER]
     for issue, shown in zip(issues, comments, strict=True):
-        body = f"Body:\n{_quote(issue.body)}" if issue.body else "Body: (empty)"
+        body = f"Body:\n{_quote_lines(issue.body)}" if issue.body else "Body: (empty)"
         parts.append(f"{issue.head}\n{body}")
         parts.extend(shown)
     return "\n\n".join(parts)
