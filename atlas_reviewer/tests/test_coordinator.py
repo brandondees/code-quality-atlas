@@ -9342,6 +9342,32 @@ def test_a_legacy_records_unattributed_line_carries_no_lens_through_the_carry(tm
     assert record.attributions[-1] == ""
 
 
+def test_a_damaged_attribution_list_runs_the_lens_again_on_an_empty_delta(tmp_path):
+    """The record's finding still travels, but with no lens on it a reused
+    lens would skip the re-assessment that moved evidence calls for."""
+    from atlas_reviewer.rounds import RoundLog, RoundRecord, _dump
+
+    path = tmp_path / "rounds.jsonl"
+    stored = _dump(
+        RoundRecord(
+            EVENT.repo, EVENT.pr_number, OLD, f"{LENS}, {OTHER}", "COMMENT",
+            (f'P1 major "calc.py:2" {PRIOR_TEXT}',), False,
+            attributions=(LENS,), clean_lenses=(LENS, OTHER), evidence_digest="a" * 64,
+        )
+    )  # fmt: skip
+    path.write_text(json.dumps({**stored, "attributions": [1]}) + "\n")
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS],
+        ScriptedLensModel([READ_ALL, final(), _carry_reply((_restated(),))]),
+        round_log=RoundLog(path),
+        delta=_delta_scope(range_diff="", resolution_paths=frozenset()),
+        evidence_digest="b" * 64,
+    )
+    assert [(d.lens, d.reuse) for d in result.lens_decisions] == [(LENS, False)]
+    assert [f.finding.finding for f in result.verified] == [PRIOR_TEXT]
+
+
 def test_a_settle_above_its_reservation_reaches_the_drafts_cost_line(tmp_path):
     """Round-1 review of #757, Minor 1: the tripwire must be observable
     end to end. A scripted model whose worst case is under the cost its
