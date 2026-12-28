@@ -85,6 +85,19 @@ def test_any_other_failed_checkpoint_is_sent_once(clock, answer):
         fleet.dispose()
 
 
+def test_a_wait_that_overruns_the_budget_ends_the_retries(clock, monkeypatch):
+    """A busy machine can wake late: no second request in a window of nothing."""
+    late = lambda delay: clock.advance(delay + CHECKPOINT_BUDGET_S)
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", late)
+    api = ScriptedCheckpoint(RateLimitedError("busy", retry_after=7.0))
+    fleet = _started(api, clock)
+    try:
+        assert fleet.base() is None
+        assert len(api.windows) == 1
+    finally:
+        fleet.dispose()
+
+
 def test_a_failed_prepare_leaves_no_base_to_dispose(clock):
     """It destroyed its own runner, so there is no report to give."""
     api = ScriptedCheckpoint(BoundaryError("the answer was lost"))

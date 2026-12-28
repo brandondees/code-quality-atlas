@@ -2522,7 +2522,7 @@ def rate_limit_retries[T](
         run.deadline.check(f"{purpose} retry")
         _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
         run.deadline.check(f"{purpose} retry")
-        return True
+        return clock.monotonic() < ends  # the sleep can overrun
 
     return _retrying(
         run.telemetry, VERDICT_BACKOFF, lambda: call(ends - clock.monotonic()),
