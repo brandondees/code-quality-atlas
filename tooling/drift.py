@@ -46,7 +46,7 @@ def check_drift(skills_root: str = "skills", docs_root: str = ".") -> list[Drift
         # `built_from: null` or `built_from: 5` in the frontmatter -- that
         # would otherwise reach `for b in built_from` below and raise an
         # unwrapped TypeError ("'NoneType'/'int' object is not iterable")
-        # instead of a clear DriftError. Mirrors manifest.py's _load_skills
+        # instead of a clear DriftError. Mirrors manifest.py's _load_built_from
         # container-level guard on raw_built (issue #555 round 2).
         if not isinstance(built_from, list):
             raise DriftError(
