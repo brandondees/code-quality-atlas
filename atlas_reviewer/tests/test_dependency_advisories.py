@@ -325,6 +325,24 @@ def test_gemfile_lock_reads_specs_under_gem_only():
     assert _pins(diff) == [("RubyGems", "rack", "2.0.0", "Gemfile.lock", 4)]
 
 
+def test_a_gems_platform_is_no_part_of_its_version():
+    """Issue #1615: sent whole, `1.18.9-x86_64-linux-gnu` reads as a version
+    before 1.18.9, so the fixed one was reported as affected. Each platform
+    was also a pin of its own."""
+    diff = _diff(
+        "Gemfile.lock",
+        "@@ -2,2 +2,6 @@ GEM\n   remote: https://rubygems.org/\n   specs:\n"
+        "+    nokogiri (1.18.9-aarch64-linux-gnu)\n"
+        "+    nokogiri (1.18.9-x86_64-linux-gnu)\n"
+        "+    nokogiri (1.18.9)\n"
+        "+    rails (8.0.0.beta1)\n",
+    )
+    assert _pins(diff) == [
+        ("RubyGems", "nokogiri", "1.18.9", "Gemfile.lock", 4),
+        ("RubyGems", "rails", "8.0.0.beta1", "Gemfile.lock", 7),
+    ]
+
+
 def test_other_files_pin_nothing_and_repeats_count_once():
     diff = _diff("src/app.py", "@@ -1 +1 @@\n+requests==2.19.0\n") + _diff(
         "a/requirements.txt", "@@ -1 +1,2 @@\n+Requests==2.19.0\n+requests==2.19.0\n"

@@ -124,7 +124,9 @@ _NPM_VERSION = re.compile(r'^\s*"version"\s*:\s*"([^"]+)"')
 _GO_REQUIRE = re.compile(
     r"^\s*(?:require\s+)?([a-zA-Z0-9.-]+\.[a-z]{2,}/\S+)\s+(v\d+\.\d+\.\d+\S*)"
 )
-_GEM = re.compile(r"^    ([A-Za-z0-9._-]+) \(([0-9][^)\s]*)\)\s*$")
+_GEM = re.compile(r"^    ([A-Za-z0-9._-]+) \(([0-9][^)\s-]*)(?:-[^)\s]*)?\)\s*$")
+"""One gem's spec line. Bundler writes a native gem's platform after the
+version (`1.18.9-x86_64-linux-gnu`), and it is no part of the version."""
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
