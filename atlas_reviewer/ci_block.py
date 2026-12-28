@@ -155,8 +155,32 @@ def ci_block(
         Omission(SOURCE, "fetch failed", _omission_detail(failure))
         for failure in collected.failures
     )
+    omissions = (*collected.omissions, *failures)
     if room is not None and room < MIN_FIT_CHARS:
-        return None, (*collected.omissions, *failures, _left_out(room))
+        return None, (*omissions, _left_out(room))
+    text = _block_text(event, collected, body, base_sha)
+    if room is None:
+        content = redactor(text)
+        return UntrustedBlock(LABEL, content), omissions
+    budget = room - TRUNCATION_MARKER_CHARS
+    content = redactor(text, budget)
+    if len(content.text.encode("utf-8")) > room:
+        return None, (*omissions, _left_out(room))
+    return UntrustedBlock(LABEL, content), (
+        *omissions,
+        *_truncation_omissions(content, budget),
+    )
+
+
+def _block_text(
+    event: PrEvent,
+    collected: Collected,
+    body: RedactedText | None,
+    base_sha: str,
+) -> str:
+    """The block's text before redaction and fitting: the evidence, the
+    citations section, the accepted fixture gaps and the notes, under the
+    head-SHA line."""
     evidence = classify(event.head_sha, collected.items, (), collected.failures)
     text = render_evidence(
         evidence, tuple(collected.omissions), tuple(collected.links), ()
@@ -195,22 +219,7 @@ def ci_block(
     # The one controller-written line in the block: which head SHA this
     # evidence was gathered at (D25's tag), so the block cannot be read
     # against another commit later in the same conversation.
-    text = f"CI evidence for the reviewed head SHA {event.head_sha}:\n\n{text}"
-    if room is None:
-        content = redactor(text)
-        return UntrustedBlock(LABEL, content), (
-            *collected.omissions,
-            *failures,
-        )
-    budget = room - TRUNCATION_MARKER_CHARS
-    content = redactor(text, budget)
-    if len(content.text.encode("utf-8")) > room:
-        return None, (*collected.omissions, *failures, _left_out(room))
-    return UntrustedBlock(LABEL, content), (
-        *collected.omissions,
-        *failures,
-        *_truncation_omissions(content, budget),
-    )
+    return f"CI evidence for the reviewed head SHA {event.head_sha}:\n\n{text}"
 
 
 def _left_out(room: int) -> Omission:
