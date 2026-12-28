@@ -88,9 +88,7 @@ def _top_level_dirs() -> list[str]:
         timeout=10,
         check=True,
     )
-    names = {
-        line.split("/", 1)[0] for line in result.stdout.split("\0") if "/" in line
-    }
+    names = {line.split("/", 1)[0] for line in result.stdout.split("\0") if "/" in line}
     return sorted(names - _EXEMPT)
 
 
