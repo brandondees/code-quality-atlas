@@ -257,26 +257,25 @@ class GitHubClient:
         )
 
 
-def _decoded(body: bytes, endpoint: str) -> object:
-    try:
-        return json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise BoundaryError(f"GitHub returned non-JSON for {endpoint}") from exc
-
-
 def _object(body: bytes, path: str) -> Json:
-    endpoint = path.split("?", 1)[0]
-    data = _decoded(body, endpoint)
+    path = path.split("?", 1)[0]
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise BoundaryError(f"GitHub returned non-JSON for {path}") from exc
     if not isinstance(data, dict):
-        raise BoundaryError(f"GitHub returned a non-object for {endpoint}")
+        raise BoundaryError(f"GitHub returned a non-object for {path}")
     return data
 
 
 def _array(body: bytes, path: str) -> list[Json]:
-    endpoint = path.split("?", 1)[0]
-    data = _decoded(body, endpoint)
+    path = path.split("?", 1)[0]
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise BoundaryError(f"GitHub returned non-JSON for {path}") from exc
     if not isinstance(data, list):
-        raise BoundaryError(f"GitHub returned a non-array for {endpoint}")
+        raise BoundaryError(f"GitHub returned a non-array for {path}")
     return data
 
 
