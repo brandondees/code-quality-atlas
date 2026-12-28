@@ -491,6 +491,10 @@ def test_the_runbook_covers_a_rollback_by_hand() -> None:
     on_again = section.index("gh variable delete REVIEWER_AUTODEPLOY")
     # In the script's own rollback order, inside the switched-off window.
     assert off < service < workers < on_again
+    # Between them: no run left that could still deploy, a pending one
+    # included, and the earlier releases from Fly, not from the last runs.
+    unfinished = section.index("""select(.status != "completed")""")
+    assert off < unfinished < section.index(f"flyp releases -a {SVC} --image")
     link = "#rolling-back-a-bad-release"
     assert runbook.count(f"({link})") >= 2
     workers_doc = (ROOT / "atlas_reviewer/deploy-workers.md").read_text("utf-8")

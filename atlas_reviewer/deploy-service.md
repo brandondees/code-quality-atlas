@@ -430,7 +430,7 @@ usually stays red every hour until somebody acts:
 | `blocked: no fly config to roll back to` | red | neither Fly nor the live image's commit gave a config: deploy that app once by hand |
 | `blocked: this release failed before` | red | an earlier run rolled it back, and the image has not changed since: fix it on main, or start a manual run with `force` if the commit was not at fault |
 | `failed: the live release is unhealthy` | red | nothing was deployed; look at the app's Machines and logs |
-| `failed: rolled back` | red | the earlier images are back and healthy; find out why the commit failed. Later runs do not try it again |
+| `failed: rolled back` | red | the earlier images are back and healthy; find out why the commit failed. Later runs do not try it again, unless the only failure was that Fly could not be read |
 | `failed: rollback incomplete` | red | the service may be down: look at both apps now |
 | `failed: could not read the live state` | red | Fly's API did not answer or refused the token; if the next run fails too, check the tokens |
 
@@ -484,18 +484,20 @@ from a checkout of this repository:
 REPO=brandondees/code-quality-atlas
 gh variable set REVIEWER_AUTODEPLOY --body off -R "$REPO"
 
-# Wait until this lists no run: one that had started still deploys.
-gh run list -R "$REPO" -w deploy-reviewer.yml -s in_progress
+# Wait until this lists no run. One that had started still deploys, and one
+# that was waiting for it may.
+gh run list -R "$REPO" -w deploy-reviewer.yml --json databaseId,status \
+  --jq '.[] | select(.status != "completed")'
 
-# The releases of the last runs, newest first. The first is normally the
-# bad one, and the next the one to go back to.
-gh run list -R "$REPO" -w deploy-reviewer.yml -s success -L 60 \
-  --json databaseId --jq '.[].databaseId' |
-  while read -r id; do
-    gh run view "$id" -R "$REPO" --log </dev/null |
-      grep -o 'outcome: deployed main-.*' || true
-  done
+# The service's last 25 releases, newest first, each with its image.
+flyp releases -a atlas-reviewer-service --image
 ```
+
+The first row is normally what runs now, the bad release. Go back to the
+newest `main-<sha8>` image below it that is a different one and stayed up.
+Leave out a row whose status is not `complete`, and one that the next
+release replaced with the image from before it: the deployer took that one
+back.
 
 Read [Downgrading](#downgrading) if the older release is from before a
 change to the queue file. Then deploy both apps with the older image and
@@ -503,7 +505,7 @@ the fly configs from its commit, the service first, as the deployer's own
 rollback does:
 
 ```sh
-GOOD=<sha8>     # from the list above, without "main-"
+GOOD=<sha8>     # from the list above: the 8 characters after "main-"
 git fetch origin main
 git show "$GOOD:fly.service.toml" > /tmp/fly.service.toml
 git show "$GOOD:fly.workers.toml" > /tmp/fly.workers.toml
