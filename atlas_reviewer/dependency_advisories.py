@@ -38,9 +38,10 @@ Files read (added lines only; a removed line pins nothing new):
 * crates.io: `Cargo.lock`;
 * RubyGems: `Gemfile.lock` (`    name (version)` under `specs:`).
 
-A gem whose `GEM` section does not show rubygems.org as its only source is
-`held`: it may be a private package, so its name is never sent, and the note
-names it as not checked.
+A gem whose `GEM` section does not show rubygems.org as its only source, and
+a poetry or pdm package whose block the hunk cuts, is `held`: it may be a
+private package, so its name is never sent, and the note names it as not
+checked.
 
 `ATLAS_DEPENDENCY_ADVISORIES=0` turns it off; anything else leaves it on.
 """
@@ -256,7 +257,7 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
         found = _toml_pins(lines, _PUBLIC_SOURCE[name])
     else:
         # poetry.lock and pdm.lock name the index by leaving the source out.
-        found = _whole_block_pins(lines)
+        found, held = _whole_block_pins(lines, _is_whole_file(text, lines))
     return [Pinned(ecosystem, name, version, path, n) for name, version, n in found] + [
         Pinned(ecosystem, name, version, path, n, held=True)
         for name, version, n in held
@@ -397,39 +398,59 @@ def _toml_pins(
     return out
 
 
+def _is_whole_file(text: str, lines: list[tuple[bool, str, int]]) -> bool:
+    """Whether the hunk is a new file's (`@@ -0,0 +1,N @@`) with all of its
+    N lines, so that the last one is the file's."""
+    header = next(filter(None, map(HUNK_HEADER.match, text.split("\n"))), None)
+    return (
+        header is not None
+        and header["old"] == header["old_count"] == "0"
+        and sum(added for added, _, _ in lines) == int(header["new_count"] or 1)
+    )
+
+
 def _whole_block_pins(
-    lines: list[tuple[bool, str, int]],
-) -> list[tuple[str, str, int]]:
-    """poetry.lock and pdm.lock pins. These name a registry package by
-    omission (no `[package.source]` table, no `url`/`path`/`git` key), and
-    a URL or file package can list hashed files too, so a package is sent
-    only when its whole block is in the hunk: from its `name` line to the
-    next `[[package]]` or `[metadata]` header, with a hashed file and no
-    foreign source. A hunk that cuts the block sends nothing for it."""
-    out: list[tuple[str, str, int]] = []
+    lines: list[tuple[bool, str, int]], whole_file: bool
+) -> tuple[list[tuple[str, str, int]], list[tuple[str, str, int]]]:
+    """poetry.lock and pdm.lock pins: those to send, then the held ones.
+    These files name a registry package by omission (no `[package.source]`
+    table, no `url`/`path`/`git` key), and a URL or file package can list
+    hashed files too, so a package is sent only when its whole block is in
+    the hunk: from its `name` line to the next `[[package]]` or
+    `[metadata]` header, or to the end of a new file, with a hashed file
+    and no foreign source. One whose block the hunk cuts is held, unless
+    the part in view shows a foreign source."""
+    public: list[tuple[str, str, int]] = []
+    held: list[tuple[str, str, int]] = []
     pending: list[tuple[str, str, int]] = []
     current = ""
     hashed = foreign = False
+
+    def end(whole: bool) -> None:
+        nonlocal current
+        if not foreign and not whole:
+            held.extend(pending)
+        elif not foreign and hashed:
+            public.extend(pending)
+        pending.clear()
+        current = ""
+
     for added, raw, n in lines:
         line = raw.strip()
         if n == 0:
-            pending.clear()
-            current = ""
+            end(whole=False)
         elif _NEXT_PACKAGE.match(line):
-            if current and hashed and not foreign:
-                out.extend(pending)
-            pending.clear()
-            current = ""
+            end(whole=True)
         elif _FOREIGN.match(line):
             foreign = True
         elif _HASHED.search(line):
             hashed = True
         elif (m := _TOML_NAME.match(line)) and not current:
-            pending.clear()
             current, hashed, foreign = m.group(1), False, False
         elif added and current and (m := _TOML_VERSION.match(line)):
             pending.append((current, m.group(1), n))
-    return out
+    end(whole=whole_file)
+    return public, held
 
 
 def _go_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:

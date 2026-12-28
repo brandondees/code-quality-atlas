@@ -221,6 +221,47 @@ def test_poetry_lock_sends_nothing_for_a_block_the_hunk_cuts():
     assert _pins(diff) == []
 
 
+def _pdm_block(name: str, version: str) -> str:
+    return (
+        f'+[[package]]\n+name = "{name}"\n+version = "{version}"\n'
+        f'+files = [\n+    {{file = "{name}.whl", hash = "sha256:ab"}},\n+]\n'
+    )
+
+
+def test_a_new_lockfiles_last_package_is_sent():
+    """Issue #1617: pdm writes `[metadata]` first, so no header follows the
+    last package, and it was skipped with no word."""
+    blocks = _pdm_block("certifi", "2020.1.1") + _pdm_block("urllib3", "1.24")
+    diff = _diff(
+        "pdm.lock",
+        '@@ -0,0 +1,14 @@\n+[metadata]\n+lock_version = "4.5"\n' + blocks,
+    )
+    assert [pin[1:3] for pin in _pins(diff)] == [
+        ("certifi", "2020.1.1"),
+        ("urllib3", "1.24"),
+    ]
+    assert _held(diff) == []
+    from_url = diff + '+url = "https://files.corp.example/urllib3.whl"\n'
+    from_url = from_url.replace("+1,14", "+1,15")
+    assert [pin[1] for pin in _pins(from_url)] == ["certifi"]
+    assert _held(from_url) == []
+
+
+@pytest.mark.parametrize("header", ["@@ -40,3 +40,9 @@", "@@ -0,0 +1,900 @@"])
+def test_a_package_the_hunk_cuts_is_named_and_not_sent(header):
+    """The rest of its block can hold a private source. A new file's hunk
+    with fewer lines than its header counts was cut too."""
+    diff = _diff(
+        "poetry.lock",
+        f"{header}\n"
+        + _pdm_block("requests", "2.19.0")
+        + "@@ -90,1 +96,7 @@\n"
+        + _pdm_block("idna", "2.5"),
+    )
+    assert _pins(diff) == []
+    assert _held(diff) == [("requests", "2.19.0"), ("idna", "2.5")]
+
+
 def test_pdm_lock_skips_a_package_with_its_own_url():
     diff = _diff(
         "pdm.lock",
