@@ -9,8 +9,8 @@ anchor their own on-disk fixture/fixture-tree paths with their own
 file to fix the process's current working directory, which it does not do
 (see #390 for the CWD-dependent modules that lacked their own anchor).
 
-And it keeps every suite off the network (#1498): a test that connects to
-anything but this machine fails. Child processes, and C libraries that open
+And it keeps every suite off the network (#1498): a test that connects or
+sends to anything but this machine fails. Child processes, and C libraries that open
 their own sockets (libpq), are not covered."""
 
 from __future__ import annotations
@@ -21,6 +21,10 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
+
+# Which argument names the destination: `sendto(data[, flags], address)` and
+# `sendmsg(buffers[, ancdata[, flags[, address]]])`.
+_DESTINATION = {"connect": 0, "connect_ex": 0, "sendto": -1, "sendmsg": 3}
 
 
 def _is_this_machine(host: str) -> bool:
@@ -35,19 +39,26 @@ def _no_outside_connections() -> Iterator[None]:
     """`pytest.fail` raises a BaseException, so code under test that treats
     any error as "unreachable" cannot turn a real request into a pass."""
 
-    def guarded(real: Callable[..., Any]) -> Callable[..., Any]:
-        def call(sock: socket.socket, address: Any) -> Any:
+    def guarded(real: Callable[..., Any], position: int) -> Callable[..., Any]:
+        def call(sock: socket.socket, *args: Any) -> Any:
             internet = sock.family in (socket.AF_INET, socket.AF_INET6)
-            if internet and not _is_this_machine(address[0]):
-                pytest.fail(
-                    f"this test connected to {address[0]}:{address[1]}, outside"
-                    " this machine; pass a fake instead (conftest.py, #1498)"
-                )
-            return real(sock, address)
+            # `sendmsg` on a connected socket names no address.
+            address = args[position] if len(args) > position else None
+            if internet and isinstance(address, tuple):
+                host, port = address[:2]
+                if isinstance(host, (bytes, bytearray)):
+                    host = host.decode("ascii", "replace")
+                if not _is_this_machine(host):
+                    pytest.fail(
+                        f"this test connected to {host}:{port}, outside"
+                        " this machine; pass a fake instead (conftest.py, #1498)"
+                    )
+            return real(sock, *args)
 
         return call
 
     with pytest.MonkeyPatch.context() as patch:
-        for name in ("connect", "connect_ex"):
-            patch.setattr(socket.socket, name, guarded(getattr(socket.socket, name)))
+        for name, position in _DESTINATION.items():
+            real = getattr(socket.socket, name)
+            patch.setattr(socket.socket, name, guarded(real, position))
         yield
