@@ -311,6 +311,24 @@
         "Recommends catching `RecursionError` too (or bounding the nesting depth before parsing; a byte limit alone does not stop it) and matching the diff marker with a lookahead or stripping it first",
         "Confirms or proposes confirming each with a short probe on the exact input rather than asserting from reading alone"
       ]
+    },
+    {
+      "query": "Review this fix-round change. Round 1 found that CRLF bodies broke fence detection; this push normalizes line endings. `prose()` returns a PR body's text outside code blocks, so `Fixes #N` written inside code is not read as a closing reference. Bodies are GitHub-flavored Markdown.\n\n```python\nFENCE = re.compile(r'^```')\n\ndef prose(body):\n    out, in_code = [], False\n    for line in body.replace('\\r\\n', '\\n').split('\\n'):\n        if FENCE.match(line):\n            in_code = not in_code\n            continue\n        if not in_code:\n            out.append(line)\n    return '\\n'.join(out)\n```",
+      "expected_behavior": [
+        "Treats the code as a hand-written parser of a specified format and names the spec (CommonMark / GitHub-flavored Markdown) rather than checking only the CRLF case the push fixed",
+        "Flags at least three spec rules the parser gets wrong, for example: `~~~` fences are not recognized; a fence indented one to three spaces is not recognized; a closing fence must be at least as long as the opening one, so a ``` line inside a ```` block ends the block early; a four-space indented code block is read as prose; a line like ```x``` is an inline code span, not a fence, but toggles the state and hides the rest of the body",
+        "Recommends using a maintained CommonMark parser (for example markdown-it-py) instead of hand-parsing, or else a rule / sample input / expected result table covering the fence rules",
+        "Runs or proposes running each sample input against the function, and does not report the parser as checked because the CRLF fix holds"
+      ]
+    },
+    {
+      "query": "Review this helper. The eval runner uses it to decide whether a lens reply reported no findings; a reply that is not clean is scored as having findings.\n\n```python\nLABEL = re.compile(r'\\b(blocker|major|minor|nit)\\b', re.I)\n\ndef is_clean(reply):\n    first = reply.strip().split('.')[0]\n    return first.lower().startswith('no findings') and not LABEL.search(first)\n```\n\nThe tests cover `\"No findings.\"` (clean) and `\"Major: SQL injection\"` (not clean).",
+      "expected_behavior": [
+        "Treats this as a free-text classifier and tests it with several phrasings a real reply could use, rather than the two in the tests",
+        "Flags that only the first sentence is read, so `No findings. Major: SQL injection in login()` is judged clean although it reports a Major",
+        "Flags that clean replies phrased differently are judged not clean: `None.`, `0 Majors, 0 Minors.`, and `No findings at Major or above.` (the label word used to state the scope)",
+        "Recommends a structured reply (for example a findings count or JSON field) over parsing prose, or else a table of phrasings with expected results run against the function"
+      ]
     }
   ]
 }
