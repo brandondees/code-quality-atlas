@@ -6,15 +6,23 @@ A push to main runs every path-gated job and step (#1494). On a push the
 path filter compares only that push's own commits, and a newer push replaces
 a pending one. So a docs-only push could replace a code push, skip `lint` and
 `tests`, go green and be deployed, with nothing on main having checked the
-code."""
+code.
+
+And each check still counts (#1493): `gate`, the one result that stands for
+the run, fails with any other job, and the steps behind it keep their command
+and their exit code. This is a short list of facts, not a copy of the
+workflow: a deliberate change to a gate changes its line here too."""
 
 import re
+import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
+PYPROJECT = ROOT / "pyproject.toml"
 
 _ON_PUSH = "github.event_name == 'push'"
 # True on a push: tests/test_ci_pass_marker_guard.py pins the marker's lookup
@@ -79,3 +87,204 @@ def test_a_gate_that_a_push_could_skip_is_noticed() -> None:
     jobs["tests"]["if"] = False
     jobs["liveness"]["if"] = jobs["liveness"]["if"].replace(_ON_PUSH, "false")
     assert _skippable_on_a_push(jobs) == ["tests", "liveness", "lint: markdownlint"]
+
+
+# The filter outputs that open each job on a pull request.
+_OPENED_BY = {
+    "lint": {"python", "requirements", "markdown", "shell", "workflows"},
+    "tests": {"python", "requirements"},
+    "reviewer-tests": {"reviewer", "requirements"},
+    "reviewer-queue-postgres": {"reviewer", "requirements"},
+    "liveness": {"liveness"},
+    "sweep-plan-pins": {"sweep_plan_pins"},
+}
+
+_PYTHON = (
+    "needs.changes.outputs.python == 'true' || "
+    "needs.changes.outputs.requirements == 'true'"
+)
+_SHARD = (
+    "python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer "
+    "--cov-fail-under=0 --cov-report= -n auto --dist loadgroup "
+    "--shard=${{ matrix.shard }}/6"
+)
+
+# By job and the step's whole `if`: each step, and a line its script must hold.
+_GATE_STEPS = {
+    ("lint", _PYTHON): {
+        "dependency vulnerability audit": "pip-audit --requirement requirements.txt",
+        "lint (ruff)": "ruff check .",
+        "format (ruff)": "ruff format --check .",
+        "lint (ruff preview rules)": "ruff check --preview --select RUF027 .",
+        "type-check (mypy)": "mypy",
+        "reviewer service dry run (offline fixture PR event)": 'test "$code" -eq 4',
+        "eval structure (all skills)": "python -m tooling.cli eval",
+        "eval structure (collapsed entrypoints)": (
+            "python -m tooling.cli eval --skills-root collapsed/skills"
+        ),
+        "provenance drift": "python -m tooling.cli drift",
+        "Generated trees are in sync": '[ "$ok" -eq 1 ]',
+        "requirements.txt is in sync with requirements.in": "exit 1",
+    },
+    (
+        "lint",
+        (
+            "needs.changes.outputs.shell == 'true' || "
+            "needs.changes.outputs.workflows == 'true'"
+        ),
+    ): {
+        "shellcheck": (
+            '"$RUNNER_TEMP/bin/shellcheck" --source-path=SCRIPTDIR -x '
+            "tooling/**/*.sh hooks/**/*.sh collapsed/hooks/**/*.sh "
+            "atlas_reviewer/**/*.sh"
+        ),
+    },
+    ("lint", "needs.changes.outputs.workflows == 'true'"): {
+        "actionlint": '"$RUNNER_TEMP/bin/actionlint" -color',
+    },
+    ("tests", _PYTHON): {
+        "tests": "python -m pytest tests/ -q --cov=tooling",
+        "settings page tests (atlas_settings)": (
+            "python -m pytest atlas_settings/tests -q --cov=atlas_settings"
+        ),
+        "review environment validation (REVIEW.md)": (
+            "python -m atlas_reviewer.env_validate --repo-root . "
+            '--python "$RUNNER_TEMP/review-env/bin/python" --require'
+        ),
+    },
+    ("reviewer-tests", "github.event_name == 'pull_request'"): {
+        "reviewer service tests (atlas_reviewer)": (
+            f'{_SHARD} --deselect "atlas_reviewer/tests/test_snapshot.py'
+            '::test_the_anchor_fixture_runs_offline_through_eval_run"'
+        ),
+    },
+    ("reviewer-tests", "github.event_name != 'pull_request'"): {
+        "reviewer service tests (atlas_reviewer, with the honest anchor eval-run)": (
+            _SHARD
+        ),
+    },
+    ("reviewer-queue-postgres", ""): {
+        "reviewer queue tests on Postgres": (
+            "python -m pytest -q -n auto -p no:cacheprovider "
+            "atlas_reviewer/tests/test_service_pg.py "
+            'atlas_reviewer/tests/test_service_dispatch.py "${files[@]}"'
+        ),
+    },
+    ("reviewer-coverage", ""): {
+        "Combine the shards' coverage and enforce the floor": "coverage report",
+    },
+    ("liveness", ""): {
+        "parity-key liveness (anchor suites, sharded)": (
+            "python -m pytest atlas_reviewer/liveness -q"
+        ),
+    },
+    ("sweep-plan-pins", ""): {
+        "sweep-plan anchor pins": (
+            "python -m pytest atlas_reviewer/liveness/test_sweep_plan_anchors.py -q"
+        ),
+    },
+}
+
+
+def _step(job: str, name: str) -> dict:
+    return next(step for step in _jobs()[job]["steps"] if step.get("name") == name)
+
+
+def _commands(step: dict) -> list[str]:
+    """The step's script, one command a line: wrapped lines joined, comments
+    and blank lines dropped."""
+    script = re.sub(r"\\\n", " ", step.get("run", ""))
+    lines = (_flat(line) for line in script.splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def test_the_gate_fails_with_any_other_job() -> None:
+    jobs = _jobs()
+    gate = jobs.pop("gate")
+    assert gate["if"] == "always()"
+    assert set(gate["needs"]) == set(jobs)
+    fail_step = gate["steps"][0]
+    assert _flat(fail_step["if"]) == (
+        "contains(needs.*.result, 'failure') || "
+        "contains(needs.*.result, 'cancelled') || "
+        "needs.changes.result != 'success' || "
+        "needs.liveness-shards.result != 'success'"
+    )
+    assert _commands(fail_step)[-1] == "exit 1"
+
+
+def test_nothing_shrugs_off_a_failure() -> None:
+    for job_name, job in _jobs().items():
+        assert "continue-on-error" not in job, job_name
+        for step in job["steps"]:
+            # The marker lookup may fail: a miss only means a full run.
+            assert ("continue-on-error" in step) == (step.get("id") == "pass-marker"), (
+                f"{job_name}: {step}"
+            )
+            for command in _commands(step):
+                assert not re.search(r"\|\| *(true|:)(\s|$)|\bset \+e", command), (
+                    f"{job_name}: {command}"
+                )
+
+
+@pytest.mark.parametrize(("job", "outputs"), _OPENED_BY.items())
+def test_a_job_opens_for_every_path_it_checks(job: str, outputs: set[str]) -> None:
+    arms = {f"needs.changes.outputs.{name} == 'true'" for name in outputs}
+    assert arms <= set(_arms(_jobs()[job]["if"]))
+
+
+@pytest.mark.parametrize(
+    ("job", "condition", "name", "command"),
+    [
+        (job, condition, name, command)
+        for (job, condition), steps in _GATE_STEPS.items()
+        for name, command in steps.items()
+    ],
+)
+def test_a_gate_step_keeps_its_condition_and_its_command(
+    job: str, condition: str, name: str, command: str
+) -> None:
+    step = _step(job, name)
+    assert _flat(str(step.get("if", ""))) == condition
+    assert command in _commands(step)
+
+
+def test_the_generated_tree_step_ends_on_its_verdict() -> None:
+    assert _commands(_step("lint", "Generated trees are in sync"))[-1] == (
+        '[ "$ok" -eq 1 ]'
+    )
+
+
+def test_markdownlint_reads_every_markdown_file() -> None:
+    step = _step("lint", "markdownlint")
+    assert step["uses"].startswith("DavidAnson/markdownlint-cli2-action@")
+    assert _flat(step["if"]) == "needs.changes.outputs.markdown == 'true'"
+    assert step["with"] == {"globs": "**/*.md"}
+
+
+def test_the_license_gate_matches_whole_license_names() -> None:
+    step = _step("lint", "license compatibility")
+    assert _flat(step["if"]) == _PYTHON
+    # One quoted list and nothing after it: `--partial-match` lets an
+    # incompatible license pass on a substring (see the step's comment).
+    assert re.fullmatch(r'pip-licenses --allow-only="[^"]+"', _commands(step)[-1])
+
+
+def test_every_install_of_the_lockfile_checks_every_hash() -> None:
+    installs = [
+        command
+        for job in _jobs().values()
+        for step in job["steps"]
+        for command in _commands(step)
+        if "pip install" in command and "requirements.txt" in command
+    ]
+    assert installs
+    assert set(installs) == {
+        "pip install --require-hashes --ignore-installed -r requirements.txt"
+    }
+
+
+def test_the_type_check_and_the_coverage_floor_keep_their_reach() -> None:
+    tool = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"]
+    assert {"tooling", "atlas_reviewer", "atlas_settings"} <= set(tool["mypy"]["files"])
+    assert tool["coverage"]["report"]["fail_under"] >= 94

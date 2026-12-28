@@ -1134,6 +1134,8 @@ jobs:
     # install and a few seconds of tests. It never skips, not even on the
     # pass marker: the marker guard keeps skip-armed jobs to the expensive
     # ones. tests/test_ci_whole_tree_guards_never_skip.py pins the list.
+    # test_ci_gates_stay_on.py is here because `tests` cannot report its own
+    # removal from `gate`: that failure must come from another job.
     # The job keeps its first member's name (D1322).
     needs: changes
     runs-on: ubuntu-latest
@@ -1160,6 +1162,7 @@ jobs:
           tests/test_agent_orientation_paths.py
           tests/test_ci_runners_are_github_hosted.py
           tests/test_ci_actions_are_sha_pinned.py
+          tests/test_ci_gates_stay_on.py
 
   reviewer-tests:
     # The reviewer service's suite gets its own job instead of queueing the
@@ -1659,21 +1662,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Fail if any needed job failed or was cancelled
-        # `changes` and `liveness-shards` carry no `if:` of their own, so
-        # anything but success there is already a real failure; the gated
-        # jobs may legitimately be skipped, and only a failure or a
-        # cancellation fails the gate.
+        # Read over every job in `needs`, so no list of jobs here can miss
+        # one; tests/test_ci_gates_stay_on.py holds `needs` to every other
+        # job in this file. A gated job may legitimately be skipped, and only
+        # a failure or a cancellation fails the gate. `changes` and
+        # `liveness-shards` carry no `if:` of their own, so anything but
+        # success there is already a real failure.
         if: >-
+          contains(needs.*.result, 'failure') ||
+          contains(needs.*.result, 'cancelled') ||
           needs.changes.result != 'success' ||
-          needs.lint.result == 'failure' || needs.lint.result == 'cancelled' ||
-          needs.tests.result == 'failure' || needs.tests.result == 'cancelled' ||
-          needs.decision-citations.result == 'failure' || needs.decision-citations.result == 'cancelled' ||
-          needs.reviewer-tests.result == 'failure' || needs.reviewer-tests.result == 'cancelled' ||
-          needs.reviewer-queue-postgres.result == 'failure' || needs.reviewer-queue-postgres.result == 'cancelled' ||
-          needs.reviewer-coverage.result == 'failure' || needs.reviewer-coverage.result == 'cancelled' ||
-          needs.liveness-shards.result != 'success' ||
-          needs.liveness.result == 'failure' || needs.liveness.result == 'cancelled' ||
-          needs.sweep-plan-pins.result == 'failure' || needs.sweep-plan-pins.result == 'cancelled'
+          needs.liveness-shards.result != 'success'
         run: |
           echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} decision-citations=${{ needs.decision-citations.result }} reviewer-tests=${{ needs.reviewer-tests.result }} reviewer-queue-postgres=${{ needs.reviewer-queue-postgres.result }} reviewer-coverage=${{ needs.reviewer-coverage.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
           exit 1
