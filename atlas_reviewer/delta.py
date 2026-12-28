@@ -95,10 +95,8 @@ from atlas_reviewer.lens_contract import (
     PullBody,
     Route,
     Severity,
-    UnknownSeverity,
     Valence,
     WholeFile,
-    dropped_note,
     reply_json,
 )
 from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
@@ -109,7 +107,7 @@ from atlas_reviewer.reassess import (
     ReassessFinding,
     ReassessReply,
     Withdrawn,
-    reassess_finding,
+    reply_lists,
 )
 from atlas_reviewer.reassess import (
     judge as judge_reply,
@@ -1221,22 +1219,11 @@ def parse_carry_reply(text: str) -> CarryReply:
         raise ContractError("findings must be a list")
     if len(findings) > MAX_FINDINGS:
         raise ContractError(f"more than {MAX_FINDINGS} findings")
-    withdrawn = data.get("withdrawn", [])
-    if not isinstance(withdrawn, list):
-        raise ContractError("withdrawn must be a list")
-    if len(withdrawn) > MAX_FINDINGS:
-        raise ContractError(f"more than {MAX_FINDINGS} withdrawn entries")
-    parsed: list[ReassessFinding] = []
-    dropped: list[str] = []
-    for index, raw in enumerate(findings, 1):
-        try:
-            parsed.append(reassess_finding(index, raw))
-        except UnknownSeverity as exc:
-            dropped.append(dropped_note(exc, raw))
+    parsed, withdrawn, dropped = reply_lists(data, findings)
     return CarryReply(
-        tuple(parsed),
+        parsed,
         tuple(_resolution_entry(i, raw) for i, raw in enumerate(withdrawn, 1)),
-        tuple(dropped),
+        dropped,
     )
 
 

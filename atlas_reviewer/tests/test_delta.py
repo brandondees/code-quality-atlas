@@ -35,6 +35,7 @@ from atlas_reviewer.delta import (
 )
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.lens_contract import (
+    MAX_FINDINGS,
     Attribution,
     ContractError,
     Finding,
@@ -238,6 +239,19 @@ def test_a_resolution_without_evidence_is_refused():
     ):
         with pytest.raises(ContractError):
             parse_carry_reply(_carry([], [broken]))
+
+
+@pytest.mark.parametrize(
+    "withdrawn, message",
+    [
+        ("P1", "withdrawn must be a list"),
+        ([{}] * (MAX_FINDINGS + 1), "withdrawn entries"),
+    ],
+)
+def test_a_bad_withdrawn_list_is_refused_before_any_entry_is_read(withdrawn, message):
+    payload = {"findings": ["not an object"], "withdrawn": withdrawn}
+    with pytest.raises(ContractError, match=message):
+        parse_carry_reply(json.dumps(payload))
 
 
 def test_a_revision_without_a_reason_is_refused():

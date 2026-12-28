@@ -647,8 +647,8 @@ _REPO_LOCATION_VARS = (
 
 def checkout_git_env() -> dict[str, str]:
     """The environment for git subprocesses that name their own checkout
-    (this builder's, and the local audit's inventory): the caller's, minus
-    the repository-location overrides above."""
+    (this builder's, the local audit's inventory and the audit fixture's):
+    the caller's, minus the repository-location overrides above."""
     return {
         k: v for k, v in os.environ.items() if k not in _REPO_LOCATION_VARS
     }  # fmt: skip

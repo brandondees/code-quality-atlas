@@ -292,7 +292,7 @@ def load_key(path: Path) -> tuple[KeyFinding, ...]:
     """
     if not path.is_dir():
         raise EvalFormatError(f"parity key is not a directory: {path}")
-    files = _json_files(path, "parity key")
+    files = json_files(path, "parity key")
     if not files:
         raise EvalFormatError(f"parity key has no JSON files: {path}")
     findings: list[KeyFinding] = []
@@ -959,7 +959,7 @@ def load_runs(path: Path) -> tuple[ParityRun, ...]:
     """
     if not path.is_dir():
         raise EvalFormatError(f"parity runs are not a directory: {path}")
-    files = _json_files(path, "parity runs")
+    files = json_files(path, "parity runs")
     if not files:
         raise EvalFormatError(f"parity runs have no JSON files: {path}")
     runs = tuple(_parse_run(file) for file in files)
@@ -1099,7 +1099,7 @@ def _also_cited(
     return tuple(places)
 
 
-def _json_files(path: Path, kind: str) -> list[Path]:
+def json_files(path: Path, kind: str) -> list[Path]:
     """The ``*.json`` files in ``path``, in name order.
 
     A directory that cannot be listed raises ``EvalFormatError``. An empty

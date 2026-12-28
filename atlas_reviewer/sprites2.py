@@ -83,7 +83,6 @@ from atlas_reviewer.sprites_api import (
     REQUEST_ID_MAX_CHARS,
     SpritesClient,
     checked_response,
-    exec_request,
     mark_failure,
 )
 
@@ -195,33 +194,10 @@ class Sprites2Client(SpritesClient):
         JSON argv form when there is none, the binary-stream form when
         there is."""
         if stdin:
-            return self._exec_binary(name, argv, stdin, timeout_s, first_byte_s)
+            # The documented binary-stream form is the base client's own
+            # request; only the response's parse differs (`_exec_body`).
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
         return self._exec_json(name, argv, timeout_s, first_byte_s)
-
-    def _exec_binary(
-        self,
-        name: str,
-        argv: Sequence[str],
-        stdin: bytes,
-        timeout_s: float,
-        first_byte_s: float | None,
-    ) -> bytes:
-        """The documented binary-stream form: the argv as repeated `cmd`
-        query parameters, `stdin=true`, the bytes as the octet-stream
-        body -- the request `exec_request` builds for both backends."""
-        request = exec_request(self._api_url, self._path(name), argv, stdin)
-        try:
-            resp = self._transport.stream(
-                "POST",
-                request.url,
-                {**self._headers(), **request.headers},
-                request.body,
-                StreamWindow(timeout_s, first_byte_s),
-            )
-        except BoundaryError as exc:
-            mark_failure(exc, "POST", request.url, None)
-            raise
-        return self._exec_body(checked_response("POST", request.url, resp), request.url)
 
     def _exec_json(
         self,

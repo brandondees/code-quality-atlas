@@ -26,7 +26,6 @@ reviewed model.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -34,7 +33,7 @@ from pathlib import Path
 from typing import Protocol
 
 from atlas_reviewer.eval_harness import EvalFormatError
-from atlas_reviewer.parity_key import Span, span_contains
+from atlas_reviewer.parity_key import Span, json_files, span_contains
 from atlas_reviewer.snapshot import utc_z
 
 CORRECT = "correct"
@@ -92,15 +91,7 @@ def load_rows(path: Path, parse: RowParser) -> tuple[BenchRow, ...]:
     files."""
     if not path.is_dir():
         raise EvalFormatError(f"benchmark rows are not a directory: {path}")
-    try:
-        with os.scandir(path) as scan:
-            files = sorted(
-                path / entry.name
-                for entry in scan
-                if entry.name.endswith(".json") and entry.is_file()
-            )
-    except OSError as exc:
-        raise EvalFormatError(f"benchmark rows cannot be read: {exc}") from exc
+    files = json_files(path, "benchmark rows")
     if not files:
         raise EvalFormatError(f"benchmark rows have no JSON files: {path}")
     rows: list[BenchRow] = []
