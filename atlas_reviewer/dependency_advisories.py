@@ -124,6 +124,9 @@ _HASHED = re.compile(r'hash\s*=\s*"sha256:')
 _FOREIGN = re.compile(r"^(?:\[package\.source\]|(?:url|path|git|editable)\s*=)")
 """poetry.lock's `[package.source]` table, or pdm.lock's own `url`, `path`,
 `git` or `editable` key: a package from somewhere other than the index."""
+_OTHER_SERVER = re.compile(r'\burl\s*=\s*"(?!https://files\.pythonhosted\.org/)')
+"""On a hashed file's line: `pdm lock --static-urls` writes the file's
+address, and this one is not PyPI's."""
 _NEXT_PACKAGE = re.compile(r"^\[\[package\]\]|^\[metadata\]")
 _NPM_PUBLIC = re.compile(
     r'^\s*"resolved"\s*:\s*"https://registry\.(?:npmjs\.org|yarnpkg\.com)/'
@@ -423,7 +426,9 @@ def _whole_block_pins(
     the hunk: from its `[[package]]` header to the next `[[package]]` or
     `[metadata]` header, or to the end of a new file, with a hashed file
     and no foreign source. One whose block the hunk cuts, or that lists no
-    hashed file, is held, unless the part in view shows a foreign source."""
+    hashed file, is held, unless the part in view shows a foreign source.
+    pdm.lock names a private index only in the file addresses that
+    `--static-urls` adds, so without them its package is sent (D1321)."""
     public: list[tuple[str, str, int]] = []
     held: list[tuple[str, str, int]] = []
     pending: list[tuple[str, str, int]] = []
@@ -450,6 +455,7 @@ def _whole_block_pins(
             foreign = True
         elif _HASHED.search(line):
             hashed = True
+            foreign = foreign or _OTHER_SERVER.search(line) is not None
         elif (m := _TOML_NAME.match(line)) and not current:
             current = m.group(1)
         elif added and current and (m := _TOML_VERSION.match(line)):

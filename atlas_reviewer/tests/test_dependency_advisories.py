@@ -335,6 +335,26 @@ def test_a_private_source_above_the_name_is_not_sent_from_uv_or_cargo(file, sour
     assert _pins(diff) == []
 
 
+def test_pdm_lock_skips_a_package_whose_files_come_from_another_server():
+    """`pdm lock --static-urls` writes each file's address, the one place
+    where pdm.lock shows a private index. A dependency's own `url` says
+    nothing about the package that needs it."""
+    corp = _pdm_block("corp-lib", "1.0").replace(
+        'file = "', 'url = "https://pypi.corp.example/packages/'
+    )
+    pypi = _pdm_block("idna", "2.5").replace(
+        'file = "', 'url = "https://files.pythonhosted.org/packages/ab/'
+    )
+    needs = _pdm_block("needs", "3.0") + (
+        '+[package.dependencies]\n+corp-lib = {url = "https://corp.example/c.whl"}\n'
+    )
+    for blocks, sent in ((pypi + corp + needs, ["idna", "needs"]), (corp, [])):
+        count = blocks.count("\n")
+        diff = _diff("pdm.lock", f"@@ -0,0 +1,{count} @@\n{blocks}")
+        assert [p[1] for p in _pins(diff)] == sent
+        assert _held(diff) == []
+
+
 def test_a_toml_table_header_ends_the_current_package():
     """A version line under a new table that names no package pins
     nothing: the `[package.metadata]` table's own version is not the
