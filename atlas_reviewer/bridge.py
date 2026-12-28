@@ -1552,17 +1552,6 @@ def _local_grep(
     return _local_reply(code, shown, len(text), text.count(b"\n"))
 
 
-def _capped_nul_records(text: bytes, limits: ToolLimits) -> bytes:
-    """The `head -z -n <max_lines> | head -c <max_bytes>` cut of a
-    NUL-terminated record stream (`list_files`'s shape: one name per
-    NUL-terminated record)."""
-    if limits.max_lines is not None:
-        positions = [i for i, byte in enumerate(text) if byte == 0]
-        if len(positions) >= limits.max_lines:
-            text = text[: positions[limits.max_lines - 1] + 1]
-    return _shown_bytes(text, limits.max_bytes)
-
-
 def _local_list(
     files: Mapping[str, bytes],
     call: Call,
