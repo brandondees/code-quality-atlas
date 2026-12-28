@@ -5,15 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from tooling.frontmatter import read_frontmatter
 from tooling.manifest import Source
 from tooling.sections import section_hash
 
 
-class DriftError(Exception):
-    """Raised when drift cannot be computed — e.g. a referenced source research
-    file is missing or unreadable. Distinct from a *detected* drift (which is a
-    normal DriftReport result)."""
+class DriftError(ValueError):
+    """Raised when drift cannot be computed — e.g. a SKILL.md's frontmatter is
+    broken, or a referenced source research file is missing or unreadable.
+    Distinct from a *detected* drift (which is a normal DriftReport result)."""
 
 
 @dataclass
@@ -23,19 +25,36 @@ class DriftReport:
 
 
 def _read_provenance(skill_md: Path) -> tuple[str, list[dict]]:
-    # Validate the shape so a malformed header/body gives a clear
-    # ValueError, not Index/Type/KeyError.
-    _, front = read_frontmatter(skill_md)
+    # Every way this file can be unreadable or malformed surfaces as a
+    # DriftError naming it, not as a traceback out of `cli drift` (#1504).
+    try:
+        _, front = read_frontmatter(skill_md)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise DriftError(f"{skill_md}: cannot read the frontmatter: {exc}") from exc
+    except ValueError as exc:  # read_frontmatter's own, which names the file
+        raise DriftError(str(exc)) from exc
     if (
         not isinstance(front, dict)
         or "name" not in front
         or not isinstance(front.get("provenance"), dict)
         or "built_from" not in front["provenance"]
     ):
-        raise ValueError(
+        raise DriftError(
             f"{skill_md}: frontmatter must define `name` and `provenance.built_from`"
         )
     return front["name"], front["provenance"]["built_from"]
+
+
+def unsourced_skills(skills_root: str = "skills") -> list[str]:
+    """The skills whose `built_from` is empty, which `check_drift` has nothing
+    to compare for."""
+    return [
+        name
+        for name, built_from in map(
+            _read_provenance, sorted(Path(skills_root).glob("*/SKILL.md"))
+        )
+        if not built_from
+    ]
 
 
 def check_drift(skills_root: str = "skills", docs_root: str = ".") -> list[DriftReport]:

@@ -26,6 +26,7 @@ _NEVER_SKIPPED = (
     "tests/test_agent_orientation_paths.py",
     "tests/test_ci_runners_are_github_hosted.py",
     "tests/test_ci_actions_are_sha_pinned.py",
+    "tests/test_ci_gates_stay_on.py",
 )
 
 
@@ -78,8 +79,8 @@ def _guard_gap(test_file: str, jobs: dict) -> str | None:
         return "`gate` shrugs off its own failure"
     if not any(
         job in gate["needs"]
-        and f"needs.{job}.result == 'failure'" in fail_step["if"]
-        and f"needs.{job}.result == 'cancelled'" in fail_step["if"]
+        and "contains(needs.*.result, 'failure')" in fail_step["if"]
+        and "contains(needs.*.result, 'cancelled')" in fail_step["if"]
         for job in runners
     ):
         return f"`gate` does not fail when {runners} (running {test_file}) does"

@@ -74,7 +74,11 @@ on:
 # two Monday runs can execute at the same time. Superseded *pending* main
 # pushes being replaced is accepted for a like reason: the newest head's
 # result is the one that matters, and any head that reaches the front of its
-# group still gets a complete, recorded run. PR runs keep the cancel: they are
+# group gets a complete, recorded run. That holds because a push runs every
+# path-gated job and step whatever it changed (#1494): the path filter sees
+# only that push's own `before..after`, never what a replaced push brought, so
+# the `changes` job forces its outputs on a push and the other jobs carry a
+# push arm of their own. PR runs keep the cancel: they are
 # far more frequent, superseding one is unambiguous, and a superseded PR
 # run's result is worth nothing once the newer head has its own.
 concurrency:
@@ -126,6 +130,15 @@ jobs:
     # these outputs instead of each re-detecting (and re-paying) the same
     # diff.
     #
+    # A push to main forces the five outputs that `lint` and `tests` gate on
+    # (#1494). On a push the filter compares only that push's own commits,
+    # and a pending push run is replaced by a newer one (see `concurrency`
+    # above). So a docs-only push could replace a code push, skip both jobs,
+    # go green, and be deployed with nothing on main having linted or tested
+    # the code. The jobs on the other outputs (`liveness`, `sweep_plan_pins`,
+    # `reviewer`) have the same rule as a push arm in their own `if:`.
+    # tests/test_ci_gates_stay_on.py holds every path gate to it.
+    #
     # The schedule special case is folded into the `python`-family outputs
     # rather than repeated as `github.event_name == 'schedule' ||` on every
     # downstream step: on the weekly scheduled audit dorny/paths-filter has
@@ -137,8 +150,8 @@ jobs:
     # (CodeRabbit finding on PR #522). Forcing the `python`-family outputs
     # true on the weekly cron keeps every audit step
     # running; the `shell`/`markdown`/`workflows` outputs stay
-    # filter-faithful because markdownlint, shellcheck and actionlint never
-    # had a schedule override in the single-job shape either.
+    # filter-faithful on the schedule because markdownlint, shellcheck and
+    # actionlint never had a schedule override in the single-job shape either.
     #
     # The forcing names the weekly cron specifically, not any `schedule`
     # event: the daily liveness schedule (see `on:`) must not turn into a
@@ -166,11 +179,11 @@ jobs:
       # when it saves the marker.
       tree: ${{ steps.tree.outputs.tree }}
       filter_shape: ${{ steps.filter-shape.outputs.shape }}
-      python: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.python == 'true' }}
-      requirements: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.requirements == 'true' }}
-      shell: ${{ steps.filter.outputs.shell == 'true' }}
-      markdown: ${{ steps.filter.outputs.markdown == 'true' }}
-      workflows: ${{ steps.filter.outputs.workflows == 'true' }}
+      python: ${{ github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.python == 'true' }}
+      requirements: ${{ github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.requirements == 'true' }}
+      shell: ${{ github.event_name == 'push' || steps.filter.outputs.shell == 'true' }}
+      markdown: ${{ github.event_name == 'push' || steps.filter.outputs.markdown == 'true' }}
+      workflows: ${{ github.event_name == 'push' || steps.filter.outputs.workflows == 'true' }}
       liveness: ${{ steps.filter.outputs.liveness == 'true' }}
       sweep_plan_pins: ${{ steps.filter.outputs.sweep_plan_pins == 'true' }}
       reviewer: ${{ steps.filter.outputs.reviewer == 'true' }}
@@ -198,7 +211,7 @@ jobs:
       # CPython patch release that image carries -- is environment, not code,
       # and environment drift is caught by design elsewhere: the merge-time
       # push on main always runs the full matrix (push runs never consult
-      # this marker), and the schedule and workflow_dispatch runs never skip
+      # this marker, and no path filter skips a job on them), and the schedule and workflow_dispatch runs never skip
       # at all. Same tree is same code: the previous green on it is evidence
       # enough for this one. The marker records that green (in `gate`, on a
       # real success only) and the gated jobs consume it through their
@@ -496,8 +509,8 @@ jobs:
       # other PR targeting it. So a PR-side hit is always "this PR's own
       # earlier run went green on this exact tree and shape"; cross-PR marker
       # reuse is structurally impossible. Pushes to main never consult the
-      # marker at all: a merge-time push always runs the full matrix (see the
-      # tree-hash block above), which also keeps the honest anchor eval-run
+      # marker at all: a merge-time push always runs the full matrix, path
+      # filters included (see the tree-hash block above), which also keeps the honest anchor eval-run
       # -- deselected on the PR arm of `reviewer-tests`, run whole on the
       # push arm -- paid where merges land, never skipped by a PR-shaped
       # green. The `pr-` key prefix stays even with push out of the
@@ -623,7 +636,7 @@ jobs:
       - name: dependency vulnerability audit
         # Also runs on the weekly `schedule` trigger above (#379), independent
         # of the path filter, so a CVE against an unchanged pin doesn't wait
-        # for the next python/requirements-touching push to be caught. (The
+        # for the next push or python/requirements-touching PR. (The
         # schedule forcing lives in the `changes` job's outputs -- see that
         # job's comment; on the weekly scheduled audit those outputs are
         # true, so this step runs. The daily liveness schedule skips this
@@ -731,7 +744,13 @@ jobs:
           git add -A -- skills/ collapsed/
           git diff --cached --exit-code -- skills/    || { git diff --cached --stat -- skills/;    echo "::error::standalone skills/ drifted — regenerate and commit"; ok=0; }
           git diff --cached --exit-code -- collapsed/ || { git diff --cached --stat -- collapsed/; echo "::error::collapsed/ drifted — regenerate and commit"; ok=0; }
-          git diff --exit-code -- README.md docs/distribution.md docs/install.md docs/collapsed-entrypoints-and-depth-modes.md docs/review-depth-modes.md .claude-plugin/plugin.json .claude-plugin/marketplace.json || { git diff --stat -- README.md docs/distribution.md docs/install.md docs/collapsed-entrypoints-and-depth-modes.md docs/review-depth-modes.md .claude-plugin/plugin.json .claude-plugin/marketplace.json; echo "::error::documented counts drifted — regenerate and commit"; ok=0; }
+          # The files whose counts `generate` renders, as the generator lists
+          # them (#1504), and the lens list it writes outside the two trees.
+          # An assignment, so a listing that fails also fails the step.
+          counted="$(python -m tooling.generate_doc_counts)"
+          mapfile -t rendered <<<"$counted"
+          rendered+=(hooks/lens-coverage/lenses.txt)
+          git diff --exit-code -- "${rendered[@]}" || { git diff --stat -- "${rendered[@]}"; echo "::error::documented counts or the lens list drifted — regenerate and commit"; ok=0; }
           [ "$ok" -eq 1 ]
       - name: license compatibility
         # #472: pip-audit (below) gates CVEs, but nothing previously checked
@@ -1121,6 +1140,8 @@ jobs:
     # install and a few seconds of tests. It never skips, not even on the
     # pass marker: the marker guard keeps skip-armed jobs to the expensive
     # ones. tests/test_ci_whole_tree_guards_never_skip.py pins the list.
+    # test_ci_gates_stay_on.py is here because `tests` cannot report its own
+    # removal from `gate`: that failure must come from another job.
     # The job keeps its first member's name (D1322).
     needs: changes
     runs-on: ubuntu-latest
@@ -1147,6 +1168,7 @@ jobs:
           tests/test_agent_orientation_paths.py
           tests/test_ci_runners_are_github_hosted.py
           tests/test_ci_actions_are_sha_pinned.py
+          tests/test_ci_gates_stay_on.py
 
   reviewer-tests:
     # The reviewer service's suite gets its own job instead of queueing the
@@ -1646,21 +1668,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Fail if any needed job failed or was cancelled
-        # `changes` and `liveness-shards` carry no `if:` of their own, so
-        # anything but success there is already a real failure; the gated
-        # jobs may legitimately be skipped, and only a failure or a
-        # cancellation fails the gate.
+        # Read over every job in `needs`, so no list of jobs here can miss
+        # one; tests/test_ci_gates_stay_on.py holds `needs` to every other
+        # job in this file. A gated job may legitimately be skipped, and only
+        # a failure or a cancellation fails the gate. `changes` and
+        # `liveness-shards` carry no `if:` of their own, so anything but
+        # success there is already a real failure.
         if: >-
+          contains(needs.*.result, 'failure') ||
+          contains(needs.*.result, 'cancelled') ||
           needs.changes.result != 'success' ||
-          needs.lint.result == 'failure' || needs.lint.result == 'cancelled' ||
-          needs.tests.result == 'failure' || needs.tests.result == 'cancelled' ||
-          needs.decision-citations.result == 'failure' || needs.decision-citations.result == 'cancelled' ||
-          needs.reviewer-tests.result == 'failure' || needs.reviewer-tests.result == 'cancelled' ||
-          needs.reviewer-queue-postgres.result == 'failure' || needs.reviewer-queue-postgres.result == 'cancelled' ||
-          needs.reviewer-coverage.result == 'failure' || needs.reviewer-coverage.result == 'cancelled' ||
-          needs.liveness-shards.result != 'success' ||
-          needs.liveness.result == 'failure' || needs.liveness.result == 'cancelled' ||
-          needs.sweep-plan-pins.result == 'failure' || needs.sweep-plan-pins.result == 'cancelled'
+          needs.liveness-shards.result != 'success'
         run: |
           echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} decision-citations=${{ needs.decision-citations.result }} reviewer-tests=${{ needs.reviewer-tests.result }} reviewer-queue-postgres=${{ needs.reviewer-queue-postgres.result }} reviewer-coverage=${{ needs.reviewer-coverage.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
           exit 1

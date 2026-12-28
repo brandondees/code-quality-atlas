@@ -6,6 +6,7 @@ used to find by hand fails CI instead."""
 
 from __future__ import annotations
 
+import subprocess
 import textwrap
 from pathlib import Path
 
@@ -93,6 +94,16 @@ def test_an_annotation_without_a_value_does_not_set_the_timeout() -> None:
     assert _codes(source) == [(3, "CQA002")]
 
 
+@pytest.mark.parametrize("assignment", ["timeout = None", "timeout: None = None"])
+def test_a_class_level_none_is_no_timeout(assignment: str) -> None:
+    source = f"""
+    from http.server import BaseHTTPRequestHandler
+    class H(BaseHTTPRequestHandler):
+        {assignment}
+    """
+    assert _codes(source) == [(3, "CQA002")]
+
+
 def test_test_modules_are_exempt_from_the_handler_and_call_rules() -> None:
     source = """
     from http.server import BaseHTTPRequestHandler
@@ -117,6 +128,10 @@ def test_test_modules_are_exempt_from_the_handler_and_call_rules() -> None:
         "http.client.HTTPConnection(host, 443)",
         "HTTPSConnection(host, 443)",
         "socket.create_connection((host, port))",
+        "urlopen(url, timeout=None)",
+        "urlopen(url, data, None)",
+        "HTTPSConnection(host, timeout=None)",
+        "socket.create_connection((host, port), None)",
     ],
 )
 def test_a_network_call_without_a_timeout_is_flagged(call: str) -> None:
@@ -253,6 +268,14 @@ def test_a_noqa_marker_silences_only_the_codes_it_names() -> None:
     assert _codes(source) == [(3, "CQA004")]
 
 
+@pytest.mark.parametrize("separator", ["\f", "\v", "\u2028", "\x85"])
+def test_a_noqa_marker_is_read_off_the_line_ast_counts(separator: str) -> None:
+    source = f"# one{separator}two\nassert x or True  # noqa: CQA004\nassert 1\n"
+    assert [(hit.line, hit.code) for hit in check_source(source, SRC)] == [
+        (3, "CQA004")
+    ]
+
+
 def test_a_hit_renders_as_path_line_code_message() -> None:
     assert str(Hit("a.py", 3, "CQA004", "msg")) == "a.py:3: CQA004 msg"
 
@@ -295,6 +318,7 @@ def test_main_prints_each_hit_and_exits_1(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (repo / "bad.py").write_text("assert x or True\n", encoding="utf-8")
+    (repo / "notes.md").write_text("assert x or True\n", encoding="utf-8")
     assert pattern_checks.main(["bad.py", "notes.md"]) == 1
     out = capsys.readouterr().out
     assert out.startswith("bad.py:1: CQA004 ")
@@ -327,6 +351,36 @@ def test_main_without_paths_checks_the_tracked_python_files(
     monkeypatch.setattr(pattern_checks, "tracked_python_files", tracked)
     assert pattern_checks.main([]) == 1
     assert seen == [repo]
+
+
+def test_main_checks_the_tracked_python_files_under_a_directory(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in ("pkg/sub/bad.py", "pkg/untracked.py", "other/bad.py", "pkg/a.md"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("assert x or True\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    tracked = ["pkg/sub/bad.py", "other/bad.py", "pkg/a.md"]
+    subprocess.run(["git", "add", *tracked], cwd=repo, check=True)
+    assert pattern_checks.main(["pkg", "pkg/sub"]) == 1
+    out = capsys.readouterr().out
+    assert [line.split(":")[0] for line in out.splitlines()] == ["pkg/sub/bad.py"]
+
+
+@pytest.mark.parametrize("missing", ["nosuch", "nosuch.py"])
+def test_main_exits_2_on_a_path_that_does_not_exist(
+    repo: Path, capsys: pytest.CaptureFixture[str], missing: str
+) -> None:
+    assert pattern_checks.main([missing]) == 2
+    assert missing in capsys.readouterr().err
+
+
+def test_main_says_when_no_file_was_left_to_check(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (repo / "notes.md").write_text("", encoding="utf-8")
+    assert pattern_checks.main(["notes.md"]) == 0
+    assert "no Python file to check" in capsys.readouterr().err
 
 
 def test_main_exits_2_outside_a_git_repository(repo: Path) -> None:

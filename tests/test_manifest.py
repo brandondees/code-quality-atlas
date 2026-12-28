@@ -2178,6 +2178,26 @@ def test_validate_rejects_bad_mode_name():
         validate(Manifest("v0", [_skill()], synthesizer=_syn(), modes=bad))
 
 
+def test_validate_rejects_a_name_that_ends_in_a_newline(tmp_path):
+    # `$` with `match` also accepts a final newline, and a name becomes a
+    # directory name (#1504).
+    with pytest.raises(ValidationError, match="invalid name"):
+        validate(Manifest("v0", [_skill(name="abc\n")]))
+    artifact = Artifact(name="X", detect="y", rubric=101, slug="abc\n")
+    with pytest.raises(ValidationError, match="artifact slug must be lowercase"):
+        validate(
+            Manifest("v0", [_artifact_skill(tmp_path, artifacts=[artifact])]),
+            docs_root="/",
+        )
+    synthesizer = _syn()
+    synthesizer.name = "abc\n"
+    with pytest.raises(ValidationError, match="invalid or duplicate name"):
+        validate(Manifest("v0", [_skill()], synthesizer=synthesizer))
+    mode = Mode(name="abc\n", breadth="b", floor="escalating", triggers=["review"])
+    with pytest.raises(ValidationError, match="invalid mode name"):
+        validate(Manifest("v0", [_skill()], synthesizer=_syn(), modes=[mode]))
+
+
 def test_no_test_module_calls_load_manifest_with_a_bare_relative_path():
     """The same CWD-relative-literal bug (`pytest` run from outside the repo
     root fails because `load_manifest` -- which always opens its argument

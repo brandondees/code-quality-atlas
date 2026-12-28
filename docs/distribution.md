@@ -202,7 +202,7 @@ custom skill — that mechanic isn't confirmed to exist, so this repo doesn't
 claim one. The procedure that's actually guaranteed by the documented
 upload flow: delete the outdated skill, then re-upload the freshly-built zip
 for the same lens under the same name. Before committing to this at the full
-~44-skill scale, confirm on one skill first whether delete-then-reupload
+~49-skill scale, confirm on one skill first whether delete-then-reupload
 preserves its enabled state or requires re-enabling — re-run the one-skill
 validation above after any re-upload either way, since a skill that fails to
 re-surface after an update is otherwise silent (no error, just absence from
@@ -249,7 +249,7 @@ refresh by re-running the sync and committing the diff. `skulto save` writes a
 `skulto.json` that `skulto sync` reproduces for teammates.
 
 **This repo dogfoods Channel B on itself.** `code-quality-atlas`'s own
-`.claude/skills/` carries a self-vendored copy of its 49 lenses (`tooling/
+`.claude/skills/` carries a self-vendored copy of its 49 skills (`tooling/
 vendor-skills.sh .`, target = the repo's own root), so that a cloud session
 reviewing `code-quality-atlas` itself resolves lens content through the same
 `Skill`-tool path a consuming repo gets from vendoring — not a bootstrap case
