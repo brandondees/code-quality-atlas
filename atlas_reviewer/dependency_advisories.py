@@ -420,7 +420,7 @@ def _whole_block_pins(
     These files name a registry package by omission (no `[package.source]`
     table, no `url`/`path`/`git` key), and a URL or file package can list
     hashed files too, so a package is sent only when its whole block is in
-    the hunk: from its `name` line to the next `[[package]]` or
+    the hunk: from its `[[package]]` header to the next `[[package]]` or
     `[metadata]` header, or to the end of a new file, with a hashed file
     and no foreign source. One whose block the hunk cuts, or that lists no
     hashed file, is held, unless the part in view shows a foreign source."""
@@ -428,14 +428,16 @@ def _whole_block_pins(
     held: list[tuple[str, str, int]] = []
     pending: list[tuple[str, str, int]] = []
     current = ""
-    hashed = foreign = False
+    opened = hashed = foreign = False
 
     def end(whole: bool) -> None:
-        nonlocal current
+        nonlocal current, opened, hashed, foreign
         if not foreign:
-            (public if whole and hashed else held).extend(pending)
+            (public if opened and whole and hashed else held).extend(pending)
         pending.clear()
+        # TOML keys have no order: a source above the `name` line counts too.
         current = ""
+        opened = hashed = foreign = False
 
     for added, raw, n in lines:
         line = raw.strip()
@@ -443,12 +445,13 @@ def _whole_block_pins(
             end(whole=False)
         elif _NEXT_PACKAGE.match(line):
             end(whole=True)
+            opened = True
         elif _FOREIGN.match(line):
             foreign = True
         elif _HASHED.search(line):
             hashed = True
         elif (m := _TOML_NAME.match(line)) and not current:
-            current, hashed, foreign = m.group(1), False, False
+            current = m.group(1)
         elif added and current and (m := _TOML_VERSION.match(line)):
             pending.append((current, m.group(1), n))
     end(whole=whole_file)

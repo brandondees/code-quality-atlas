@@ -287,6 +287,54 @@ def test_pdm_lock_skips_a_package_with_its_own_url():
     assert _pins(diff) == [("PyPI", "idna", "2.5", "pdm.lock", 10)]
 
 
+@pytest.mark.parametrize("last", [True, False])
+@pytest.mark.parametrize(
+    "marker", ["url", "path", "git", "editable", "[package.source]"]
+)
+@pytest.mark.parametrize("file", ["poetry.lock", "pdm.lock"])
+def test_a_foreign_source_above_the_name_keeps_the_package_from_osv(file, marker, last):
+    """TOML keys have no order. The marker counts for its own package only,
+    also when a hunk starts at it, and not for the next one."""
+    source = marker if marker.startswith("[") else f'{marker} = "../corp"'
+    private = _pdm_block("corp-lib", "1.0").replace(
+        "+[[package]]\n", f"+[[package]]\n+{source}\n"
+    )
+    public = _pdm_block("idna", "2.5")
+    blocks = public + private if last else private + public
+    count = blocks.count("\n")
+    assert [p[1] for p in _pins(_diff(file, f"@@ -0,0 +1,{count} @@\n{blocks}"))] == [
+        "idna"
+    ]
+    after_a_gap = private.removeprefix("+[[package]]\n") + public + "+[[package]]\n"
+    diff = _diff(file, f"@@ -1 +1 @@\n [[package]]\n@@ -9,0 +9,99 @@\n{after_a_gap}")
+    assert [p[1] for p in _pins(diff)] == ["idna"]
+    assert _held(diff) == []
+
+
+def test_a_package_whose_top_the_hunk_cuts_is_named_and_not_sent():
+    """Its private source can stand above the first line in view."""
+    seen = _pdm_block("corp-lib", "1.0").removeprefix("+[[package]]\n")
+    diff = _diff("pdm.lock", f"@@ -40,0 +40,9 @@\n{seen}+[[package]]\n")
+    assert _pins(diff) == []
+    assert _held(diff) == [("corp-lib", "1.0")]
+
+
+@pytest.mark.parametrize(
+    ("file", "source"),
+    [
+        ("uv.lock", 'source = { registry = "https://pypi.corp.example/simple" }'),
+        ("Cargo.lock", 'source = "registry+https://crates.corp.example/index"'),
+    ],
+)
+def test_a_private_source_above_the_name_is_not_sent_from_uv_or_cargo(file, source):
+    diff = _diff(
+        file,
+        f'@@ -0,0 +1,4 @@\n+[[package]]\n+{source}\n+name = "corp-lib"\n'
+        '+version = "1.0"\n',
+    )
+    assert _pins(diff) == []
+
+
 def test_a_toml_table_header_ends_the_current_package():
     """A version line under a new table that names no package pins
     nothing: the `[package.metadata]` table's own version is not the
