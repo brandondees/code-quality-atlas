@@ -124,6 +124,10 @@ service, so both speak the same run and input formats:
 fly deploy -c fly.workers.toml --app atlas-reviewer-workers --ha=false --depot=false
 ```
 
+The automatic deploy replaces an image deployed by hand if it is not
+main's own. To go back to an older one, follow
+[Rolling back a bad release](deploy-service.md#rolling-back-a-bad-release).
+
 A worker mid-review when its Machine is replaced gets the stop signal,
 cancels its review and fails it with a named reason; the service then
 re-runs nothing on its own, as for any failed review. Deploy between

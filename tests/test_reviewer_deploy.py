@@ -458,6 +458,44 @@ def test_never_rolls_back_to_an_older_commit() -> None:
     assert world.deploys() == []
 
 
+def test_a_rollback_by_hand_does_not_hold() -> None:
+    """What "Rolling back a bad release" in atlas_reviewer/deploy-service.md
+    tells an operator to expect. A change here changes that section."""
+    # The good release put back by hand is replaced by main's head again,
+    main_head_again = [(WRK, "main-bbbbbbbb"), (SVC, "main-bbbbbbbb")]
+    world = World(live=OLD)
+    assert go(world, NEW)[0] == 0
+    assert world.deploys() == main_head_again
+    # and so is one without a `main-<sha8>` label;
+    world = World(live=NEW)
+    for m in world.machines[SVC]:
+        m["image"] = f"registry.fly.io/{SVC}:deployment-01XYZ"
+    assert go(world, NEW)[0] == 0
+    assert world.deploys() == main_head_again
+    # the workflow will not deploy the older commit, even with force.
+    for force in (False, True):
+        world = World(live=NEW)
+        code, report = go(world, OLD, force=force)
+        assert (code, report.outcome) == (0, "skipped: a newer commit is live")
+        assert world.deploys() == []
+
+
+def test_the_runbook_covers_a_rollback_by_hand() -> None:
+    runbook = (ROOT / "atlas_reviewer/deploy-service.md").read_text(encoding="utf-8")
+    section = runbook.partition("\n### Rolling back a bad release\n")[2]
+    section = section.partition("\n### ")[0]
+    off = section.index("gh variable set REVIEWER_AUTODEPLOY --body off")
+    service = section.index(f"--app {SVC}")
+    workers = section.index(f"--app {WRK}")
+    on_again = section.index("gh variable delete REVIEWER_AUTODEPLOY")
+    # In the script's own rollback order, inside the switched-off window.
+    assert off < service < workers < on_again
+    link = "#rolling-back-a-bad-release"
+    assert runbook.count(f"({link})") >= 2
+    workers_doc = (ROOT / "atlas_reviewer/deploy-workers.md").read_text("utf-8")
+    assert f"(deploy-service.md{link})" in workers_doc
+
+
 def test_skips_when_no_image_input_changed() -> None:
     world = World()
     world.changed = ["docs/open-questions.md", "atlas_reviewer/tests/test_x.py"]
