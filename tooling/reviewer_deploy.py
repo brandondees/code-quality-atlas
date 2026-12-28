@@ -675,8 +675,9 @@ def live_release_healthy(
     """Both apps verify, each held to the image it runs now, whatever commit
     it is."""
     live = {app: tag_of(st.image()) for app, st in before.items()}
-    # Both are always checked: a bad worker must not cost a stopped
-    # service its one start.
+    # The service is checked even when a worker is bad, so a stopped
+    # service still gets its one start. A failed read of the workers
+    # raises and ends the run before that.
     workers_ok = verify_workers(fly, live[WORKERS_APP], report)
     service_ok = verify_service(fly, live[SERVICE_APP], waits, report, health)
     return workers_ok and service_ok
@@ -770,7 +771,11 @@ def deploy_target(
 
 
 def _fly_binary() -> str:
-    return next((name for name in ("flyctl", "fly") if shutil.which(name)), "flyctl")
+    # `which` reads an empty PATH entry as the current directory; without
+    # them, a stray `./flyctl` cannot outrank an installed `fly`.
+    path = os.pathsep.join(filter(None, os.environ.get("PATH", "").split(os.pathsep)))
+    found = (name for name in ("flyctl", "fly") if shutil.which(name, path=path))
+    return next(found, "flyctl")
 
 
 def write_summary(report: Report, target: str) -> None:
