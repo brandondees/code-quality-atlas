@@ -1055,39 +1055,18 @@ def _comment_command(
     )
     if denied is not None:
         return HttpResult(202, b"ignored\n", f"ignored:{denied.reason}")
-    if head_reader is None:
-        gap = (
-            "no head reader is configured; the App credentials are absent"
-            " or malformed, so the pull request's current head cannot be"
-            " resolved"
-        )
-        head: CommentHead | None = None
-        timed_out = False
-    else:
-        head, gap, timed_out = _call_bounded(
-            head_reader,
-            trigger.repo,
-            trigger.pr_number,
-            budget_s=_budget_left(read_started),
-            what="head read",
-        )
-    if not isinstance(head, CommentHead) or not head.head_sha:
-        _record(
-            telemetry,
-            "review skipped",
-            {**fields, "reason": HEAD_READ_REASON},
-            start_s=started,
-            error=gap,
-            timed_out=timed_out,
-        )
-        return HttpResult(202, b"ignored\n", f"ignored:{HEAD_READ_REASON}")
-    # The read's answer, not the payload's, is the authority (round-1
-    # review of #954, M1): both checks fail closed, so a state or a
-    # draft flag the read does not carry is a refusal, not an admit.
-    if head.state != "open":
-        return HttpResult(202, b"ignored\n", "ignored:state")
-    if head.draft is not False:
-        return HttpResult(202, b"ignored\n", "ignored:draft")
+    head = _read_open_head(
+        head_reader,
+        trigger.repo,
+        trigger.pr_number,
+        fields,
+        unread="head cannot be resolved",
+        started=started,
+        read_started=read_started,
+        telemetry=telemetry,
+    )
+    if isinstance(head, HttpResult):
+        return head
     try:
         event = PrEvent(
             repo=trigger.repo, pr_number=trigger.pr_number, head_sha=head.head_sha
@@ -1292,11 +1271,51 @@ def _queue_native(
     )
     if denied is not None:
         return HttpResult(202, b"ignored\n", f"ignored:{denied.reason}")
+    head = _read_open_head(
+        head_reader,
+        repo,
+        decision.event.pr_number,
+        fields,
+        unread="state cannot be re-read",
+        started=started,
+        read_started=read_started,
+        telemetry=telemetry,
+    )
+    if isinstance(head, HttpResult):
+        return head
+    return _admit_to_queue(
+        decision,
+        config,
+        board,
+        worker=worker,
+        classifier=classifier,
+        telemetry=telemetry,
+        read_started=read_started,
+        requested_reviewer=decision.cleanup,
+    )
+
+
+def _read_open_head(
+    head_reader: CommentHeadReader | None,
+    repo: str,
+    pr_number: int,
+    fields: Mapping[str, str | int],
+    *,
+    unread: str,
+    started: float,
+    read_started: float,
+    telemetry: Telemetry | None,
+) -> CommentHead | HttpResult:
+    """The pull request's current head, read for a request whose payload
+    does not decide it, or the answer that ignores the request. The read's
+    answer, not the payload's, is the authority (round-1 review of #954,
+    M1): both checks fail closed, so a state or a draft flag the read does
+    not carry is a refusal, not an admit. `unread` ends the log line's
+    account of a missing reader."""
     if head_reader is None:
         gap = (
             "no head reader is configured; the App credentials are absent"
-            " or malformed, so the pull request's current state cannot be"
-            " re-read"
+            " or malformed, so the pull request's current " + unread
         )
         head: CommentHead | None = None
         timed_out = False
@@ -1304,7 +1323,7 @@ def _queue_native(
         head, gap, timed_out = _call_bounded(
             head_reader,
             repo,
-            decision.event.pr_number,
+            pr_number,
             budget_s=_budget_left(read_started),
             what="head read",
         )
@@ -1322,16 +1341,7 @@ def _queue_native(
         return HttpResult(202, b"ignored\n", "ignored:state")
     if head.draft is not False:
         return HttpResult(202, b"ignored\n", "ignored:draft")
-    return _admit_to_queue(
-        decision,
-        config,
-        board,
-        worker=worker,
-        classifier=classifier,
-        telemetry=telemetry,
-        read_started=read_started,
-        requested_reviewer=decision.cleanup,
-    )
+    return head
 
 
 def _repo_admission(
@@ -4357,6 +4367,24 @@ def _state_is_writable(path: Path) -> bool:
     return True
 
 
+# The fields an operator log line carries when the event has them, in this
+# order. A relayed Sprites failure's own evidence comes first: the failed
+# request, what it answered, and the attempt of the schedule it was on --
+# the line an operator greps an incident by. `reason` is a fixed label,
+# never text from the payload or the config; it is what tells a rule-based
+# skip apart from the service being down.
+_LOG_LINE_FIELDS = (
+    "endpoint",
+    "http_status",
+    "request_id",
+    "attempt",
+    "latency_s",
+    "attempts",
+    "retry_s",
+    "reason",
+)
+
+
 class _LoggingSink:
     """Writes each service event to the operator log and to the JSONL sink.
     The event is already scrubbed by the time it is emitted. It never
@@ -4371,38 +4399,11 @@ class _LoggingSink:
     def emit(self, event: Event) -> None:
         pr = event.fields.get("pr", "")
         sha = event.fields.get("sha12", "")
-        attempts = event.fields.get("attempts", "")
-        retry = event.fields.get("retry_s", "")
-        reason = event.fields.get("reason", "")
-        # A relayed Sprites failure's own evidence fields, when the event
-        # carries them: the failed request, what it answered, and the
-        # attempt of the schedule it was on -- the line an operator
-        # greps an incident by.
-        endpoint = event.fields.get("endpoint", "")
-        http_status = event.fields.get("http_status", "")
-        request_id = event.fields.get("request_id", "")
-        attempt = event.fields.get("attempt", "")
-        latency = event.fields.get("latency_s", "")
         line = f"atlas-reviewer: {event.step} status={event.status} pr={pr} sha={sha}"
-        if endpoint != "":
-            line += f" endpoint={endpoint}"
-        if http_status != "":
-            line += f" http_status={http_status}"
-        if request_id != "":
-            line += f" request_id={request_id}"
-        if attempt != "":
-            line += f" attempt={attempt}"
-        if latency != "":
-            line += f" latency_s={latency}"
-        if attempts != "":
-            line += f" attempts={attempts}"
-        if retry != "":
-            line += f" retry_s={retry}"
-        if reason != "":
-            # A fixed reason label, never text from the payload or the
-            # config; it is what tells a rule-based skip apart from the
-            # service being down.
-            line += f" reason={reason}"
+        for key in _LOG_LINE_FIELDS:
+            value = event.fields.get(key, "")
+            if value != "":
+                line += f" {key}={value}"
         if event.step == LENS_SUMMARY_STEP:
             line += _lens_summary_text(event.fields)
         if event.step == REVIEW_EVENT_STEP:

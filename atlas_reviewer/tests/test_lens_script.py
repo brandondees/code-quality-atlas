@@ -103,6 +103,21 @@ def test_an_unknown_top_level_key_is_refused(tmp_path):
         script(tmp_path, {"findings": {}, "unread": [], "depth": 2})
 
 
+@pytest.mark.parametrize(
+    ("label", "keys"),
+    [
+        ("reassessment", "findings and withdrawn"),
+        ("carryforward", "findings and withdrawn"),
+        ("merge", "clusters and dispositions"),
+    ],
+)
+def test_a_scripted_reply_must_be_an_object_of_its_own_keys(tmp_path, label, keys):
+    with pytest.raises(LensScriptError, match=f"{label} must be an object"):
+        script(tmp_path, {label: []})
+    with pytest.raises(LensScriptError, match=f"{label} has keys outside {keys}: a, z"):
+        script(tmp_path, {label: {"z": 1, "a": 2}})
+
+
 def test_findings_must_be_an_object_of_lists(tmp_path):
     with pytest.raises(LensScriptError, match="findings must be an object"):
         script(tmp_path, {"findings": []})
