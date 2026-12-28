@@ -22,10 +22,17 @@ def _diff(path: str, hunk: str) -> str:
 
 
 def _pins(diff: str) -> list[tuple[str, str, str, str, int]]:
+    """The pins that are sent to OSV."""
     return [
         (p.ecosystem, p.name, p.version, p.path, p.line)
         for p in da.pinned_versions(diff)
+        if not p.held
     ]
+
+
+def _held(diff: str) -> list[tuple[str, str]]:
+    """The pins that are named in the note and never sent."""
+    return [(p.name, p.version) for p in da.pinned_versions(diff) if p.held]
 
 
 # ------------------------------------------------------------------- pins
@@ -316,13 +323,72 @@ def test_gemfile_lock_reads_specs_under_gem_only():
     no known section sends nothing."""
     diff = _diff(
         "Gemfile.lock",
-        "@@ -3,3 +3,3 @@ GEM\n   specs:\n-    rack (2.2.3)\n+    rack (2.0.0)\n"
+        "@@ -2,4 +2,4 @@ GEM\n   remote: https://rubygems.org/\n"
+        "   specs:\n-    rack (2.2.3)\n+    rack (2.0.0)\n"
         "+      rack-test (>= 1.0)\n"
         " \n PATH\n   remote: engines/billing\n   specs:\n+    billing (0.2.0)\n"
         "@@ -40,2 +44,2 @@ PATH\n   specs:\n+    mylocal (1.0.0)\n"
         "@@ -60,2 +64,2 @@\n   specs:\n+    unknown (1.0.0)\n",
     )
     assert _pins(diff) == [("RubyGems", "rack", "2.0.0", "Gemfile.lock", 4)]
+
+
+@pytest.mark.parametrize(
+    ("hunk", "sent"),
+    [
+        ("@@ -0,0 +1,9 @@\n+GEM\n+  remote: https://rubygems.org/\n", True),
+        ("@@ -2,3 +2,4 @@ GEM\n   remote: https://rubygems.org/\n", True),
+        ("@@ -0,0 +1,9 @@\n+GEM\n+  remote: https://gems.corp.example/\n", False),
+        # Older Bundlers write one section for every source, and a spec in
+        # it can come from any of them.
+        (
+            (
+                "@@ -1,4 +1,5 @@\n GEM\n   remote: https://rubygems.org/\n"
+                "   remote: https://gems.corp.example/\n"
+            ),
+            False,
+        ),
+        (
+            (
+                "@@ -1,4 +1,5 @@\n GEM\n   remote: https://gems.corp.example/\n"
+                "   remote: https://rubygems.org/\n"
+            ),
+            False,
+        ),
+        # A source line above the hunk may be private.
+        ("@@ -3,3 +3,4 @@ GEM\n   remote: https://rubygems.org/\n", False),
+        ("@@ -40,3 +40,4 @@ GEM\n     rails (8.0.0)\n", False),
+        (
+            "@@ -1,4 +1,5 @@\n GEM\n   remote: https://rubygems.org.evil.example/\n",
+            False,
+        ),
+        # The section before was public; this one is not.
+        (
+            (
+                "@@ -1,9 +1,9 @@\n GEM\n   remote: https://rubygems.org/\n   specs:\n \n"
+                " GEM\n   remote: https://gems.corp.example/\n"
+            ),
+            False,
+        ),
+    ],
+)
+def test_a_gem_is_sent_only_when_its_section_shows_rubygems_org(hunk, sent):
+    """Issue #1616: gems from a private gem server were sent to OSV."""
+    diff = _diff("Gemfile.lock", hunk + "   specs:\n+    acme-billing (2.4.0)\n")
+    gem = ("acme-billing", "2.4.0")
+    assert [pin[1:3] for pin in _pins(diff)] == ([gem] if sent else [])
+    assert _held(diff) == ([] if sent else [gem])
+
+
+def test_a_version_one_file_shows_to_be_public_is_sent():
+    """The same version is not shown to be public in the first file."""
+    spec = "   specs:\n+    rack (2.0.0)\n"
+    diff = _diff("a/Gemfile.lock", "@@ -9,2 +9,3 @@ GEM\n" + spec) + _diff(
+        "b/Gemfile.lock",
+        "@@ -1,3 +1,4 @@\n GEM\n   remote: https://rubygems.org/\n" + spec,
+    )
+    assert _pins(diff) == [("RubyGems", "rack", "2.0.0", "b/Gemfile.lock", 4)]
+    assert _held(diff) == []
 
 
 def test_a_gems_platform_is_no_part_of_its_version():
@@ -676,6 +742,36 @@ def test_pins_past_the_package_bound_are_named_not_sent(monkeypatch):
         "Dependency advisory lookup (OSV): 1 of 2 pinned package versions "
         "were past the 1-package bound and not checked."
     )
+
+
+HELD = da.Pinned("RubyGems", "acme`<b>", "2.4.0", "Gemfile.lock", 4, held=True)
+
+
+def test_a_held_pin_is_named_and_never_sent():
+    """Its name comes from the diff, so it is quoted in the note."""
+    bodies: list[bytes] = []
+
+    def post(url: str, body: bytes, timeout_s: float) -> bytes:
+        bodies.append(body)
+        return b'{"results": [{}]}'
+
+    found = da.lookup((HELD, PIN), post, _clock())
+    assert b"acme" not in b"".join(bodies)
+    assert found.checked == 1
+    assert found.note == (
+        "Dependency advisory lookup (OSV): 1 pinned package version(s) were not "
+        "checked, because the diff does not show that they come from the public "
+        'registry: `"acme\\u0060\\u003cb> 2.4.0"`.'
+    )
+
+
+def test_a_change_with_only_held_pins_makes_no_call():
+    osv = FakeOsv({"results": []})
+    found = da.lookup((HELD,) * 12, osv, _clock())
+    assert osv.calls == []
+    assert found.checked == 0
+    assert found.note.count("2.4.0") == da.MAX_HELD_NAMED
+    assert found.note.endswith(" (+2 more).")
 
 
 def _many() -> da.Lookup:

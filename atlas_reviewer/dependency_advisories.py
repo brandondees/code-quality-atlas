@@ -38,6 +38,10 @@ Files read (added lines only; a removed line pins nothing new):
 * crates.io: `Cargo.lock`;
 * RubyGems: `Gemfile.lock` (`    name (version)` under `specs:`).
 
+A gem whose `GEM` section does not show rubygems.org as its only source is
+`held`: it may be a private package, so its name is never sent, and the note
+names it as not checked.
+
 `ATLAS_DEPENDENCY_ADVISORIES=0` turns it off; anything else leaves it on.
 """
 
@@ -51,6 +55,7 @@ from dataclasses import dataclass
 
 from atlas_reviewer.diffs import HUNK_HEADER, is_requirements_file, split_files
 from atlas_reviewer.http import StreamingTransport, StreamWindow
+from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 
@@ -62,6 +67,8 @@ MAX_PACKAGES = 200
 """Pinned versions sent in the batch query; the rest are named, not checked."""
 MAX_DETAILS = 15
 """Affected packages whose advisories are fetched in full."""
+MAX_HELD_NAMED = 10
+"""Held pins the note names; the rest are counted."""
 CALL_TIMEOUT_S = 5.0
 DEADLINE_S = 20.0
 WALL_S = 30.0
@@ -127,6 +134,8 @@ _GO_REQUIRE = re.compile(
 _GEM = re.compile(r"^    ([A-Za-z0-9._-]+) \(([0-9][^)\s-]*)(?:-[^)\s]*)?\)\s*$")
 """One gem's spec line. Bundler writes a native gem's platform after the
 version (`1.18.9-x86_64-linux-gnu`), and it is no part of the version."""
+_GEM_REMOTE = re.compile(r"^  remote: (.*)$")
+_GEM_PUBLIC = re.compile(r"https://rubygems\.org/?")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -137,13 +146,16 @@ def enabled(env: Mapping[str, str]) -> bool:
 
 @dataclass(frozen=True)
 class Pinned:
-    """A package version an added diff line pins, at its new-side line."""
+    """A package version an added diff line pins, at its new-side line.
+    `held`: the diff does not show that it comes from the public registry,
+    so its name is never sent, and the note says that it was not checked."""
 
     ecosystem: str
     name: str
     version: str
     path: str
     line: int
+    held: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,14 +197,17 @@ def _ecosystem(path: str) -> str | None:
 
 def pinned_versions(diff: str) -> tuple[Pinned, ...]:
     """Every package version the diff's added lines pin, in diff order,
-    each (ecosystem, name, version) once."""
+    each (ecosystem, name, version) once. One that any file shows to be
+    public is not held."""
     seen: dict[tuple[str, str, str], Pinned] = {}
     for f in split_files(diff):
         ecosystem = _ecosystem(f.path)
         if ecosystem is None:
             continue
         for pin in _file_pins(f.path, ecosystem, f.text):
-            seen.setdefault((pin.ecosystem, _norm(pin), pin.version), pin)
+            key = (pin.ecosystem, _norm(pin), pin.version)
+            if key not in seen or (seen[key].held and not pin.held):
+                seen[key] = pin
     return tuple(seen.values())
 
 
@@ -227,12 +242,13 @@ def _norm(pin: Pinned, name: str | None = None) -> str:
 
 def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
     lines = _new_side(text)
+    held: list[tuple[str, str, int]] = []
     if ecosystem == "Go":
         found = _go_pins(lines)
     elif is_requirements_file(path):
         found = _requirement_pins(lines)
     elif ecosystem == "RubyGems":
-        found = _gem_pins(lines)
+        found, held = _gem_pins(lines)
     elif ecosystem == "npm":
         found = _npm_pins(lines)
     elif (name := path.rsplit("/", 1)[-1]) in _PUBLIC_SOURCE:
@@ -241,7 +257,10 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
     else:
         # poetry.lock and pdm.lock name the index by leaving the source out.
         found = _whole_block_pins(lines)
-    return [Pinned(ecosystem, name, version, path, n) for name, version, n in found]
+    return [Pinned(ecosystem, name, version, path, n) for name, version, n in found] + [
+        Pinned(ecosystem, name, version, path, n, held=True)
+        for name, version, n in held
+    ]
 
 
 def _requirement_pins(
@@ -281,20 +300,38 @@ def _requirement_pins(
     return out
 
 
-def _gem_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
+def _gem_pins(
+    lines: list[tuple[bool, str, int]],
+) -> tuple[list[tuple[str, str, int]], list[tuple[str, str, int]]]:
     """Gemfile.lock specs under its `GEM` section only, not `GIT`, `PATH`
-    or `PLUGIN SOURCE` ones. The section is the column-0 heading above
-    the line: a visible one, else the heading git names after a hunk's
-    `@@` (its default funcname is the last such line). A hunk with
-    neither is skipped."""
-    out: list[tuple[str, str, int]] = []
+    or `PLUGIN SOURCE` ones: those shown to come from rubygems.org, then
+    the held ones. The section is the column-0 heading above the line: a
+    visible one, else the heading git names after a hunk's `@@` (its
+    default funcname is the last such line). A hunk with neither is
+    skipped. A section can list several sources, one `remote:` line each
+    under its heading, and does not say which one a spec comes from, so
+    its specs are sent only when all of those lines are in view and each
+    is rubygems.org."""
+    public: list[tuple[str, str, int]] = []
+    held: list[tuple[str, str, int]] = []
     section = ""
+    from_top = False
+    # Whether each source line of the section so far is rubygems.org.
+    remotes: set[bool] = set()
     for added, line, n in lines:
         if n == 0 or (line[:1].isalpha() and line == line.strip()):
-            section = line
-        elif section == "GEM" and added and (m := _GEM.match(line)):
-            out.append((m.group(1), m.group(2), n))
-    return out
+            section, from_top, remotes = line, n > 0, set()
+            continue
+        # A hunk that starts at line 2 has the heading right above it.
+        from_top = from_top or n == 2
+        if section != "GEM":
+            continue
+        if m := _GEM_REMOTE.match(line):
+            remotes.add(_GEM_PUBLIC.fullmatch(m.group(1)) is not None)
+        elif added and (m := _GEM.match(line)):
+            shown = from_top and remotes == {True}
+            (public if shown else held).append((m.group(1), m.group(2), n))
+    return public, held
 
 
 def _npm_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
@@ -494,16 +531,18 @@ def lookup(
     if not pins:
         return Lookup((), 0)
     started = monotonic()
-    sent = tuple(pins[:MAX_PACKAGES])
-    cut = len(pins) - len(sent)
-    notes: list[str] = []
+    held = [p for p in pins if p.held]
+    public = [p for p in pins if not p.held]
+    sent = tuple(public[:MAX_PACKAGES])
+    cut = len(public) - len(sent)
+    notes = [_held_note(held)] if held else []
     if cut:
         notes.append(
-            f"{cut} of {len(pins)} pinned package versions were past the "
+            f"{cut} of {len(public)} pinned package versions were past the "
             f"{MAX_PACKAGES}-package bound and not checked."
         )
     try:
-        affected = _batch(sent, post)
+        affected = _batch(sent, post) if sent else []
     except _REPLY_ERRORS as exc:
         return Lookup((), 0, _failed(len(pins), exc))
     found: list[Advisory] = []
@@ -546,6 +585,18 @@ def lookup(
     if notes:
         note = "Dependency advisory lookup (OSV): " + " ".join(notes)
     return Lookup(tuple(found), len(sent), note)
+
+
+def _held_note(held: Sequence[Pinned]) -> str:
+    named = ", ".join(
+        quote_untrusted(_pin(p), scrub=lambda text: text) for p in held[:MAX_HELD_NAMED]
+    )
+    if len(held) > MAX_HELD_NAMED:
+        named += f" (+{len(held) - MAX_HELD_NAMED} more)"
+    return (
+        f"{len(held)} pinned package version(s) were not checked, because the "
+        f"diff does not show that they come from the public registry: {named}."
+    )
 
 
 def _failed(count: int, exc: Exception) -> str:
