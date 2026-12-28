@@ -1958,8 +1958,22 @@ _UNSUPPORTED_KEYS_NAMED = 8
 # three backticks or tildes. A closing fence is the same character at at
 # least the open fence's length, carries no info string, and sits inside
 # the same indent bound; a 4-space-indented marker is an indented code
-# block, not a fence.
-_FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# block, not a fence. `service_admit.parse_repo_admission` skips fenced
+# lines by this rule too: a fenced ``review_requesters:`` example read as
+# live config would widen who may ask for a paid review.
+FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def closes_fence(line: str, fence: str) -> bool:
+    """Whether ``line`` closes the fence that ``fence`` (its marker run)
+    opened."""
+    marker = FENCE_MARKER.match(line)
+    return (
+        marker is not None
+        and marker.group(1)[0] == fence[0]
+        and len(marker.group(1)) >= len(fence)
+        and not line[marker.end() :].strip()
+    )
 
 
 # A line that means to set a key but is not in the form the parsers read: a
@@ -2012,14 +2026,9 @@ def _unsupported_notes(text: str) -> tuple[str, ...]:
     near: list[str] = []
     fence: str | None = None  # the open fence's marker run, e.g. "```"
     for line in setting_lines(text):
-        marker = _FENCE_MARKER.match(line)
+        marker = FENCE_MARKER.match(line)
         if fence is not None:
-            if (
-                marker is not None
-                and marker.group(1)[0] == fence[0]
-                and len(marker.group(1)) >= len(fence)
-                and not line[marker.end() :].strip()
-            ):
+            if closes_fence(line, fence):
                 fence = None
             continue
         if marker is not None:

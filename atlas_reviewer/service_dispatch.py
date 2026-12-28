@@ -83,9 +83,8 @@ from atlas_reviewer.service_pg import (
     _close_quietly,
     _Connection,
     _Cursor,
+    _open_migrated,
     _transaction,
-    connect,
-    migrate,
 )
 from atlas_reviewer.service_run import (
     CHILD_SETTINGS,
@@ -592,13 +591,7 @@ class PgDispatch:
         with self._lock:
             try:
                 if self._conn is None:
-                    conn = (self._connector or connect)(self._dsn)
-                    try:
-                        migrate(conn)
-                    except Exception:
-                        _close_quietly(conn)
-                        raise
-                    self._conn = conn
+                    self._conn = _open_migrated(self._connector, self._dsn)
                 with _transaction(self._conn) as cur:
                     yield cur
             except DispatchError:

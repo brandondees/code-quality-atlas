@@ -53,6 +53,7 @@ from atlas_reviewer.ports import (
     Listing,
     NotFoundError,
     ResponseTooLargeError,
+    is_directory_listing,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 from atlas_reviewer.redact import (
@@ -787,23 +788,13 @@ def _fetch_file(
                 f"(error, quoted: {quote_untrusted(str(exc), scrub=scrub)})",
             ),
         )
-    if raw.lstrip()[:1] == b"[":
-        # The contents API answers a directory with a JSON array of
-        # entries, the raw accept ignored there: a body that parses as
-        # one is a directory listing, never guideline text. A markdown
-        # file that merely opens with a `[` (a badge link) fails the
-        # parse and is delivered.
-        try:
-            listing = json.loads(raw)
-        except ValueError:
-            listing = None
-        if isinstance(listing, list):
-            return None, (
-                Omission(
-                    GUIDELINES_SOURCE,
-                    "not a file",
-                    f"the default-branch {path} is a directory, not a "
-                    "file; nothing was delivered",
-                ),
-            )
+    if is_directory_listing(raw):
+        return None, (
+            Omission(
+                GUIDELINES_SOURCE,
+                "not a file",
+                f"the default-branch {path} is a directory, not a "
+                "file; nothing was delivered",
+            ),
+        )
     return raw, ()

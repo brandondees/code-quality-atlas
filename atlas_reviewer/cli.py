@@ -382,6 +382,7 @@ from atlas_reviewer.snapshot import (
     GhApiReader,
     SnapshotFetchError,
     SnapshotSpec,
+    checkout_git_env,
     collect_ci,
     fetch_snapshot,
     git_ancestors,
@@ -5851,25 +5852,13 @@ def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
     return EXIT_OK
 
 
-_GIT_LOCATION_VARS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_GRAFT_FILE",
-    "GIT_NAMESPACE",
-)
-
-
 def _audit_inventory(
     root: Path,
 ) -> tuple[list[repo_audit.FileEntry], list[str], list[str]]:
     """The checkout's tracked files, sized; the ones that cannot be sized;
     and the raw tracked list. Git runs without any repository-location
     override from the caller's environment (the snapshot builder's rule)."""
-    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    git_env = checkout_git_env()
     try:
         listed = [
             os.fsdecode(raw)

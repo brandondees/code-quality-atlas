@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
-from atlas_reviewer.ports import Json
+from atlas_reviewer.ports import Json, is_directory_listing
 from atlas_reviewer.repo_config import SETUP_FILES_LINE, _setup_files, setting_lines
 
 # The log-download order and bounds mirror the review path's ingest caps
@@ -521,20 +521,10 @@ def _default_branch_file(
         if exc.status == 404:
             return None
         raise
-    if raw.lstrip()[:1] == b"[":
-        # The same check the live read makes (`conversation.py`): the
-        # contents API answers a directory with a JSON array of entries,
-        # the raw accept ignored there, so a body that parses as one is
-        # a directory listing. A markdown file that merely opens with a
-        # `[` (a badge link) fails the parse and is returned.
-        try:
-            listing = json.loads(raw)
-        except ValueError:
-            listing = None
-        if isinstance(listing, list):
-            raise SnapshotFetchError(
-                f"{name} on {default_branch} is a directory, not a file"
-            )
+    if is_directory_listing(raw):
+        raise SnapshotFetchError(
+            f"{name} on {default_branch} is a directory, not a file"
+        )
     return raw
 
 
@@ -655,9 +645,10 @@ _REPO_LOCATION_VARS = (
 )
 
 
-def _git_env() -> dict[str, str]:
-    """The environment the builder's git subprocesses run under: the
-    caller's, minus the repository-location overrides above."""
+def checkout_git_env() -> dict[str, str]:
+    """The environment for git subprocesses that name their own checkout
+    (this builder's, and the local audit's inventory): the caller's, minus
+    the repository-location overrides above."""
     return {
         k: v for k, v in os.environ.items() if k not in _REPO_LOCATION_VARS
     }  # fmt: skip
@@ -669,7 +660,7 @@ def _git(repo_root: Path, *args: str) -> str:
         capture_output=True,
         text=True,
         check=True,
-        env=_git_env(),
+        env=checkout_git_env(),
     )
     return result.stdout
 
@@ -683,7 +674,7 @@ def git_ensure_commit(repo_root: Path, sha: str) -> None:
         capture_output=True,
         text=True,
         check=False,
-        env=_git_env(),
+        env=checkout_git_env(),
     )
     if probe.returncode == 0 and probe.stdout.strip() == "commit":
         return
@@ -692,7 +683,7 @@ def git_ensure_commit(repo_root: Path, sha: str) -> None:
         capture_output=True,
         text=True,
         check=False,
-        env=_git_env(),
+        env=checkout_git_env(),
     )
     if fetched.returncode != 0:
         # A fork's head commit the origin no longer serves exits 128
@@ -747,7 +738,7 @@ def git_bundle(repo_root: Path, head_sha: str, dest: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
-        env=_git_env(),
+        env=checkout_git_env(),
     )  # fmt: skip
     preexisting = probe.stdout.strip() if probe.returncode == 0 else None
     _git(repo_root, "update-ref", "refs/heads/atlas-history", head_sha)
@@ -760,7 +751,7 @@ def git_bundle(repo_root: Path, head_sha: str, dest: Path) -> None:
             capture_output=True,
             text=True,
             check=True,
-            env=_git_env(),
+            env=checkout_git_env(),
         )  # fmt: skip
     finally:
         if preexisting is not None:
