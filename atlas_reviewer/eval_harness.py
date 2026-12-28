@@ -217,7 +217,9 @@ def maximum_assignment(edges: Sequence[Sequence[int]], n_candidates: int) -> lis
     """A maximum one-to-one matching, shared with the parity grader.
 
     ``edges[ref]`` lists the candidate indexes reference ``ref`` accepts, in
-    order of preference. ``assigned[candidate]`` is its reference index, or -1.
+    the order they are tried; only the match count is maximised, so a later
+    reference may still displace an earlier choice. ``assigned[candidate]`` is
+    its reference index, or -1.
     """
     assigned = [-1] * n_candidates
 
