@@ -74,7 +74,11 @@ on:
 # two Monday runs can execute at the same time. Superseded *pending* main
 # pushes being replaced is accepted for a like reason: the newest head's
 # result is the one that matters, and any head that reaches the front of its
-# group still gets a complete, recorded run. PR runs keep the cancel: they are
+# group gets a complete, recorded run. That holds because a push runs every
+# path-gated job and step whatever it changed (#1494): the path filter sees
+# only that push's own `before..after`, never what a replaced push brought, so
+# the `changes` job forces its outputs on a push and the other jobs carry a
+# push arm of their own. PR runs keep the cancel: they are
 # far more frequent, superseding one is unambiguous, and a superseded PR
 # run's result is worth nothing once the newer head has its own.
 concurrency:
@@ -126,6 +130,15 @@ jobs:
     # these outputs instead of each re-detecting (and re-paying) the same
     # diff.
     #
+    # A push to main forces the five outputs that `lint` and `tests` gate on
+    # (#1494). On a push the filter compares only that push's own commits,
+    # and a pending push run is replaced by a newer one (see `concurrency`
+    # above). So a docs-only push could replace a code push, skip both jobs,
+    # go green, and be deployed with nothing on main having linted or tested
+    # the code. The jobs on the other outputs (`liveness`, `sweep_plan_pins`,
+    # `reviewer`) have the same rule as a push arm in their own `if:`.
+    # tests/test_ci_gates_stay_on.py holds every path gate to it.
+    #
     # The schedule special case is folded into the `python`-family outputs
     # rather than repeated as `github.event_name == 'schedule' ||` on every
     # downstream step: on the weekly scheduled audit dorny/paths-filter has
@@ -137,8 +150,8 @@ jobs:
     # (CodeRabbit finding on PR #522). Forcing the `python`-family outputs
     # true on the weekly cron keeps every audit step
     # running; the `shell`/`markdown`/`workflows` outputs stay
-    # filter-faithful because markdownlint, shellcheck and actionlint never
-    # had a schedule override in the single-job shape either.
+    # filter-faithful on the schedule because markdownlint, shellcheck and
+    # actionlint never had a schedule override in the single-job shape either.
     #
     # The forcing names the weekly cron specifically, not any `schedule`
     # event: the daily liveness schedule (see `on:`) must not turn into a
@@ -166,11 +179,11 @@ jobs:
       # when it saves the marker.
       tree: ${{ steps.tree.outputs.tree }}
       filter_shape: ${{ steps.filter-shape.outputs.shape }}
-      python: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.python == 'true' }}
-      requirements: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.requirements == 'true' }}
-      shell: ${{ steps.filter.outputs.shell == 'true' }}
-      markdown: ${{ steps.filter.outputs.markdown == 'true' }}
-      workflows: ${{ steps.filter.outputs.workflows == 'true' }}
+      python: ${{ github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.python == 'true' }}
+      requirements: ${{ github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.requirements == 'true' }}
+      shell: ${{ github.event_name == 'push' || steps.filter.outputs.shell == 'true' }}
+      markdown: ${{ github.event_name == 'push' || steps.filter.outputs.markdown == 'true' }}
+      workflows: ${{ github.event_name == 'push' || steps.filter.outputs.workflows == 'true' }}
       liveness: ${{ steps.filter.outputs.liveness == 'true' }}
       sweep_plan_pins: ${{ steps.filter.outputs.sweep_plan_pins == 'true' }}
       reviewer: ${{ steps.filter.outputs.reviewer == 'true' }}
@@ -198,7 +211,7 @@ jobs:
       # CPython patch release that image carries -- is environment, not code,
       # and environment drift is caught by design elsewhere: the merge-time
       # push on main always runs the full matrix (push runs never consult
-      # this marker), and the schedule and workflow_dispatch runs never skip
+      # this marker, and no path filter skips a job on them), and the schedule and workflow_dispatch runs never skip
       # at all. Same tree is same code: the previous green on it is evidence
       # enough for this one. The marker records that green (in `gate`, on a
       # real success only) and the gated jobs consume it through their
@@ -496,8 +509,8 @@ jobs:
       # other PR targeting it. So a PR-side hit is always "this PR's own
       # earlier run went green on this exact tree and shape"; cross-PR marker
       # reuse is structurally impossible. Pushes to main never consult the
-      # marker at all: a merge-time push always runs the full matrix (see the
-      # tree-hash block above), which also keeps the honest anchor eval-run
+      # marker at all: a merge-time push always runs the full matrix, path
+      # filters included (see the tree-hash block above), which also keeps the honest anchor eval-run
       # -- deselected on the PR arm of `reviewer-tests`, run whole on the
       # push arm -- paid where merges land, never skipped by a PR-shaped
       # green. The `pr-` key prefix stays even with push out of the
@@ -623,7 +636,7 @@ jobs:
       - name: dependency vulnerability audit
         # Also runs on the weekly `schedule` trigger above (#379), independent
         # of the path filter, so a CVE against an unchanged pin doesn't wait
-        # for the next python/requirements-touching push to be caught. (The
+        # for the next push or python/requirements-touching PR. (The
         # schedule forcing lives in the `changes` job's outputs -- see that
         # job's comment; on the weekly scheduled audit those outputs are
         # true, so this step runs. The daily liveness schedule skips this
