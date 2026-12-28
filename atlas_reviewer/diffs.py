@@ -335,7 +335,12 @@ class PathRanks:
     def applies(self) -> bool:
         """Whether any key is set: an absent or all-default read re-ranks
         nothing and is recorded nowhere."""
-        return bool(self.include or self.exclude or self.generated)
+        return bool(self.include or self.deprioritizes)
+
+    @property
+    def deprioritizes(self) -> bool:
+        """Whether a key that ranks files last is set."""
+        return bool(self.exclude or self.generated)
 
 
 # The path shapes the `review_generated_files: deprioritize` setting ranks
@@ -436,15 +441,13 @@ def rerank_note(
         return ""
     files = tuple(files)
     front, middle, back = _rank_groups(files, ranks)
-    total = len(front) + len(middle) + len(back)
-    back_keys_set = bool(ranks.exclude or ranks.generated)
     sentences = []
     if ranks.include:
         sentences.append(
             _include_sentence(files, ranks, front, middle, back, scrub=scrub)
         )
-    if back_keys_set:
-        sentences.append(_back_sentence(ranks, back, total, scrub=scrub))
+    if ranks.deprioritizes:
+        sentences.append(_back_sentence(ranks, back, len(files), scrub=scrub))
     return (
         "The reviewed repo's merge-base REVIEW.md re-ranked this review's "
         "changed files (ordering only: no file was dropped from review): "
@@ -462,7 +465,7 @@ def _include_sentence(
     scrub: Callable[[str], str],
 ) -> str:
     """What `review_path_include:` did to the order."""
-    total = len(front) + len(middle) + len(back)
+    total = len(files)
     if not front:
         # The front group is empty for two different reasons, and the
         # note must not mistake one for the other: no pattern matched,
@@ -486,7 +489,7 @@ def _include_sentence(
             f"review_path_include: ranked all {total} file(s) first; "
             "nothing ranks behind them"
         )
-    if not (ranks.exclude or ranks.generated):
+    if not ranks.deprioritizes:
         # Include alone: everything not matching is the set it
         # deprioritized, and the note names it.
         return (
