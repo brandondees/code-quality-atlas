@@ -217,6 +217,8 @@ def test_the_token_rides_the_environment_and_never_the_command_line(tmp_path):
     # environment -- and the prompt pin is set, so a credential prompt
     # can never hang the fetch until its timeout.
     monkey.setenv("ATLAS_CONTROLLER_SECRET", "do-not-leak")
+    # TLS checking stays on for the fetch that carries the token (issue #1387).
+    monkey.setenv("GIT_SSL_NO_VERIFY", "1")
     try:
         bundle = bundle_from_repository(
             str(origin),
@@ -232,6 +234,7 @@ def test_the_token_rides_the_environment_and_never_the_command_line(tmp_path):
     for argv, env in seen:
         assert "secret-installation-token" not in " ".join(argv)
         assert "ATLAS_CONTROLLER_SECRET" not in env
+        assert "GIT_SSL_NO_VERIFY" not in env
         assert env["GIT_TERMINAL_PROMPT"] == "0"
         assert "PATH" in env
     fetch = next(env for argv, env in seen if "fetch" in argv)

@@ -37,6 +37,7 @@ from atlas_reviewer.telemetry import Event
 from atlas_reviewer.tool_model import _turn
 from atlas_reviewer.tracing import (
     export_plan,
+    header_values,
     limit_label,
     memory_trace,
 )
@@ -782,6 +783,50 @@ def test_a_bad_endpoint_or_header_name_is_refused_without_echoing_it():
             }
         )
     assert SECRET not in str(caught.value)
+
+
+def test_a_header_value_is_percent_decoded_and_scrubbed_in_both_forms():
+    """Issue #1387: the collector refused `Bearer%20abc` sent as it stands."""
+    env = {
+        "ATLAS_OTEL_ENDPOINT": "https://phoenix.internal",
+        "ATLAS_OTEL_HEADERS": "Authorization=Bearer%20abc%3Ddefghij,x-list=a%2Cb+c",
+    }
+    plan = export_plan(env)
+    assert plan is not None
+    assert plan.headers == {
+        "Authorization": "Bearer abc=defghij",
+        "x-list": "a,b+c",
+    }
+    held = header_values(env)
+    assert "Bearer abc=defghij" in held
+    assert "abc=defghij" in held
+    assert "Bearer%20abc%3Ddefghij" in held
+
+
+@pytest.mark.parametrize("code", ["%0D%0A", "%0a", "%FF", "%E2%82%AC"])
+def test_a_header_value_that_cannot_be_sent_is_refused_without_echoing_it(code):
+    """The HTTP client's own refusal prints the whole value."""
+    env = {
+        "ATLAS_OTEL_ENDPOINT": "https://phoenix.internal",
+        "ATLAS_OTEL_HEADERS": f"X-Api-Key={SECRET}{code}x",
+    }
+    with pytest.raises(ValueError, match="cannot be sent") as caught:
+        export_plan(env)
+    assert SECRET not in str(caught.value)
+
+
+@pytest.mark.parametrize("space", ["%20", "%09", "%0A", "%C2%A0"])
+def test_whitespace_around_a_decoded_header_value_is_dropped(space):
+    """`requests` refuses a value that starts with whitespace, and its error,
+    which the exporter logs, prints the whole value."""
+    env = {
+        "ATLAS_OTEL_ENDPOINT": "https://phoenix.internal",
+        "ATLAS_OTEL_HEADERS": f"X-Api-Key={space}{SECRET}{space}",
+    }
+    plan = export_plan(env)
+    assert plan is not None
+    assert plan.headers == {"X-Api-Key": SECRET}
+    assert SECRET in header_values(env)
 
 
 def test_trace_from_env_hands_the_endpoint_to_the_exporter(monkeypatch):

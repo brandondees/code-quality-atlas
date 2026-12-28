@@ -771,6 +771,17 @@ def test_a_damaged_slow_command_list_reads_as_absent_and_keeps_the_record(damage
     assert parsed.grounding_ran == ()
 
 
+@pytest.mark.parametrize("name", ["decisions", "attributions"])
+@pytest.mark.parametrize("damage", [[1], "text", None])
+def test_a_damaged_decision_or_attribution_list_keeps_the_record(name, damage):
+    """Issue #1387: one damaged optional list lost the round's findings."""
+    data = {**_dump(record(decisions=("d",), attributions=("a",))), name: damage}
+    parsed = _parse(json.dumps(data))
+    assert parsed is not None
+    assert parsed.findings == record().findings
+    assert getattr(parsed, name) == ()
+
+
 def test_a_record_cut_to_fit_keeps_its_slow_commands():
     big = record(
         findings=tuple("L1 major x.py:1 " + "y" * 400 for _ in range(40)),

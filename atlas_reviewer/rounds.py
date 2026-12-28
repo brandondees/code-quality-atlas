@@ -575,16 +575,9 @@ def _parse(line: str) -> RoundRecord | None:
     stop = data.get("limit_stop", "")
     if not isinstance(stop, str):
         return None
-    decisions = data.get("decisions", [])
-    if not isinstance(decisions, list) or not all(
-        isinstance(item, str) for item in decisions
-    ):
-        return None
-    attributions = data.get("attributions", [])
-    if not isinstance(attributions, list) or not all(
-        isinstance(item, str) for item in attributions
-    ):
-        return None
+    # A damaged list of either kind reads as absent, for the reason below.
+    decisions = _strings(data.get("decisions")) or ()
+    attributions = _strings(data.get("attributions")) or ()
     # `clean_lenses` absent reads as None (a record from before the
     # field); present-but-malformed reads as absent too, falling back to
     # the lens list, because refusing the whole record over a damaged
@@ -630,8 +623,8 @@ def _parse(line: str) -> RoundRecord | None:
         data["context_partial"],
         omitted,
         stop,
-        tuple(decisions),
-        tuple(attributions),
+        decisions,
+        attributions,
         clean_lenses,
         digest,
         slow,
