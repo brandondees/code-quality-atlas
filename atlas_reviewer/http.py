@@ -52,12 +52,16 @@ def usable_key(raw: str) -> str:
     return key
 
 
+UNSENDABLE = re.compile(r"[\r\n\u0100-\U0010ffff]")
+"""A character that `http.client` refuses in a header value."""
+
+
 def check_headers(method: str, url: str, headers: Mapping[str, str]) -> None:
     """Refuse a header `http.client` would refuse, before anything is sent
     and in fixed text: its own error prints the whole value, which can be a
     key (issue #1388)."""
     for value in headers.values():
-        if re.search(r"[\r\n\u0100-\U0010ffff]", value):
+        if UNSENDABLE.search(value):
             raise BoundaryError(
                 f"{method} {safe_url(url)} failed: a request header could not be built"
             )

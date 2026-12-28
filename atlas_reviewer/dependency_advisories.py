@@ -38,6 +38,11 @@ Files read (added lines only; a removed line pins nothing new):
 * crates.io: `Cargo.lock`;
 * RubyGems: `Gemfile.lock` (`    name (version)` under `specs:`).
 
+A gem whose `GEM` section does not show rubygems.org as its only source, and
+a poetry or pdm package whose block the hunk cuts or that lists no hashed
+file, is `held`: it may be a private package, so its name is never sent, and
+the note names it as not checked.
+
 `ATLAS_DEPENDENCY_ADVISORIES=0` turns it off; anything else leaves it on.
 """
 
@@ -51,6 +56,7 @@ from dataclasses import dataclass
 
 from atlas_reviewer.diffs import HUNK_HEADER, is_requirements_file, split_files
 from atlas_reviewer.http import StreamingTransport, StreamWindow
+from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 
@@ -62,6 +68,8 @@ MAX_PACKAGES = 200
 """Pinned versions sent in the batch query; the rest are named, not checked."""
 MAX_DETAILS = 15
 """Affected packages whose advisories are fetched in full."""
+MAX_HELD_NAMED = 10
+"""Held pins the note names; the rest are counted."""
 CALL_TIMEOUT_S = 5.0
 DEADLINE_S = 20.0
 WALL_S = 30.0
@@ -116,15 +124,23 @@ _HASHED = re.compile(r'hash\s*=\s*"sha256:')
 _FOREIGN = re.compile(r"^(?:\[package\.source\]|(?:url|path|git|editable)\s*=)")
 """poetry.lock's `[package.source]` table, or pdm.lock's own `url`, `path`,
 `git` or `editable` key: a package from somewhere other than the index."""
+_OTHER_SERVER = re.compile(r'\burl\s*=\s*"(?!https://files\.pythonhosted\.org/)')
+"""On a hashed file's line: `pdm lock --static-urls` writes the file's
+address, and this one is not PyPI's."""
 _NEXT_PACKAGE = re.compile(r"^\[\[package\]\]|^\[metadata\]")
 _NPM_PUBLIC = re.compile(
     r'^\s*"resolved"\s*:\s*"https://registry\.(?:npmjs\.org|yarnpkg\.com)/'
 )
+_NPM_NAME = re.compile(r'^\s*"name"\s*:\s*"([^"]+)"')
 _NPM_VERSION = re.compile(r'^\s*"version"\s*:\s*"([^"]+)"')
 _GO_REQUIRE = re.compile(
     r"^\s*(?:require\s+)?([a-zA-Z0-9.-]+\.[a-z]{2,}/\S+)\s+(v\d+\.\d+\.\d+\S*)"
 )
-_GEM = re.compile(r"^    ([A-Za-z0-9._-]+) \(([0-9][^)\s]*)\)\s*$")
+_GEM = re.compile(r"^    ([A-Za-z0-9._-]+) \(([0-9][^)\s-]*)(?:-[^)\s]*)?\)\s*$")
+"""One gem's spec line. Bundler writes a native gem's platform after the
+version (`1.18.9-x86_64-linux-gnu`), and it is no part of the version."""
+_GEM_REMOTE = re.compile(r"^  remote: (.*)$")
+_GEM_PUBLIC = re.compile(r"https://rubygems\.org/?")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -135,13 +151,16 @@ def enabled(env: Mapping[str, str]) -> bool:
 
 @dataclass(frozen=True)
 class Pinned:
-    """A package version an added diff line pins, at its new-side line."""
+    """A package version an added diff line pins, at its new-side line.
+    `held`: the diff does not show that it comes from the public registry,
+    so its name is never sent, and the note says that it was not checked."""
 
     ecosystem: str
     name: str
     version: str
     path: str
     line: int
+    held: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,14 +202,17 @@ def _ecosystem(path: str) -> str | None:
 
 def pinned_versions(diff: str) -> tuple[Pinned, ...]:
     """Every package version the diff's added lines pin, in diff order,
-    each (ecosystem, name, version) once."""
+    each (ecosystem, name, version) once. One that any file shows to be
+    public is not held."""
     seen: dict[tuple[str, str, str], Pinned] = {}
     for f in split_files(diff):
         ecosystem = _ecosystem(f.path)
         if ecosystem is None:
             continue
         for pin in _file_pins(f.path, ecosystem, f.text):
-            seen.setdefault((pin.ecosystem, _norm(pin), pin.version), pin)
+            key = (pin.ecosystem, _norm(pin), pin.version)
+            if key not in seen or (seen[key].held and not pin.held):
+                seen[key] = pin
     return tuple(seen.values())
 
 
@@ -225,12 +247,13 @@ def _norm(pin: Pinned, name: str | None = None) -> str:
 
 def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
     lines = _new_side(text)
+    held: list[tuple[str, str, int]] = []
     if ecosystem == "Go":
         found = _go_pins(lines)
     elif is_requirements_file(path):
         found = _requirement_pins(lines)
     elif ecosystem == "RubyGems":
-        found = _gem_pins(lines)
+        found, held = _gem_pins(lines)
     elif ecosystem == "npm":
         found = _npm_pins(lines)
     elif (name := path.rsplit("/", 1)[-1]) in _PUBLIC_SOURCE:
@@ -238,8 +261,11 @@ def _file_pins(path: str, ecosystem: str, text: str) -> list[Pinned]:
         found = _toml_pins(lines, _PUBLIC_SOURCE[name])
     else:
         # poetry.lock and pdm.lock name the index by leaving the source out.
-        found = _whole_block_pins(lines)
-    return [Pinned(ecosystem, name, version, path, n) for name, version, n in found]
+        found, held = _whole_block_pins(lines, _is_whole_file(text, lines))
+    return [Pinned(ecosystem, name, version, path, n) for name, version, n in found] + [
+        Pinned(ecosystem, name, version, path, n, held=True)
+        for name, version, n in held
+    ]
 
 
 def _requirement_pins(
@@ -279,27 +305,46 @@ def _requirement_pins(
     return out
 
 
-def _gem_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
+def _gem_pins(
+    lines: list[tuple[bool, str, int]],
+) -> tuple[list[tuple[str, str, int]], list[tuple[str, str, int]]]:
     """Gemfile.lock specs under its `GEM` section only, not `GIT`, `PATH`
-    or `PLUGIN SOURCE` ones. The section is the column-0 heading above
-    the line: a visible one, else the heading git names after a hunk's
-    `@@` (its default funcname is the last such line). A hunk with
-    neither is skipped."""
-    out: list[tuple[str, str, int]] = []
+    or `PLUGIN SOURCE` ones: those shown to come from rubygems.org, then
+    the held ones. The section is the column-0 heading above the line: a
+    visible one, else the heading git names after a hunk's `@@` (its
+    default funcname is the last such line). A hunk with neither is
+    skipped. A section can list several sources, one `remote:` line each
+    under its heading, and does not say which one a spec comes from, so
+    its specs are sent only when all of those lines are in view and each
+    is rubygems.org."""
+    public: list[tuple[str, str, int]] = []
+    held: list[tuple[str, str, int]] = []
     section = ""
+    from_top = False
+    # Whether each source line of the section so far is rubygems.org.
+    remotes: set[bool] = set()
     for added, line, n in lines:
         if n == 0 or (line[:1].isalpha() and line == line.strip()):
-            section = line
-        elif section == "GEM" and added and (m := _GEM.match(line)):
-            out.append((m.group(1), m.group(2), n))
-    return out
+            section, from_top, remotes = line, n > 0, set()
+            continue
+        # A hunk that starts at line 2 has the heading right above it.
+        from_top = from_top or n == 2
+        if section != "GEM":
+            continue
+        if m := _GEM_REMOTE.match(line):
+            remotes.add(_GEM_PUBLIC.fullmatch(m.group(1)) is not None)
+        elif added and (m := _GEM.match(line)):
+            shown = from_top and remotes == {True}
+            (public if shown else held).append((m.group(1), m.group(2), n))
+    return public, held
 
 
 def _npm_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
     """package-lock's pins: the package a `node_modules/<name>` key line
     names (context or added, since a bump adds only the version line) and
     the version an added line under it sets, kept only when the entry's
-    `resolved` URL is the public npm registry. Any other object key -- the
+    `resolved` URL is the public npm registry. An alias's entry holds the
+    real package's name as its own `"name"`. Any other object key -- the
     root `""`, a workspace's own `packages/x` -- ends the current package,
     so a local, git or private-registry package is never sent."""
     out: list[tuple[str, str, int]] = []
@@ -319,6 +364,8 @@ def _npm_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
             current, public = (m.group(1) if m else ""), False
         elif _NPM_PUBLIC.match(line):
             public = True
+        elif current and (m := _NPM_NAME.match(line)):
+            current = m.group(1)
         elif added and current and (m := _NPM_VERSION.match(line)):
             pending.append((current, m.group(1), n))
     flush()
@@ -358,54 +405,77 @@ def _toml_pins(
     return out
 
 
+def _is_whole_file(text: str, lines: list[tuple[bool, str, int]]) -> bool:
+    """Whether the hunk is a new file's (`@@ -0,0 +1,N @@`) with all of its
+    N lines, so that the last one is the file's."""
+    header = next(filter(None, map(HUNK_HEADER.match, text.split("\n"))), None)
+    return (
+        header is not None
+        and header["old"] == header["old_count"] == "0"
+        and sum(added for added, _, _ in lines) == int(header["new_count"] or 1)
+    )
+
+
 def _whole_block_pins(
-    lines: list[tuple[bool, str, int]],
-) -> list[tuple[str, str, int]]:
-    """poetry.lock and pdm.lock pins. These name a registry package by
-    omission (no `[package.source]` table, no `url`/`path`/`git` key), and
-    a URL or file package can list hashed files too, so a package is sent
-    only when its whole block is in the hunk: from its `name` line to the
-    next `[[package]]` or `[metadata]` header, with a hashed file and no
-    foreign source. A hunk that cuts the block sends nothing for it."""
-    out: list[tuple[str, str, int]] = []
+    lines: list[tuple[bool, str, int]], whole_file: bool
+) -> tuple[list[tuple[str, str, int]], list[tuple[str, str, int]]]:
+    """poetry.lock and pdm.lock pins: those to send, then the held ones.
+    These files name a registry package by omission (no `[package.source]`
+    table, no `url`/`path`/`git` key), and a URL or file package can list
+    hashed files too, so a package is sent only when its whole block is in
+    the hunk: from its `[[package]]` header to the next `[[package]]` or
+    `[metadata]` header, or to the end of a new file, with a hashed file
+    and no foreign source. One whose block the hunk cuts, or that lists no
+    hashed file, is held, unless the part in view shows a foreign source.
+    pdm.lock names a private index only in the file addresses that
+    `--static-urls` adds, so without them its package is sent (D1321)."""
+    public: list[tuple[str, str, int]] = []
+    held: list[tuple[str, str, int]] = []
     pending: list[tuple[str, str, int]] = []
     current = ""
-    hashed = foreign = False
+    opened = hashed = foreign = False
+
+    def end(whole: bool) -> None:
+        nonlocal current, opened, hashed, foreign
+        if not foreign:
+            (public if opened and whole and hashed else held).extend(pending)
+        pending.clear()
+        # TOML keys have no order: a source above the `name` line counts too.
+        current = ""
+        opened = hashed = foreign = False
+
     for added, raw, n in lines:
         line = raw.strip()
         if n == 0:
-            pending.clear()
-            current = ""
+            end(whole=False)
         elif _NEXT_PACKAGE.match(line):
-            if current and hashed and not foreign:
-                out.extend(pending)
-            pending.clear()
-            current = ""
+            end(whole=True)
+            opened = True
         elif _FOREIGN.match(line):
             foreign = True
         elif _HASHED.search(line):
             hashed = True
+            foreign = foreign or _OTHER_SERVER.search(line) is not None
         elif (m := _TOML_NAME.match(line)) and not current:
-            pending.clear()
-            current, hashed, foreign = m.group(1), False, False
+            current = m.group(1)
         elif added and current and (m := _TOML_VERSION.match(line)):
             pending.append((current, m.group(1), n))
-    return out
+    end(whole=whole_file)
+    return public, held
 
 
 def _go_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
-    """go.mod's required versions. A tab-indented line outside a known
-    block is a require-block line whose `require (` opener sat above the
-    hunk's context; `replace` and `exclude` lines pin nothing built."""
+    """go.mod's required versions. The block a hunk starts in is the
+    opener git names after its `@@`; a tab-indented line with no known
+    block is taken as a require-block line. `replace` and `exclude` lines
+    pin nothing built."""
     out: list[tuple[str, str, int]] = []
     block = ""
     for added, line, n in lines:
         stripped = line.strip()
         opener = re.match(r"^(\w+)\s*\($", stripped)
-        if n == 0 or stripped == ")":
-            block = ""
-        elif opener:
-            block = opener.group(1)
+        if n == 0 or stripped == ")" or opener:
+            block = opener.group(1) if opener else ""
         elif added and "=>" not in line and (m := _GO_REQUIRE.match(line)):
             in_require = block == "require" or (block == "" and line.startswith("\t"))
             if in_require or stripped.startswith("require "):
@@ -455,6 +525,8 @@ def lookup_bounded(
     post: Post,
     monotonic: Callable[[], float],
     wall_s: float = WALL_S,
+    *,
+    scrub: Callable[[str], str],
 ) -> Lookup:
     """`lookup` held to `wall_s` of elapsed time, a backstop above what
     `transport_post` and `DEADLINE_S` already bound (`DEADLINE_S` plus one
@@ -465,8 +537,15 @@ def lookup_bounded(
     if not pins:
         return Lookup((), 0)
     result: list[Lookup] = []
+
+    def run() -> None:
+        try:
+            result.append(lookup(pins, post, monotonic, scrub=scrub))
+        except Exception as exc:  # noqa: BLE001 -- a crash is a note too
+            result.append(Lookup((), 0, _failed(pins, exc, scrub)))
+
     worker = threading.Thread(
-        target=lambda: result.append(lookup(pins, post, monotonic)),
+        target=run,
         name="osv-advisory-lookup",
         daemon=True,
     )
@@ -477,33 +556,37 @@ def lookup_bounded(
     return Lookup(
         (),
         0,
-        f"Dependency advisory lookup (OSV) did not finish within {wall_s:.0f} "
-        f"seconds; the {len(pins)} package version(s) this change pins were "
-        "not checked for known advisories.",
+        _none_checked(pins, f"did not finish within {wall_s:.0f} seconds", scrub),
     )
 
 
 def lookup(
-    pins: Sequence[Pinned], post: Post, monotonic: Callable[[], float]
+    pins: Sequence[Pinned],
+    post: Post,
+    monotonic: Callable[[], float],
+    *,
+    scrub: Callable[[str], str],
 ) -> Lookup:
     """The advisories OSV holds for `pins`. Never raises for a network or
     reply problem: the lookup stops and the note names what went
-    unchecked."""
+    unchecked. `scrub` cleans the held names before the note quotes them."""
     if not pins:
         return Lookup((), 0)
     started = monotonic()
-    sent = tuple(pins[:MAX_PACKAGES])
-    cut = len(pins) - len(sent)
-    notes: list[str] = []
+    held = [p for p in pins if p.held]
+    public = [p for p in pins if not p.held]
+    sent = tuple(public[:MAX_PACKAGES])
+    cut = len(public) - len(sent)
+    notes = [_held_note(held, scrub)] if held else []
     if cut:
         notes.append(
-            f"{cut} of {len(pins)} pinned package versions were past the "
+            f"{cut} of {len(public)} pinned package versions were past the "
             f"{MAX_PACKAGES}-package bound and not checked."
         )
     try:
-        affected = _batch(sent, post)
+        affected = _batch(sent, post) if sent else []
     except _REPLY_ERRORS as exc:
-        return Lookup((), 0, _failed(len(pins), exc))
+        return Lookup((), 0, _failed(pins, exc, scrub))
     found: list[Advisory] = []
     for fetched, pin in enumerate(affected):
         if fetched >= MAX_DETAILS:
@@ -546,12 +629,33 @@ def lookup(
     return Lookup(tuple(found), len(sent), note)
 
 
-def _failed(count: int, exc: Exception) -> str:
-    return (
-        f"Dependency advisory lookup (OSV) failed ({_reason(exc)}); the "
-        f"{count} package version(s) this change pins were not checked for "
-        "known advisories."
+def _held_note(held: Sequence[Pinned], scrub: Callable[[str], str]) -> str:
+    named = ", ".join(
+        quote_untrusted(_pin(p), scrub=scrub) for p in held[:MAX_HELD_NAMED]
     )
+    if len(held) > MAX_HELD_NAMED:
+        named += f" (+{len(held) - MAX_HELD_NAMED} more)"
+    return (
+        f"{len(held)} pinned package version(s) were not checked, because the "
+        f"diff does not show that they come from the public registry: {named}."
+    )
+
+
+def _failed(pins: Sequence[Pinned], exc: Exception, scrub: Callable[[str], str]) -> str:
+    return _none_checked(pins, f"failed ({_reason(exc)})", scrub)
+
+
+def _none_checked(
+    pins: Sequence[Pinned], cause: str, scrub: Callable[[str], str]
+) -> str:
+    """The note of a lookup that ended before it checked any pin. The held
+    pins would never have been sent, so they are named with their own reason."""
+    held = [p for p in pins if p.held]
+    note = (
+        f"Dependency advisory lookup (OSV) {cause}; the {len(pins) - len(held)} "
+        "package version(s) this change pins were not checked for known advisories."
+    )
+    return f"{note} Another {_held_note(held, scrub)}" if held else note
 
 
 def _reason(exc: Exception) -> str:

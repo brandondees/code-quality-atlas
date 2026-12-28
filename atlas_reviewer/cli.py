@@ -1771,6 +1771,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             diff,
             _advisory_post(args, env, config.model_tier.dependency_advisories),
             telemetry,
+            scrub=scrub,
         )
 
         def run_picker() -> str:
@@ -2467,7 +2468,11 @@ def _advisory_post(
 
 
 def _advisories(
-    diff: str, post: AdvisoryPost | None, telemetry: Telemetry
+    diff: str,
+    post: AdvisoryPost | None,
+    telemetry: Telemetry,
+    *,
+    scrub: Callable[[str], str],
 ) -> AdvisoryLookup:
     """The advisories for the versions the diff pins. Never raises for a
     lookup problem: `lookup` turns each into the note it returns."""
@@ -2475,7 +2480,7 @@ def _advisories(
     if not pins or post is None:
         return AdvisoryLookup((), 0)
     started = time.monotonic()
-    found = advisory_lookup(pins, post, time.monotonic)
+    found = advisory_lookup(pins, post, time.monotonic, scrub=scrub)
     telemetry.record(
         "dependency advisories",
         "looked up",
