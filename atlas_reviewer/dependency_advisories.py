@@ -128,6 +128,7 @@ _NEXT_PACKAGE = re.compile(r"^\[\[package\]\]|^\[metadata\]")
 _NPM_PUBLIC = re.compile(
     r'^\s*"resolved"\s*:\s*"https://registry\.(?:npmjs\.org|yarnpkg\.com)/'
 )
+_NPM_NAME = re.compile(r'^\s*"name"\s*:\s*"([^"]+)"')
 _NPM_VERSION = re.compile(r'^\s*"version"\s*:\s*"([^"]+)"')
 _GO_REQUIRE = re.compile(
     r"^\s*(?:require\s+)?([a-zA-Z0-9.-]+\.[a-z]{2,}/\S+)\s+(v\d+\.\d+\.\d+\S*)"
@@ -339,7 +340,8 @@ def _npm_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
     """package-lock's pins: the package a `node_modules/<name>` key line
     names (context or added, since a bump adds only the version line) and
     the version an added line under it sets, kept only when the entry's
-    `resolved` URL is the public npm registry. Any other object key -- the
+    `resolved` URL is the public npm registry. An alias's entry holds the
+    real package's name as its own `"name"`. Any other object key -- the
     root `""`, a workspace's own `packages/x` -- ends the current package,
     so a local, git or private-registry package is never sent."""
     out: list[tuple[str, str, int]] = []
@@ -359,6 +361,8 @@ def _npm_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
             current, public = (m.group(1) if m else ""), False
         elif _NPM_PUBLIC.match(line):
             public = True
+        elif current and (m := _NPM_NAME.match(line)):
+            current = m.group(1)
         elif added and current and (m := _NPM_VERSION.match(line)):
             pending.append((current, m.group(1), n))
     flush()
@@ -454,18 +458,17 @@ def _whole_block_pins(
 
 
 def _go_pins(lines: list[tuple[bool, str, int]]) -> list[tuple[str, str, int]]:
-    """go.mod's required versions. A tab-indented line outside a known
-    block is a require-block line whose `require (` opener sat above the
-    hunk's context; `replace` and `exclude` lines pin nothing built."""
+    """go.mod's required versions. The block a hunk starts in is the
+    opener git names after its `@@`; a tab-indented line with no known
+    block is taken as a require-block line. `replace` and `exclude` lines
+    pin nothing built."""
     out: list[tuple[str, str, int]] = []
     block = ""
     for added, line, n in lines:
         stripped = line.strip()
         opener = re.match(r"^(\w+)\s*\($", stripped)
-        if n == 0 or stripped == ")":
-            block = ""
-        elif opener:
-            block = opener.group(1)
+        if n == 0 or stripped == ")" or opener:
+            block = opener.group(1) if opener else ""
         elif added and "=>" not in line and (m := _GO_REQUIRE.match(line)):
             in_require = block == "require" or (block == "" and line.startswith("\t"))
             if in_require or stripped.startswith("require "):
@@ -525,8 +528,15 @@ def lookup_bounded(
     if not pins:
         return Lookup((), 0)
     result: list[Lookup] = []
+
+    def run() -> None:
+        try:
+            result.append(lookup(pins, post, monotonic))
+        except Exception as exc:  # noqa: BLE001 -- a crash is a note too
+            result.append(Lookup((), 0, _failed(len(pins), exc)))
+
     worker = threading.Thread(
-        target=lambda: result.append(lookup(pins, post, monotonic)),
+        target=run,
         name="osv-advisory-lookup",
         daemon=True,
     )

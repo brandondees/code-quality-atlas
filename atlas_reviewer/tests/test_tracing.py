@@ -37,6 +37,7 @@ from atlas_reviewer.telemetry import Event
 from atlas_reviewer.tool_model import _turn
 from atlas_reviewer.tracing import (
     export_plan,
+    header_values,
     limit_label,
     memory_trace,
 )
@@ -781,6 +782,36 @@ def test_a_bad_endpoint_or_header_name_is_refused_without_echoing_it():
                 "ATLAS_OTEL_HEADERS": f"={SECRET}",
             }
         )
+    assert SECRET not in str(caught.value)
+
+
+def test_a_header_value_is_percent_decoded_and_scrubbed_in_both_forms():
+    """Issue #1387: the collector refused `Bearer%20abc` sent as it stands."""
+    env = {
+        "ATLAS_OTEL_ENDPOINT": "https://phoenix.internal",
+        "ATLAS_OTEL_HEADERS": "Authorization=Bearer%20abc%3Ddefghij,x-list=a%2Cb+c",
+    }
+    plan = export_plan(env)
+    assert plan is not None
+    assert plan.headers == {
+        "Authorization": "Bearer abc=defghij",
+        "x-list": "a,b+c",
+    }
+    held = header_values(env)
+    assert "Bearer abc=defghij" in held
+    assert "abc=defghij" in held
+    assert "Bearer%20abc%3Ddefghij" in held
+
+
+@pytest.mark.parametrize("code", ["%0D%0A", "%0a", "%FF", "%E2%82%AC"])
+def test_a_header_value_that_cannot_be_sent_is_refused_without_echoing_it(code):
+    """The HTTP client's own refusal prints the whole value."""
+    env = {
+        "ATLAS_OTEL_ENDPOINT": "https://phoenix.internal",
+        "ATLAS_OTEL_HEADERS": f"X-Api-Key={SECRET}{code}x",
+    }
+    with pytest.raises(ValueError, match="cannot be sent") as caught:
+        export_plan(env)
     assert SECRET not in str(caught.value)
 
 

@@ -343,6 +343,41 @@ def test_go_mod_reads_require_lines_and_skips_replace():
     ]
 
 
+@pytest.mark.parametrize("block", ["exclude", "replace", "retract"])
+def test_go_mod_reads_the_block_from_the_hunk_heading(block):
+    """Issue #1387: an excluded version is often the known-bad one, and it
+    was reported as required when `exclude (` stood above the hunk."""
+    diff = _diff(
+        "go.mod",
+        f"@@ -30,2 +30,3 @@ {block} (\n \tgithub.com/a/b v1.0.0\n"
+        "+\tgithub.com/evil/x v1.2.3\n"
+        "@@ -60,2 +61,3 @@ require (\n \tgithub.com/c/d v1.0.0\n"
+        "+\tgithub.com/e/f v1.2.3\n",
+    )
+    assert [pin[1] for pin in _pins(diff)] == ["github.com/e/f"]
+
+
+def test_package_lock_looks_an_alias_up_under_its_real_name():
+    """Issue #1387: npm writes the real name as the entry's `name`."""
+    resolved = '"resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"'
+    diff = _diff(
+        "package-lock.json",
+        "@@ -9,6 +9,6 @@\n"
+        '     "node_modules/my-alias": {\n'
+        '       "name": "lodash",\n'
+        '-      "version": "4.17.21",\n'
+        '+      "version": "4.17.20",\n'
+        f"+      {resolved},\n"
+        '     "node_modules/plain": {\n'
+        '+      "version": "1.0.0",\n'
+        f"+      {resolved},\n",
+    )
+    assert [pin[1:3] for pin in _pins(diff)] == [
+        ("lodash", "4.17.20"),
+        ("plain", "1.0.0"),
+    ]
+
+
 def test_package_lock_any_other_key_ends_the_current_package():
     """A workspace's own `packages/x` entry is a local package: its version
     is not the previous `node_modules/x` link entry's."""
@@ -721,6 +756,21 @@ def test_a_lookup_past_its_wall_is_a_note_and_the_review_goes_on():
         "package version(s) this change pins were not checked for known advisories.",
     )
     assert da.lookup_bounded((), stuck, _clock()) == da.Lookup((), 0)
+
+
+def test_a_lookup_that_crashes_says_so_and_not_that_it_timed_out():
+    """Issue #1387: a reply nested too deep raises RecursionError."""
+
+    def crash(url: str, body: bytes, timeout_s: float) -> bytes:
+        raise RecursionError("deep")
+
+    found = da.lookup_bounded((PIN,), crash, _clock())
+    assert found == da.Lookup(
+        (),
+        0,
+        "Dependency advisory lookup (OSV) failed (RecursionError); the 1 package "
+        "version(s) this change pins were not checked for known advisories.",
+    )
 
 
 def test_a_lookup_within_its_wall_returns_its_result():
