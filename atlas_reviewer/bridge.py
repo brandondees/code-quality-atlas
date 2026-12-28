@@ -9,7 +9,7 @@ is validated first (`bridge_args`); an invalid call never runs. A valid
 git call becomes a fixed git argv, every value shell-quoted, run through
 the runner's one exec wrapper under `timeout` and a file-size limit. The
 two execution tools run the staged HEAD tree's pytest on a fresh
-disposable copy of that tree (`stage_copy_steps`), the argv built by the
+disposable copy of that tree (`stage_copy`), the argv built by the
 bridge: the model names a test selector or a mutant spec -- a path, a
 line and one closed-set operator -- never a shell string. Output
 comes back base64-encoded, so neither the exec framing nor in-band text
@@ -84,12 +84,12 @@ from atlas_reviewer.bridge_staging import (
     quote,
     restage_stale,
     stage,
-    stage_copy_steps,
+    stage_copy,
     stage_script,
     upload_history_bundle,
     withhold_for_setup,
 )
-from atlas_reviewer.diffs import risk_tier, split_files
+from atlas_reviewer.diffs import HUNK_HEADER, risk_tier, split_files
 from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
 from atlas_reviewer.env_paths import (
     OUTPUT_COLLISION_EXIT,
@@ -224,7 +224,6 @@ _SUMMARY_TOKENS = re.compile(rf"(\d+) ({_LABEL})")
 _PLURAL = {"error": "errors", "warning": "warnings"}
 _DIGIT = re.compile(r"\d+", re.ASCII)
 _MUT_COMMIT = re.compile(r"[0-9a-f]{40}")
-_HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _PLAIN_PATH = re.compile(r"[\x21-\x7e]+")
 _CONTINUATION = bytes(range(0x80, 0xC0))
 
@@ -586,7 +585,7 @@ def bash_script(
     return "\n".join(
         (
             f"cd {root}",
-            *stage_copy_steps(
+            stage_copy(
                 staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
             ),
             *((link,) if link else ()),
@@ -1552,17 +1551,6 @@ def _local_grep(
     return _local_reply(code, shown, len(text), text.count(b"\n"))
 
 
-def _capped_nul_records(text: bytes, limits: ToolLimits) -> bytes:
-    """The `head -z -n <max_lines> | head -c <max_bytes>` cut of a
-    NUL-terminated record stream (`list_files`'s shape: one name per
-    NUL-terminated record)."""
-    if limits.max_lines is not None:
-        positions = [i for i, byte in enumerate(text) if byte == 0]
-        if len(positions) >= limits.max_lines:
-            text = text[: positions[limits.max_lines - 1] + 1]
-    return _shown_bytes(text, limits.max_bytes)
-
-
 def _local_list(
     files: Mapping[str, bytes],
     call: Call,
@@ -1598,7 +1586,7 @@ def run_test_script(
     staged: Staged, call: Call, limits: ToolLimits, argv: str | None = None
 ) -> str:
     """One exec for `run_tests` (D80): a fresh disposable copy of the
-    head tree staged from the repository's objects (`stage_copy_steps` --
+    head tree staged from the repository's objects (`stage_copy` --
     its exit is framed as its own STAGE block, so a copy that could not
     be built is a staging failure, never a test result), one bounded
     pytest process in it, its output captured and shown from the end (the
@@ -1638,7 +1626,7 @@ def run_test_script(
     return "\n".join(
         (
             f"cd {root}",
-            *stage_copy_steps(
+            stage_copy(
                 staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
             ),
             *((link,) if link else ()),
@@ -1694,7 +1682,7 @@ def run_probe_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
     return "\n".join(
         (
             f"cd {root}",
-            *stage_copy_steps(
+            stage_copy(
                 staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
             ),
             "stage=$?",
@@ -1780,7 +1768,7 @@ def mutate_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
         (
             f"cd {root}",
             f"export {' '.join(GIT_ENV)} PYTHONDONTWRITEBYTECODE=1",
-            *stage_copy_steps(
+            stage_copy(
                 staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
             ),
             "stage=$?",
@@ -1791,7 +1779,7 @@ def mutate_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
             # first copy was built: a staging failure skips the run it
             # would serve (F4), and a failed re-stage skips the mutation
             # it would serve.
-            *stage_copy_steps(
+            stage_copy(
                 staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
             ),
             "  stage=$?",
@@ -1918,9 +1906,10 @@ def restage_script(
         assert staged.shim_python is not None
         steps += [
             'if [ "$staged" = 0 ]; then',
-            *stage_copy_steps(
+            stage_copy(
                 staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
-            ),
+            )
+            + " && \\",
             (
                 f"  ( cd {quote(staged.scratch)}; exec timeout -k {KILL_AFTER_S} "
                 f"{MUTATE_EDIT_TIMEOUT_S} "
@@ -2498,9 +2487,9 @@ def _diff_places(lines: Iterable[str], base_path: str, path: str) -> list[_Where
     places: list[_Where] = []
     base = head = None
     for line in lines:
-        hunk = _HUNK.match(line)
+        hunk = HUNK_HEADER.match(line)
         if hunk:
-            base, head = int(hunk.group(1)), int(hunk.group(2))
+            base, head = int(hunk["old"]), int(hunk["new"])
         place, base, head = _diff_line(line, (base_path, path), base, head, bool(hunk))
         places.append(place)
     return places
@@ -4984,7 +4973,7 @@ def sweep_baseline_script(
     #958 loss shape). The copy is built from the repository's objects and
     thrown away after its run, so nothing the tests write reaches the
     next chunk or any later call. `slot` suffixes the copy's scratch root
-    and index (`stage_copy_steps`), and the closing step removes both:
+    and index (`stage_copy`), and the closing step removes both:
     a caller that gives every exec its own slot (the bridge's sweep
     does, issue #1001) lets an exec that starts while an earlier one
     still runs in the guest build its copy under its own paths, so the
@@ -5005,7 +4994,7 @@ def sweep_baseline_script(
         (
             f"cd {root}",
             f"export {' '.join(GIT_ENV)} PYTHONDONTWRITEBYTECODE=1",
-            *stage_copy_steps(
+            stage_copy(
                 staged.root, staged.git, scratch_work, staged.commits[Rev.HEAD], slot
             ),
             "stage=$?",
@@ -5071,7 +5060,7 @@ def sweep_spec_script(
         (
             f"cd {root}",
             f"export {' '.join(GIT_ENV)} PYTHONDONTWRITEBYTECODE=1",
-            *stage_copy_steps(
+            stage_copy(
                 staged.root, staged.git, scratch_work, staged.commits[Rev.HEAD], slot
             ),
             "stage=$?",

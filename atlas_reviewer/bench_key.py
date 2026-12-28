@@ -192,3 +192,10 @@ def _parseable(instant: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def ratio(numerator: int, denominator: int) -> float | None:
+    """A benchmark report's rate, ``None`` when there is nothing to rate."""
+    if denominator == 0:
+        return None
+    return round(numerator / denominator, 4)

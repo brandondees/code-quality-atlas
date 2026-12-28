@@ -10,6 +10,7 @@ from tooling.evals import D8_MIN_SCENARIOS, EvalError, load_evals, validate_eval
 from tooling.generate_collapsed import CollapsedOverlapError, generate_collapsed
 from tooling.generate_common import primary_owners
 from tooling.generate_doc_counts import DocCountAnchorError, sync_doc_counts
+from tooling.generate_lens_list import generate_lens_list
 from tooling.generate_prepass import generate_prepass
 from tooling.generate_router import generate_router
 from tooling.generate_skill import generate_skill
@@ -116,6 +117,13 @@ def _run_generate(args: argparse.Namespace) -> int:
             return 1
         for out in collapsed:
             print(f"generated {out}")
+    plugin_roots = [Path(args.skills_root).resolve().parent]
+    if manifest.entrypoints:
+        plugin_roots.append(Path(args.collapsed_root))
+    for plugin_root in plugin_roots:
+        lens_list = generate_lens_list(manifest, plugin_root)
+        if lens_list is not None:
+            print(f"generated {lens_list}")
     # Renders the manifest's lens/diff/repo/total counts into the handful
     # of hand-authored prose files that quote them (issue #372), matching
     # the drift-checkable pattern the rest of this branch already follows.

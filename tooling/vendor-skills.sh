@@ -48,8 +48,15 @@ FORCE=0
 DRY_RUN=0
 UNINSTALL=0
 WITH_LENS_COVERAGE_HOOK=0
+# Set when the hook was asked for but refused: the skills are still finished, and
+# the run ends non-zero.
+LENS_COVERAGE_HOOK_REFUSED=0
 SUBDIR=".claude/skills"
 MARKER_NAME=".atlas-vendored"
+# Where the attribution files go when the target repo has its own under the
+# usual names (write_attribution).
+OWN_NOTICE_NAME="NOTICE-code-quality-atlas.md"
+OWN_LICENSE_NAME="LICENSE-CC-BY-4.0-code-quality-atlas"
 # Bumped only if the marker's line shape changes in a way an older reader
 # would misparse (#377) -- the per-line `[a-z0-9-]+` validation below is the
 # actual safety net for that; this is a secondary, explicit signal.
@@ -70,8 +77,8 @@ usage() {
 Usage: tooling/vendor-skills.sh <target-repo-dir> [--collapsed] [--prune] [--force] [--dry-run] [--uninstall] [--with-lens-coverage-hook]
 
 Copies skills/<name>/{SKILL.md, reference/, examples.md} (no evals/) into
-<target-repo-dir>/.claude/skills/<name>/. Run the script from inside the
-code-quality-atlas clone; pass the OTHER repo as the argument.
+<target-repo-dir>/.claude/skills/<name>/. Run the clone's script from any
+directory; pass the OTHER repo as the argument ("." for the current directory).
 
 Arguments:
   target-repo-dir   Repo to vendor the suite into (its .claude/skills/ is written)
@@ -169,6 +176,10 @@ parse_args() {
     printf 'Error: target is not a directory: %s\n' "$TARGET" >&2
     exit 1
   fi
+  # Made absolute here, before main() changes directory to the suite's root: a
+  # relative target means a folder under the caller's directory (#1553).
+  # Physical, so a symlink to the suite's own clone still compares equal to it.
+  TARGET=$(CDPATH='' cd -- "$TARGET" && pwd -P)
 }
 
 # repo_root and collect_skill_names come from lib/skills-common.sh (sourced
@@ -366,13 +377,26 @@ vendor_one() {
   return 0
 }
 
+# write_attribution always signs a notice with this phrase, so without it the
+# file was never this tool's, or someone has edited it since.
+is_our_notice() {
+  # Literal markdown backticks, not an unexpanded command substitution.
+  # shellcheck disable=SC2016
+  grep -qF 'by `tooling/vendor-skills.sh`.' "$1" 2>/dev/null
+}
+
+# The license is only ever a copy of ours, byte for byte.
+is_our_license() {
+  cmp -s "LICENSE-CC-BY-4.0" "$1"
+}
+
 # Copy the license and record in the marker that this run wrote it. A run that
 # stops before write_marker_and_summary leaves no `# source=` line, so this one
 # is how do_uninstall tells the license from a file the target repo already had
 # (#1341). The end-of-run rewrite drops it; `# source=` then says the same.
 write_license() {
-  local dest_root=$1
-  cp "LICENSE-CC-BY-4.0" "$dest_root/LICENSE-CC-BY-4.0"
+  local dest_root=$1 license_name=$2
+  cp "LICENSE-CC-BY-4.0" "$dest_root/$license_name"
   grep -q '^# license=' "$dest_root/$MARKER_NAME" 2>/dev/null ||
     printf '# license=LICENSE-CC-BY-4.0\n' >>"$dest_root/$MARKER_NAME"
 }
@@ -383,8 +407,24 @@ write_license() {
 # self-contained and doesn't depend on a live fetch from GitHub to see the
 # terms it's actually operating under (issue #1157, filed against a consumer
 # repo whose copy had only the link).
+#
+# A NOTICE.md or license that this tool did not write stays as it is (#1551),
+# whatever the marker says, as it may have been put there since the last run:
+# ours then goes beside it under a name of its own, which is also how
+# do_uninstall tells later that the plain-named file is the target repo's.
 write_attribution() {
   local dest_root=$1 sha=$2
+  local notice="$dest_root/NOTICE.md" license_name="LICENSE-CC-BY-4.0"
+  if [ -e "$dest_root/$OWN_NOTICE_NAME" ] ||
+    { [ -f "$notice" ] && ! is_our_notice "$notice"; }; then
+    printf 'Warning: %s was not written by this tool; keeping it and writing %s instead.\n' "$notice" "$OWN_NOTICE_NAME" >&2
+    notice="$dest_root/$OWN_NOTICE_NAME"
+  fi
+  if [ -e "$dest_root/$OWN_LICENSE_NAME" ] ||
+    { [ -f "$dest_root/$license_name" ] && ! is_our_license "$dest_root/$license_name"; }; then
+    printf 'Warning: %s was not written by this tool; keeping it and writing %s instead.\n' "$dest_root/$license_name" "$OWN_LICENSE_NAME" >&2
+    license_name="$OWN_LICENSE_NAME"
+  fi
   if [ "$sha" = "<self>" ]; then
     # Self-vendoring (main()'s marker_sha): there is no separate upstream
     # commit to pin a link to -- the content and this notice are written by
@@ -392,7 +432,7 @@ write_attribution() {
     # attributed. Naming a specific SHA here would be false the instant it's
     # written (#382), so this case gets its own prose instead of a formatted
     # $sha substitution.
-    cat >"$dest_root/NOTICE.md" <<EOF
+    cat >"$notice" <<EOF
 # Attribution notice
 
 The skill content in this directory was vendored from this same repository's
@@ -403,7 +443,7 @@ The names actually vendored are recorded in \`.atlas-vendored\`, alongside
 this notice.
 
 It is licensed under CC BY 4.0. The full license text is vendored alongside
-this notice as \`LICENSE-CC-BY-4.0\`, copied verbatim from
+this notice as \`$license_name\`, copied verbatim from
 [LICENSE-CC-BY-4.0](https://github.com/brandondees/code-quality-atlas/blob/main/LICENSE-CC-BY-4.0)
 at the repository root. This notice satisfies the attribution requirement for
 this vendored copy; do not remove either file while the content remains here.
@@ -413,10 +453,10 @@ this repo's own maintainers placed here directly, not through this tool)
 is not covered by this notice and carries its own license/attribution —
 see that subdirectory's own files, not this one (issue #375).
 EOF
-    write_license "$dest_root"
+    write_license "$dest_root" "$license_name"
     return 0
   fi
-  cat >"$dest_root/NOTICE.md" <<EOF
+  cat >"$notice" <<EOF
 # Attribution notice
 
 The skill content in this directory was vendored from
@@ -425,7 +465,7 @@ The skill content in this directory was vendored from
 vendored are recorded in \`.atlas-vendored\`, alongside this notice.
 
 It is licensed under CC BY 4.0. The full license text is vendored alongside
-this notice as \`LICENSE-CC-BY-4.0\`, copied verbatim from the source
+this notice as \`$license_name\`, copied verbatim from the source
 repository at the commit above (see also
 [LICENSE-CC-BY-4.0](https://github.com/brandondees/code-quality-atlas/blob/$sha/LICENSE-CC-BY-4.0)
 in the source repository, pinned to the same commit so the linked text
@@ -438,7 +478,7 @@ the target repo's own maintainers placed here directly, not through this
 tool) is not covered by this notice and carries its own license/attribution
 — see that subdirectory's own files, not this one (issue #375).
 EOF
-  write_license "$dest_root"
+  write_license "$dest_root" "$license_name"
 }
 
 # Ensure one PostToolUse/PreToolUse hook entry exists in a settings.json
@@ -448,15 +488,27 @@ EOF
 # vendored, and dedupe is keyed on the pair (not command alone) precisely so
 # the same script can still be wired under two different matchers, as
 # track-lens-reads.sh is (see the jq filter's own comment below for the
-# concrete bug that shipped from deduping on command alone). Reads the
+# concrete bug that shipped from deduping on command alone). An entry an
+# earlier version of this script wrote, with a path relative to the working
+# directory, is rewritten in place to $command rather than joined by a second
+# one (#1552). Reads the
 # current settings JSON on stdin, writes the updated JSON to stdout; the
 # caller is responsible for atomically replacing the file
 # (vendor_lens_coverage_hook does, via a temp-file-then-mv write).
 merge_settings_hook() {
-  local event=$1 matcher=$2 command=$3
-  jq --arg event "$event" --arg matcher "$matcher" --arg command "$command" '
+  local event=$1 matcher=$2 script=$3
+  local relative="$HOOK_SUBDIR/$script"
+  # Literal: Claude Code sets the variable when it runs the hook.
+  # shellcheck disable=SC2016
+  local command='"$CLAUDE_PROJECT_DIR"/'"$relative"
+  jq --arg event "$event" --arg matcher "$matcher" --arg command "$command" --arg relative "$relative" '
     .hooks = (.hooks // {}) |
     .hooks[$event] = (.hooks[$event] // []) |
+    .hooks[$event] |= map(
+      if (.hooks | type) == "array"
+      then .hooks |= map(if .command == $relative then .command = $command else . end)
+      else . end
+    ) |
     # Dedupe on the (matcher, command) PAIR, not command alone -- the same
     # script legitimately gets wired under two different matchers (e.g.
     # track-lens-reads.sh under both "Read" and "Skill"), and deduping by
@@ -472,7 +524,7 @@ merge_settings_hook() {
 }
 
 # Vendors the #357/Q23 lens-coverage enforcement hook into a target repo:
-# the two scripts under hooks/lens-coverage/, plus the settings.json wiring
+# the scripts and lens list under hooks/lens-coverage/, plus the settings.json wiring
 # that makes them fire. This is deliberately NOT part of the main skill-
 # vendoring loop above (vendor_one/the .atlas-vendored marker/--prune) --
 # those exist to manage Skill-tool-loaded content; this writes hook
@@ -486,14 +538,10 @@ merge_settings_hook() {
 # settings.json (rather than only the plugin's hooks.json, which never loads
 # in cloud at all per distribution.md) worth doing.
 #
-# The command paths written into settings.json are relative to the target
-# repo root (".claude/hooks/lens-coverage/<script>.sh"), matching how
-# gate-lens-coverage.sh and track-lens-reads.sh already reference their own
-# state file (.claude/.atlas-lens-coverage/) the same way -- this assumes
-# Claude Code invokes hook commands with the project root as the working
-# directory, not that any particular env var is set (unlike the plugin path,
-# which uses ${CLAUDE_PLUGIN_ROOT} -- not applicable here since there's no
-# plugin runtime involved).
+# The commands written into settings.json start with "$CLAUDE_PROJECT_DIR",
+# which Claude Code sets for every hook. A path relative to the working
+# directory stops resolving once a session runs `cd src`: the shell then exits
+# 127, which does not block a tool call, so the gate turned itself off (#1552).
 #
 # No --prune equivalent: unlike the skill marker above, there's no record of
 # "hook entries this tool previously added" to safely reverse. Turning
@@ -506,9 +554,38 @@ vendor_lens_coverage_hook() {
   local hook_dest="$abs_target/$HOOK_SUBDIR"
   local settings_file="$abs_target/.claude/settings.json"
 
+  # Write to the file a symlinked settings.json points at, so the link stays.
+  # The -e also ends the walk at a dangling or circular link.
+  local link
+  while [ -L "$settings_file" ] && [ -e "$settings_file" ]; do
+    link=$(readlink "$settings_file")
+    case "$link" in
+      /*) settings_file=$link ;;
+      *) settings_file="$(dirname -- "$settings_file")/$link" ;;
+    esac
+  done
+  # Not outside the target, though: that file may be the one every project
+  # reads, and a repo can commit such a link. Checked before anything is copied.
+  local target_dir settings_dir
+  mkdir -p "$abs_target/.claude"
+  target_dir="$(cd -- "$abs_target" && pwd -P)"
+  settings_dir="$(cd -- "$(dirname -- "$settings_file")" && pwd -P)"
+  case "$settings_dir/" in
+    "${target_dir%/}"/*) ;;
+    *)
+      printf 'Error: %s/.claude/settings.json leads into %s, outside the target; no hook was installed. Merge the lens-coverage hook in by hand -- see hooks/lens-coverage/ in code-quality-atlas.\n' "$abs_target" "$settings_dir" >&2
+      # Nothing is half-installed here, so let main() prune and write the marker
+      # before it fails.
+      LENS_COVERAGE_HOOK_REFUSED=1
+      return 0
+      ;;
+  esac
+
   if ! mkdir -p "$hook_dest" \
     || ! cp "$hook_src/track-lens-reads.sh" "$hook_dest/track-lens-reads.sh" \
     || ! cp "$hook_src/gate-lens-coverage.sh" "$hook_dest/gate-lens-coverage.sh" \
+    || ! cp "$hook_src/lenses.txt" "$hook_dest/lenses.txt" \
+    || ! cp "hooks/lib/preference.sh" "$hook_dest/preference.sh" \
     || ! chmod +x "$hook_dest/track-lens-reads.sh" "$hook_dest/gate-lens-coverage.sh"; then
     printf 'Error: failed to install the lens-coverage hook scripts into %s; %s left untouched.\n' "$hook_dest" "$settings_file" >&2
     return 1
@@ -544,9 +621,9 @@ vendor_lens_coverage_hook() {
   # they give a clear, specific error message instead of a bare abort.
   local updated
   if ! updated="$(printf '%s' "$current" \
-      | merge_settings_hook "PostToolUse" "Read" "$HOOK_SUBDIR/track-lens-reads.sh" \
-      | merge_settings_hook "PostToolUse" "Skill" "$HOOK_SUBDIR/track-lens-reads.sh" \
-      | merge_settings_hook "PreToolUse" "mcp__github__pull_request_review_write|mcp__github__add_comment_to_pending_review" "$HOOK_SUBDIR/gate-lens-coverage.sh")" \
+      | merge_settings_hook "PostToolUse" "Read" "track-lens-reads.sh" \
+      | merge_settings_hook "PostToolUse" "Skill" "track-lens-reads.sh" \
+      | merge_settings_hook "PreToolUse" "mcp__github__pull_request_review_write|mcp__github__add_comment_to_pending_review" "gate-lens-coverage.sh")" \
      || ! printf '%s' "$updated" | jq -e . >/dev/null 2>&1; then
     printf 'Error: failed to merge the lens-coverage hook wiring into %s -- an existing .hooks entry may have an unexpected shape (expected an array under .hooks.<Event>). Left untouched; merge it in by hand -- see hooks/lens-coverage/ in code-quality-atlas.\n' "$settings_file" >&2
     return 1
@@ -561,7 +638,10 @@ vendor_lens_coverage_hook() {
     printf 'Error: could not create a temp file to stage %s\n' "$settings_file" >&2
     return 1
   }
-  if ! printf '%s\n' "$updated" | jq . > "$tmp_settings"; then
+  # mktemp makes the file private. Keep the mode of the one it replaces, or
+  # give a new one the usual mode (`=rw` without a "who" follows the umask).
+  if ! { if [ -f "$settings_file" ]; then cp -p "$settings_file" "$tmp_settings"; else chmod '=rw' "$tmp_settings"; fi; } \
+    || ! printf '%s\n' "$updated" | jq . > "$tmp_settings"; then
     rm -f "$tmp_settings"
     printf 'Error: failed writing the merged settings JSON; %s left untouched.\n' "$settings_file" >&2
     return 1
@@ -657,18 +737,19 @@ do_uninstall() {
   # case, deleting it without --force would remove content this tool doesn't
   # actually own. A missing NOTICE.md counts as "ours" (nothing to protect).
   local attribution_is_ours=1
-  # Literal markdown backticks in a grep -F pattern below, not an unexpanded
-  # command substitution.
-  # shellcheck disable=SC2016
-  if [ -e "$notice" ] && ! grep -qF 'by `tooling/vendor-skills.sh`.' "$notice" 2>/dev/null; then
-    attribution_is_ours=0
+  # A copy of ours beside it means the plain-named file is the target repo's.
+  local own_notice="$dest_root/$OWN_NOTICE_NAME" own_license="$dest_root/$OWN_LICENSE_NAME"
+  if [ -e "$notice" ] && ! is_our_notice "$notice"; then
+    if [ -e "$own_notice" ]; then notice=; else attribution_is_ours=0; fi
   fi
+  if [ -e "$own_license" ]; then license=; fi
   # A finished run always wrote the license, and one that stopped partway
   # (#1341) says so in the marker if it got that far. With neither line, a
-  # license that is there was there before, whether or not a notice is.
-  if [ -e "$license" ] && [ "$FORCE" -ne 1 ] &&
-    ! grep -Eq '^# (source|license)=' "$marker"; then
-    printf 'Warning: leaving %s in place -- the run being removed stopped before it wrote one, so this looks like your own file; delete it by hand if not.\n' \
+  # license that is there was there before, whether or not a notice is. One
+  # with another text is not ours either, whatever the marker says.
+  if [ -n "$license" ] && [ -e "$license" ] && [ "$FORCE" -ne 1 ] &&
+    { ! grep -Eq '^# (source|license)=' "$marker" || ! is_our_license "$license"; }; then
+    printf 'Warning: leaving %s in place -- this tool did not write it, so it looks like your own file; delete it by hand if not.\n' \
       "$license" >&2
     license=
   fi
@@ -679,8 +760,10 @@ do_uninstall() {
 
   if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$clear_attribution" -eq 1 ]; then
-      [ -e "$notice" ] && printf '  - (dry-run) would remove: %s\n' "$notice"
-      [ -n "$license" ] && [ -e "$license" ] && printf '  - (dry-run) would remove: %s\n' "$license"
+      local file
+      for file in "$notice" "$own_notice" "$license" "$own_license"; do
+        [ -n "$file" ] && [ -e "$file" ] && printf '  - (dry-run) would remove: %s\n' "$file"
+      done
       printf '  - (dry-run) would remove marker: %s\n' "$marker"
     elif [ "$attribution_is_ours" -ne 1 ]; then
       printf 'Warning: %s does not look like something this tool wrote (missing its attribution signature)%s; pass --force to remove it anyway, or delete it by hand if you are sure.\n' \
@@ -729,7 +812,7 @@ do_uninstall() {
     return 1
   fi
 
-  rm -f "$notice" ${license:+"$license"} "$marker"
+  rm -f ${notice:+"$notice"} "$own_notice" ${license:+"$license"} "$own_license" "$marker"
   # Remove the vendored root itself only if uninstalling emptied it -- other,
   # non-tool-managed content may share the same .claude/skills/ directory.
   if [ -d "$dest_root" ] && [ -z "$(ls -A "$dest_root" 2>/dev/null)" ]; then
@@ -753,11 +836,11 @@ do_uninstall() {
 # duration of that call) -- read each one as script-scope unless the
 # function you're in declares it `local` itself.
 
-# Step 1: resolve $TARGET into absolute paths and (unless --dry-run or
-# --uninstall) create the destination directory. Sets abs_target, dest_root,
-# marker.
+# Step 1: derive the destination paths from $TARGET (absolute since
+# parse_args) and (unless --dry-run or --uninstall) create the destination
+# directory. Sets abs_target, dest_root, marker.
 resolve_target_paths() {
-  abs_target=$(cd "$TARGET" && pwd)
+  abs_target=$TARGET
   dest_root="$abs_target/$SUBDIR"
   marker="$dest_root/$MARKER_NAME"
   check_target_git_state "$abs_target" "$SUBDIR"
@@ -932,8 +1015,22 @@ prune_stale_skills() {
     # #377: previously silent -- a refresh with no --prune kept re-listing
     # withdrawn lenses in the marker forever with no indication anything
     # was stale or that --prune would remove them.
-    printf 'Note: %s previously-vendored skill(s) are no longer in the suite and were left in place: %s -- re-run with --prune to remove them.\n' \
-      "${#stale_names[@]}" "${stale_names[*]}"
+    # A name the other form still ships was not withdrawn: the target holds
+    # both forms after a switch (#1551).
+    local other_form="standalone" other_subdir="skills" name
+    [ "$SKILLS_SUBDIR" != "skills" ] || { other_form="collapsed" other_subdir="collapsed/skills"; }
+    local other_names=() withdrawn=()
+    for name in "${stale_names[@]}"; do
+      if [ -f "$other_subdir/$name/SKILL.md" ]; then
+        other_names+=("$name")
+      else
+        withdrawn+=("$name")
+      fi
+    done
+    [ "${#other_names[@]}" -eq 0 ] || printf 'Note: %s previously-vendored skill(s) belong to the %s form and were left in place: %s -- a repo needs one form; re-run with --prune to remove them.\n' \
+      "${#other_names[@]}" "$other_form" "${other_names[*]}"
+    [ "${#withdrawn[@]}" -eq 0 ] || printf 'Note: %s previously-vendored skill(s) are no longer in the suite and were left in place: %s -- re-run with --prune to remove them.\n' \
+      "${#withdrawn[@]}" "${withdrawn[*]}"
   fi
 }
 
@@ -998,7 +1095,13 @@ write_marker_and_summary() {
 
   printf 'Source: code-quality-atlas@%s' "$marker_sha"
   [ "$pruned" -gt 0 ] && printf ' (pruned %s)' "$pruned"
-  printf '\nNext: review and commit %s in the target repo.\n' "$SUBDIR"
+  if [ "$WITH_LENS_COVERAGE_HOOK" -eq 1 ] && [ "$LENS_COVERAGE_HOOK_REFUSED" -eq 0 ]; then
+    printf '\nNext: review and commit %s, %s, .claude/settings.json and .gitignore in the target repo.\n' \
+      "$SUBDIR" "$HOOK_SUBDIR"
+    printf 'The lens-coverage gate stays off until .code-quality-atlas/preferences.md there has the line: lens-coverage-gate: on\n'
+  else
+    printf '\nNext: review and commit %s in the target repo.\n' "$SUBDIR"
+  fi
 }
 
 main() {
@@ -1039,6 +1142,7 @@ main() {
       "${#SKIPPED_COLLISIONS[@]}" "${SKIPPED_COLLISIONS[*]}" >&2
     return 1
   fi
+  [ "$LENS_COVERAGE_HOOK_REFUSED" -eq 0 ]
 }
 
 main "$@"

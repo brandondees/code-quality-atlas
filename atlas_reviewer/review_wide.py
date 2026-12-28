@@ -86,6 +86,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
+from atlas_reviewer.budget import positive_dollars
 from atlas_reviewer.lens_loop import (
     DEFAULT_MAX_CALLS,
     DEFAULT_RESERVATION_USD,
@@ -135,20 +136,7 @@ def operator_repo_ceiling_max(env: Mapping[str, str]) -> Decimal:
     variable when a set value is not a positive dollar amount -- an
     unusable operator setting stops the deployment rather than silently
     unbounding what a repo may raise its ceiling to."""
-    raw = env.get(ENV_REPO_CEILING_MAX_USD)
-    if raw is None or raw == "":
-        return DEFAULT_REPO_CEILING_MAX_USD
-    try:
-        value = Decimal(raw)
-    except InvalidOperation:
-        raise ValueError(
-            f"{ENV_REPO_CEILING_MAX_USD} must be a positive dollar amount, not {raw!r}"
-        ) from None
-    if not value.is_finite() or value <= 0:
-        raise ValueError(
-            f"{ENV_REPO_CEILING_MAX_USD} must be a positive dollar amount, not {raw!r}"
-        )
-    return value
+    return positive_dollars(env, ENV_REPO_CEILING_MAX_USD, DEFAULT_REPO_CEILING_MAX_USD)
 
 
 # Who set a ceiling or a wall that replaces the operator's (D1169): the

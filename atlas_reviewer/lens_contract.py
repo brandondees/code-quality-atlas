@@ -233,6 +233,20 @@ def parse_reply(text: str) -> LensReply:
             "the reply must be an object with exactly the keys "
             "lens, body_sha256 and findings"
         )
+    lens, digest, findings = reply_header(data)
+    kept: list[Finding] = []
+    dropped: list[str] = []
+    for index, raw in enumerate(findings, 1):
+        try:
+            kept.append(_finding(index, raw))
+        except UnknownSeverity as exc:
+            dropped.append(dropped_note(exc, raw))
+    return LensReply(lens, digest, tuple(kept), tuple(dropped))
+
+
+def reply_header(data: dict[str, Any]) -> tuple[str, str, list[Any]]:
+    """The `lens`, `body_sha256` and `findings` of a reply object whose keys
+    the caller has checked, each validated."""
     lens, digest, findings = data["lens"], data["body_sha256"], data["findings"]
     if not isinstance(lens, str) or not isinstance(digest, str):
         raise ContractError("lens and body_sha256 must be strings")
@@ -244,14 +258,7 @@ def parse_reply(text: str) -> LensReply:
         raise ContractError("findings must be a list")
     if len(findings) > MAX_FINDINGS:
         raise ContractError(f"more than {MAX_FINDINGS} findings")
-    kept: list[Finding] = []
-    dropped: list[str] = []
-    for index, raw in enumerate(findings, 1):
-        try:
-            kept.append(_finding(index, raw))
-        except UnknownSeverity as exc:
-            dropped.append(dropped_note(exc, raw))
-    return LensReply(lens, digest, tuple(kept), tuple(dropped))
+    return lens, digest, findings
 
 
 def reply_json(text: str) -> Any:

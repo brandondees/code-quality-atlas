@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.ledger import make_private_dirs, write_private_json
 
 MAX_ENTRIES = 1000
 # Unreadable entries set aside as ``.bad`` are kept for diagnosis, newest
@@ -114,7 +114,7 @@ class Inbox:
                 stamp = max(time.time_ns(), self._seq + 1)
                 self._seq = stamp
                 name = f"{stamp:020d}-{delivery}.json"
-                _write(
+                write_private_json(
                     self._dir / name,
                     {
                         "headers": kept,
@@ -229,7 +229,7 @@ class Inbox:
             entry.name, entry.headers, entry.body, entry.attempts + 1, retry_at
         )
         with self._lock:
-            _write(
+            write_private_json(
                 self._dir / entry.name,
                 {
                     "headers": updated.headers,
@@ -402,18 +402,3 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
         if key.lower() == lowered:
             return value
     return None
-
-
-def _write(path: Path, payload: dict[str, object]) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-    dir_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)

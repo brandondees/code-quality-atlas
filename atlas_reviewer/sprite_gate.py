@@ -263,7 +263,8 @@ def _resolve_cap(running_limit: Callable[[], int | None] | None) -> tuple[int, s
     never below one."""
     raw = os.environ.get(RUNNING_LIMIT_ENV)
     if raw is not None:
-        return max(1, _positive_int(RUNNING_LIMIT_ENV, raw) - _headroom()), "setting"
+        limit = _int_at_least(RUNNING_LIMIT_ENV, raw, 1, "a positive integer")
+        return max(1, limit - _headroom()), "setting"
     read = running_limit() if running_limit is not None else None
     if read is not None:
         return max(1, read - _headroom()), "api"
@@ -274,22 +275,19 @@ def _headroom() -> int:
     raw = os.environ.get(HEADROOM_ENV)
     if raw is None:
         return DEFAULT_HEADROOM
+    return _int_at_least(HEADROOM_ENV, raw, 0, "a non-negative integer")
+
+
+def _int_at_least(name: str, raw: str, minimum: int, kind: str) -> int:
+    """The setting `name` read from `raw`; a value that is no integer or is
+    under `minimum` is refused as not being `kind`."""
+    refusal = f"{name} must be {kind}"
     try:
         value = int(raw)
     except ValueError as exc:
-        raise ValueError(f"{HEADROOM_ENV} must be a non-negative integer") from exc
-    if value < 0:
-        raise ValueError(f"{HEADROOM_ENV} must be a non-negative integer")
-    return value
-
-
-def _positive_int(name: str, raw: str) -> int:
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a positive integer") from exc
-    if value < 1:
-        raise ValueError(f"{name} must be a positive integer")
+        raise ValueError(refusal) from exc
+    if value < minimum:
+        raise ValueError(refusal)
     return value
 
 

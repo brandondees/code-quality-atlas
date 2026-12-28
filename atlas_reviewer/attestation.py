@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from atlas_reviewer.domain import PrEvent
-from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.ledger import make_private_dirs, sync_dir
 from atlas_reviewer.lens_contract import (
     DIGEST,
     Attribution,
@@ -515,7 +515,7 @@ class AttemptLedger:
         finally:
             os.close(fd)
         for directory in (self.path.parent, *(c.parent for c in created)):
-            _sync_dir(directory)
+            sync_dir(directory)
 
     def _records(self) -> Iterable[dict[str, Any]]:
         if not self.path.exists():
@@ -531,14 +531,6 @@ class AttemptLedger:
                 records.append(record)
         self.damaged = damaged
         return records
-
-
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _same(record: Mapping[str, Any], key: LensKey, attempt: int, event: str) -> bool:

@@ -418,6 +418,15 @@ def _squash(line: str) -> str:
     return " ".join(line.split())
 
 
+def _searchable(quote: tuple[str, ...]) -> tuple[str, ...] | None:
+    """The quote's lines ready to search a whole file for, or None when it
+    has fewer than `MIN_FRAGMENT_CHARS` non-space characters."""
+    wanted = tuple(_squash(line) for line in quote)
+    if len("".join(wanted).replace(" ", "")) < MIN_FRAGMENT_CHARS:
+        return None
+    return wanted
+
+
 def _drifted(
     quote: tuple[str, ...],
     head: tuple[str, ...],
@@ -431,10 +440,9 @@ def _drifted(
     the span-mismatch case: the quote's lines start at the citation but
     the cited span was not the quote's length. The nearest match wins:
     deltas are tried 0, +1, -1, +2, -2, and so on to the tolerance."""
-    joined = "".join(_squash(line).replace(" ", "") for line in quote)
-    if len(joined) < MIN_FRAGMENT_CHARS:
+    wanted = _searchable(quote)
+    if wanted is None:
         return None
-    wanted = tuple(_squash(line) for line in quote)
     length = len(quote)
     for delta in _window_deltas(tolerance):
         start = where.start + delta
@@ -453,10 +461,9 @@ def _occurrences(quote: tuple[str, ...], head: tuple[str, ...]) -> tuple[int, ..
     floor the window search uses, so a quote such as `}` names nothing. A
     one-line quote may be a fragment of a line, as the cited-range match
     allows; a several-line quote must be whole consecutive lines."""
-    joined = "".join(_squash(line).replace(" ", "") for line in quote)
-    if len(joined) < MIN_FRAGMENT_CHARS:
+    wanted = _searchable(quote)
+    if wanted is None:
         return ()
-    wanted = tuple(_squash(line) for line in quote)
     lines = tuple(_squash(line) for line in head)
     if len(wanted) == 1:
         return tuple(

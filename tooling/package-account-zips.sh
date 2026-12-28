@@ -38,6 +38,8 @@ source "$(cd "$(dirname "$0")" && pwd)/lib/skills-common.sh"
 REQUIRED_PROGRAMS=("zip")
 
 OUT_DIR="dist/account-skills"
+# Kept in the output folder: the archives this tool wrote there.
+LIST_NAME=".atlas-account-zips"
 # Which tree to package: the 49 standalone skills (default) or the 4 collapsed
 # entrypoints (--collapsed). Both live under the repo root.
 SKILLS_SUBDIR="skills"
@@ -48,12 +50,13 @@ Usage: tooling/package-account-zips.sh [--collapsed] [--out DIR]
 
 Packages skills/<name>/ into upload-ready ZIPs for the claude.ai Skills GUI.
 Each per-skill ZIP holds <name>/SKILL.md plus reference/ and examples.md;
-evals/ is excluded. Run from anywhere inside the repo.
+evals/ is excluded. Run from any directory. A rerun removes the archives an
+earlier run wrote to the same output directory.
 
 Options:
   --collapsed    Package the 4 collapsed entrypoints (collapsed/skills/) instead
                  of the 49 standalone skills (skills/)
-  --out DIR      Output directory (default: dist/account-skills)
+  --out DIR      Output directory (default: dist/account-skills in the clone)
   -h, --help     Show this help
 
 External tools:
@@ -77,6 +80,11 @@ parse_args() {
           usage >&2
           exit 1
         fi
+        # Relative to the caller, not to the suite's root main() moves to (#1553).
+        case "$OUT_DIR" in
+          /*) ;;
+          *) OUT_DIR="$PWD/$OUT_DIR" ;;
+        esac
         ;;
       -h | --help)
         usage
@@ -181,6 +189,35 @@ zip_one() {
   (cd "$stage_root" && zip -q -r -X "$dest" "$name")
 }
 
+# Remove the archives an earlier run listed in $1, so a switch of form or a
+# withdrawn lens leaves nothing behind that would be uploaded with the rest
+# (#1551). Only bare names from the list are touched; any other archive is the
+# caller's, or from before there was a list, and is named instead.
+remove_earlier_archives() {
+  local out=$1 file
+  if [ -f "$out/$LIST_NAME" ]; then
+    while IFS= read -r file; do
+      case "${file%.zip}" in
+        '' | *[!a-z0-9-]*) ;;
+        *) rm -f "$out/${file%.zip}.zip" ;;
+      esac
+    done <"$out/$LIST_NAME"
+    rm -f "$out/$LIST_NAME"
+  fi
+  local name others=()
+  for file in "$out"/*.zip; do
+    [ -e "$file" ] || continue
+    name=$(basename "$file" .zip)
+    case " ${SKILL_NAMES[*]} " in
+      *" $name "*) ;;
+      *) others+=("$name.zip") ;;
+    esac
+  done
+  if [ "${#others[@]}" -gt 0 ]; then
+    printf '  ! warning: %s also holds %s other archive(s), not part of this set: %s\n' "$out" "${#others[@]}" "${others[*]}" >&2
+  fi
+}
+
 main() {
   parse_args "$@"
   check_requirements || exit 1
@@ -219,9 +256,11 @@ main() {
     write_attribution "$stage_root/$name" "$sha"
   done
 
+  remove_earlier_archives "$abs_out"
   printf 'Packaging %s per-skill ZIP(s) -> %s\n' "$count" "$abs_out"
   for name in "${SKILL_NAMES[@]}"; do
     zip_one "$name" "$abs_out/$name.zip" "$stage_root"
+    printf '%s.zip\n' "$name" >>"$abs_out/$LIST_NAME"
     printf '  + %s.zip\n' "$name"
   done
 

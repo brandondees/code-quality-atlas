@@ -325,6 +325,11 @@ def test_a_span_that_runs_past_the_file_is_not_verified():
     assert report["outcomes"]["dropped_correct"] == 1
 
 
+def test_removed_lines_are_numbered_by_the_old_side_of_each_hunk():
+    section = "@@ -10,2 +4 @@\n keep\n-gone\n"
+    assert bench_verify._numbered_removed(section) == {11: "gone"}
+
+
 def test_the_removed_side_verifies_against_the_diff():
     diff = (
         "--- a/app.py\n+++ b/app.py\n@@ -1,4 +1,3 @@\n import os\n"

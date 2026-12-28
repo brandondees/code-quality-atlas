@@ -65,6 +65,7 @@ import fnmatch
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -193,16 +194,13 @@ def touches_image(paths: Sequence[str], patterns: Sequence[str]) -> list[str]:
     """The changed paths a release is built from. A pattern matches
     itself, anything under it as a directory, or a glob (`*` within one
     path segment, as COPY's own matching)."""
-    hits = []
-    for path in paths:
-        for pattern in patterns:
-            if path == pattern or path.startswith(pattern + "/"):
-                hits.append(path)
-                break
-            if any(c in pattern for c in "*?[") and _glob_match(path, pattern):
-                hits.append(path)
-                break
-    return hits
+    return [path for path in paths if any(_matches(path, p) for p in patterns)]
+
+
+def _matches(path: str, pattern: str) -> bool:
+    if path == pattern or path.startswith(pattern + "/"):
+        return True
+    return any(c in pattern for c in "*?[") and _glob_match(path, pattern)
 
 
 def _glob_match(path: str, pattern: str) -> bool:
@@ -215,6 +213,11 @@ def _glob_match(path: str, pattern: str) -> bool:
 
 def label_for(sha: str) -> str:
     return f"main-{sha[:8]}"
+
+
+def runs_label(image: str, label: str) -> bool:
+    """Whether the image reference is tagged `label`."""
+    return image.endswith(":" + label)
 
 
 def sha8_of(image: str | None) -> str | None:
@@ -393,7 +396,7 @@ def decide(
     guards."""
     label = label_for(target)
     live = {app: s.image() for app, s in states.items()}
-    if all(image and image.endswith(":" + label) for image in live.values()):
+    if all(image and runs_label(image, label) for image in live.values()):
         report.log(f"both apps already run {label}")
         return LIVE
     service_sha8 = sha8_of(live[SERVICE_APP])
@@ -537,7 +540,7 @@ def verify_workers(fly: Fly, label: str, report: Report) -> bool:
     bad = [
         (m, st, image)
         for m, st, image, _ in state.machines
-        if not image.endswith(":" + label) or st in ("failed", "destroyed", "replacing")
+        if not runs_label(image, label) or st in ("failed", "destroyed", "replacing")
     ]
     if not state.machines:
         report.log("the worker app has no Machines")
@@ -553,7 +556,7 @@ def verify_service(
     started_once = False
     for _ in range(HEALTH_ATTEMPTS):
         state = fly.state(SERVICE_APP)
-        on_label = [m for m in state.machines if m[2].endswith(":" + label)]
+        on_label = [m for m in state.machines if runs_label(m[2], label)]
         if not state.machines or len(on_label) != len(state.machines):
             report.log(f"service Machines are not all on {label}: {state.machines}")
             return False
@@ -662,6 +665,55 @@ def earlier_configs(
     return configs
 
 
+def live_release_healthy(
+    fly: Fly,
+    before: dict[str, AppState],
+    waits: Waits,
+    report: Report,
+    health: Callable[[str], bool],
+) -> bool:
+    """Both apps verify, each held to the image it runs now, whatever commit
+    it is."""
+    live = {app: tag_of(st.image()) for app, st in before.items()}
+    # The service is checked even when a worker is bad, so a stopped
+    # service still gets its one start. A failed read of the workers
+    # raises and ends the run before that.
+    workers_ok = verify_workers(fly, live[WORKERS_APP], report)
+    service_ok = verify_service(fly, live[SERVICE_APP], waits, report, health)
+    return workers_ok and service_ok
+
+
+def release(
+    fly: Fly,
+    label: str,
+    before: dict[str, AppState],
+    configs: dict[str, str],
+    waits: Waits,
+    report: Report,
+    health: Callable[[str], bool],
+) -> int:
+    """Deploy and verify the workers, then the service; roll both back if
+    either step fails. Sets the outcome and returns the exit code."""
+    try:
+        report.log(f"deploying {label} to {WORKERS_APP}")
+        fly.deploy(WORKERS_APP, WORKERS_CONFIG, label=label)
+        if not verify_workers(fly, label, report):
+            raise DeployError("the workers did not verify")
+        report.log(f"deploying {label} to {SERVICE_APP}")
+        fly.deploy(SERVICE_APP, SERVICE_CONFIG, label=label)
+        if not verify_service(fly, label, waits, report, health):
+            raise DeployError("the service did not verify")
+    except DeployError as exc:
+        report.log(f"deploy failed: {exc}")
+        restored = rollback(fly, before, configs, waits, report, health)
+        report.outcome = (
+            "failed: rolled back" if restored else "failed: rollback incomplete"
+        )
+        return 1
+    report.outcome = f"deployed {label}"
+    return 0
+
+
 def deploy_target(
     target: str,
     fly: Fly,
@@ -693,13 +745,7 @@ def deploy_target(
         # from outside. A run that failed and could not roll back leaves a
         # bad release live, and a docs-only commit on top of it (SKIP) must
         # not make the next run green any more than the same commit (LIVE).
-        # Each app is held to the image it runs now, whatever commit it is.
-        live = {app: tag_of(st.image()) for app, st in before.items()}
-        # Both are always checked: a bad worker must not cost a stopped
-        # service its one start.
-        workers_ok = verify_workers(fly, live[WORKERS_APP], report)
-        service_ok = verify_service(fly, live[SERVICE_APP], waits, report, health)
-        if not (workers_ok and service_ok):
+        if not live_release_healthy(fly, before, waits, report, health):
             report.outcome = "failed: the live release is unhealthy"
             return 1
         if choice == LIVE:
@@ -721,32 +767,15 @@ def deploy_target(
             report.outcome = "deferred: reviews kept running"
             report.log("a worker started after the idle check; trying again later")
             return 0
-        try:
-            report.log(f"deploying {label} to {WORKERS_APP}")
-            fly.deploy(WORKERS_APP, WORKERS_CONFIG, label=label)
-            if not verify_workers(fly, label, report):
-                raise DeployError("the workers did not verify")
-            report.log(f"deploying {label} to {SERVICE_APP}")
-            fly.deploy(SERVICE_APP, SERVICE_CONFIG, label=label)
-            if not verify_service(fly, label, waits, report, health):
-                raise DeployError("the service did not verify")
-        except DeployError as exc:
-            report.log(f"deploy failed: {exc}")
-            restored = rollback(fly, before, configs, waits, report, health)
-            report.outcome = (
-                "failed: rolled back" if restored else "failed: rollback incomplete"
-            )
-            return 1
-    report.outcome = f"deployed {label}"
-    return 0
+        return release(fly, label, before, configs, waits, report, health)
 
 
 def _fly_binary() -> str:
-    for name in ("flyctl", "fly"):
-        for directory in os.environ.get("PATH", "").split(os.pathsep):
-            if directory and os.access(os.path.join(directory, name), os.X_OK):
-                return name
-    return "flyctl"
+    # `which` reads an empty PATH entry as the current directory; without
+    # them, a stray `./flyctl` cannot outrank an installed `fly`.
+    path = os.pathsep.join(filter(None, os.environ.get("PATH", "").split(os.pathsep)))
+    found = (name for name in ("flyctl", "fly") if shutil.which(name, path=path))
+    return next(found, "flyctl")
 
 
 def write_summary(report: Report, target: str) -> None:

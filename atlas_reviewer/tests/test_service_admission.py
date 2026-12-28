@@ -20,9 +20,11 @@ from atlas_reviewer.service_admit import (
     SKIPPABLE_EVENTS,
     Admitted,
     Ignored,
+    RequesterPolicy,
     admit,
     narrow,
     parse_repo_admission,
+    requester_policy,
 )
 
 from .helpers import source_tarball
@@ -214,6 +216,34 @@ def test_a_skip_event_removes_only_that_event():
     assert narrow(_payload("synchronize"), admission).reason == SKIP_EVENT_REASON
     assert narrow(_payload("opened"), admission) is None
     assert narrow(_payload("ready_for_review"), admission) is None
+
+
+def test_the_fixed_words_are_read_without_regard_to_case():
+    """#1447: the review-side words already were."""
+    admission = parse_repo_admission(
+        "review_skip_events: Opened, Synchronize\n"
+        "review_request_actions: Review_Requested\n"
+    )
+    assert admission.skip_events == {"opened", "synchronize"}
+    assert admission.request_actions == {"review_requested"}
+    assert admission.notes == ()
+    admission = parse_repo_admission(
+        "review_requesters: Owner, User:Alice, Permission:Write, Team:Acme/Core\n"
+    )
+    assert admission.notes == ()
+    assert requester_policy(admission, "") == RequesterPolicy(
+        owner=True,
+        users=frozenset({"alice"}),
+        permissions=("write",),
+        teams=(("acme", "core"),),
+    )
+
+
+def test_a_requester_that_is_not_ascii_is_refused():
+    """The Kelvin sign lowercases to a plain `k`, so `user:\u212aate` let in
+    the login `kate`."""
+    admission = parse_repo_admission("review_requesters: owner, user:\u212aate\n")
+    assert admission.requesters == () and admission.notes
 
 
 def test_base_include_limits_review_to_the_named_branches():

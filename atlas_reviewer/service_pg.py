@@ -109,6 +109,12 @@ MIGRATIONS: tuple[tuple[int, str | tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        # The lenses an earlier run of the head finished (#1526). NULL from a
+        # coordinator of before this column, which refuses the file back.
+        3,
+        "ALTER TABLE atlas_runs ADD COLUMN IF NOT EXISTS lens_ledger bytea",
+    ),
 )
 
 
@@ -345,13 +351,7 @@ class PgStore:
     @contextmanager
     def _transaction(self) -> Iterator[_Cursor]:
         if self._conn is None:
-            conn = (self._connector or connect)(self._dsn)
-            try:
-                migrate(conn)
-            except Exception:
-                _close_quietly(conn)
-                raise
-            self._conn = conn
+            self._conn = _open_migrated(self._connector, self._dsn)
         with _transaction(self._conn) as cur:
             yield cur
 
@@ -359,6 +359,18 @@ class PgStore:
         conn, self._conn = self._conn, None
         if conn is not None:
             _close_quietly(conn)
+
+
+def _open_migrated(connector: Connect | None, dsn: str) -> _Connection:
+    """A new connection on a migrated database; one that fails to migrate
+    is closed before the error is raised."""
+    conn = (connector or connect)(dsn)
+    try:
+        migrate(conn)
+    except Exception:
+        _close_quietly(conn)
+        raise
+    return conn
 
 
 def _close_quietly(conn: _Connection) -> None:

@@ -9,6 +9,8 @@ the ACK/round protocol once did (test_review_protocol_markers_sync.py)."""
 
 from pathlib import Path
 
+from tooling.frontmatter import read_frontmatter
+
 ROOT = Path(__file__).resolve().parent.parent
 
 _MODES = ["note", "require-followup", "file-followup", "block"]
@@ -77,3 +79,20 @@ def test_duplicate_reconciliation_repeats_on_later_runs():
     for rel in _SITES:
         text = " ".join(_read(rel).replace("**", "").split()).lower()
         assert "every later round and stand-down" in text, rel
+
+
+def test_file_followup_has_the_tools_it_needs():
+    """#1551: neither command could search or file an issue, so an unattended
+    run always fell back to `note`. The sweep's subagents use its own grants."""
+    for name in ("atlas-review-pr", "atlas-poll-and-review"):
+        _, front = read_frontmatter(ROOT / "commands" / f"{name}.md")
+        granted = front["allowed-tools"].split(", ")
+        assert {"mcp__github__search_issues", "mcp__github__issue_write"} <= set(
+            granted
+        ), name
+
+
+def test_the_stale_sweep_never_asks_an_author_to_review_their_own_pr():
+    text = " ".join(_read("commands/atlas-rebase-stale.md").split())
+    assert "**Skip this call when that login also opened the PR:**" in text
+    assert "nobody could be re-requested" in text

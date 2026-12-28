@@ -809,3 +809,16 @@ def test_the_cancel_fraction_defaults_to_half_and_is_bounded():
         cancel_fraction({CANCEL_FRACTION_ENV: "1.5"})
     with pytest.raises(ValueError):
         cancel_fraction({CANCEL_FRACTION_ENV: "half"})
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        (PushKind.MERGE_ONLY, "the push was a merge of the base branch"),
+        (PushKind.DOCS_TESTS, "the push was docs or tests only"),
+    ],
+)
+def test_a_benign_kind_keeps_the_review_and_says_which(kind, reason):
+    verdict = decide(PushClass(kind, ("x",)), _progress(done=1, total=4), 0.5)
+    assert (verdict.cancel, verdict.reason) == (False, reason)
+    assert verdict.lens_fraction == 0.25

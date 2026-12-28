@@ -12,9 +12,11 @@ response or a log."""
 from __future__ import annotations
 
 import io
+import ipaddress
 import socket
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socket import SocketIO
@@ -29,6 +31,20 @@ from atlas_settings.app import (
 )
 
 _FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+# Where a proxy's connection may come from (D1604): the private and the
+# loopback ranges. Not `is_private`, which holds 6to4 and Teredo too: a
+# visitor can come from those over the internet.
+_PROXY_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+        "127.0.0.0/8",
+        "::1/128",
+    )
+)
 # The decided security headers, applied to every response the handler
 # sends — its own and the stdlib's error pages alike.
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
@@ -243,7 +259,12 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
             self.log_error("the request deadline lapsed")
             return
         except Exception as exc:  # noqa: BLE001 -- a bug must not echo values
-            self.log_sink(f"internal error handling {method}: {type(exc).__name__}")
+            # The place, never the message, which may hold what was sent.
+            *_, (frame, line) = traceback.walk_tb(exc.__traceback__)
+            self.log_sink(
+                f"internal error handling {method}: {type(exc).__name__} "
+                f"at {frame.f_code.co_filename}:{line}"
+            )
             # The one bare inline body in the layer, deliberately: the
             # app is failing, so building the error through a full page
             # render could fail again; fixed text, nothing echoed.
@@ -253,7 +274,7 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
     def _dispatch(self, method: str) -> Response:
         path, _, query = self.path.partition("?")
         cookie = self._cookie()
-        addr = remote_address(self.client_address)
+        addr = self._client()
         if method == "GET":
             return self.app.get(path, query, cookie, addr)
         if method == "HEAD":
@@ -263,6 +284,30 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
             return error
         form = parse_form(self._body)
         return self.app.post(path, form, cookie, addr)
+
+    def _client(self) -> str:
+        """The address the rate limits count this request under: the
+        connection's own, or the one the operator's proxy names in the
+        header configured for it (issue #1342). Any client can send that
+        header, so it counts only when it came once and holds one address,
+        on a connection from inside the operator's network: a visitor who
+        reaches the page past the proxy comes from another address, and is
+        counted under that one."""
+        peer = remote_address(self.client_address)
+        header = self.app.config.client_ip_header
+        if not header:
+            return peer
+        try:
+            (named,) = self.headers.get_all(header, [])
+            client = str(ipaddress.ip_address(named.strip()))
+            inside = _unmapped(peer)
+            trusted = any(inside in network for network in _PROXY_NETWORKS)
+        except ValueError:
+            trusted = False
+        if trusted:
+            return client
+        self.log_sink("the client IP header was not usable; counted the connection")
+        return peer
 
     def _cookie(self) -> str:
         header = self.headers.get("Cookie", "")
@@ -384,6 +429,11 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
         command = getattr(self, "command", "") or "-"
         path = getattr(self, "path", "").partition("?")[0]
         self.log_sink(f"{command} {path} error")
+
+
+def _unmapped(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    parsed = ipaddress.ip_address(address)
+    return getattr(parsed, "ipv4_mapped", None) or parsed
 
 
 def serve(

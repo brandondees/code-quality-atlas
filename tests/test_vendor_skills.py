@@ -4,8 +4,14 @@
 #112), --with-lens-coverage-hook (issue #357/Q23, #398), and marker-line
 trust boundary, --dry-run, and provenance/UX gaps (issue #377)."""
 
+import json
+import os
+import shutil
+import stat
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tooling" / "vendor-skills.sh"
@@ -134,10 +140,11 @@ def test_vendor_refreshes_attribution_notice_on_rerun(tmp_path):
     An mtime comparison here is true by construction (a fresh write's mtime
     is never earlier than the previous one) and would pass even if the second
     run short-circuited on an already-existing NOTICE.md and never touched
-    it. Prove an actual rewrite instead: corrupt the file's content after the
-    first run, then assert the second run overwrites the corruption back to
-    the correct notice — that's only possible if the script actually
-    rewrites the file every run."""
+    it. Prove an actual rewrite instead: put a stale notice there after the
+    first run, then assert the second run writes the correct one back — that's
+    only possible if the script actually rewrites the file every run. The
+    stale text is signed as this tool's own; without that it is somebody
+    else's file and stays (#1551)."""
     target = tmp_path / "target-repo"
     target.mkdir()
 
@@ -145,12 +152,14 @@ def test_vendor_refreshes_attribution_notice_on_rerun(tmp_path):
     correct_notice = notice_text(target)
 
     notice_path = target / ".claude" / "skills" / "NOTICE.md"
-    notice_path.write_text("stale corrupted content from a previous commit\n")
+    notice_path.write_text(
+        "stale content (commit `0000000`) by `tooling/vendor-skills.sh`.\n"
+    )
 
     run_vendor(target)
     assert notice_text(target) == correct_notice, (
-        "a second run must rewrite NOTICE.md unconditionally — it left the "
-        "corrupted content in place instead of overwriting it"
+        "a second run must rewrite this tool's NOTICE.md — it left the "
+        "stale content in place instead of overwriting it"
     )
 
 
@@ -1054,6 +1063,121 @@ def test_with_lens_coverage_hook_never_corrupts_a_settings_json_it_cannot_merge_
     assert leftovers == [], f"temp file(s) not cleaned up: {leftovers}"
 
 
+def test_with_lens_coverage_hook_ships_the_files_the_gate_needs(tmp_path):
+    """The gate reads its lens names from a list beside it (#1549), and its
+    setting through the parser beside it (#1548), so a vendored copy without
+    either would check nothing."""
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target, "--with-lens-coverage-hook")
+    vendored = target / ".claude" / "hooks" / "lens-coverage"
+    for source in ("lens-coverage/lenses.txt", "lib/preference.sh"):
+        shipped = ROOT / "hooks" / source
+        assert (vendored / shipped.name).read_text() == shipped.read_text()
+
+
+def _hook_commands(target):
+    settings = json.loads((target / ".claude" / "settings.json").read_text())
+    return [
+        (event, entry["matcher"], hook["command"])
+        for event, entries in settings["hooks"].items()
+        for entry in entries
+        for hook in entry["hooks"]
+    ]
+
+
+def test_vendored_gate_still_blocks_from_a_subfolder(tmp_path):
+    """#1552: the stored command was relative to the working directory, so
+    after `cd src` the shell exited 127, and only exit 2 blocks a post."""
+    target = tmp_path / "target repo"
+    (target / "src").mkdir(parents=True)
+    result = run_vendor(target, "--with-lens-coverage-hook")
+    assert ".claude/settings.json and .gitignore" in result.stdout
+    assert "lens-coverage-gate: on" in result.stdout
+    prefs = target / ".code-quality-atlas" / "preferences.md"
+    prefs.parent.mkdir()
+    prefs.write_text("lens-coverage-gate: on\n")
+    state = target / ".claude" / ".atlas-lens-coverage" / "s1.txt"
+    state.parent.mkdir()
+    state.write_text("checking-restraint\n")
+    (gate,) = [c for event, _, c in _hook_commands(target) if event == "PreToolUse"]
+    post = {"session_id": "s1", "tool_input": {"body": "x (hunting-silent-failures)"}}
+    result = subprocess.run(
+        ["sh", "-c", gate],
+        cwd=target / "src",
+        env={**os.environ, "CLAUDE_PROJECT_DIR": str(target)},
+        input=json.dumps(post),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+
+
+def test_rerun_rewrites_the_old_relative_hook_commands(tmp_path):
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target, "--with-lens-coverage-hook")
+    fresh = _hook_commands(target)
+    assert len(fresh) == 3
+    settings = target / ".claude" / "settings.json"
+    old = settings.read_text().replace('\\"$CLAUDE_PROJECT_DIR\\"/', "")
+    assert '"command": ".claude/hooks/lens-coverage/' in old
+    settings.write_text(old)
+    run_vendor(target, "--with-lens-coverage-hook")
+    assert _hook_commands(target) == fresh
+
+
+def test_settings_json_keeps_its_mode_and_stays_a_symlink(tmp_path):
+    target = tmp_path / "target-repo"
+    (target / ".claude").mkdir(parents=True)
+    shared = target / "shared" / "settings.json"
+    shared.parent.mkdir()
+    shared.write_text('{"model": "opus"}\n')
+    shared.chmod(0o664)
+    settings = target / ".claude" / "settings.json"
+    settings.symlink_to("../shared/settings.json")
+    run_vendor(target, "--with-lens-coverage-hook")
+    assert settings.is_symlink()
+    assert json.loads(shared.read_text())["model"] == "opus"
+    assert len(_hook_commands(target)) == 3
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o664
+
+
+@pytest.mark.parametrize("linked", ["settings.json", ".claude"])
+def test_a_settings_json_outside_the_target_is_not_written_to(tmp_path, linked):
+    """A committed link to ~/.claude/settings.json would wire the hooks, by a
+    path inside each project, into every project of this user."""
+    home = tmp_path / "home" / ".claude"
+    home.mkdir(parents=True)
+    (home / "settings.json").write_text("{}\n")
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    if linked == ".claude":
+        (target / ".claude").symlink_to(home, target_is_directory=True)
+    else:
+        (target / ".claude").mkdir()
+        (target / ".claude" / linked).symlink_to(home / "settings.json")
+    result = run_vendor_raw(target, "--collapsed", "--with-lens-coverage-hook")
+    assert result.returncode != 0
+    assert "outside the target; no hook was installed" in result.stderr
+    assert (home / "settings.json").read_text() == "{}\n"
+    assert not (target / ".claude" / "hooks").exists()
+    # The skills are finished all the same, marker included.
+    marker = (target / ".claude" / "skills" / ".atlas-vendored").read_text()
+    assert "# source=" in marker
+    assert "settings.json and .gitignore" not in result.stdout
+
+
+def test_a_new_settings_json_is_not_private_to_its_owner(tmp_path):
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target, "--with-lens-coverage-hook")
+    mode = stat.S_IMODE((target / ".claude" / "settings.json").stat().st_mode)
+    assert mode == stat.S_IMODE((target / ".gitignore").stat().st_mode)
+
+
 def test_with_lens_coverage_hook_leaves_no_settings_json_when_script_install_fails(
     tmp_path,
 ):
@@ -1302,3 +1426,131 @@ def test_collect_skill_names_sorts_under_the_c_locale(tmp_path):
         "reviewing-agentic-safety",
     ]
     assert record.read_text() == "C"
+
+
+# --- #1553: whose directory a relative path belongs to. These run a copy of
+# the suite: before the fix each one changed the clone the script lives in.
+
+
+@pytest.fixture
+def suite(tmp_path):
+    clone = tmp_path / "atlas"
+    for part in ("tooling", "skills", "hooks", "docs"):
+        shutil.copytree(ROOT / part, clone / part)
+    shutil.copy(ROOT / "LICENSE-CC-BY-4.0", clone)
+    _init_git_repo(clone)
+    subprocess.run(["git", "add", "-A"], cwd=clone, check=True)
+    subprocess.run(["git", "commit", "-qm", "suite"], cwd=clone, check=True)
+    return clone
+
+
+def _run_copy(clone, cwd, *args):
+    result = subprocess.run(
+        [str(clone / "tooling" / SCRIPT.name), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+def _changed_paths(clone):
+    return subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=clone,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def test_a_dot_target_is_the_callers_repo_for_vendoring_and_uninstall(suite, tmp_path):
+    repo = tmp_path / "my repo"
+    repo.mkdir()
+    _run_copy(suite, repo, ".")
+    assert len(marker_names(repo)) == N_SKILLS
+    _run_copy(suite, repo, ".", "--uninstall")
+    assert not (repo / ".claude" / "skills").exists()
+    assert _changed_paths(suite) == ""
+
+
+def test_a_relative_target_name_is_resolved_from_the_callers_directory(suite, tmp_path):
+    """`docs` also exists inside the clone, which is where the run used to go."""
+    (tmp_path / "docs").mkdir()
+    _run_copy(suite, tmp_path, "docs")
+    assert len(marker_names(tmp_path / "docs")) == N_SKILLS
+    assert _changed_paths(suite) == ""
+
+
+def test_a_callers_own_skills_folder_is_not_taken_for_the_suite(suite, tmp_path):
+    repo = tmp_path / "with-skills"
+    (repo / "skills" / "their-own").mkdir(parents=True)
+    (repo / "skills" / "their-own" / "SKILL.md").write_text("mine\n")
+    _init_git_repo(repo)
+    _run_copy(suite, repo, str(repo))
+    assert len(marker_names(repo)) == N_SKILLS
+    assert "their-own" not in marker_names(repo)
+
+
+def test_a_symlink_to_the_clone_still_counts_as_the_clone(suite, tmp_path):
+    link = tmp_path / "link"
+    link.symlink_to(suite, target_is_directory=True)
+    _run_copy(suite, tmp_path, "link")
+    marker = suite / ".claude" / "skills" / ".atlas-vendored"
+    assert "@<self>" in marker.read_text()
+
+
+# --- #1551: another project's attribution files, and what a stale name means.
+
+
+def test_a_notice_and_license_already_there_survive_vendoring_and_uninstall(tmp_path):
+    target = tmp_path / "target-repo"
+    skills = target / ".claude" / "skills"
+    skills.mkdir(parents=True)
+    theirs = {"NOTICE.md": "their notice\n", "LICENSE-CC-BY-4.0": "their license\n"}
+    for name, text in theirs.items():
+        (skills / name).write_text(text)
+    for _ in range(2):  # a rerun has the marker of the first run
+        result = run_vendor(target, "--collapsed")
+        assert "NOTICE.md was not written by this tool" in result.stderr
+        assert {name: (skills / name).read_text() for name in theirs} == theirs
+        ours = (skills / "NOTICE-code-quality-atlas.md").read_text()
+        assert "`LICENSE-CC-BY-4.0-code-quality-atlas`" in ours
+        assert (skills / "LICENSE-CC-BY-4.0-code-quality-atlas").read_text() == (
+            ROOT / "LICENSE-CC-BY-4.0"
+        ).read_text()
+    run_vendor(target, "--uninstall")
+    assert {p.name: p.read_text() for p in skills.iterdir()} == theirs
+
+
+@pytest.mark.parametrize("rerun", [True, False], ids=["rerun", "no-rerun"])
+@pytest.mark.parametrize("name", ["NOTICE.md", "LICENSE-CC-BY-4.0"])
+def test_attribution_replaced_after_the_install_is_kept_too(tmp_path, name, rerun):
+    """The marker says that this tool wrote a file of that name, not that it is
+    still the same file."""
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target, "--collapsed")
+    skills = target / ".claude" / "skills"
+    (skills / name).write_text("theirs\n")
+    if rerun:
+        result = run_vendor(target, "--collapsed")
+        assert f"{name} was not written by this tool" in result.stderr
+        assert (skills / name).read_text() == "theirs\n"
+    run_vendor_raw(target, "--uninstall")
+    assert (skills / name).read_text() == "theirs\n"
+
+
+def test_switching_forms_says_the_old_skills_belong_to_the_other_form(tmp_path):
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_vendor(target)
+    to_collapsed = run_vendor(target, "--collapsed").stdout
+    assert f"{N_SKILLS} previously-vendored skill(s) belong to the standalone" in (
+        to_collapsed
+    )
+    assert "no longer in the suite" not in to_collapsed
+    assert "belong to the collapsed form" in run_vendor(target).stdout

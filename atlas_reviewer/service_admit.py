@@ -23,6 +23,7 @@ from datetime import datetime
 from typing import Any
 
 from atlas_reviewer.domain import InvalidEventError, PrEvent
+from atlas_reviewer.repo_config import FENCE_MARKER, closes_fence
 
 ACCEPTED_ACTIONS = frozenset({"opened", "synchronize", "ready_for_review"})
 # The one ``edited`` delivery admission takes: a base change, the
@@ -69,23 +70,13 @@ SKIPPABLE_EVENTS = ACCEPTED_ACTIONS | {RETARGET_ACTION}
 # falls back to the default requester policy whole, never to a partial
 # or widened list. "Only removes" is not "safe": an event skip is a
 # coverage-reducing opt-out the repo owner chooses, and what it removes
-# can land unreviewed (see `RepoAdmission`). The parse and the narrowing
-# are local and minimal here so the shared config parser (slice S1) can
-# absorb them later.
+# can land unreviewed (see `RepoAdmission`). The fence rule is
+# `repo_config`'s; the rest of the parse and the narrowing are local and
+# minimal here so the shared config parser (slice S1) can absorb them
+# later.
 SIGNATURE_HEADER = "X-Hub-Signature-256"
 EVENT_HEADER = "X-GitHub-Event"
 DELIVERY_HEADER = "X-GitHub-Delivery"
-# A fenced code block's edge, the simple CommonMark subset the
-# review-side parse's unsupported scan walks (`repo_config._FENCE_MARKER`,
-# the same shape): up to three leading spaces, then at least three
-# backticks or tildes. A closing fence is the same character at at
-# least the open fence's length and carries no info string; a
-# 4-space-indented marker is an indented code block, not a fence. The
-# admission parse skips fenced lines so a documented example of a key
-# is never live config -- for ``review_requesters`` that is not a
-# cosmetic difference: a fenced example would otherwise widen who may
-# ask for a paid review.
-_FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _SHA256_PREFIX = "sha256="
 _DIGEST_CHARS = 64
 
@@ -466,8 +457,8 @@ def valid_app_slug(slug: str) -> bool:
 
 REVIEW_MD = "REVIEW.md"
 # The read bound the file is fetched under, the same 64 KiB
-# ``review_wide.py`` reads its merge-base copy under. Named locally so
-# this slice stands alone; slice S1 absorbs both.
+# ``review_wide.py`` reads its merge-base copy under. Named locally
+# until slice S1 absorbs both.
 MAX_ADMISSION_BYTES = 64 * 1024
 
 # The default-branch ``REVIEW.md`` lines a repo narrows admission with. Each
@@ -613,14 +604,9 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
     seen: set[str] = set()
     fence: str | None = None
     for line in text.removeprefix("\ufeff").splitlines():
-        marker = _FENCE_MARKER.match(line)
+        marker = FENCE_MARKER.match(line)
         if fence is not None:
-            if (
-                marker is not None
-                and marker.group(1)[0] == fence[0]
-                and len(marker.group(1)) >= len(fence)
-                and not line[marker.end() :].strip()
-            ):
+            if closes_fence(line, fence):
                 fence = None
             elif (inside := _matching_key(line)) is not None:
                 fenced.append(inside[0])
@@ -728,6 +714,14 @@ def _entries(key: str, raw: str | None) -> tuple[str, ...] | None:
     if raw is None or not raw.strip():
         return None
     entries = tuple(entry.strip() for entry in raw.split(","))
+    if key in ("review_skip_events", "review_request_actions", "review_requesters"):
+        # Words from a fixed set, read without regard to case (#1447). A
+        # requester entry's login, org or slug is compared that way too. ASCII
+        # only: `lower()` turns the Kelvin sign into a plain `k`, which would
+        # let in a login that the line does not name.
+        if not raw.isascii():
+            return None
+        entries = tuple(entry.lower() for entry in entries)
     if not all(entries) or len(entries) > _MAX_ENTRIES:
         return None
     if not all(_entry_ok(key, entry) for entry in entries):

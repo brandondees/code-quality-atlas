@@ -497,24 +497,24 @@ def _assembled_output(body: bytes, method: str, url: str, resp: HttpResponse) ->
             url,
             resp,
         )
-    output = _text(result.get("stdout")) + _text(result.get("stderr"))
-    raw = output.encode("utf-8", errors="replace")
+    stdout, stderr = _text(result.get("stdout")), _text(result.get("stderr"))
+    # One framing contract for both adapters: when the runner's own wrapper
+    # framed the command, its in-band marker, the last thing on stdout,
+    # already carries the wrapped script's status -- the framed shell's own
+    # exit is the last `echo`, not the script's. `parse_exit` reads the last
+    # marker and drops what follows it, so stderr goes before it (#1513),
+    # and the API's exit status, the framing's zero, is not appended. The
+    # marker is not always on a line of its own: the script's output may end
+    # without a newline.
+    marked = stdout.rfind(EXIT_MARKER)
+    if marked >= 0:
+        said = _whole_lines(stdout[:marked]) + _whole_lines(stderr)
+        return (said + stdout[marked:]).encode("utf-8", errors="replace")
+    raw = (stdout + stderr).encode("utf-8", errors="replace")
     exit_status = result.get("exit_status")
-    if (
-        isinstance(exit_status, int)
-        and not isinstance(exit_status, bool)
-        and not any(
-            line.startswith(EXIT_MARKER)
-            for line in raw.decode("utf-8", errors="replace").splitlines()
-        )
-    ):
-        # One framing contract for both adapters: when the runner's own
-        # wrapper framed the command, its in-band marker already carries
-        # the wrapped script's status -- the framed shell's own exit is
-        # the last `echo`, not the script's -- and appending the API's
-        # exit status after it would make `parse_exit` read the framing's
-        # zero over the script's failure. The adapter's marker is for the
-        # unwrapped call, whose status otherwise has no in-band carrier.
+    if isinstance(exit_status, int) and not isinstance(exit_status, bool):
+        # The adapter's marker is for the unwrapped call, whose status
+        # otherwise has no in-band carrier.
         if raw and not raw.endswith(b"\n"):
             raw += b"\n"
         raw += f"{EXIT_MARKER}{exit_status}\n".encode()
@@ -547,6 +547,10 @@ def _stream_error(
     if isinstance(event_request_id, str) and event_request_id:
         exc.request_id = event_request_id[:REQUEST_ID_MAX_CHARS]
     return exc
+
+
+def _whole_lines(text: str) -> str:
+    return text if not text or text.endswith("\n") else text + "\n"
 
 
 def _text(value: Json | None) -> str:

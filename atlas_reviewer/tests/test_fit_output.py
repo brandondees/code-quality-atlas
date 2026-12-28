@@ -746,8 +746,10 @@ def test_the_fit_walkup_gallops_when_the_start_sits_far_below_the_boundary(
             for message in payload["messages"]:
                 content = message.get("content")
                 if isinstance(content, str):
-                    message = dict(message, content=content + "x" * (headroom * 40))
-                padded.append(message)
+                    longer = content + "x" * (headroom * 40)
+                    padded.append(dict(message, content=longer))
+                else:
+                    padded.append(message)
             payload["messages"] = padded
         return payload
 

@@ -133,12 +133,8 @@ def inputs_from_json(raw: object) -> JobInputs:
     try:
         if not isinstance(raw, dict):
             raise TypeError("inputs")
-        token = raw.get("token", "")
-        if not isinstance(token, str):
-            raise TypeError("token")
-        operator_key = raw.get("operator_key", "")
-        if not isinstance(operator_key, str):
-            raise TypeError("operator_key")
+        token = _optional_text(raw, "token")
+        operator_key = _optional_text(raw, "operator_key")
         tenant = _tenant(raw.get("tenant"))
         funding = _funding(raw.get("funding"))
         installation = _limits(raw.get("installation"))
@@ -172,8 +168,8 @@ def _text(raw: dict[str, Any], name: str) -> str:
 
 
 def _optional_text(raw: dict[str, Any], name: str) -> str:
-    """A field a run's inputs gained later: absent is empty, so inputs a
-    coordinator wrote before the field existed still read."""
+    """A field that may be absent, read then as empty: inputs a coordinator
+    wrote before the field existed still read."""
     value = raw.get(name, "")
     if not isinstance(value, str):
         raise TypeError(name)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""The boot redelivery pass (plan 2026-12-11, slice 2): what GitHub
-failed to deliver while the service was down is asked for again, once
-or twice, and never what the service itself refused."""
+"""The redelivery pass (plan 2026-12-11, slice 2; hourly since #1524): what
+GitHub failed to deliver is asked for again, once or twice, and never what
+the service itself refused."""
 
 import json
 import stat
@@ -171,9 +171,9 @@ def test_a_next_link_to_another_host_is_not_followed(tmp_path):
     assert len([c for c in transport.calls if c[0] == "GET"]) == 1
 
 
-def test_the_per_boot_cap_is_reported(tmp_path):
+def test_the_per_pass_cap_is_reported(tmp_path):
     items = [_item(i, f"g{i}", 5 + i, 502) for i in range(1, 5)]
-    report = _redeliverer(tmp_path, _Transport([(items, None)]), max_per_boot=2).run()
+    report = _redeliverer(tmp_path, _Transport([(items, None)]), max_per_pass=2).run()
     assert len(report.asked) == 2 and report.capped == 2
 
 
@@ -309,3 +309,87 @@ def test_a_listing_cut_short_by_the_page_cap_is_reported(tmp_path, monkeypatch):
         _redeliverer(tmp_path, _Transport([page])), lines.append, delay_s=0
     ).join(5)
     assert "older failures unseen" in lines[0]
+
+
+def test_a_later_pass_asks_for_a_delivery_that_failed_after_boot(tmp_path):
+    """#1524: the service asked only at boot, so what failed while it was up
+    stayed lost until a restart."""
+    done = threading.Event()
+    pages = [([], None), ([], None), ([_item(1, "later", 4, 503)], None)]
+    transport = _Transport(pages)
+    lines: list[str] = []
+
+    def log(line):
+        lines.append(line)
+        if "later" in line:
+            done.set()
+
+    stop = threading.Event()
+    transport.pages += [([], None)] * 1000
+    thread = start_after(
+        _redeliverer(tmp_path, transport), log, delay_s=0, every_s=0.01, stop=stop
+    )
+    assert done.wait(5)
+    stop.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    # The boot pass and the one that asked; the quiet one between says nothing.
+    assert len(lines) == 2 and "0 redelivered" in lines[0]
+
+
+def test_the_thread_ends_when_the_service_stops_before_the_first_pass(tmp_path):
+    stop = threading.Event()
+    transport = _Transport([])
+    thread = start_after(
+        _redeliverer(tmp_path, transport), lambda line: None, delay_s=60, stop=stop
+    )
+    stop.set()
+    thread.join(5)
+    assert not thread.is_alive() and transport.calls == []
+
+
+def test_a_pass_that_dies_midway_has_counted_what_it_asked_for(tmp_path):
+    class _Dies(_Transport):
+        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+            if url.endswith("/3/attempts"):
+                raise KeyboardInterrupt
+            return super().request(method, url, headers, body, timeout_s)
+
+    items = [_item(i, f"g{i}", 50 - i, 502) for i in range(1, 5)]
+    with pytest.raises(KeyboardInterrupt):
+        _redeliverer(tmp_path, _Dies([(items, None)])).run()
+    guids = json.loads((tmp_path / STATE_FILE).read_text())["guids"]
+    # g3 may have reached GitHub, so it counts too.
+    assert {g: r["count"] for g, r in guids.items()} == {"g1": 1, "g2": 1, "g3": 1}
+
+
+def test_a_count_that_cannot_be_saved_asks_for_nothing(tmp_path, monkeypatch):
+    transport = _Transport([([_item(1, "g", 4, 502)], None)])
+    monkeypatch.setattr(
+        "atlas_reviewer.service_redeliver.os.replace",
+        lambda *a: (_ for _ in ()).throw(OSError("No space left on device")),
+    )
+    with pytest.raises(OSError, match="No space"):
+        _redeliverer(tmp_path, transport).run()
+    assert [c for c in transport.calls if c[0] == "POST"] == []
+
+
+def test_a_spent_guid_stays_spent_as_its_last_attempt_leaves_the_window(tmp_path):
+    """The attempt this service asked for is delivered a little after its
+    record was made, so for one pass it is in the window and its record is
+    not. Mutant: the record dropped with the window -- the GUID is asked for
+    again, every six hours for ever."""
+    (tmp_path / STATE_FILE).write_text(
+        json.dumps({"guids": {"g": {"count": MAX_ATTEMPTS, "at": NOW - 3601}}})
+    )
+    transport = _Transport([([_item(1, "g", 59, 502)], None)])
+    report = _redeliverer(tmp_path, transport, lookback_s=3600).run()
+    assert report.asked == ()
+
+
+def test_an_auth_refusal_gives_back_only_its_own_attempt(tmp_path):
+    for status in (502, 401):
+        transport = _Transport([([_item(1, "g", 4, 502)], None)], status)
+        _redeliverer(tmp_path, transport).run()
+    guids = json.loads((tmp_path / STATE_FILE).read_text())["guids"]
+    assert guids["g"]["count"] == 1

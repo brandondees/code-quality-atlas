@@ -341,42 +341,16 @@ def archive_manifest(
     refusal = refused_toolchain_archive(data, limits, max_bytes)
     if refusal is not None:
         raise BoundaryError(refusal)
+    return _parsed_manifest(_manifest_payload(data))
+
+
+def _manifest_payload(data: bytes) -> bytes:
+    """The manifest member's bytes, from an archive that already passed the
+    strict walk, refused if a member or link leaves the top-level directory."""
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
         try:
             members = tf.getmembers()
-            outside = [
-                member.name
-                for member in members
-                if member.name not in (TOOLCHAIN_DIR, MANIFEST_MEMBER)
-                and not member.name.startswith(TOOLCHAIN_DIR + "/")
-            ]
-            escapes = [
-                (
-                    member.name,
-                    "hardlink" if member.islnk() else "symlink",
-                )
-                for member in members
-                if (
-                    member.issym()
-                    and not member.linkname.startswith("/")
-                    and link_escapes_top_directory(member.name, member.linkname)
-                )
-                or (
-                    member.islnk()
-                    and hardlink_target_escapes_top_directory(member.linkname)
-                )
-            ]
-            if outside:
-                raise BoundaryError(
-                    "toolchain archive carries members outside its "
-                    f"{TOOLCHAIN_DIR}/ top-level directory"
-                )
-            if escapes:
-                name, kind = escapes[0]
-                raise BoundaryError(
-                    f"toolchain archive carries a {kind} at {name} whose "
-                    f"target escapes the {TOOLCHAIN_DIR}/ top-level directory"
-                )
+            _refuse_members_outside_top_directory(members)
             entry = next((m for m in members if m.name == MANIFEST_MEMBER), None)
             raw = tf.extractfile(entry) if entry is not None else None
             if raw is None:
@@ -402,6 +376,43 @@ def archive_manifest(
                 f"toolchain archive is not a readable toolchain archive: "
                 f"{type(exc).__name__}"
             ) from None
+    return payload
+
+
+def _refuse_members_outside_top_directory(members: list[tarfile.TarInfo]) -> None:
+    outside = [
+        member.name
+        for member in members
+        if member.name not in (TOOLCHAIN_DIR, MANIFEST_MEMBER)
+        and not member.name.startswith(TOOLCHAIN_DIR + "/")
+    ]
+    escapes = [
+        (
+            member.name,
+            "hardlink" if member.islnk() else "symlink",
+        )
+        for member in members
+        if (
+            member.issym()
+            and not member.linkname.startswith("/")
+            and link_escapes_top_directory(member.name, member.linkname)
+        )
+        or (member.islnk() and hardlink_target_escapes_top_directory(member.linkname))
+    ]
+    if outside:
+        raise BoundaryError(
+            "toolchain archive carries members outside its "
+            f"{TOOLCHAIN_DIR}/ top-level directory"
+        )
+    if escapes:
+        name, kind = escapes[0]
+        raise BoundaryError(
+            f"toolchain archive carries a {kind} at {name} whose "
+            f"target escapes the {TOOLCHAIN_DIR}/ top-level directory"
+        )
+
+
+def _parsed_manifest(payload: bytes) -> ArchiveManifest:
     try:
         manifest = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -418,12 +429,11 @@ def archive_manifest(
             f"{manifest.get('format')!r}, not format {TOOLCHAIN_FORMAT}"
         )
     identity = manifest.get("spec_sha256")
-    if not isinstance(identity, str) or len(identity) != IDENTITY_CHARS:
-        raise BoundaryError(
-            f"toolchain archive's manifest carries no {IDENTITY_CHARS}-hex "
-            "spec_sha256 identity"
-        )
-    if any(c not in "0123456789abcdef" for c in identity):
+    if (
+        not isinstance(identity, str)
+        or len(identity) != IDENTITY_CHARS
+        or any(c not in "0123456789abcdef" for c in identity)
+    ):
         raise BoundaryError(
             f"toolchain archive's manifest carries no {IDENTITY_CHARS}-hex "
             "spec_sha256 identity"

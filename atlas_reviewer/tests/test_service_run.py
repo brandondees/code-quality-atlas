@@ -4,6 +4,7 @@
 import argparse
 import dataclasses
 import io
+import itertools
 import json
 import os
 import re
@@ -82,7 +83,12 @@ from atlas_reviewer.service_run import (
     service_mode,
     summarize_draft,
 )
-from atlas_reviewer.service_status import INTERNAL_ERROR
+from atlas_reviewer.service_status import (
+    DEADLINE,
+    INTERNAL_ERROR,
+    KILLED,
+    SUPERSEDED,
+)
 
 from .helpers import FIXTURE, cut_answer, ok
 from .helpers import HEAD as FIXTURE_HEAD
@@ -215,7 +221,7 @@ def test_the_export_headers_value_is_a_scrubbed_secret():
     registering only the whole line, which misses a leak that quotes one
     pair or a token with its scheme split off (round-1 review of #955,
     M1)."""
-    from atlas_reviewer.service import _child_secrets
+    from atlas_reviewer.credentials import secret_values
 
     env = {
         "ATLAS_OTEL_HEADERS": (
@@ -223,7 +229,7 @@ def test_the_export_headers_value_is_a_scrubbed_secret():
         ),
         "ATLAS_OTEL_ENDPOINT": "https://phoenix.example.invalid/v1/traces",
     }
-    held = _child_secrets(env)
+    held = secret_values(env)
     # The whole line, as a leak that quotes it verbatim.
     assert (
         "authorization=Bearer otel-secret-value,x-api-key=sk-1234567890,other=y" in held
@@ -243,12 +249,12 @@ def test_the_export_headers_basic_scheme_token_is_a_scrubbed_secret():
     """The same extractor a `Basic` value rides: the pair's whole value
     and the scheme-stripped credential are both held. Kills a scrubber
     that only knows the `Bearer` shape."""
-    from atlas_reviewer.service import _child_secrets
+    from atlas_reviewer.credentials import secret_values
 
     env = {
         "ATLAS_OTEL_HEADERS": "Authorization=Basic dXNlcjpwYXNzd29yZDEyMw==",
     }
-    held = _child_secrets(env)
+    held = secret_values(env)
     assert "Basic dXNlcjpwYXNzd29yZDEyMw==" in held
     assert "dXNlcjpwYXNzd29yZDEyMw==" in held
 
@@ -1993,6 +1999,102 @@ class _Proc:
         return self._code
 
 
+def _ends(code, *, stderr="", events=200, draft=None):
+    """A child that writes ``events`` events, a progress record among the
+    first, and then ends."""
+
+    def popen(argv, **kwargs):
+        lines = [
+            json.dumps({"phase": "exec", "step": f"s{n}", "why": "x" * 900})
+            for n in range(events)
+        ]
+        if events > 3:
+            settled = {"phase": "progress", "lenses_done": 4, "settled_usd": "1.25"}
+            lines[3] = json.dumps(settled)
+        with open(argv[argv.index("--events") + 1], "a", encoding="utf-8") as out:
+            out.writelines(f"{line}\n" for line in lines)
+        kwargs["stderr"].write(stderr.encode())
+        kwargs["stderr"].flush()
+        if draft is not None:
+            Path(argv[argv.index("--out") + 1]).write_bytes(draft)
+        return _Proc(code)
+
+    return popen
+
+
+def _run_child(tmp_path, popen, cancel=None, **kwargs):
+    config = RunConfig("offline", False, tmp_path, MODE_ONESHOT)
+    kwargs.setdefault("sleeper", lambda _s: None)
+    run = make_runner(config, {}, popen=popen, **kwargs)
+    return run(PrEvent(REPO, 7, SHA), cancel or threading.Event())
+
+
+@pytest.mark.parametrize(
+    ("end", "reason", "kept"),
+    [
+        ({"code": -9}, KILLED, 40),
+        ({"code": 3}, INTERNAL_ERROR, 40),
+        ({"code": 0}, INTERNAL_ERROR, 40),
+        ({"code": 0, "draft": b"\xff"}, INTERNAL_ERROR, 40),
+        ({"code": None}, DEADLINE, 40),
+        ({"code": None}, SUPERSEDED, 5),
+    ],
+)
+def test_a_review_that_posts_nothing_says_what_it_was_doing(
+    tmp_path, end, reason, kept
+):
+    """#1378: these are the reviews that most need explaining, and their run
+    directory is dropped."""
+    cancel = threading.Event()
+    clock = itertools.count()
+    if reason == SUPERSEDED:
+        cancel.set()
+    result = _run_child(
+        tmp_path, _ends(**end, stderr="y" * 5000 + "Killed"), cancel,
+        clock=lambda: next(clock), deadline_s=3,
+    )  # fmt: skip
+    assert result.ok is False and result.reason == reason
+    assert result.stderr_tail.endswith("Killed") and len(result.stderr_tail) == 4000
+    progress, *trail = result.events_trail
+    assert progress == {"phase": "progress", "lenses_done": 4, "settled_usd": "1.25"}
+    assert [entry["step"] for entry in trail] == [
+        f"s{n}" for n in range(200 - kept, 200)
+    ]
+    assert all(len(entry["why"]) == 300 for entry in trail)
+
+
+def test_a_draft_that_does_not_parse_keeps_the_trail(tmp_path, monkeypatch):
+    def refuse(draft, *, expect):
+        raise ValueError("no such section")
+
+    monkeypatch.setattr(service_run, "summarize_draft", refuse)
+    result = _run_child(tmp_path, _ends(0, stderr="odd", draft=b"x", events=2))
+    assert (
+        result.error == "draft parse failed: ValueError: no such section; stderr: odd"
+    )
+    assert result.stderr_tail == "odd" and len(result.events_trail) == 2
+
+
+def test_a_review_whose_lenses_ran_relays_no_trail(tmp_path):
+    result = _run_child(tmp_path, _ends(0, stderr="noise", draft=DRAFT.encode()))
+    assert result.ok and result.report.lenses_run
+    assert (result.stderr_tail, result.events_trail) == ("", ())
+
+
+def test_a_progress_record_in_the_trail_is_not_repeated(tmp_path):
+    result = _run_child(tmp_path, _ends(3, events=10))
+    phases = [entry["phase"] for entry in result.events_trail]
+    assert len(phases) == 10 and phases.count("progress") == 1
+
+
+def test_a_silent_run_does_not_report_the_run_before_it(tmp_path):
+    first = _run_child(tmp_path, _ends(3, stderr="the first run's own error"))
+    assert "the first run's own error" in first.error
+    second = _run_child(tmp_path, _ends(-9, events=0))
+    assert second.error == "review exited -9: "
+    assert (second.stderr_tail, second.events_trail) == ("", ())
+
+
 # ------------------------------------------------- the delta report (#702)
 
 
@@ -2440,7 +2542,7 @@ def test_a_tenant_run_starts_the_child_with_the_credentials(tmp_path):
         {"ATLAS_OPENROUTER_API_KEY": "sk-operator-secret"},
         popen=popen,
         read_token=lambda _env, _event: ("", ""),
-        tenant_source=lambda: _tenant_credentials(),
+        tenant_source=_tenant_credentials,
     )
     result = runner(PrEvent(REPO, 7, SHA), threading.Event())
     assert result.ok is False  # the child exited 3; the wiring is what is pinned
@@ -2528,7 +2630,7 @@ def test_a_run_registers_the_tenant_key_for_the_parents_scrubber(tmp_path):
     Major 1): a run that resolved tenant credentials registers the key
     with the holder the service log's and the poster's redactors read,
     before the child starts -- the key is not in the parent env, so
-    `_child_secrets` cannot see it."""
+    `credentials.secret_values` cannot see it."""
     from atlas_reviewer.service_run import RunSecrets
 
     holder = RunSecrets()
@@ -2543,7 +2645,7 @@ def test_a_run_registers_the_tenant_key_for_the_parents_scrubber(tmp_path):
         {"ATLAS_OPENROUTER_API_KEY": "sk-operator-secret"},
         popen=popen,
         read_token=lambda _env, _event: ("", ""),
-        tenant_source=lambda: _tenant_credentials(),
+        tenant_source=_tenant_credentials,
         tenant_secrets=holder,
     )
     result = runner(PrEvent(REPO, 7, SHA), threading.Event())
