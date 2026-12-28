@@ -360,11 +360,22 @@ catch-up, and by hand from the Actions tab. It runs
   commit is already live, or when nothing the image is built from changed
   (the Dockerfile's `COPY` sources, the Dockerfile, `.dockerignore` and
   the two fly configs). `force` on a manual run skips only the last
-  check. In all three cases it still checks that what is live is healthy
+  check of these. In all three cases it still checks that what is live is healthy
   (starting a stopped service Machine once), and fails the run if not. To
   keep the service stopped, turn the automatic runs off first (below). An
   app on mixed images, or with no Machines, blocks the run, forced or
   not, since there would be no one image to roll back to.
+- does not deploy a release that failed before (#1340): neither the
+  commit that failed nor a later one that changes nothing the image is
+  built from. The run checks what is live and ends as `blocked`. The next
+  commit that changes the image is deployed as usual, and `force` on a
+  manual run tries the failed one once more, for a failure that was not
+  the commit's own (a builder outage, a missing secret). A rollback made
+  only because Fly could not be read does not count as a failure. The
+  workflow keeps the failed commit in the Actions cache; if GitHub drops
+  the entry, the release is tried once more. Once a run sees that release
+  live and healthy on both apps, it clears the entry, so a later revert to
+  it is deployed as usual.
 - waits out a release still in progress on either app (a hand deploy),
   then waits until `/status` says `idle` and no worker Machine is
   `started`. After 40 minutes of reviews it stops as `deferred` and the
@@ -402,6 +413,10 @@ gh api -X POST repos/brandondees/code-quality-atlas/actions/workflows/deploy-rev
 # or: -f ref=main -f 'inputs[sha]=<full sha>' -f 'inputs[force]=true'
 ```
 
+To take back a release that passed its checks, see
+[Rolling back a bad release](#rolling-back-a-bad-release); a plain
+`fly deploy` of the old image does not last.
+
 Each run's summary names its outcome. A green run needs nobody. A red one
 usually stays red every hour until somebody acts:
 
@@ -413,8 +428,9 @@ usually stays red every hour until somebody acts:
 | `deferred: another release is in progress`, `deferred: reviews kept running` | green | nothing: the next hourly run tries again |
 | `blocked: no single image to roll back to` | red | an app runs mixed images or has no Machines: put it on one image by hand |
 | `blocked: no fly config to roll back to` | red | neither Fly nor the live image's commit gave a config: deploy that app once by hand |
+| `blocked: this release failed before` | red | an earlier run rolled it back, and the image has not changed since: fix it on main, or start a manual run with `force` if the commit was not at fault |
 | `failed: the live release is unhealthy` | red | nothing was deployed; look at the app's Machines and logs |
-| `failed: rolled back` | red | the earlier images are back and healthy; find out why the commit failed |
+| `failed: rolled back` | red | the earlier images are back and healthy; find out why the commit failed. Later runs do not try it again, unless the only failure was that Fly could not be read |
 | `failed: rollback incomplete` | red | the service may be down: look at both apps now |
 | `failed: could not read the live state` | red | Fly's API did not answer or refused the token; if the next run fails too, check the tokens |
 
@@ -443,6 +459,102 @@ the automatic runs without a code change, set the repository variable
 off -R "$REPO"`); a manual run still works. The tokens expire after a year
 (`-x 8760h`): runs then fail at the first fly call, and the fix is the two
 `fly tokens create` lines again.
+
+### Rolling back a bad release
+
+The deployer rolls back only a release that fails its own checks. One that
+passes `/health` and is still bad (wrong reviews, a crash in the review
+process, runaway cost) is yours to take back, and the automatic deploy
+undoes a rollback it does not know about:
+
+- An older image put back by hand is replaced by main's head at the next
+  run, within the hour. An image without a `main-<sha8>` label is too.
+- The workflow does not deploy an older commit than the live one: a manual
+  run with `sha=<last good>` ends as `skipped: a newer commit is live`,
+  with or without `force`.
+
+**When there is time, revert the change on main.** The next deploy ships
+the revert, and nothing below is needed.
+
+**To put the old release back at once,** switch the workflow off first.
+While it is disabled GitHub starts no run of it, not even by hand, which
+`REVIEWER_AUTODEPLOY=off` still allows. Define `flyp` as in
+[`deploy-fly.md`](deploy-fly.md), and run this from a checkout of this
+repository:
+
+```sh
+REPO=brandondees/code-quality-atlas
+gh workflow disable deploy-reviewer.yml -R "$REPO"
+
+# Runs that exist already go on. Cancel those that have not started,
+for run in $(gh run list -R "$REPO" -w deploy-reviewer.yml -L 100 \
+  --json databaseId,status --jq '.[]
+    | select(.status != "completed" and .status != "in_progress")
+    | .databaseId'); do
+  gh run cancel "$run" -R "$REPO"
+done
+# and wait until this lists none.
+gh run list -R "$REPO" -w deploy-reviewer.yml -L 100 \
+  --json databaseId,status --jq '.[] | select(.status != "completed")'
+
+# The service's last 25 releases, newest first, each with its image.
+flyp releases -a atlas-reviewer-service --image
+```
+
+The first row is normally what runs now, the bad release. Go back to the
+newest `main-<sha8>` image below it that is a different one and stayed up.
+Leave out a row whose status is not `complete`, and one that the next
+release replaced with the image from before it: the deployer took that one
+back.
+
+Read [Downgrading](#downgrading) if the older release is from before a
+change to the queue file. Then deploy both apps with the older image and
+the fly configs from its commit, the service first, as the deployer's own
+rollback does:
+
+```sh
+GOOD=<sha8>     # from the list above: the 8 characters after "main-"
+git fetch origin main
+git show "$GOOD:fly.service.toml" > /tmp/fly.service.toml
+git show "$GOOD:fly.workers.toml" > /tmp/fly.workers.toml
+
+# Go on once "idle" is true and no worker Machine is started.
+curl -s https://atlas-reviewer-service.fly.dev/status
+flyp machine list -a atlas-reviewer-workers
+
+flyp deploy -c /tmp/fly.service.toml --app atlas-reviewer-service \
+  --ha=false --depot=false --yes --wait-timeout 10m \
+  --image "registry.fly.io/atlas-reviewer-service:main-$GOOD"
+
+# The service may have started a review since. Go on once no worker is
+# started.
+flyp machine list -a atlas-reviewer-workers
+
+flyp deploy -c /tmp/fly.workers.toml --app atlas-reviewer-workers \
+  --ha=false --depot=false --yes --wait-timeout 10m \
+  --image "registry.fly.io/atlas-reviewer-workers:main-$GOOD"
+
+# Both apps on main-<sha8>, the service started, and a 200.
+flyp machine list -a atlas-reviewer-service
+flyp machine list -a atlas-reviewer-workers
+curl -si https://atlas-reviewer-service.fly.dev/health
+```
+
+In an emergency, do not wait for idle: a review that is running when its
+Machine is replaced may be cut short. Skip both looks at the workers, and
+add `--skip-release-command` to the service's deploy, which otherwise
+waits up to 30 minutes for running reviews itself. A workflow run in
+progress can wait for reviews too: cancel it as well, unless its log on
+GitHub already says `deploying main-`.
+
+**Afterwards,** revert or fix the change on main and let `ci` pass there,
+and only then switch the workflow on again:
+
+```sh
+gh workflow enable deploy-reviewer.yml -R "$REPO"
+```
+
+Enabling it earlier deploys the bad commit again within the hour.
 
 ### The periodic self-test
 
@@ -762,6 +874,10 @@ A status failure is a telemetry event (`review status not posted`) and
 never blocks, retries, or fails the review itself.
 
 ## Downgrading
+
+This section covers only the queue file. For the steps, and for what keeps
+the automatic deploy from undoing them, see
+[Rolling back a bad release](#rolling-back-a-bad-release).
 
 The queue file carries a `pending` key (a kept head waiting for its
 review to settle) and a per-job `delta_from` (the delta review's base),
