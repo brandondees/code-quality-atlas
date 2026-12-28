@@ -51,6 +51,9 @@ class JobState(StrEnum):
 _ACTIVE = frozenset(
     {JobState.QUEUED, JobState.RUNNING, JobState.POST_PENDING, JobState.POSTING}
 )
+# The active states in which no worker holds the job. Superseding one
+# settles it at once; a running or posting job is only flagged.
+_WAITING = frozenset({JobState.QUEUED, JobState.POST_PENDING})
 _RELOAD = {
     JobState.RUNNING: JobState.QUEUED,
     JobState.POSTING: JobState.POST_PENDING,
@@ -102,6 +105,10 @@ class Job:
     def key(self) -> tuple[str, int, str]:
         return (self.event.repo, self.event.pr_number, self.event.head_sha)
 
+    def head_key(self) -> tuple[str, int]:
+        """The pull request the job reviews."""
+        return (self.event.repo, self.event.pr_number)
+
     def as_dict(self) -> dict[str, object]:
         return {
             "repo": self.event.repo,
@@ -149,6 +156,33 @@ MAX_SEEN = 20_000
 # After a failed queue save the worker waits this long before claiming or
 # saving again. Without it a full disk turns the rollback into a tight loop.
 SAVE_BACKOFF_S = 1.0
+
+
+def _supersede(job: Job) -> Callable[[], None]:
+    """Mark ``job`` superseded and cancel it; a waiting one is stored
+    SUPERSEDED. The return value takes the marks back, for a save that
+    fails."""
+    state, superseded, cancelled = job.state, job.superseded, job.cancel.is_set()
+    job.superseded = True
+    job.cancel.set()
+    if state in _WAITING:
+        job.state = JobState.SUPERSEDED
+
+    def undo() -> None:
+        job.state = state
+        job.superseded = superseded
+        if not cancelled:
+            job.cancel.clear()
+
+    return undo
+
+
+def _put_back[K, V](records: dict[K, V], key: K, value: V | None) -> None:
+    """Restore ``records[key]`` to what ``records.get(key)`` returned."""
+    if value is None:
+        records.pop(key, None)
+    else:
+        records[key] = value
 
 
 class Board:
@@ -275,20 +309,13 @@ class Board:
                 and not self._newer_than_current(event, at)
             ):
                 return Enqueue.STALE
-            active = sum(1 for job in self._jobs if job.state in _ACTIVE)
-            replaces = any(
-                job.event.repo == event.repo
-                and job.event.pr_number == event.pr_number
-                and job.state in _ACTIVE
-                for job in self._jobs
-            )
             # A newer head of a PR already in the queue takes that slot.
             # Refusing it would leave the old review running. A job that
             # is still ``running`` or ``posting`` stays active until it
             # notices the cancel, so the count can reach
             # ``max_remembered`` plus those superseded jobs. That extra
             # is at most the worker concurrency.
-            if active >= self._max_remembered and not replaces:
+            if self._full_for(head_key):
                 return Enqueue.FULL
             if failed_job is not None and failed_job.event.rerun and request_id:
                 # Retrying a failed re-review: the new comment names it,
@@ -304,7 +331,7 @@ class Board:
                     event, at, failed_job, inherited, requested_reviewer
                 )
             except Exception:
-                self._restore_rerun(head_key, asked)
+                _put_back(self._reruns, head_key, asked)
                 raise
             if superseded is not None:
                 superseded.extend(settled)
@@ -324,7 +351,7 @@ class Board:
         current = self._heads.get((event.repo, event.pr_number))
         if current is None or current[0] == event.head_sha:
             return False
-        if key not in self._seen and all(job.key() != key for job in self._jobs):
+        if not self._knows(key):
             return False
         current_at = current[1]
         if at is None or current_at is None:
@@ -378,9 +405,7 @@ class Board:
         finally:
             if result is Enqueue.FULL:
                 self._heads[head_key] = head
-                self._pending.pop(head_key, None)
-                if pending is not None:
-                    self._pending[head_key] = pending
+                _put_back(self._pending, head_key, pending)
         return result
 
     def _supersede_others(
@@ -392,30 +417,24 @@ class Board:
         """Supersede the pull request's queued reviews of other heads than
         ``key``, cancel its reviews of them in a state of ``cancels``, and
         save. A failed save puts the jobs back."""
-        touched: list[tuple[Job, JobState, bool, bool]] = []
+        undo: list[Callable[[], None]] = []
         settled: list[Job] = []
         for job in self._jobs:
-            waiting = job.state in {JobState.QUEUED, JobState.POST_PENDING}
+            waiting = job.state in _WAITING
             if (
-                job.key()[:2] != key[:2]
+                job.head_key() != key[:2]
                 or job.key() == key
                 or not (waiting or job.state in cancels)
             ):
                 continue
-            touched.append((job, job.state, job.superseded, job.cancel.is_set()))
-            job.superseded = True
-            job.cancel.set()
             if waiting:
                 settled.append(job)
-                job.state = JobState.SUPERSEDED
+            undo.append(_supersede(job))
         try:
             self._save()
         except Exception:
-            for job, state, was_superseded, cancelled in touched:
-                job.state = state
-                job.superseded = was_superseded
-                if not cancelled:
-                    job.cancel.clear()
+            for restore in undo:
+                restore()
             raise
         if superseded is not None:
             superseded.extend(settled)
@@ -469,8 +488,7 @@ class Board:
         entry and its check run their own identity. It reviews the whole
         pull request, not a delta: ``delta_from`` stays empty. A failed
         save puts the done job and the last honoured comment back."""
-        active = sum(1 for job in self._jobs if job.state in _ACTIVE)
-        if active >= self._max_remembered:
+        if self._active_count() >= self._max_remembered:
             return Enqueue.FULL
         key = (event.repo, event.pr_number, event.head_sha)
         head_key = (event.repo, event.pr_number)
@@ -487,27 +505,41 @@ class Board:
         except Exception:
             for index, job in done:
                 self._jobs.insert(index, job)
-            self._restore_rerun(head_key, asked)
+            _put_back(self._reruns, head_key, asked)
             raise
         if superseded is not None:
             superseded.extend(settled)
         self._cv.notify()
         return Enqueue.QUEUED
 
-    def _restore_rerun(self, head_key: tuple[str, int], asked: int | None) -> None:
-        if asked is None:
-            self._reruns.pop(head_key, None)
-        else:
-            self._reruns[head_key] = asked
+    def _knows(self, key: tuple[str, int, str]) -> bool:
+        """Whether the head is remembered as seen or has a job."""
+        return key in self._seen or any(job.key() == key for job in self._jobs)
+
+    def _active_count(self) -> int:
+        return sum(job.state in _ACTIVE for job in self._jobs)
+
+    def _has_active_job(self, head_key: tuple[str, int]) -> bool:
+        return any(
+            job.head_key() == head_key and job.state in _ACTIVE for job in self._jobs
+        )
+
+    def _full_for(self, head_key: tuple[str, int]) -> bool:
+        """Whether the cap refuses a new job for this pull request. One that
+        already has an active job takes that job's slot."""
+        return (
+            self._active_count() >= self._max_remembered
+            and not self._has_active_job(head_key)
+        )
 
     def _queued_delta_from(self, event: PrEvent) -> str:
         """The ``delta_from`` of the first active queued or pending job of
         this pull request, or "" when there is none."""
+        head_key = (event.repo, event.pr_number)
         for job in self._jobs:
             if (
-                job.event.repo == event.repo
-                and job.event.pr_number == event.pr_number
-                and job.state in {JobState.QUEUED, JobState.POST_PENDING}
+                job.head_key() == head_key
+                and job.state in _WAITING
                 and job.event.delta_from
             ):
                 return job.event.delta_from
@@ -583,70 +615,44 @@ class Board:
             refused = self._known_head(event, at)
             if refused is not None:
                 return refused
+            head_key = (event.repo, event.pr_number)
             running = any(
-                job.event.repo == event.repo
-                and job.event.pr_number == event.pr_number
+                job.head_key() == head_key
                 and job.state in {JobState.RUNNING, JobState.POSTING}
                 and not job.superseded
                 for job in self._jobs
             )
-            active = sum(1 for job in self._jobs if job.state in _ACTIVE)
             if not running:
                 # The race branch installs a job, which takes an active
                 # slot, so it is subject to the same cap as ``enqueue``.
                 # Recording a pending head is not: it holds no slot, so a
                 # full queue still records it rather than dropping the
                 # delivery to a 503 GitHub will not redeliver.
-                replaces = any(
-                    job.event.repo == event.repo
-                    and job.event.pr_number == event.pr_number
-                    and job.state in _ACTIVE
-                    for job in self._jobs
-                )
-                if active >= self._max_remembered and not replaces:
+                if self._full_for(head_key):
                     return Enqueue.FULL
                 installed = self._install(event, at, None, "", requested_reviewer)
                 if superseded is not None:
                     superseded.extend(installed)
                 self._cv.notify()
                 return Enqueue.QUEUED
-            previous_head = self._heads.get((event.repo, event.pr_number))
-            previous_pending = self._pending.get((event.repo, event.pr_number))
-            touched: list[tuple[Job, JobState, bool, bool]] = []
+            previous_head = self._heads.get(head_key)
+            previous_pending = self._pending.get(head_key)
+            undo: list[Callable[[], None]] = []
             kept_back: list[Job] = []
             for job in self._jobs:
-                if (
-                    job.event.repo != event.repo
-                    or job.event.pr_number != event.pr_number
-                ):
+                if job.head_key() != head_key or job.state not in _WAITING:
                     continue
-                if job.state not in {JobState.QUEUED, JobState.POST_PENDING}:
-                    continue
-                touched.append((job, job.state, job.superseded, job.cancel.is_set()))
-                job.superseded = True
-                job.cancel.set()
                 kept_back.append(job)
-                job.state = JobState.SUPERSEDED
-            self._pending[(event.repo, event.pr_number)] = (event.head_sha, at)
-            self._heads[(event.repo, event.pr_number)] = (event.head_sha, at)
+                undo.append(_supersede(job))
+            self._pending[head_key] = (event.head_sha, at)
+            self._heads[head_key] = (event.head_sha, at)
             try:
                 self._save()
             except Exception:
-                if previous_pending is None:
-                    self._pending.pop((event.repo, event.pr_number), None)
-                else:
-                    self._pending[(event.repo, event.pr_number)] = previous_pending
-                if previous_head is None:
-                    self._heads.pop((event.repo, event.pr_number), None)
-                else:
-                    self._heads[(event.repo, event.pr_number)] = previous_head
-                for job, state, was_superseded, cancelled in touched:
-                    job.state = state
-                    job.superseded = was_superseded
-                    if cancelled:
-                        job.cancel.set()
-                    else:
-                        job.cancel.clear()
+                _put_back(self._pending, head_key, previous_pending)
+                _put_back(self._heads, head_key, previous_head)
+                for restore in undo:
+                    restore()
                 raise
             if superseded is not None:
                 superseded.extend(kept_back)
@@ -721,12 +727,10 @@ class Board:
             # idle recovery queues it once it has.
             return None
         self._drop_superseded(key)
-        if key in self._seen or any(job.key() == key for job in self._jobs):
+        if self._knows(key):
             self._pending.pop(head_key, None)
             return None
-        if replaced is None and self._max_remembered <= sum(
-            1 for job in self._jobs if job.state in _ACTIVE
-        ):
+        if replaced is None and self._active_count() >= self._max_remembered:
             # The slot this job freed is already taken. The pending
             # head stays recorded; the idle recovery retries it.
             return None
@@ -751,7 +755,7 @@ class Board:
         the job is as it was."""
         state = job.state
         job.state = JobState.SUPERSEDED
-        plan = self._take_plan(job.key()[:2], job.event, False, replaced=job)
+        plan = self._take_plan(job.head_key(), job.event, False, replaced=job)
         if plan is None:
             job.state = state
         else:
@@ -857,7 +861,7 @@ class Board:
                 state = JobState.SUPERSEDED
             previous = job.state
             job.state = state
-            head_key = (job.event.repo, job.event.pr_number)
+            head_key = job.head_key()
             plan = (
                 self._take_plan(head_key, job.event, state is JobState.DONE and covered)
                 if state in {JobState.DONE, JobState.FAILED}
@@ -893,12 +897,7 @@ class Board:
         with self._cv:
             recovered: list[PrEvent] = []
             for head_key, (sha, at) in list(self._pending.items()):
-                if any(
-                    job.event.repo == head_key[0]
-                    and job.event.pr_number == head_key[1]
-                    and job.state in _ACTIVE
-                    for job in self._jobs
-                ):
+                if self._has_active_job(head_key):
                     continue
                 current = self._heads.get(head_key)
                 if current is None or current[0] != sha:
@@ -913,12 +912,10 @@ class Board:
                     continue
                 key = (head_key[0], head_key[1], sha)
                 self._drop_superseded(key)
-                if key in self._seen or any(job.key() == key for job in self._jobs):
+                if self._knows(key):
                     self._pending.pop(head_key, None)
                     continue
-                if sum(1 for job in self._jobs if job.state in _ACTIVE) >= (
-                    self._max_remembered
-                ):
+                if self._active_count() >= self._max_remembered:
                     break
                 event = PrEvent(head_key[0], head_key[1], sha)
                 self._pending.pop(head_key, None)
@@ -952,23 +949,18 @@ class Board:
         previous_pending = self._pending.pop(head_key, None)
         if failed_job is not None:
             self._jobs.remove(failed_job)
-        touched: list[tuple[Job, JobState, bool, bool]] = []
+        undo: list[Callable[[], None]] = []
         # A queued or pending job is stored SUPERSEDED here and never
         # returns to the worker, so the caller has to remove its run
         # directory. A running or posting job is only flagged; the
         # worker settles that one.
         settled: list[Job] = []
         for job in self._jobs:
-            if job.event.repo != event.repo or job.event.pr_number != event.pr_number:
+            if job.head_key() != head_key or job.state not in _ACTIVE:
                 continue
-            if job.state not in _ACTIVE:
-                continue
-            touched.append((job, job.state, job.superseded, job.cancel.is_set()))
-            job.superseded = True
-            job.cancel.set()
-            if job.state in {JobState.QUEUED, JobState.POST_PENDING}:
+            if job.state in _WAITING:
                 settled.append(job)
-                job.state = JobState.SUPERSEDED
+            undo.append(_supersede(job))
         installed = replace(event, delta_from=delta_from or event.delta_from)
         self._jobs.append(
             Job(installed, JobState.QUEUED, requested_reviewer=requested_reviewer)
@@ -980,19 +972,10 @@ class Board:
             self._jobs.pop()
             if failed_job is not None:
                 self._jobs.append(failed_job)
-            for job, state, superseded, cancelled in touched:
-                job.state = state
-                job.superseded = superseded
-                if cancelled:
-                    job.cancel.set()
-                else:
-                    job.cancel.clear()
-            if previous_head is None:
-                self._heads.pop(head_key, None)
-            else:
-                self._heads[head_key] = previous_head
-            if previous_pending is not None:
-                self._pending[head_key] = previous_pending
+            for restore in undo:
+                restore()
+            _put_back(self._heads, head_key, previous_head)
+            _put_back(self._pending, head_key, previous_pending)
             raise
         return tuple(settled)
 
@@ -1004,8 +987,7 @@ class Board:
         current = self._heads.get((event.repo, event.pr_number))
         if current is None or current[0] != event.head_sha:
             return False
-        key = (event.repo, event.pr_number, event.head_sha)
-        return key not in self._seen and all(job.key() != key for job in self._jobs)
+        return not self._knows((event.repo, event.pr_number, event.head_sha))
 
     def _newer_than_current(self, event: PrEvent, at: datetime | None) -> bool:
         current = self._heads.get((event.repo, event.pr_number))
@@ -1104,7 +1086,7 @@ class Board:
         review or a comment's re-review of it is to start now."""
         with self._cv:
             key = (event.repo, event.pr_number, event.head_sha)
-            if key in self._seen or any(job.key() == key for job in self._jobs):
+            if self._knows(key):
                 if (
                     not self._returned(event, at, request_id)
                     or self._failed(key)
@@ -1115,8 +1097,7 @@ class Board:
                 return None
             for job in self._jobs:
                 if (
-                    job.event.repo == event.repo
-                    and job.event.pr_number == event.pr_number
+                    job.head_key() == (event.repo, event.pr_number)
                     and job.key() != key
                     and job.state in {JobState.RUNNING, JobState.POSTING}
                     and not job.superseded
@@ -1203,7 +1184,7 @@ class Board:
                 job.state = JobState.RUNNING
                 if plan is not None:
                     self._jobs.pop()
-                    self._pending[job.key()[:2]] = plan.backup
+                    self._pending[job.head_key()] = plan.backup
                     job.superseded = False
                 if was_set:
                     job.cancel.set()
@@ -1628,5 +1609,5 @@ def _inferred_heads(
     for job in jobs:
         if job.state is JobState.SUPERSEDED or job.superseded:
             continue
-        heads[(job.event.repo, job.event.pr_number)] = (job.event.head_sha, None)
+        heads[job.head_key()] = (job.event.head_sha, None)
     return heads
