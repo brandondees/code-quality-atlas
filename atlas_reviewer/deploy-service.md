@@ -476,18 +476,26 @@ undoes a rollback it does not know about:
 **When there is time, revert the change on main.** The next deploy ships
 the revert, and nothing below is needed.
 
-**To put the old release back at once,** switch the automatic runs off
-first. Define `flyp` as in [`deploy-fly.md`](deploy-fly.md), and run this
-from a checkout of this repository:
+**To put the old release back at once,** switch the workflow off first.
+While it is disabled GitHub starts no run of it, not even by hand, which
+`REVIEWER_AUTODEPLOY=off` still allows. Define `flyp` as in
+[`deploy-fly.md`](deploy-fly.md), and run this from a checkout of this
+repository:
 
 ```sh
 REPO=brandondees/code-quality-atlas
-gh variable set REVIEWER_AUTODEPLOY --body off -R "$REPO"
+gh workflow disable deploy-reviewer.yml -R "$REPO"
 
-# Wait until this lists no run. One that had started still deploys, and one
-# that was waiting for it may.
-gh run list -R "$REPO" -w deploy-reviewer.yml --json databaseId,status \
-  --jq '.[] | select(.status != "completed")'
+# Runs that exist already go on. Cancel those that have not started,
+for run in $(gh run list -R "$REPO" -w deploy-reviewer.yml -L 100 \
+  --json databaseId,status --jq '.[]
+    | select(.status != "completed" and .status != "in_progress")
+    | .databaseId'); do
+  gh run cancel "$run" -R "$REPO"
+done
+# and wait until this lists none.
+gh run list -R "$REPO" -w deploy-reviewer.yml -L 100 \
+  --json databaseId,status --jq '.[] | select(.status != "completed")'
 
 # The service's last 25 releases, newest first, each with its image.
 flyp releases -a atlas-reviewer-service --image
@@ -517,6 +525,11 @@ flyp machine list -a atlas-reviewer-workers
 flyp deploy -c /tmp/fly.service.toml --app atlas-reviewer-service \
   --ha=false --depot=false --yes --wait-timeout 10m \
   --image "registry.fly.io/atlas-reviewer-service:main-$GOOD"
+
+# The service may have started a review since. Go on once no worker is
+# started.
+flyp machine list -a atlas-reviewer-workers
+
 flyp deploy -c /tmp/fly.workers.toml --app atlas-reviewer-workers \
   --ha=false --depot=false --yes --wait-timeout 10m \
   --image "registry.fly.io/atlas-reviewer-workers:main-$GOOD"
@@ -528,17 +541,20 @@ curl -si https://atlas-reviewer-service.fly.dev/health
 ```
 
 In an emergency, do not wait for idle: a review that is running when its
-Machine is replaced may be cut short.
+Machine is replaced may be cut short. Skip both looks at the workers, and
+add `--skip-release-command` to the service's deploy, which otherwise
+waits up to 30 minutes for running reviews itself. A workflow run in
+progress can wait for reviews too: cancel it as well, unless its log on
+GitHub already says `deploying main-`.
 
 **Afterwards,** revert or fix the change on main and let `ci` pass there,
-and only then switch the automatic runs on again:
+and only then switch the workflow on again:
 
 ```sh
-gh variable delete REVIEWER_AUTODEPLOY -R "$REPO"
+gh workflow enable deploy-reviewer.yml -R "$REPO"
 ```
 
-Removing the variable earlier deploys the bad commit again within the
-hour.
+Enabling it earlier deploys the bad commit again within the hour.
 
 ### The periodic self-test
 

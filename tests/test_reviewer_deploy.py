@@ -485,16 +485,23 @@ def test_the_runbook_covers_a_rollback_by_hand() -> None:
     runbook = (ROOT / "atlas_reviewer/deploy-service.md").read_text(encoding="utf-8")
     section = runbook.partition("\n### Rolling back a bad release\n")[2]
     section = section.partition("\n### ")[0]
-    off = section.index("gh variable set REVIEWER_AUTODEPLOY --body off")
+    off = section.index("gh workflow disable deploy-reviewer.yml")
     service = section.index(f"--app {SVC}")
     workers = section.index(f"--app {WRK}")
-    on_again = section.index("gh variable delete REVIEWER_AUTODEPLOY")
+    on_again = section.index("gh workflow enable deploy-reviewer.yml")
     # In the script's own rollback order, inside the switched-off window.
     assert off < service < workers < on_again
     # Between them: no run left that could still deploy, a pending one
     # included, and the earlier releases from Fly, not from the last runs.
+    cancelled = section.index("gh run cancel")
     unfinished = section.index("""select(.status != "completed")""")
-    assert off < unfinished < section.index(f"flyp releases -a {SVC} --image")
+    releases = section.index(f"flyp releases -a {SVC} --image")
+    assert off < cancelled < unfinished < releases
+    # The restored service may have started a review on a worker by then.
+    assert f"flyp machine list -a {WRK}" in section[service:workers]
+    # The service's own wait for idle would hold an emergency for 30 minutes.
+    assert "release_command" in (ROOT / rd.SERVICE_CONFIG).read_text("utf-8")
+    assert "--skip-release-command" in section[workers:on_again]
     link = "#rolling-back-a-bad-release"
     assert runbook.count(f"({link})") >= 2
     workers_doc = (ROOT / "atlas_reviewer/deploy-workers.md").read_text("utf-8")
