@@ -64,7 +64,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -88,6 +88,7 @@ from atlas_reviewer.lens_loop import (
     ToolResults,
     TurnRequest,
     UserText,
+    opens_with,
 )
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.reassess import REASSESS_TARGET_PREFIX, parse_reassess_reply
@@ -219,17 +220,28 @@ def load_lens_script(path: Path) -> LensScript:
 
 
 def _findings(path: Path, raw: object) -> Mapping[str, tuple[Mapping[str, str], ...]]:
+    return _by_lens(path, raw, "findings", _entry)
+
+
+def _by_lens(
+    path: Path,
+    raw: object,
+    label: str,
+    entry_of: Callable[[Path, str, int, object], Mapping[str, str]],
+) -> Mapping[str, tuple[Mapping[str, str], ...]]:
+    """A lens-to-findings table, each entry read by `entry_of`; `label`
+    names the table in a refusal."""
     if not isinstance(raw, dict):
-        raise LensScriptError(f"lens script {path}: findings must be an object")
+        raise LensScriptError(f"lens script {path}: {label} must be an object")
     parsed: dict[str, tuple[Mapping[str, str], ...]] = {}
     for lens, entries in raw.items():
         if not isinstance(lens, str) or not isinstance(entries, list):
             raise LensScriptError(
-                f"lens script {path}: each findings value must be a list of "
+                f"lens script {path}: each {label} value must be a list of "
                 "finding objects"
             )
         parsed[lens] = tuple(
-            _entry(path, lens, i, entry) for i, entry in enumerate(entries, 1)
+            entry_of(path, lens, i, entry) for i, entry in enumerate(entries, 1)
         )
     return MappingProxyType(parsed)
 
@@ -284,21 +296,7 @@ def _reassessment(path: Path, raw: object) -> ReassessScript:
 def _reassess_findings(
     path: Path, raw: object
 ) -> Mapping[str, tuple[Mapping[str, str], ...]]:
-    if not isinstance(raw, dict):
-        raise LensScriptError(
-            f"lens script {path}: reassessment findings must be an object"
-        )
-    parsed: dict[str, tuple[Mapping[str, str], ...]] = {}
-    for lens, entries in raw.items():
-        if not isinstance(lens, str) or not isinstance(entries, list):
-            raise LensScriptError(
-                f"lens script {path}: each reassessment findings value must "
-                "be a list of finding objects"
-            )
-        parsed[lens] = tuple(
-            _reassess_entry(path, lens, i, entry) for i, entry in enumerate(entries, 1)
-        )
-    return MappingProxyType(parsed)
+    return _by_lens(path, raw, "reassessment findings", _reassess_entry)
 
 
 def _reassess_entry(
@@ -506,7 +504,7 @@ class LensScriptModel:
         return 0
 
     def turn(self, request: TurnRequest) -> ModelTurn:
-        if _is_decision(request.messages):
+        if opens_with(request.messages, DECISION_TARGET_PREFIX):
             # The delta review's coordinator-decision turn (D83): the
             # controller offers no tools and asks for one reply, which
             # the scenario's `decisions` section holds (an empty section
@@ -515,7 +513,7 @@ class LensScriptModel:
             # the decision system prompt carries no lens body, because
             # the deciding coordinator is the controller's own.
             return self._decision_final()
-        if _is_carryforward(request.messages):
+        if opens_with(request.messages, CARRY_TARGET_PREFIX):
             # The delta review's carry-forward turn (#702): the controller
             # offers no tools and asks for one reply, which the scenario's
             # `carryforward` section holds (silence keeps every prior
@@ -523,7 +521,7 @@ class LensScriptModel:
             # markers: the carry-forward system prompt carries no lens
             # body, because the assessor is the controller's own.
             return self._carry_final()
-        if _is_merge(request.messages):
+        if opens_with(request.messages, MERGE_TARGET_PREFIX):
             # The review's merge/verify turn (the plan's step 7): the
             # controller offers no tools and asks for one reply, which
             # the scenario's `merge` section holds (an empty section
@@ -533,7 +531,7 @@ class LensScriptModel:
             # own.
             return self._merge_final()
         lens, digest = _markers(request.system)
-        if _is_reassessment(request.messages):
+        if opens_with(request.messages, REASSESS_TARGET_PREFIX):
             # D73's re-assessment turn: the reuse path offers no tools and
             # asks for one reply, which the scenario's `reassessment`
             # section holds (silence confirms every prior finding).
@@ -667,57 +665,6 @@ class LensScriptModel:
             self._pages[path] = int(page.group(1)) if page is not None else None
         elif call.tool == "read_file" and _OK in first:
             self._read.add(path)
-
-
-def _is_decision(messages: tuple[object, ...]) -> bool:
-    """Whether the turn to answer is the delta review's coordinator
-    decision turn (D83): its first message opens with the controller's
-    own decision subject, which no PR-written text can be the first line
-    of. Checked before the carry-forward and re-assessment turns,
-    because all three are one-message, tool-less turns."""
-    return bool(
-        messages
-        and isinstance(messages[0], UserText)
-        and messages[0].text.startswith(DECISION_TARGET_PREFIX)
-    )
-
-
-def _is_carryforward(messages: tuple[object, ...]) -> bool:
-    """Whether the turn to answer is the delta review's carry-forward
-    turn (#702): its first message opens with the controller's own
-    carry-forward subject, which no PR-written text can be the first
-    line of. Checked before the re-assessment turn's, because both are
-    one-message, tool-less turns."""
-    return bool(
-        messages
-        and isinstance(messages[0], UserText)
-        and messages[0].text.startswith(CARRY_TARGET_PREFIX)
-    )
-
-
-def _is_reassessment(messages: tuple[object, ...]) -> bool:
-    """Whether the turn to answer is the reuse path's re-assessment turn
-    (D73): its first message opens with the controller's own re-assessment
-    subject, which no PR-written text can be the first line of."""
-    return bool(
-        messages
-        and isinstance(messages[0], UserText)
-        and messages[0].text.startswith(REASSESS_TARGET_PREFIX)
-    )
-
-
-def _is_merge(messages: tuple[object, ...]) -> bool:
-    """Whether the turn to answer is the merge/verify call's turn (the
-    plan's step 7): its first message opens with the controller's own
-    merge subject, which no PR-written text can be the first line of.
-    Checked with the decision and carry-forward turns, before the body
-    markers: the merge system prompt carries no lens body, because the
-    coordinator is the controller's own."""
-    return bool(
-        messages
-        and isinstance(messages[0], UserText)
-        and messages[0].text.startswith(MERGE_TARGET_PREFIX)
-    )
 
 
 def _after_first_turn(messages: tuple[object, ...]) -> bool:

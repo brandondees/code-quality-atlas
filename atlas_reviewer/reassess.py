@@ -99,9 +99,7 @@ from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.evidence import Remark
 from atlas_reviewer.gather import Collected
 from atlas_reviewer.lens_contract import (
-    DIGEST,
     MAX_FINDINGS,
-    MAX_LENS_CHARS,
     MAX_TEXT_CHARS,
     ContractError,
     Finding,
@@ -111,6 +109,7 @@ from atlas_reviewer.lens_contract import (
     WholeFile,
     _parse_finding,
     dropped_note,
+    reply_header,
     reply_json,
 )
 from atlas_reviewer.lens_loop import retry_reasons
@@ -233,17 +232,7 @@ def parse_reassess_reply(text: str) -> ReassessReply:
     missing = {"lens", "body_sha256", "findings"} - set(data)
     if missing:
         raise ContractError(f"the reply is missing {', '.join(sorted(missing))}")
-    lens, digest, findings = data["lens"], data["body_sha256"], data["findings"]
-    if not isinstance(lens, str) or not isinstance(digest, str):
-        raise ContractError("lens and body_sha256 must be strings")
-    if len(lens) > MAX_LENS_CHARS:
-        raise ContractError(f"lens is over {MAX_LENS_CHARS} characters")
-    if DIGEST.fullmatch(digest) is None:
-        raise ContractError("body_sha256 must be 64 lowercase hex characters")
-    if not isinstance(findings, list):
-        raise ContractError("findings must be a list")
-    if len(findings) > MAX_FINDINGS:
-        raise ContractError(f"more than {MAX_FINDINGS} findings")
+    lens, digest, findings = reply_header(data)
     withdrawn = data.get("withdrawn", [])
     if not isinstance(withdrawn, list):
         raise ContractError("withdrawn must be a list")
