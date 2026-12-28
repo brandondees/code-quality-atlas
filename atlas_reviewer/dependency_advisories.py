@@ -39,9 +39,9 @@ Files read (added lines only; a removed line pins nothing new):
 * RubyGems: `Gemfile.lock` (`    name (version)` under `specs:`).
 
 A gem whose `GEM` section does not show rubygems.org as its only source, and
-a poetry or pdm package whose block the hunk cuts, is `held`: it may be a
-private package, so its name is never sent, and the note names it as not
-checked.
+a poetry or pdm package whose block the hunk cuts or that lists no hashed
+file, is `held`: it may be a private package, so its name is never sent, and
+the note names it as not checked.
 
 `ATLAS_DEPENDENCY_ADVISORIES=0` turns it off; anything else leaves it on.
 """
@@ -422,8 +422,8 @@ def _whole_block_pins(
     hashed files too, so a package is sent only when its whole block is in
     the hunk: from its `name` line to the next `[[package]]` or
     `[metadata]` header, or to the end of a new file, with a hashed file
-    and no foreign source. One whose block the hunk cuts is held, unless
-    the part in view shows a foreign source."""
+    and no foreign source. One whose block the hunk cuts, or that lists no
+    hashed file, is held, unless the part in view shows a foreign source."""
     public: list[tuple[str, str, int]] = []
     held: list[tuple[str, str, int]] = []
     pending: list[tuple[str, str, int]] = []
@@ -432,10 +432,8 @@ def _whole_block_pins(
 
     def end(whole: bool) -> None:
         nonlocal current
-        if not foreign and not whole:
-            held.extend(pending)
-        elif not foreign and hashed:
-            public.extend(pending)
+        if not foreign:
+            (public if whole and hashed else held).extend(pending)
         pending.clear()
         current = ""
 
@@ -518,6 +516,8 @@ def lookup_bounded(
     post: Post,
     monotonic: Callable[[], float],
     wall_s: float = WALL_S,
+    *,
+    scrub: Callable[[str], str],
 ) -> Lookup:
     """`lookup` held to `wall_s` of elapsed time, a backstop above what
     `transport_post` and `DEADLINE_S` already bound (`DEADLINE_S` plus one
@@ -531,9 +531,9 @@ def lookup_bounded(
 
     def run() -> None:
         try:
-            result.append(lookup(pins, post, monotonic))
+            result.append(lookup(pins, post, monotonic, scrub=scrub))
         except Exception as exc:  # noqa: BLE001 -- a crash is a note too
-            result.append(Lookup((), 0, _failed(len(pins), exc)))
+            result.append(Lookup((), 0, _failed(pins, exc, scrub)))
 
     worker = threading.Thread(
         target=run,
@@ -547,18 +547,20 @@ def lookup_bounded(
     return Lookup(
         (),
         0,
-        f"Dependency advisory lookup (OSV) did not finish within {wall_s:.0f} "
-        f"seconds; the {len(pins)} package version(s) this change pins were "
-        "not checked for known advisories.",
+        _none_checked(pins, f"did not finish within {wall_s:.0f} seconds", scrub),
     )
 
 
 def lookup(
-    pins: Sequence[Pinned], post: Post, monotonic: Callable[[], float]
+    pins: Sequence[Pinned],
+    post: Post,
+    monotonic: Callable[[], float],
+    *,
+    scrub: Callable[[str], str],
 ) -> Lookup:
     """The advisories OSV holds for `pins`. Never raises for a network or
     reply problem: the lookup stops and the note names what went
-    unchecked."""
+    unchecked. `scrub` cleans the held names before the note quotes them."""
     if not pins:
         return Lookup((), 0)
     started = monotonic()
@@ -566,7 +568,7 @@ def lookup(
     public = [p for p in pins if not p.held]
     sent = tuple(public[:MAX_PACKAGES])
     cut = len(public) - len(sent)
-    notes = [_held_note(held)] if held else []
+    notes = [_held_note(held, scrub)] if held else []
     if cut:
         notes.append(
             f"{cut} of {len(public)} pinned package versions were past the "
@@ -575,7 +577,7 @@ def lookup(
     try:
         affected = _batch(sent, post) if sent else []
     except _REPLY_ERRORS as exc:
-        return Lookup((), 0, _failed(len(pins), exc))
+        return Lookup((), 0, _failed(pins, exc, scrub))
     found: list[Advisory] = []
     for fetched, pin in enumerate(affected):
         if fetched >= MAX_DETAILS:
@@ -618,9 +620,9 @@ def lookup(
     return Lookup(tuple(found), len(sent), note)
 
 
-def _held_note(held: Sequence[Pinned]) -> str:
+def _held_note(held: Sequence[Pinned], scrub: Callable[[str], str]) -> str:
     named = ", ".join(
-        quote_untrusted(_pin(p), scrub=lambda text: text) for p in held[:MAX_HELD_NAMED]
+        quote_untrusted(_pin(p), scrub=scrub) for p in held[:MAX_HELD_NAMED]
     )
     if len(held) > MAX_HELD_NAMED:
         named += f" (+{len(held) - MAX_HELD_NAMED} more)"
@@ -630,12 +632,21 @@ def _held_note(held: Sequence[Pinned]) -> str:
     )
 
 
-def _failed(count: int, exc: Exception) -> str:
-    return (
-        f"Dependency advisory lookup (OSV) failed ({_reason(exc)}); the "
-        f"{count} package version(s) this change pins were not checked for "
-        "known advisories."
+def _failed(pins: Sequence[Pinned], exc: Exception, scrub: Callable[[str], str]) -> str:
+    return _none_checked(pins, f"failed ({_reason(exc)})", scrub)
+
+
+def _none_checked(
+    pins: Sequence[Pinned], cause: str, scrub: Callable[[str], str]
+) -> str:
+    """The note of a lookup that ended before it checked any pin. The held
+    pins would never have been sent, so they are named with their own reason."""
+    held = [p for p in pins if p.held]
+    note = (
+        f"Dependency advisory lookup (OSV) {cause}; the {len(pins) - len(held)} "
+        "package version(s) this change pins were not checked for known advisories."
     )
+    return f"{note} Another {_held_note(held, scrub)}" if held else note
 
 
 def _reason(exc: Exception) -> str:

@@ -262,6 +262,17 @@ def test_a_package_the_hunk_cuts_is_named_and_not_sent(header):
     assert _held(diff) == [("requests", "2.19.0"), ("idna", "2.5")]
 
 
+def test_a_whole_package_with_no_hashed_file_is_named_and_not_sent():
+    """It shows no private source, and nothing that shows the public one."""
+    diff = _diff(
+        "poetry.lock",
+        '@@ -0,0 +1,6 @@\n+[[package]]\n+name = "mylib"\n+version = "0.2.0"\n'
+        '+[[package]]\n+name = "last"\n+version = "1.0"\n',
+    )
+    assert _pins(diff) == []
+    assert _held(diff) == [("mylib", "0.2.0"), ("last", "1.0")]
+
+
 def test_pdm_lock_skips_a_package_with_its_own_url():
     diff = _diff(
         "pdm.lock",
@@ -560,7 +571,7 @@ def _clock(step: float = 0.0):
 
 def test_no_pins_make_no_call():
     osv = FakeOsv({"results": []})
-    assert da.lookup((), osv, _clock()) == da.Lookup((), 0)
+    assert da.lookup((), osv, _clock(), scrub=str) == da.Lookup((), 0)
     assert osv.calls == []
 
 
@@ -584,7 +595,7 @@ def test_alias_groups_keep_the_rated_record_and_drop_low():
             }
         },
     )
-    found = da.lookup((PIN,), osv, _clock())
+    found = da.lookup((PIN,), osv, _clock(), scrub=str)
     assert found.note == ""
     assert found.checked == 1
     assert [(a.id, a.severity, a.fixed) for a in found.advisories] == [
@@ -609,7 +620,7 @@ def test_a_severe_alias_wins_over_a_low_record_seen_first():
             }
         },
     )
-    found = da.lookup((PIN,), osv, _clock())
+    found = da.lookup((PIN,), osv, _clock(), scrub=str)
     assert [(a.id, a.severity, a.fixed) for a in found.advisories] == [
         ("GHSA-1", "HIGH", ("2.20.0",)),
         ("GHSA-2", "MEDIUM", ()),
@@ -630,7 +641,7 @@ def test_the_fix_is_read_under_the_registrys_canonical_name():
             }
         },
     )
-    found = da.lookup((pin,), osv, _clock())
+    found = da.lookup((pin,), osv, _clock(), scrub=str)
     assert [a.fixed for a in found.advisories] == [("0.0.7",)]
 
 
@@ -650,7 +661,7 @@ def test_external_ids_and_fixes_stay_on_one_bounded_line():
             }
         },
     )
-    found = da.lookup((PIN,), osv, _clock())
+    found = da.lookup((PIN,), osv, _clock(), scrub=str)
     block, _ = da.advisories_block(found, None)
     assert block is not None
     body = block.content.text.split("\n")[2:]
@@ -675,7 +686,7 @@ def test_the_block_is_one_line_per_pin_most_severe_first():
             },
         },
     )
-    found = da.lookup((PIN, other), osv, _clock())
+    found = da.lookup((PIN, other), osv, _clock(), scrub=str)
     block, note = da.advisories_block(found, None)
     assert note == ""
     assert block is not None
@@ -697,7 +708,7 @@ def test_the_block_is_one_line_per_pin_most_severe_first():
 
 def test_a_pin_with_no_advisory_is_not_looked_up_and_builds_no_block():
     osv = FakeOsv({"results": [{}]})
-    found = da.lookup((PIN,), osv, _clock())
+    found = da.lookup((PIN,), osv, _clock(), scrub=str)
     assert osv.calls == ["batch"]
     assert found == da.Lookup((), 1)
     assert da.advisories_block(found, None) == (None, "")
@@ -714,7 +725,7 @@ def test_a_pin_with_no_advisory_is_not_looked_up_and_builds_no_block():
     ],
 )
 def test_a_failed_batch_is_a_note_naming_what_went_unchecked(batch, cause):
-    found = da.lookup((PIN,), FakeOsv(batch), _clock())
+    found = da.lookup((PIN,), FakeOsv(batch), _clock(), scrub=str)
     assert found.advisories == ()
     assert found.note == (
         f"Dependency advisory lookup (OSV) failed ({cause}); the 1 package "
@@ -726,14 +737,14 @@ def test_a_failed_batch_is_a_note_naming_what_went_unchecked(batch, cause):
 def test_a_malformed_batch_leaves_every_pin_unchecked(batch):
     """A non-object reply, or a result that is not an object, is not a
     clean answer for that pin: the whole batch is named unchecked."""
-    found = da.lookup((PIN,), FakeOsv(batch), _clock())
+    found = da.lookup((PIN,), FakeOsv(batch), _clock(), scrub=str)
     assert found.advisories == ()
     assert found.note.startswith("Dependency advisory lookup (OSV) failed (TypeError)")
 
 
 def test_a_non_object_detail_reply_is_a_note():
     osv = FakeOsv({"results": [{"vulns": [{"id": "x"}]}]}, {"requests": []})
-    found = da.lookup((PIN,), osv, _clock())
+    found = da.lookup((PIN,), osv, _clock(), scrub=str)
     assert found.note == (
         "Dependency advisory lookup (OSV): the advisory details for requests "
         "2.19.0 could not be read (TypeError); OSV lists advisories for it."
@@ -747,7 +758,7 @@ def test_a_lookup_past_its_wall_is_a_note_and_the_review_goes_on():
         release.wait(5)
         return b'{"results": [{}]}'
 
-    found = da.lookup_bounded((PIN,), stuck, _clock(), wall_s=0.05)
+    found = da.lookup_bounded((PIN,), stuck, _clock(), wall_s=0.05, scrub=str)
     release.set()
     assert found == da.Lookup(
         (),
@@ -755,7 +766,7 @@ def test_a_lookup_past_its_wall_is_a_note_and_the_review_goes_on():
         "Dependency advisory lookup (OSV) did not finish within 0 seconds; the 1 "
         "package version(s) this change pins were not checked for known advisories.",
     )
-    assert da.lookup_bounded((), stuck, _clock()) == da.Lookup((), 0)
+    assert da.lookup_bounded((), stuck, _clock(), scrub=str) == da.Lookup((), 0)
 
 
 def test_a_lookup_that_crashes_says_so_and_not_that_it_timed_out():
@@ -764,7 +775,7 @@ def test_a_lookup_that_crashes_says_so_and_not_that_it_timed_out():
     def crash(url: str, body: bytes, timeout_s: float) -> bytes:
         raise RecursionError("deep")
 
-    found = da.lookup_bounded((PIN,), crash, _clock())
+    found = da.lookup_bounded((PIN,), crash, _clock(), scrub=str)
     assert found == da.Lookup(
         (),
         0,
@@ -774,7 +785,7 @@ def test_a_lookup_that_crashes_says_so_and_not_that_it_timed_out():
 
 
 def test_a_lookup_within_its_wall_returns_its_result():
-    found = da.lookup_bounded((PIN,), FakeOsv({"results": [{}]}), _clock())
+    found = da.lookup_bounded((PIN,), FakeOsv({"results": [{}]}), _clock(), scrub=str)
     assert found == da.Lookup((), 1)
 
 
@@ -787,7 +798,7 @@ def test_a_failed_detail_names_the_package_and_keeps_the_rest():
             "flask": {"vulns": [_vuln("GHSA-f", "HIGH", name="flask")]},
         },
     )
-    found = da.lookup((PIN, other), osv, _clock())
+    found = da.lookup((PIN, other), osv, _clock(), scrub=str)
     assert [a.id for a in found.advisories] == ["GHSA-f"]
     assert found.note == (
         "Dependency advisory lookup (OSV): the advisory details for requests "
@@ -805,7 +816,7 @@ def test_details_stop_at_the_bound_and_name_the_rest(monkeypatch):
         {"results": [{"vulns": [{"id": "x"}]}] * 3},
         {"p1": {"vulns": [_vuln("GHSA-1", "HIGH", name="p1")]}},
     )
-    found = da.lookup(pins, osv, _clock())
+    found = da.lookup(pins, osv, _clock(), scrub=str)
     assert osv.calls == ["batch", "p1"]
     assert [a.id for a in found.advisories] == ["GHSA-1"]
     assert "2 affected package versions past the 1-package detail bound" in found.note
@@ -814,7 +825,7 @@ def test_details_stop_at_the_bound_and_name_the_rest(monkeypatch):
 
 def test_details_stop_at_the_deadline():
     osv = FakeOsv({"results": [{"vulns": [{"id": "x"}]}]})
-    found = da.lookup((PIN,), osv, _clock(step=da.DEADLINE_S + 1))
+    found = da.lookup((PIN,), osv, _clock(step=da.DEADLINE_S + 1), scrub=str)
     assert osv.calls == ["batch"]
     assert found.note == (
         "Dependency advisory lookup (OSV): the 20-second lookup deadline "
@@ -827,7 +838,7 @@ def test_pins_past_the_package_bound_are_named_not_sent(monkeypatch):
     monkeypatch.setattr(da, "MAX_PACKAGES", 1)
     other = da.Pinned("PyPI", "flask", "0.1", "requirements.txt", 4)
     osv = FakeOsv({"results": [{}]})
-    found = da.lookup((PIN, other), osv, _clock())
+    found = da.lookup((PIN, other), osv, _clock(), scrub=str)
     assert found.checked == 1
     assert found.note == (
         "Dependency advisory lookup (OSV): 1 of 2 pinned package versions "
@@ -846,7 +857,7 @@ def test_a_held_pin_is_named_and_never_sent():
         bodies.append(body)
         return b'{"results": [{}]}'
 
-    found = da.lookup((HELD, PIN), post, _clock())
+    found = da.lookup((HELD, PIN), post, _clock(), scrub=str)
     assert b"acme" not in b"".join(bodies)
     assert found.checked == 1
     assert found.note == (
@@ -856,9 +867,52 @@ def test_a_held_pin_is_named_and_never_sent():
     )
 
 
+HELD_NOTE = (
+    " Another 1 pinned package version(s) were not checked, because the diff does "
+    "not show that they come from the public registry: "
+    '`"acme\\u0060\\u003cb> 2.4.0"`.'
+)
+
+
+def test_a_lookup_that_ends_early_still_names_the_held_pins():
+    """OSV was never asked about them, so its failure is not their reason."""
+
+    def crash(url: str, body: bytes, timeout_s: float) -> bytes:
+        raise RecursionError("deep")
+
+    release = threading.Event()
+
+    def stuck(url: str, body: bytes, timeout_s: float) -> bytes:
+        release.wait(5)
+        return b"{}"
+
+    pins = (HELD, PIN)
+    failed = da.lookup(pins, FakeOsv({"results": []}), _clock(), scrub=str)
+    crashed = da.lookup_bounded(pins, crash, _clock(), scrub=str)
+    late = da.lookup_bounded(pins, stuck, _clock(), wall_s=0.05, scrub=str)
+    release.set()
+    for found, cause in (
+        (failed, "failed (ValueError)"),
+        (crashed, "failed (RecursionError)"),
+        (late, "did not finish within 0 seconds"),
+    ):
+        assert found.note == (
+            f"Dependency advisory lookup (OSV) {cause}; the 1 package version(s) "
+            "this change pins were not checked for known advisories." + HELD_NOTE
+        )
+
+
+def test_a_held_name_is_scrubbed_before_it_is_quoted():
+    """Quoting rewrites the backtick, so a later scrub would miss the value."""
+    found = da.lookup(
+        (HELD,), FakeOsv({}), _clock(), scrub=lambda t: t.replace("acme`", "[gone]")
+    )
+    assert '`"[gone]\\u003cb> 2.4.0"`' in found.note
+
+
 def test_a_change_with_only_held_pins_makes_no_call():
     osv = FakeOsv({"results": []})
-    found = da.lookup((HELD,) * 12, osv, _clock())
+    found = da.lookup((HELD,) * 12, osv, _clock(), scrub=str)
     assert osv.calls == []
     assert found.checked == 0
     assert found.note.count("2.4.0") == da.MAX_HELD_NAMED
