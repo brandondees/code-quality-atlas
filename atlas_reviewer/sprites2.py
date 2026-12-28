@@ -71,7 +71,12 @@ from collections.abc import Sequence
 from urllib.parse import quote
 
 from atlas_reviewer.http import HttpResponse, StreamWindow
-from atlas_reviewer.ports import WAKEFULNESS_LEASE, BoundaryError, Json
+from atlas_reviewer.ports import (
+    WAKEFULNESS_LEASE,
+    BoundaryError,
+    Json,
+    RateLimitedError,
+)
 from atlas_reviewer.runner import EXIT_MARKER
 from atlas_reviewer.sprites_api import (
     REQUEST_ID_MAX_CHARS,
@@ -282,31 +287,8 @@ class Sprites2Client(SpritesClient):
         # delete done; an `error` event says it did not happen -- raised,
         # never believed; a stream that ends without either is not an
         # answer this adapter acts on.
-        deleted = False
-        for line in resp.body.splitlines():
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                raise mark_failure(
-                    BoundaryError("a Sprites 2 delete stream line is not JSON"),
-                    "DELETE",
-                    url,
-                    resp,
-                ) from exc
-            if not isinstance(event, dict):
-                raise mark_failure(
-                    BoundaryError("a Sprites 2 delete stream line is not an object"),
-                    "DELETE",
-                    url,
-                    resp,
-                )
-            if event.get("type") == "error":
-                raise _stream_error(event, "DELETE", url, resp)
-            if event.get("type") == "sprite_deleted":
-                deleted = True
-        if not deleted:
+        events = _stream_events(resp.body, "DELETE", url, resp)
+        if not any(event.get("type") == "sprite_deleted" for event in events):
             raise mark_failure(
                 BoundaryError(
                     "a Sprites 2 delete stream ended without a sprite_deleted event"
@@ -322,22 +304,44 @@ class Sprites2Client(SpritesClient):
         lines name the created checkpoint, and a `GET` of that checkpoint
         is what confirms it exists before any fork names it -- the same
         read-back discipline the deny-all flip follows. An `error` event
-        inside the 200 fails after the whole stream is read."""
+        inside the 200 fails after the whole stream is read. A lost answer
+        or a 5xx does not say whether the checkpoint was made, so the
+        read-back decides that too, and the lost answer is raised when it
+        finds none. A `RateLimitedError` from here always means that nothing
+        was done: the caller may send the same request again."""
         self._path(name)
         url = f"{self._api_url}{self._path(name)}/checkpoint"
         headers = {**self._headers(), "Content-Type": "application/json"}
         body = json.dumps({"id": checkpoint_id}).encode()
+        lost: BoundaryError | None = None
         try:
             resp = self._transport.stream(
                 "POST", url, headers, body, StreamWindow(timeout_s)
             )
         except BoundaryError as exc:
-            mark_failure(exc, "POST", url, None)
+            lost = mark_failure(exc, "POST", url, None)
+        else:
+            try:
+                checked_response("POST", url, resp)
+            except BoundaryError as exc:
+                if type(exc) is not BoundaryError:  # a 4xx: nothing was made
+                    raise
+                lost = exc
+            else:
+                _stream_events(resp.body, "POST", url, resp)
+        try:
+            self._call(
+                "GET", f"{self._path(name)}/checkpoints/{quote(checkpoint_id, safe='')}"
+            )
+        except BoundaryError as exc:
+            if lost is not None:
+                raise lost from exc
+            if isinstance(exc, RateLimitedError):
+                failed = BoundaryError(f"the checkpoint could not be read back: {exc}")
+                failed.endpoint, failed.http_status = exc.endpoint, exc.http_status
+                failed.request_id = exc.request_id
+                raise failed from exc
             raise
-        _stream_events(checked_response("POST", url, resp).body, "POST", url, resp)
-        self._call(
-            "GET", f"{self._path(name)}/checkpoints/{quote(checkpoint_id, safe='')}"
-        )
         return checkpoint_id
 
     def fork(
@@ -426,13 +430,16 @@ def _created_ram_gb(resp) -> float | None:
     nothing, and the caller's fail-closed path handles it."""
     try:
         data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+    except (ValueError, RecursionError):
         return None
     config = data.get("config") if isinstance(data, dict) else None
     ram = config.get("max_ram_gb") if isinstance(config, dict) else None
     if isinstance(ram, bool) or not isinstance(ram, (int, float)):
         return None
-    return float(ram)
+    try:
+        return float(ram)
+    except OverflowError:  # an integer past any float
+        return None
 
 
 def _stream_events(
@@ -449,7 +456,7 @@ def _stream_events(
             continue
         try:
             parsed = json.loads(line)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise mark_failure(
                 BoundaryError("a Sprites 2 stream line is not JSON"),
                 method,

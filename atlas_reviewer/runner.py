@@ -1687,6 +1687,11 @@ class PreparedSprite:
         self._destroyer = destroyer
         self._watchdog = watchdog
 
+    @property
+    def left_behind(self) -> str:
+        """The Sprite's name while nothing shows it gone, "" otherwise."""
+        return self._destroyer.left_behind
+
     def dispose(self) -> RunnerReport:
         """End the prepared base: the watchdog cancelled, the destroy run
         under the hold, the report carrying the destroy's own verdict."""
@@ -2488,6 +2493,30 @@ def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
 
 
 control_retries = _control_retries
+
+
+def rate_limit_retries[T](
+    run: _Run, stage: str, purpose: str, call: Callable[[float], T], budget_s: float
+) -> T:
+    """One control-plane call that is not safe to repeat, so only a 429,
+    which says that nothing was done, is sent again, on the verdict schedule.
+    `budget_s` bounds the calls and the waits together: `call` is given what
+    is left of it, and a wait that would use it up ends the retries."""
+    clock = run.deadline.clock
+    ends = clock.monotonic() + budget_s
+
+    def pause(delay: float) -> bool:
+        if delay >= ends - clock.monotonic():
+            return False
+        run.deadline.check(f"{purpose} retry")
+        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+        run.deadline.check(f"{purpose} retry")
+        return True
+
+    return _retrying(
+        run.telemetry, VERDICT_BACKOFF, lambda: call(ends - clock.monotonic()),
+        stage=stage, purpose=purpose, lost=lambda exc: False, pause=pause,
+    )  # fmt: skip
 
 
 def _is_verdict_loss(exc: BoundaryError) -> bool:
