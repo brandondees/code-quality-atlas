@@ -135,7 +135,9 @@ jobs:
       # The commit of the last release that failed, so that the next hourly
       # run does not deploy it again (#1340). A cache entry needs no extra
       # permission, and a run on main reads only entries saved on main.
-      # Losing it costs one more try.
+      # Losing it costs one more try. An entry is never overwritten: each
+      # save has a key of its own, no entry has this run's key yet, and so
+      # the prefix in restore-keys finds the one saved last.
       - name: Read the last failed release
         if: steps.target.outputs.sha != ''
         continue-on-error: true
@@ -165,8 +167,11 @@ jobs:
           if [ "${FORCE:-false}" = "true" ]; then args+=(--force); fi
           python -m tooling.reviewer_deploy "${args[@]}"
 
+      # After a failed deploy, which records a release, and after a good one
+      # that clears the record: the emptied file must be saved too, or the
+      # next run restores the old entry.
       - name: Keep the failed release for the next runs
-        if: failure() && steps.deploy.outputs.release_failed == 'true'
+        if: ${{ !cancelled() && steps.deploy.outputs.failed_release_changed == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/reviewer-deploy-failed

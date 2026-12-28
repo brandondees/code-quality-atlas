@@ -373,7 +373,9 @@ catch-up, and by hand from the Actions tab. It runs
   the commit's own (a builder outage, a missing secret). A rollback made
   only because Fly could not be read does not count as a failure. The
   workflow keeps the failed commit in the Actions cache; if GitHub drops
-  the entry, the release is tried once more.
+  the entry, the release is tried once more. Once a run sees that release
+  live and healthy on both apps, it clears the entry, so a later revert to
+  it is deployed as usual.
 - waits out a release still in progress on either app (a hand deploy),
   then waits until `/status` says `idle` and no worker Machine is
   `started`. After 40 minutes of reviews it stops as `deferred` and the

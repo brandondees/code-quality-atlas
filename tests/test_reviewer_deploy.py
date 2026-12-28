@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OLD = "a" * 40
 NEW = "b" * 40
 NEWER = "c" * 40
+REVERT = "e" * 40  # takes NEWER back, so it builds the same image as NEW
 SVC = rd.SERVICE_APP
 WRK = rd.WORKERS_APP
 
@@ -51,12 +52,12 @@ class World:
             ],
         }
         self.in_progress = {SVC: False, WRK: False}
-        # child -> parent; OLD <- NEW <- NEWER
-        self.parents = {NEW: OLD, NEWER: NEW}
+        # child -> parent; OLD <- NEW <- NEWER <- REVERT
+        self.parents = {NEW: OLD, NEWER: NEW, REVERT: NEWER}
         self.head = NEW
         self.changed: list[str] = ["atlas_reviewer/service.py"]
         # (base, head) -> paths, where one pair differs from `changed`
-        self.changed_between: dict[tuple[str, str], list[str]] = {}
+        self.changed_between: dict[tuple[str, str], list[str]] = {(NEW, REVERT): []}
         self.calls: list[list[str]] = []
         self.tokens: list[str | None] = []
         self.fail_deploy: set[tuple[str, str]] = set()  # (app, label or image)
@@ -64,7 +65,7 @@ class World:
         self.after_deploy_state: dict[str, str] = {}  # app -> machine state
         self.start_fixes = True
         self.start_error = ""
-        self.configs_at = {OLD, NEW, NEWER}
+        self.configs_at = {OLD, NEW, NEWER, REVERT}
         self.config_save_fails = False
         self.deploy_configs: list[tuple[str, str, str]] = []  # app, ref, config text
 
@@ -82,7 +83,7 @@ class World:
             ref = args[-1].removesuffix("^{commit}")
             if ref == "HEAD":
                 return self.head + "\n"
-            for sha in (OLD, NEW, NEWER):
+            for sha in (OLD, NEW, NEWER, REVERT):
                 if sha.startswith(ref):
                     return sha + "\n"
             raise rd.DeployError("unknown")
@@ -852,7 +853,7 @@ def test_a_failed_release_is_deployed_once_until_forced(failing: Runs) -> None:
     code, outcome, deploys = failing.run()
     assert (code, outcome, len(deploys)) == (1, "failed: rolled back", 4)
     assert failing.record.read_text().strip() == NEW
-    assert failing.output.read_text() == "release_failed=true\n"
+    assert failing.output.read_text() == "failed_release_changed=true\n"
     for _ in range(2):
         assert failing.run() == (1, HELD, [])
         # Nothing new to keep, so the workflow saves nothing.
@@ -862,6 +863,45 @@ def test_a_failed_release_is_deployed_once_until_forced(failing: Runs) -> None:
     code, outcome, deploys = failing.run("--force")
     assert (code, outcome, len(deploys)) == (0, "deployed main-bbbbbbbb", 2)
     assert failing.run() == (0, "skipped: already live", [])
+
+
+def test_a_failed_release_that_deploys_later_is_forgotten(failing: Runs) -> None:
+    failing.run()
+    failing.world.fail_deploy_after_change.clear()
+    assert failing.run("--force")[:2] == (0, "deployed main-bbbbbbbb")
+    # The workflow saves the cleared record over the one it restored.
+    assert failing.record.read_text().strip() == ""
+    assert failing.output.read_text() == "failed_release_changed=true\n"
+    # The next change is bad. Its revert ships.
+    failing.world.head = NEWER
+    assert failing.run()[:2] == (0, "deployed main-cccccccc")
+    assert failing.output.read_text() == ""
+    failing.world.head = REVERT
+    assert failing.run()[:2] == (0, "deployed main-eeeeeeee")
+
+
+def test_a_failed_release_found_live_and_healthy_is_forgotten(failing: Runs) -> None:
+    """The deploy and its rollback failed, yet the release came up."""
+    for app in (SVC, WRK):
+        failing.world.fail_deploy.add((app, image(app, OLD)))
+    assert failing.run()[:2] == (1, "failed: rollback incomplete")
+    assert failing.record.read_text().strip() == NEW
+    assert failing.run() == (0, "skipped: already live", [])
+    assert failing.record.read_text().strip() == ""
+    assert failing.output.read_text() == "failed_release_changed=true\n"
+
+
+def test_a_failed_release_stays_recorded_when_another_one_passes(
+    failing: Runs,
+) -> None:
+    failing.run()
+    failing.world.head = NEWER
+    assert failing.run()[:2] == (0, "deployed main-cccccccc")
+    assert failing.run()[:2] == (0, "skipped: already live")
+    assert failing.record.read_text().strip() == NEW
+    # Taking the fix back would ship the release that failed.
+    failing.world.head = REVERT
+    assert failing.run() == (1, HELD, [])
 
 
 def test_a_docs_commit_on_a_failed_release_is_held_too(failing: Runs) -> None:
@@ -1311,11 +1351,11 @@ def test_workflow_keeps_the_failed_release_between_runs() -> None:
     assert "github.run_id" in save["with"]["key"]
     assert "github.run_attempt" in save["with"]["key"]
     assert save["with"]["key"].startswith(restore["with"]["restore-keys"])
-    # A cache outage must not stop a deploy, and a failed step before the
-    # save must not skip it.
+    # A cache outage must not stop a deploy. The save runs after a failed
+    # deploy, which records a release, and after a good one, which clears it.
     assert restore["continue-on-error"] is True
-    assert save["if"].startswith("failure() && ")
-    assert f"steps.{deploy['id']}.outputs.release_failed" in save["if"]
+    changed = f"steps.{deploy['id']}.outputs.failed_release_changed == 'true'"
+    assert save["if"] == f"${{{{ !cancelled() && {changed} }}}}"
     # None of this needs more than the run could do before.
     assert wf["permissions"] == {"contents": "read", "actions": "read"}
     assert "permissions" not in wf["jobs"]["deploy"]

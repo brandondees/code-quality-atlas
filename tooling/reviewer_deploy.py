@@ -57,7 +57,9 @@ arguments or an unreadable repository.
 
 A failed release is remembered in the file that
 `REVIEWER_DEPLOY_FAILED_FILE` names, which the workflow keeps from run to
-run; without the variable nothing is remembered.
+run; without the variable nothing is remembered. A run that sees that
+release live and healthy on both apps, because it deployed it or found it
+there, empties the file again.
 
 The fly tokens come from the environment: `FLY_DEPLOY_TOKEN_SERVICE` and
 `FLY_DEPLOY_TOKEN_WORKERS`, each scoped to its own app
@@ -156,6 +158,8 @@ class Report:
     outcome: str = ""
     lines: list[str] = field(default_factory=list)
     release_failed: bool = False
+    # The commit this run saw live and healthy on both apps, if it knows it.
+    healthy: str | None = None
 
     def log(self, line: str) -> None:
         self.lines.append(line)
@@ -447,6 +451,13 @@ def same_release(failed: str, target: str, git: Git, patterns: Sequence[str]) ->
     does not know matches nothing."""
     known = git.resolve(failed)
     return known is not None and not touches_image(git.changed(known, target), patterns)
+
+
+def live_commit(states: dict[str, AppState], git: Git) -> str | None:
+    """The one commit both apps run, or None."""
+    shas = {sha8_of(state.image()) for state in states.values()}
+    sha8 = shas.pop() if len(shas) == 1 else None
+    return git.resolve(sha8) if sha8 else None
 
 
 def fetch_status(url: str) -> dict[str, object]:
@@ -784,6 +795,7 @@ def deploy_target(
         if not live_release_healthy(fly, before, waits, report, health):
             report.outcome = "failed: the live release is unhealthy"
             return 1
+        report.healthy = live_commit(before, git)
         if choice == HELD:
             report.outcome = "blocked: this release failed before"
             return 1
@@ -806,7 +818,10 @@ def deploy_target(
             report.outcome = "deferred: reviews kept running"
             report.log("a worker started after the idle check; trying again later")
             return 0
-        return release(fly, label, before, configs, waits, report, health)
+        code = release(fly, label, before, configs, waits, report, health)
+        if code == 0:
+            report.healthy = target
+        return code
 
 
 def _fly_binary() -> str:
@@ -829,15 +844,16 @@ def read_failed_release() -> str | None:
     return sha if _SHA_RE.match(sha) else None
 
 
-def write_failed_release(target: str) -> None:
-    """Leave `target` for later runs, and tell the workflow to keep it."""
+def write_failed_release(sha: str) -> None:
+    """Leave `sha` for later runs ("" for no failed release), and tell the
+    workflow to keep the file."""
     path = os.environ.get(FAILED_FILE_ENV)
     if path:
-        Path(path).write_text(target + "\n", encoding="utf-8")
+        Path(path).write_text(sha + "\n", encoding="utf-8")
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8") as handle:
-            handle.write("release_failed=true\n")
+            handle.write("failed_release_changed=true\n")
 
 
 def write_summary(report: Report, target: str) -> None:
@@ -889,6 +905,8 @@ def main(
         return 2
     waits = Waits(idle_s=args.idle_wait)
     fly = Fly(runner, _fly_binary(), tokens, waits.sleep)
+    failed_before = read_failed_release()
+    recovered = False
     try:
         code = deploy_target(
             args.sha,
@@ -898,16 +916,26 @@ def main(
             waits,
             report,
             force=args.force,
-            failed_before=read_failed_release(),
+            failed_before=failed_before,
             status=status,
             health=health,
         )
+        if (
+            failed_before
+            and report.healthy
+            and same_release(failed_before, report.healthy, git, patterns)
+        ):
+            report.log(f"the release that failed at {failed_before[:8]} runs well now")
+            recovered = True
     except DeployError as exc:
         report.outcome = "failed: could not read the live state"
         report.log(str(exc))
         code = 1
     if report.release_failed:
         write_failed_release(args.sha)
+    elif recovered:
+        # Kept, it would hold a later commit that goes back to this release.
+        write_failed_release("")
     report.log(f"outcome: {report.outcome}")
     write_summary(report, args.sha)
     return code
