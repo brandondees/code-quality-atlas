@@ -146,7 +146,8 @@ def trusted_candidates(
 
 
 def prefer_installed(found: Sequence[Candidate]) -> TrustedPython | None:
-    """The newest pyenv- or mise-installed interpreter, else the system one."""
+    """The newest interpreter other than the system one (pyenv, mise or
+    caller-named), else the system one."""
     installed = [c for c in found if c[0] != SYSTEM_PYTHON]
     if installed:
         return newest(installed)

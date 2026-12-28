@@ -491,8 +491,8 @@ def choose_shim(
 ) -> TrustedPython | None:
     """The interpreter the no-root guard runs through: the pytest-capable
     one when the probe found it (the guard then shares the tests' own
-    environment), else the first candidate that ran at all, in probe
-    order. The same trusted shapes apply; unreported candidates count as
+    environment), else the highest version among the candidates that ran
+    at all. The same trusted shapes apply; unreported candidates count as
     absent."""
     if pytest is not None:
         return pytest
