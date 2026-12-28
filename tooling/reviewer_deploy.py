@@ -86,6 +86,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tooling.git_env import git_env
+
 ROOT = Path(__file__).resolve().parent.parent
 
 SERVICE_APP = "atlas-reviewer-service"
@@ -172,7 +174,13 @@ Runner = Callable[[Sequence[str], dict[str, str] | None], str]
 def run(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
     """Run a command; its stdout. A non-zero exit is a DeployError that
     carries the command's last lines of output (never its environment)."""
-    merged = {**os.environ, **env} if env else None
+    # A git command names this checkout (`cwd=ROOT`), so it runs without the
+    # caller's repository-location variables (D1651): an inherited GIT_DIR
+    # would point it at another repository.
+    if argv and argv[0] == "git":
+        merged: dict[str, str] | None = {**git_env(), **(env or {})}
+    else:
+        merged = {**os.environ, **env} if env else None
     # Bytes, decoded without newline translation: text mode would turn a
     # `\r\n` inside a path from `git diff -z` into `\n`.
     proc = subprocess.run(

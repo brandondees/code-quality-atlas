@@ -21,9 +21,11 @@ def test_git_reads_the_named_repository_despite_an_inherited_git_dir(
 ) -> None:
     mine, other = tmp_path / "mine", tmp_path / "other"
     for repo in (mine, other):
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=git_env())
     (mine / "here.txt").write_text("x\n")
-    subprocess.run(["git", "-C", str(mine), "add", "here.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(mine), "add", "here.txt"], check=True, env=git_env()
+    )
     monkeypatch.setenv("GIT_DIR", str(other / ".git"))
     inherited = subprocess.run(
         ["git", "-C", str(mine), "ls-files", "-z"],

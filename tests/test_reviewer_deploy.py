@@ -1396,3 +1396,12 @@ def test_workflow_deploys_only_commits_on_main() -> None:
     check = choose.index("compare/main...")
     # The main check comes before the commit is ever chosen.
     assert check < choose.index('echo "sha=$sha"')
+
+
+def test_git_runs_ignore_an_inherited_git_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # An exported GIT_DIR (a hook, another repository's session) would
+    # outrank cwd=ROOT; run() strips it for git commands (D1651).
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere.git"))
+    assert rd.Git(rd.run).resolve("HEAD") is not None

@@ -311,6 +311,7 @@ def test_test_modules_may_run_git_without_env() -> None:
         '["git", "status", "--porcelain"]',
         '["git", "status", "--porcelain=v2"]',
         '["git", "status", "-s"]',
+        '["git", "status", "-sb"]',
     ],
 )
 def test_a_path_listing_without_z_is_flagged(argv: str) -> None:
@@ -327,6 +328,7 @@ def test_a_path_listing_without_z_is_flagged(argv: str) -> None:
         '["git", "ls-files", "-z"]',
         '["git", "diff", "-z", "--name-only", base]',
         '["git", "status", "--porcelain", "-z"]',
+        '["git", "status", "-sbz"]',
         '["git", "status"]',
         '["git", "log", "--oneline"]',
         '["git", "-C", "ls-files", "log"]',

@@ -38,10 +38,11 @@ current tree:
   newline, a tab, a quote or a non-ASCII byte, so splitting the output on
   lines yields names that do not exist.
 
-CQA002, CQA003, CQA006 and CQA007 skip test modules: their handlers and calls
-serve loopback fixtures, their digit checks parse the suite's own
-inputs rather than a boundary's, and their git calls run on repositories the
-test itself made. CQA008 covers test modules too: a test that lists the
+CQA002, CQA003 and CQA006 skip test modules: their handlers and calls
+serve loopback fixtures, and their digit checks parse the suite's own
+inputs rather than a boundary's. CQA007 skips them too, for scope only: test
+git calls inherit the variables like any other (82 in 24 modules when it was
+added), and holding them to the rule is a change of its own. CQA008 covers test modules too: a test that lists the
 repo's own files is exactly where a quoted path goes unread. A hit is silenced on its own line with
 `# noqa: CQA00N` plus a reason; ruff treats the CQA prefix as external
 (`lint.external` in pyproject.toml), so RUF100 leaves those markers alone.
@@ -466,7 +467,14 @@ def _git_listing_without_z(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
             else None
             for e in elts[1:]
         ]
-        if "-z" in words:
+        # Single-dash flags bundle (`-sz`, `-sb`): read each letter.
+        letters = {
+            letter
+            for w in words
+            if w is not None and w.startswith("-") and not w.startswith("--")
+            for letter in w[1:]
+        }
+        if "z" in letters:
             continue
         subcommand = None
         skip = False
@@ -487,10 +495,13 @@ def _git_listing_without_z(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
             or "--name-status" in words
             or (
                 subcommand == "status"
-                and any(
-                    w is not None
-                    and (w.startswith("--porcelain") or w in ("-s", "--short"))
-                    for w in words
+                and (
+                    "s" in letters
+                    or any(
+                        w is not None
+                        and (w.startswith("--porcelain") or w == "--short")
+                        for w in words
+                    )
                 )
             )
         )
