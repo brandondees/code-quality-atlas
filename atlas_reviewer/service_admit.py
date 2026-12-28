@@ -70,9 +70,10 @@ SKIPPABLE_EVENTS = ACCEPTED_ACTIONS | {RETARGET_ACTION}
 # falls back to the default requester policy whole, never to a partial
 # or widened list. "Only removes" is not "safe": an event skip is a
 # coverage-reducing opt-out the repo owner chooses, and what it removes
-# can land unreviewed (see `RepoAdmission`). The parse and the narrowing
-# are local and minimal here so the shared config parser (slice S1) can
-# absorb them later.
+# can land unreviewed (see `RepoAdmission`). The fence rule is
+# `repo_config`'s; the rest of the parse and the narrowing are local and
+# minimal here so the shared config parser (slice S1) can absorb them
+# later.
 SIGNATURE_HEADER = "X-Hub-Signature-256"
 EVENT_HEADER = "X-GitHub-Event"
 DELIVERY_HEADER = "X-GitHub-Delivery"
@@ -456,8 +457,8 @@ def valid_app_slug(slug: str) -> bool:
 
 REVIEW_MD = "REVIEW.md"
 # The read bound the file is fetched under, the same 64 KiB
-# ``review_wide.py`` reads its merge-base copy under. Named locally so
-# this slice stands alone; slice S1 absorbs both.
+# ``review_wide.py`` reads its merge-base copy under. Named locally
+# until slice S1 absorbs both.
 MAX_ADMISSION_BYTES = 64 * 1024
 
 # The default-branch ``REVIEW.md`` lines a repo narrows admission with. Each
