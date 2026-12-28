@@ -578,7 +578,7 @@ def _parse(line: str) -> RoundRecord | None:
     # A damaged list of either kind reads as absent, for the reason below.
     decisions = _strings(data.get("decisions")) or ()
     attributions = _strings(data.get("attributions", []))
-    # So does an attribution list that is not parallel to the findings.
+    # So does a non-empty attribution list that is not parallel to the findings.
     if attributions and len(attributions) != len(findings):
         attributions = None
     # `clean_lenses` absent reads as None (a record from before the
