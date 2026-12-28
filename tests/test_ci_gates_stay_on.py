@@ -282,7 +282,7 @@ def test_the_dry_run_ends_on_the_check_that_nothing_was_approved() -> None:
     """`set -e` ignores a command after `!`, so it fails the step only as the
     script's last one."""
     step = _step("lint", "reviewer service dry run (offline fixture PR event)")
-    assert _commands(step)[-1].startswith("! grep -q '\"review_event\"")
+    assert _commands(step)[-1].startswith('! grep -q \'"review_event"')
 
 
 def test_the_generated_tree_step_keeps_its_whole_script() -> None:
