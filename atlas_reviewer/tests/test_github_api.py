@@ -222,7 +222,8 @@ def test_next_link_parsing(header, expected):
 
 
 def test_list_without_its_array_is_a_boundary_error():
-    with pytest.raises(BoundaryError, match="no 'jobs' array"):
+    route = "/repos/o/r/actions/runs/5/jobs"
+    with pytest.raises(BoundaryError, match=f"list {route} has no 'jobs' array"):
         github(Recorder(ok({"jobs": "nope"}))).list_run_jobs("o/r", 5)
 
 

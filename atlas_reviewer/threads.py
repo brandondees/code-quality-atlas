@@ -468,12 +468,13 @@ def threads_page(data: Json) -> tuple[tuple[ReviewThread, ...], str | None]:
         raise BoundaryError("GitHub GraphQL returned non-JSON")
     if data.get("errors"):
         raise BoundaryError("GitHub GraphQL returned errors")
-    page = data
+    node = data
     for key, named in _PAGE_PATH:
-        below = page.get(key)
+        below = node.get(key)
         if not isinstance(below, dict):
             raise BoundaryError(f"GitHub GraphQL response has no {named}")
-        page = below
+        node = below
+    page = node
     info = page.get("pageInfo")
     cursor = None
     if isinstance(info, dict) and info.get("hasNextPage") is True:
