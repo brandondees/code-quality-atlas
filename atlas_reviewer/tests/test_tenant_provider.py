@@ -7,7 +7,6 @@ operator inputs, the named failures (auth, quota, endpoint down, egress,
 unknown price), and the never-echoed key. Offline: fake transports and
 catalogs only."""
 
-import contextlib
 import json
 from decimal import Decimal
 
@@ -1437,8 +1436,7 @@ def test_the_adapter_records_unreadable_cache_counts_as_unreported(details):
     provider, _transport = _provider([(200, _completion_body(cache=details))])
     provider.preflight()
     model = TenantLensModel(provider, per_call=_resolved())
-    with contextlib.suppress(BoundaryError):
-        model.turn(_marked("reviewing-test-quality"))
+    model.turn(_marked("reviewing-test-quality"))
     (session,) = model.cache_sessions()
     assert session.turns == (CacheTurn(100, None, None),)
 

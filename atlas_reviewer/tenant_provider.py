@@ -522,8 +522,8 @@ class TenantLensModel:
         return self._bound_note
 
     def cache_sessions(self) -> tuple[Any, ...]:
-        """Every prompt-cache session this adapter served, in order. A
-        tenant endpoint that does not report cache counts records none."""
+        """Every prompt-cache session this adapter served, in order. A turn
+        whose response reports no cache counts is kept with those unset."""
         return self._usage.cache.sessions()
 
     def _terms(self) -> ModelTerms:
