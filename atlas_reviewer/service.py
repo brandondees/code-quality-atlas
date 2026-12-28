@@ -2180,9 +2180,9 @@ class Worker:
         self._stop.set()
         self._board.cancel_active()
         self._board.wake()
-        ends = time.monotonic() + timeout
+        ends = _monotonic() + timeout
         for thread in self._threads:
-            thread.join(timeout=max(ends - time.monotonic(), 0))
+            thread.join(timeout=max(ends - _monotonic(), 0))
 
     @property
     def draining(self) -> bool:
