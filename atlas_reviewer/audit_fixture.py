@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -33,6 +32,7 @@ from typing import NamedTuple
 from atlas_reviewer.bridge_staging import HISTORY_BUNDLE_MAX_BYTES, HISTORY_REF
 from atlas_reviewer.repo_config import MAX_CHECKED_BYTES, parse_setup_commands
 from atlas_reviewer.runner import SETUP_FILE_MAX_BYTES
+from atlas_reviewer.snapshot import checkout_git_env
 
 DEFAULT_REPO = "local/audit"
 _EMPTY_BASE_PLACEHOLDER = ".atlas-audit-base"
@@ -40,21 +40,6 @@ _EMPTY_BASE_PLACEHOLDER = ".atlas-audit-base"
 
 def _sha(label: str) -> str:
     return hashlib.sha1(label.encode(), usedforsecurity=False).hexdigest()
-
-
-# Repository-location overrides an operator's environment may carry: any of
-# them would point these git calls at another repository, index or object
-# store than the checkout (or the temporary repository) they name.
-_GIT_LOCATION_VARS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_GRAFT_FILE",
-    "GIT_NAMESPACE",
-)
 
 
 def _git(
@@ -65,7 +50,7 @@ def _git(
 ) -> str | None:
     """Run git and return its stdout, decoded with surrogateescape so a commit
     message in another encoding survives the round trip, or None on any failure."""
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    env = checkout_git_env()
     env.update(extra_env or {})
     try:
         done = subprocess.run(

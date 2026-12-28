@@ -477,7 +477,11 @@ class SpritesClient:
         except BoundaryError as exc:
             mark_failure(exc, "POST", request.url, None)
             raise
-        return checked_response("POST", request.url, resp).body
+        return self._exec_body(checked_response("POST", request.url, resp), request.url)
+
+    def _exec_body(self, resp: HttpResponse, url: str) -> bytes:
+        """The exec's raw output from its 2xx response: the body itself."""
+        return resp.body
 
     def write_file(
         self, name: str, path: str, data: bytes, timeout_s: float | None = None

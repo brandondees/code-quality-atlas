@@ -32,7 +32,7 @@ from atlas_reviewer.domain import (
 )
 from atlas_reviewer.evidence import Remark
 from atlas_reviewer.gather import Collected
-from atlas_reviewer.lens_contract import ContractError, Severity
+from atlas_reviewer.lens_contract import MAX_FINDINGS, ContractError, Severity
 from atlas_reviewer.lens_loop import FinalReply
 from atlas_reviewer.ports import ByokRefusedError, KeyRefusedError
 from atlas_reviewer.prompt import UntrustedBlock
@@ -775,6 +775,24 @@ def test_a_withdrawn_entry_is_exactly_id_and_reason():
                 }
             )
         )
+
+
+@pytest.mark.parametrize(
+    "withdrawn, message",
+    [
+        ("P1", "withdrawn must be a list"),
+        ([{}] * (MAX_FINDINGS + 1), "withdrawn entries"),
+    ],
+)
+def test_a_bad_withdrawn_list_is_refused_before_any_entry_is_read(withdrawn, message):
+    payload = {
+        "lens": LENS,
+        "body_sha256": DIGEST,
+        "findings": ["not an object"],
+        "withdrawn": withdrawn,
+    }
+    with pytest.raises(ContractError, match=message):
+        parse_reassess_reply(json.dumps(payload))
 
 
 def test_a_reason_without_a_revision_is_refused():

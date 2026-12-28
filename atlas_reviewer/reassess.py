@@ -233,6 +233,24 @@ def parse_reassess_reply(text: str) -> ReassessReply:
     if missing:
         raise ContractError(f"the reply is missing {', '.join(sorted(missing))}")
     lens, digest, findings = reply_header(data)
+    parsed, withdrawn, dropped = reply_lists(data, findings)
+    return ReassessReply(
+        lens,
+        digest,
+        parsed,
+        tuple(_withdrawn_entry(i, raw) for i, raw in enumerate(withdrawn, 1)),
+        dropped,
+    )
+
+
+def reply_lists(
+    data: dict[str, Any], findings: list[Any]
+) -> tuple[tuple[ReassessFinding, ...], list[Any], tuple[str, ...]]:
+    """The two lists a re-assessment or carry-forward reply carries: its
+    parsed findings, its `withdrawn` entries (bounded, but each still the
+    caller's to validate) and one note per finding left out for an unknown
+    severity. `findings` is the caller's already-bounded list; `withdrawn`
+    is checked before any finding is read."""
     withdrawn = data.get("withdrawn", [])
     if not isinstance(withdrawn, list):
         raise ContractError("withdrawn must be a list")
@@ -245,13 +263,7 @@ def parse_reassess_reply(text: str) -> ReassessReply:
             parsed.append(reassess_finding(index, raw))
         except UnknownSeverity as exc:
             dropped.append(dropped_note(exc, raw))
-    return ReassessReply(
-        lens,
-        digest,
-        tuple(parsed),
-        tuple(_withdrawn_entry(i, raw) for i, raw in enumerate(withdrawn, 1)),
-        tuple(dropped),
-    )
+    return tuple(parsed), withdrawn, tuple(dropped)
 
 
 def reassess_finding(index: int, raw: Any) -> ReassessFinding:
