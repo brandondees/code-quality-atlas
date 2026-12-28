@@ -787,7 +787,13 @@ def write_summary(report: Report, target: str) -> None:
         handle.writelines(f"- {line}\n" for line in report.lines)
 
 
-def main(argv: Sequence[str] | None = None, runner: Runner = run) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    runner: Runner = run,
+    *,
+    status: Callable[[str], dict[str, object]] = fetch_status,
+    health: Callable[[str], bool] = health_ok,
+) -> int:
     parser = argparse.ArgumentParser(prog="python -m tooling.reviewer_deploy")
     parser.add_argument("--sha", required=True, help="the full commit SHA to deploy")
     parser.add_argument(
@@ -828,6 +834,8 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run) -> int:
             waits,
             report,
             force=args.force,
+            status=status,
+            health=health,
         )
     except DeployError as exc:
         report.outcome = "failed: could not read the live state"

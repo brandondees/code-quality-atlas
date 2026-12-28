@@ -973,21 +973,10 @@ def test_main_deploys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FLY_DEPLOY_TOKEN_SERVICE", "a")
     monkeypatch.setenv("FLY_DEPLOY_TOKEN_WORKERS", "b")
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
-    monkeypatch.setattr(rd, "fetch_status", IDLE)
-    monkeypatch.setattr(rd, "health_ok", HEALTHY)
-    monkeypatch.setattr(rd, "deploy_target", _deploy_target_with(rd.deploy_target))
     world = World()
-    assert rd.main(["--sha", NEW], runner=world) == 0
+    code = rd.main(["--sha", NEW], runner=world, status=IDLE, health=HEALTHY)
+    assert code == 0
     assert world.deploys() == [(WRK, "main-bbbbbbbb"), (SVC, "main-bbbbbbbb")]
-
-
-def _deploy_target_with(real):
-    def wrapped(*args, **kwargs):
-        kwargs.setdefault("status", IDLE)
-        kwargs.setdefault("health", HEALTHY)
-        return real(*args, **kwargs)
-
-    return wrapped
 
 
 def test_main_reports_an_unreadable_live_state(monkeypatch: pytest.MonkeyPatch) -> None:
