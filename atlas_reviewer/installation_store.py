@@ -52,6 +52,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -455,26 +456,12 @@ class InstallationStore:
         amount. A record may hold a cap with no credentials: the cap is
         installation-level state in its own right."""
         ident = installation_id(installation)
-        if cap_usd is not None and (
-            isinstance(cap_usd, bool)
-            or not isinstance(cap_usd, Decimal)
-            or not cap_usd.is_finite()
-            or cap_usd <= 0
-        ):
+        if cap_usd is not None and not _is_dollar_amount(cap_usd):
             raise InstallationStoreError(
                 "the installation's daily cap must be a positive dollar "
                 "amount or nothing"
             )
-        record = self._write_record(
-            ident,
-            lambda current: replace(
-                self._or_blank(ident, current),
-                daily_cap_usd=cap_usd,
-                updated_at=self.clock(),
-            ),
-        )
-        assert record is not None  # this compose never answers None
-        return record
+        return self._change(ident, daily_cap_usd=cap_usd)
 
     def set_review_limits(
         self,
@@ -490,12 +477,7 @@ class InstallationStore:
         the admin typed; the review clamps it to the operator's bounds
         when it runs, because those bounds are the operator's to move."""
         ident = installation_id(installation)
-        if ceiling_usd is not None and (
-            isinstance(ceiling_usd, bool)
-            or not isinstance(ceiling_usd, Decimal)
-            or not ceiling_usd.is_finite()
-            or ceiling_usd <= 0
-        ):
+        if ceiling_usd is not None and not _is_dollar_amount(ceiling_usd):
             raise InstallationStoreError(
                 "the installation's per-review ceiling must be a positive "
                 "dollar amount or nothing"
@@ -509,17 +491,7 @@ class InstallationStore:
                 "the installation's review wall must be a whole number of "
                 f"seconds from 1 to {MAX_REVIEW_WALL_S}, or nothing"
             )
-        record = self._write_record(
-            ident,
-            lambda current: replace(
-                self._or_blank(ident, current),
-                review_ceiling_usd=ceiling_usd,
-                review_wall_s=wall_s,
-                updated_at=self.clock(),
-            ),
-        )
-        assert record is not None  # this compose never answers None
-        return record
+        return self._change(ident, review_ceiling_usd=ceiling_usd, review_wall_s=wall_s)
 
     def set_review_mode_cap(
         self, installation: str, cap: str | None
@@ -534,16 +506,7 @@ class InstallationStore:
                 "the installation's review-mode cap must be one of "
                 f"{', '.join(MODES)}, or nothing"
             )
-        record = self._write_record(
-            ident,
-            lambda current: replace(
-                self._or_blank(ident, current),
-                review_mode_cap=cap,
-                updated_at=self.clock(),
-            ),
-        )
-        assert record is not None  # this compose never answers None
-        return record
+        return self._change(ident, review_mode_cap=cap)
 
     def set_tier_floor(
         self, installation: str, floor: str | None
@@ -558,12 +521,15 @@ class InstallationStore:
                 "the installation's model-tier floor must be one of "
                 f"{', '.join(TIERS)}, or nothing"
             )
+        return self._change(ident, model_tier_floor=floor)
+
+    def _change(self, ident: str, **changes: Any) -> InstallationRecord:
+        """Write `changes` onto the installation's record, starting from
+        a blank one when it has none, and stamp `updated_at`."""
         record = self._write_record(
             ident,
             lambda current: replace(
-                self._or_blank(ident, current),
-                model_tier_floor=floor,
-                updated_at=self.clock(),
+                self._or_blank(ident, current), **changes, updated_at=self.clock()
             ),
         )
         assert record is not None  # this compose never answers None
@@ -585,16 +551,7 @@ class InstallationStore:
         §7 decision 3), now unless the caller names the moment."""
         ident = installation_id(installation)
         moment = at if at is not None else self.clock()
-        record = self._write_record(
-            ident,
-            lambda current: replace(
-                self._or_blank(ident, current),
-                consent_acknowledged_at=moment,
-                updated_at=self.clock(),
-            ),
-        )
-        assert record is not None  # this compose never answers None
-        return record
+        return self._change(ident, consent_acknowledged_at=moment)
 
     def delete(self, installation: str) -> None:
         """Delete the installation's stored state -- the credentials,
@@ -939,11 +896,20 @@ def _iso_or_none(moment: datetime | None) -> str | None:
     return None if moment is None else moment.isoformat()
 
 
-def _corrupt(ident: str) -> InstallationStoreError:
+def _corrupt(ident: str = "") -> InstallationStoreError:
+    """The refusal of a stored document this store did not write, naming
+    the installation when the caller has its id."""
+    subject = "the installation record"
+    if ident:
+        subject += f" for {ident}"
     return InstallationStoreError(
-        f"the installation record for {ident} is corrupt: not a document "
-        "this store wrote"
+        f"{subject} is corrupt: not a document this store wrote"
     )
+
+
+def _is_dollar_amount(value: object) -> bool:
+    """A positive, finite `Decimal`."""
+    return isinstance(value, Decimal) and value.is_finite() and value > 0
 
 
 def _decode(ident: str, payload: object) -> InstallationRecord:
@@ -954,10 +920,7 @@ def _decode(ident: str, payload: object) -> InstallationRecord:
         or not set(_PAYLOAD_FIELDS) <= set(payload)
         or not set(payload) <= set(_PAYLOAD_FIELDS) | set(_OPTIONAL_PAYLOAD_FIELDS)
     ):
-        raise InstallationStoreError(
-            f"the installation record for {ident} is corrupt: not a "
-            "document this store wrote"
-        )
+        raise _corrupt(ident)
     cap = _decode_cap(payload["daily_cap_usd"])
     consent = _decode_time(payload["consent_acknowledged_at"], ident, "consent")
     updated = _decode_time(payload["updated_at"], ident, "updated_at")
@@ -967,10 +930,7 @@ def _decode(ident: str, payload: object) -> InstallationRecord:
     for field_name in ("base_url", "key", "model"):
         value = payload[field_name]
         if not isinstance(value, str):
-            raise InstallationStoreError(
-                f"the installation record for {ident} is corrupt: not a "
-                "document this store wrote"
-            )
+            raise _corrupt(ident)
     return InstallationRecord(
         ident,
         payload["base_url"],
@@ -990,19 +950,13 @@ def _decode_cap(raw: object) -> Decimal | None:
     if raw is None:
         return None
     if not isinstance(raw, str):
-        raise InstallationStoreError(
-            "the installation record is corrupt: not a document this store wrote"
-        )
+        raise _corrupt()
     try:
         cap = Decimal(raw)
     except InvalidOperation:
-        raise InstallationStoreError(
-            "the installation record is corrupt: not a document this store wrote"
-        ) from None
-    if not cap.is_finite() or cap <= 0:
-        raise InstallationStoreError(
-            "the installation record is corrupt: not a document this store wrote"
-        )
+        raise _corrupt() from None
+    if not _is_dollar_amount(cap):
+        raise _corrupt()
     return cap
 
 
@@ -1010,9 +964,7 @@ def _decode_choice(raw: object, allowed: Container[str]) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or raw not in allowed:
-        raise InstallationStoreError(
-            "the installation record is corrupt: not a document this store wrote"
-        )
+        raise _corrupt()
     return raw
 
 
@@ -1024,9 +976,7 @@ def _decode_wall(raw: object) -> int | None:
         or not isinstance(raw, int)
         or not 0 < raw <= MAX_REVIEW_WALL_S
     ):
-        raise InstallationStoreError(
-            "the installation record is corrupt: not a document this store wrote"
-        )
+        raise _corrupt()
     return raw
 
 
@@ -1034,22 +984,13 @@ def _decode_time(raw: object, ident: str, what: str) -> datetime | None:
     if raw is None:
         return None
     if not isinstance(raw, str):
-        raise InstallationStoreError(
-            f"the installation record for {ident} is corrupt: not a "
-            "document this store wrote"
-        )
+        raise _corrupt(ident)
     try:
         moment = datetime.fromisoformat(raw)
     except ValueError:
-        raise InstallationStoreError(
-            f"the installation record for {ident} is corrupt: not a "
-            "document this store wrote"
-        ) from None
+        raise _corrupt(ident) from None
     if moment.tzinfo is None:
-        raise InstallationStoreError(
-            f"the installation record for {ident} is corrupt: not a "
-            "document this store wrote"
-        )
+        raise _corrupt(ident)
     return moment
 
 
