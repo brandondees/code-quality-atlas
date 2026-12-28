@@ -1254,7 +1254,6 @@ def _scalar_text(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-_SEGMENT_SPLIT = re.compile(r"&&|\|\||;")
 # The chain split keeps the operators: the swallow rule reads the
 # operators AFTER the classified segment (`||` and `;` mask the check's
 # own exit) and the pipelines (`|`, whose exit is the last command's

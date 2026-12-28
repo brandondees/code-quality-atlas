@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -35,6 +35,7 @@ from atlas_reviewer.runner import (
     CLEANUP_BUDGET_S,
     CONTROL_RETRIES,
     CONTROL_RETRY_MAX_S,
+    CREATE_BACKOFF,
     DEFAULT_CREATE_RETRIES,
     DELETE_SETTLE_RECHECK_CAP,
     DENY_ALL,
@@ -77,7 +78,6 @@ from atlas_reviewer.runner import (
     ToolSpec,
     _Attempt,
     _Create,
-    _create_waits,
     _Destroyer,
     _detached_result,
     _Exec,
@@ -85,8 +85,8 @@ from atlas_reviewer.runner import (
     _long_poll_wait_s,
     _pattern_bytes,
     _Run,
+    _sweep_one,
     decode_exec_output,
-    destroy_runner,
     egress_script,
     egress_verdict,
     event_runner_name,
@@ -1405,7 +1405,8 @@ def test_the_default_schedule_is_the_six_doubling_waits(monkeypatch):
         )  # fmt: skip
     assert DEFAULT_CREATE_RETRIES == 6
     assert RETRY_AFTER_CAP_S == 120.0
-    assert _create_waits(DEFAULT_CREATE_RETRIES) == (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
+    schedule = replace(CREATE_BACKOFF, retries=DEFAULT_CREATE_RETRIES)
+    assert schedule.waits() == (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
     assert slept == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0]
 
 
@@ -1814,7 +1815,7 @@ def test_watchdog_and_final_destroys_are_told_apart_and_a_404_is_not_an_error():
         ],
     }
     telemetry = Telemetry(FakeClock())
-    destroy_runner(api, MemoryLedger(), NAME, telemetry)
+    _sweep_one(api, MemoryLedger(), NAME, telemetry)
     assert [(e.step, e.status, e.fields.get("result")) for e in telemetry.events] == [
         ("delete attempt 1", "ok", "already absent"),
         ("existence check", "ok", None),
@@ -2196,7 +2197,8 @@ def test_destroy_is_idempotent_and_sweep_clears_leftovers():
         "cqa-rev-already-gone": Swept(CleanupStatus.DESTROYED_VERIFIED, deleted=False),
     }
     assert ledger.pending() == ()
-    assert destroy_runner(api, ledger, NAME) is CleanupStatus.DESTROYED_VERIFIED
+    again = _sweep_one(api, ledger, NAME, Telemetry(FakeClock()))
+    assert again.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
 
 def test_exec_output_decoding_and_exit_marker():

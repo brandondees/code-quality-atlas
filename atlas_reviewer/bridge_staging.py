@@ -162,7 +162,6 @@ class SourceTrees:
     base_sha: str
     head_sha: str
     default: bytes | None = None
-    default_sha: str | None = None
     _unpacked: _Unpacked = field(
         default_factory=_Unpacked, init=False, repr=False, compare=False
     )
@@ -628,7 +627,6 @@ def upload_history_bundle(session: Session, bundle: bytes, root: str) -> None:
 def history_fetch_script(
     root: str,
     git: str,
-    base: str,
     head: str,
     source: str = ".",
     digest: str | None = None,
@@ -660,11 +658,11 @@ def history_fetch_script(
     fetch_block = (
         (
             f"if {quote(git)} --git-dir=repo.git fetch -q {quoted_bundle} "
-            f"{HISTORY_REF}:refs/atlas-history/head; then"
+            f"{HISTORY_REF}:{HISTORY_FETCHED_REF}; then"
         ),
         (
             f"  got=$({quote(git)} --git-dir=repo.git rev-parse "
-            "refs/atlas-history/head^{commit})"
+            f"{HISTORY_FETCHED_REF}^{{commit}})"
         ),
         f'  if [ "$got" = {quote(head)} ]; then',
         '    echo "atlas-history:ok"',
@@ -739,7 +737,7 @@ def history_fetch_stale(text: str) -> bool:
     return bool(_HISTORY_STALE_RE.search(text))
 
 
-def parse_history(code: int | None, text: str, head: str) -> bool:
+def parse_history(code: int | None, text: str) -> bool:
     """The history step's verdict: True when the bundle's ref fetched and
     its head is the pull request's own. A missing verdict or a failed
     fetch is a staging failure, named; a wrong head is too -- a bundle
@@ -1175,11 +1173,11 @@ def stage(
             upload_history_bundle(session, history_bundle, root)
             code, text = session.exec(
                 "history fetch",
-                history_fetch_script(root, git, history_base, trees.head_sha),
+                history_fetch_script(root, git, trees.head_sha),
                 stage="bridge staging",
                 budget_s=UNPACK_BUDGET_S,
             )
-            if parse_history(code, text, trees.head_sha):
+            if parse_history(code, text):
                 history_head = trees.head_sha
         except BoundaryError as exc:
             history_note = str(exc)

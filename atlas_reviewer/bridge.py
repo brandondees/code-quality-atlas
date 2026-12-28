@@ -2684,7 +2684,6 @@ class Bridge:
     # commits have no ancestors, and the bundle is the only source of the
     # real ones.
     history_bundle: bytes | None = field(default=None, repr=False)
-    history_base: str = ""
     # Why the re-staged repository is without the bundle's history: the
     # last re-fetch's own failure, or None while the history is there
     # (issue #1463). A later re-fetch that succeeds clears it.
@@ -3783,7 +3782,6 @@ class Bridge:
             history_fetch_script(
                 self.staged.root,
                 self.staged.git,
-                self.history_base,
                 self.staged.history_head,
                 source=KEEPER_DIR,
                 digest=hashlib.sha256(bundle).hexdigest(),
@@ -3798,13 +3796,12 @@ class Bridge:
                 history_fetch_script(
                     self.staged.root,
                     self.staged.git,
-                    self.history_base,
                     self.staged.history_head,
                 ),
                 stage="bridge staging",
                 budget_s=restage_budget_s(self.unpack),
             )
-        parse_history(hcode, htext, self.staged.history_head)
+        parse_history(hcode, htext)
 
     def _run_result(
         self,
@@ -4448,7 +4445,6 @@ def run_bridge(
                 unpack,
                 approvals=approvals,
                 history_bundle=history_bundle,
-                history_base=history_base,
                 # The collection probe executed the copy's own conftest.py
                 # -- PR code, in the runner -- so the bridge's first
                 # runner-side read or execution copy re-stages from the
