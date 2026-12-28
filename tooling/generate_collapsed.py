@@ -12,20 +12,22 @@ import re
 import shutil
 from pathlib import Path
 
-import yaml
-
 from tooling.generate_common import (
+    _artifacts_section,
     _cross_ref_note,
     _escape_table_cell,
     _gen_header,
-    _gen_trailer,
+    _rubric_links,
     _scope_line,
+    _seed_eval_json,
+    _skill_md,
     _strip_leading_frontmatter_and_going_deeper,
     build_reference,
     mechanizing_and_process_notes,
     modes_section,
     primary_owners,
     reviewer_discipline_intro,
+    write_generated_md,
 )
 from tooling.generate_prepass import build_collapsed_prepass
 from tooling.generate_router import entrypoint_how_to_pick
@@ -64,26 +66,6 @@ def _checklist_body(skill: Skill, docs_root: str = ".") -> str:
     doc = build_reference(skill, "heuristics", docs_root=docs_root)
     idx = doc.find("## From category")
     return doc[idx:].strip() if idx != -1 else ""
-
-
-def _artifacts_block(skill: Skill) -> str:
-    """The `## Artifacts` detect→rubric table for an artifact-shaped lens's
-    bundle, mirroring build_skill_md's artifact branch but with links relative
-    to the bundle directory (the rubric files sit alongside body.md as
-    `<slug>.md`, not under a `reference/` subdirectory)."""
-    rows = "\n".join(
-        f"| {_escape_table_cell(a.name)} | {_escape_table_cell(a.detect)} | "
-        f"[{a.slug}.md]({a.slug}.md) |"
-        for a in skill.artifacts
-    )
-    return (
-        "## Artifacts\n\n"
-        "Detect which artifact the change adds or touches, then open its rubric "
-        "and review the artifact against that published standard:\n\n"
-        "| Artifact | Activate when | Rubric to apply |\n"
-        "|---|---|---|\n"
-        f"{rows}\n\n"
-    )
 
 
 def _github_anchor(heading: str) -> str:
@@ -220,14 +202,10 @@ def lens_bundle_body(
     examples = _strip_toc_section(examples)
     examples_block = f"## Examples\n\n{examples}\n\n" if examples else ""
     if skill.shape == "artifact":
-        core_block = _artifacts_block(skill)
+        core_block = _artifacts_section(skill)
         going_deeper = (
             "## Going deeper\n\n"
-            + "".join(
-                f"- [{a.slug}.md]({a.slug}.md) — the rubric for {a.name}; "
-                f"open it on a presence hit and review against it.\n"
-                for a in skill.artifacts
-            )
+            + _rubric_links(skill)
             + "- [tool-rules.md](tool-rules.md) — the tools that mechanize part of "
             "each rubric; for wiring up checks, not needed for the judgment review "
             "itself.\n"
@@ -286,30 +264,21 @@ def generate_lens_bundle(
 ) -> Path:
     """Write reference/lenses/<skill>/{body,tool-rules,sources}.md and return the
     dir. An artifact-shaped lens additionally gets one rubric file per artifact
-    (<slug>.md, loaded on a presence hit — see _artifacts_block), mirroring how
+    (<slug>.md, loaded on a presence hit — see _artifacts_section), mirroring how
     generate_skill replaces the standalone tree's heuristics.md the same way."""
     dest = Path(lenses_dir, skill.name)
-    dest.mkdir(parents=True, exist_ok=True)
+    header = _gen_header(skill)
     # Only body.md inlines examples.md; tool-rules.md / sources.md draw from docs/research only.
-    (dest / "body.md").write_text(
-        _gen_header(skill, with_examples=True)
-        + lens_bundle_body(skill, docs_root, skills_root, owners=owners),
-        encoding="utf-8",
-    )
+    files = {
+        "body.md": _gen_header(skill, with_examples=True)
+        + lens_bundle_body(skill, docs_root, skills_root, owners=owners)
+    }
     if skill.shape == "artifact":
         for a in skill.artifacts:
-            (dest / f"{a.slug}.md").write_text(
-                _gen_header(skill) + build_artifact_rubric(skill, a, docs_root),
-                encoding="utf-8",
-            )
-    (dest / "tool-rules.md").write_text(
-        _gen_header(skill) + build_reference(skill, "tooling", docs_root),
-        encoding="utf-8",
-    )
-    (dest / "sources.md").write_text(
-        _gen_header(skill) + build_reference(skill, "references", docs_root),
-        encoding="utf-8",
-    )
+            files[f"{a.slug}.md"] = header + build_artifact_rubric(skill, a, docs_root)
+    files["tool-rules.md"] = header + build_reference(skill, "tooling", docs_root)
+    files["sources.md"] = header + build_reference(skill, "references", docs_root)
+    write_generated_md(dest, files)
     return dest
 
 
@@ -348,14 +317,6 @@ def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
     lenses = entrypoint_lenses(manifest, entrypoint)
     lens_names = {s.name for s in lenses}
     elsewhere = _bundled_elsewhere(manifest, lens_names)
-    front = {
-        "name": entrypoint.name,
-        "description": entrypoint.description,
-        "provenance": {"taxonomy_version": manifest.taxonomy_version, "built_from": []},
-    }
-    fm = yaml.safe_dump(
-        front, sort_keys=False, default_flow_style=False, allow_unicode=True
-    ).strip()
 
     # Routes from the router that (a) belong to this entrypoint's own shape
     # and (b) name a lens some entrypoint bundles. (a) is needed because lens
@@ -440,7 +401,9 @@ def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
         "◆ = design-capable.\n\n"
         f"{catalog}\n"
     )
-    return f"---\n{fm}\n---\n\n{body}" + _gen_trailer()
+    return _skill_md(
+        entrypoint.name, entrypoint.description, manifest.taxonomy_version, body
+    )
 
 
 def collapsed_plugin_manifest(
@@ -475,7 +438,7 @@ def build_collapsed_synthesis(manifest: Manifest) -> str:
     already links the lenses, and this file is loaded directly, not navigated
     from."""
     body = _strip_leading_frontmatter_and_going_deeper(
-        build_synthesizer_md(manifest), "build_synthesizer_md"
+        build_synthesizer_md(manifest, collapsed=True), "build_synthesizer_md"
     )
     # The Fan-out-model prose cross-refs the now-removed section; drop the dangling
     # "under *Going deeper*" pointer so the bundle is self-consistent (no-op if the
@@ -554,11 +517,7 @@ def generate_collapsed(
                 skills_root=skills_root,
                 owners=owners,
             )
-        if not (out / "evals" / "eval.json").exists():
-            (out / "evals" / "eval.json").write_text(
-                json.dumps({"skills": [ep.name], "scenarios": []}, indent=2) + "\n",
-                encoding="utf-8",
-            )
+        _seed_eval_json(out, ep.name)
         written.append(out)
     pm_dir = Path(collapsed_root, ".claude-plugin")
     pm_dir.mkdir(parents=True, exist_ok=True)

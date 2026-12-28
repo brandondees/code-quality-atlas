@@ -387,27 +387,13 @@ def fit_record(record: RoundRecord) -> RoundRecord:
     trimmed = replace(trimmed, quotes=())
     if len(json.dumps(_dump(trimmed), sort_keys=True)) <= RECORD_CHARS:
         return trimmed
-    return RoundRecord(
-        trimmed.repo,
-        trimmed.pr_number,
-        trimmed.head_sha,
-        trimmed.lens,
-        trimmed.event,
-        (),
-        trimmed.context_partial,
-        trimmed.findings_omitted + len(trimmed.findings),
-        trimmed.limit_stop,
-        trimmed.decisions,
+    return replace(
+        trimmed,
+        findings=(),
+        findings_omitted=trimmed.findings_omitted + len(trimmed.findings),
         # The attributions are parallel to the finding lines; with the
         # lines gone they name nothing, so they go with them.
-        (),
-        trimmed.clean_lenses,
-        trimmed.evidence_digest,
-        trimmed.grounding_slow,
-        trimmed.grounding_skipped,
-        trimmed.grounding_ran,
-        trimmed.base_sha,
-        trimmed.dropped_lenses,
+        attributions=(),
     )
 
 

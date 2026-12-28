@@ -451,6 +451,52 @@ def _write_review_md(base_dir: Path, text: str) -> None:
     )
 
 
+def _diff_sections(
+    root: Path, shard_paths: Sequence[str]
+) -> tuple[list[str], tuple[str, ...]]:
+    """The shard's new-file diff sections, and the paths left out because
+    they are not a plain UTF-8 file inside the checkout."""
+    sections: list[str] = []
+    unreadable: list[str] = []
+    for rel in shard_paths:
+        if not is_inside_checkout(root, rel):
+            unreadable.append(rel)
+            continue
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            unreadable.append(rel)
+            continue
+        sections.append(added_file_diff(rel, text))
+    return sections, tuple(unreadable)
+
+
+def _pull_body(shard_name: str, has_ceiling: bool, trimmed_to: int | None) -> str:
+    """The synthetic pull request's description: what the lenses are reading,
+    and which differences are audit plumbing rather than the change."""
+    body = (
+        f"A synthetic pull request: a repo audit of the shard {shard_name!r}, "
+        "presented as the addition of its files. There is no author to "
+        "persuade and no earlier version; review the code as it stands. "
+        "Blame will show older commits for these lines: that does not make "
+        "a defect pre-existing, so report every defect in the shard."
+    )
+    if has_ceiling:
+        body += (
+            " The base tree's REVIEW.md carries an audit-only "
+            "review_ceiling_usd line; a difference in that line from the "
+            "head's REVIEW.md is audit plumbing, not part of the change."
+        )
+    if trimmed_to is not None:
+        body += (
+            f" Git history was trimmed to the last {trimmed_to} commits to fit "
+            "the bundle cap: older history is left out, blame on an older "
+            "line shows a 'History before ... left out' commit, and the kept "
+            "commits have new SHAs, so SHAs quoted elsewhere will not resolve."
+        )
+    return body
+
+
 def build_shard_fixture(
     root: Path,
     tracked: Sequence[str],
@@ -509,18 +555,7 @@ def build_shard_fixture(
     if history_note is not None:
         history_note.extend([note, setup_line])
 
-    sections: list[str] = []
-    unreadable: list[str] = []
-    for rel in shard_paths:
-        if not is_inside_checkout(root, rel):
-            unreadable.append(rel)
-            continue
-        try:
-            text = (root / rel).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            unreadable.append(rel)
-            continue
-        sections.append(added_file_diff(rel, text))
+    sections, unreadable = _diff_sections(root, shard_paths)
     (out / "pull.diff").write_text("".join(sections), encoding="utf-8")
 
     _write_json(
@@ -531,28 +566,7 @@ def build_shard_fixture(
         {
             "number": 1,
             "title": f"Audit of {shard_name}",
-            "body": (
-                f"A synthetic pull request: a repo audit of the shard {shard_name!r}, "
-                "presented as the addition of its files. There is no author to "
-                "persuade and no earlier version; review the code as it stands. "
-                "Blame will show older commits for these lines: that does not make "
-                "a defect pre-existing, so report every defect in the shard."
-                + (
-                    " The base tree's REVIEW.md carries an audit-only "
-                    "review_ceiling_usd line; a difference in that line from the "
-                    "head's REVIEW.md is audit plumbing, not part of the change."
-                    if ceiling_usd is not None
-                    else ""
-                )
-                + (
-                    f" Git history was trimmed to the last {trimmed_to} commits to fit "
-                    "the bundle cap: older history is left out, blame on an older "
-                    "line shows a 'History before ... left out' commit, and the kept "
-                    "commits have new SHAs, so SHAs quoted elsewhere will not resolve."
-                    if trimmed_to is not None
-                    else ""
-                )
-            ),
+            "body": _pull_body(shard_name, ceiling_usd is not None, trimmed_to),
             "user": {"login": "atlas-audit"},
             "head": {"sha": head_sha, "ref": "atlas-audit/shard"},
             "base": {"ref": "main", "sha": base_sha},
@@ -602,4 +616,4 @@ def build_shard_fixture(
     elif not base_paths:
         base_dir.mkdir(parents=True, exist_ok=True)
         (base_dir / _EMPTY_BASE_PLACEHOLDER).write_text("", encoding="utf-8")
-    return out, tuple(unreadable)
+    return out, unreadable

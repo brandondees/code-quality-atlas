@@ -117,6 +117,10 @@ def resolve_script(
     )
 
 
+Candidate = tuple[str, tuple[int, int, int]]
+"""An interpreter's path and version, as a probe reported it."""
+
+
 def choose_python(text: str, named: Sequence[str] = ()) -> TrustedPython | None:
     """The newest pyenv- or mise-installed interpreter, else the system
     one. Only paths of exactly those shapes are accepted from the guest's
@@ -124,16 +128,42 @@ def choose_python(text: str, named: Sequence[str] = ()) -> TrustedPython | None:
     run's staged interpreter, D98) -- a controller-named path is the same
     trust the bridge's pytest probe extends to its own callers' literal
     candidates."""
+    return prefer_installed(trusted_candidates(_CANDIDATE_RE, text, named))
+
+
+def trusted_candidates(
+    pattern: re.Pattern[str], text: str, named: Sequence[str]
+) -> list[Candidate]:
+    """The interpreters a guest's answer reports, keeping only trusted
+    shapes and the literal candidates the caller itself named. `pattern`
+    captures a path and the three version numbers."""
     named_set = frozenset(named)
-    candidates = [
+    return [
         (path, (int(a), int(b), int(c)))
-        for path, a, b, c in _CANDIDATE_RE.findall(text)
+        for path, a, b, c in pattern.findall(text)
         if trusted_path(path) or path in named_set
     ]
-    pyenv = sorted((c for c in candidates if c[0] != SYSTEM_PYTHON), key=_newest)
-    system = [c for c in candidates if c[0] == SYSTEM_PYTHON]
-    chosen = [*pyenv, *system][:1]
-    return next((TrustedPython(p, ".".join(map(str, v))) for p, v in chosen), None)
+
+
+def prefer_installed(found: Sequence[Candidate]) -> TrustedPython | None:
+    """The newest interpreter other than the system one (pyenv, mise or
+    caller-named), else the system one."""
+    installed = [c for c in found if c[0] != SYSTEM_PYTHON]
+    if installed:
+        return newest(installed)
+    return as_python(found[0]) if found else None
+
+
+def newest(found: Sequence[Candidate]) -> TrustedPython | None:
+    """The highest version reported, the first of equals; None for none."""
+    if not found:
+        return None
+    return as_python(max(found, key=lambda c: c[1]))
+
+
+def as_python(candidate: Candidate) -> TrustedPython:
+    path, version = candidate
+    return TrustedPython(path, ".".join(map(str, version)))
 
 
 def reported_candidates(text: str) -> str:
@@ -165,10 +195,6 @@ def trusted_path(path: str) -> bool:
         or bool(_PYENV_PATH_RE.fullmatch(path))
         or bool(_MISE_PATH_RE.fullmatch(path))
     )
-
-
-def _newest(candidate: tuple[str, tuple[int, int, int]]) -> tuple[int, ...]:
-    return tuple(-n for n in candidate[1])
 
 
 def with_python(command: str, python: TrustedPython) -> str:

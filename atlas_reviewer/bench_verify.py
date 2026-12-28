@@ -49,14 +49,13 @@ budget and reports none.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from atlas_reviewer.aacr import verify_skip_reason
-from atlas_reviewer.bench_key import CORRECT, RIGHT, BenchRow, other_head_reason
-from atlas_reviewer.diffs import split_files
+from atlas_reviewer.bench_key import CORRECT, RIGHT, BenchRow, other_head_reason, ratio
+from atlas_reviewer.diffs import HUNK_HEADER, split_files
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.findings import MintedFinding
 from atlas_reviewer.lens_contract import (
@@ -92,8 +91,6 @@ come from a lens, and the report says which rows it fed."""
 DROP_PREFIX = DROP_PROPOSAL_PREFIX
 """The merge result's drop-proposal marker, imported from the module
 that renders it: a wording change there moves this classifier with it."""
-
-_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
 
 
 @dataclass(frozen=True)
@@ -448,9 +445,9 @@ def _numbered_removed(text: str) -> dict[int, str]:
     in_hunk = False
     for line in text.split("\n"):
         if line.startswith("@@ "):
-            matched = _HUNK.match(line)
+            matched = HUNK_HEADER.match(line)
             if matched is not None:
-                old_line = int(matched.group(1))
+                old_line = int(matched["old"])
                 in_hunk = True
             continue
         if not in_hunk:
@@ -631,8 +628,8 @@ def _score(
         ],
         # Of the comments the step kept, the share that are real
         # findings; and of the real findings, the share that survived.
-        "filter_precision": _ratio(kept_correct, len(kept)),
-        "survivor_recall": _ratio(kept_correct, len(correct)),
+        "filter_precision": ratio(kept_correct, len(kept)),
+        "survivor_recall": ratio(kept_correct, len(correct)),
         "rows": [
             {
                 "row_id": outcome.row.row_id,
@@ -648,9 +645,3 @@ def _score(
     if not_run:
         report["not_run"] = not_run
     return report
-
-
-def _ratio(numerator: int, denominator: int) -> float | None:
-    if denominator == 0:
-        return None
-    return round(numerator / denominator, 4)

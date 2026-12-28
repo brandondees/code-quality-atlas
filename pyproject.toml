@@ -29,8 +29,8 @@ extend-exclude = ["*.md"]
 # `ruff check --isolated --show-settings .` (which ignores this file
 # entirely): ruff's own built-in default already enables 407 rules,
 # spanning categories like S, BLE, DTZ, SIM, TRY, PERF, FURB, and
-# PLE/PLR/PLW (418 once this repo's own `extend-select` below is applied --
-# C901, B904 and the nine idiom rules listed below are net-new over the
+# PLE/PLR/PLW (420 once this repo's own `extend-select` below is applied --
+# C901, B904 and the eleven idiom rules listed below are net-new over the
 # default; RUF100 is already default-enabled, so it adds nothing). These counts drift with every
 # ruff bump (413/415 under the 0.16.5 pin this comment used to cite, then
 # miscounted as 408/410 in a 2026-10-26 refresh under the same 0.17.1 pin) --
@@ -58,17 +58,20 @@ extend-exclude = ["*.md"]
 #   on the CLI -- it replaces the configured rule set rather than adding to
 #   it, and manufactures false "unused" verdicts.
 #
-# - RUF005, ISC003, FURB171, RET504, Q000, PLC0207, PLR1714, C416, SIM108:
+# - RUF005, ISC003, FURB171, RET504, Q000, PLC0207, PLR1714, C416, SIM108,
+#   PLW0108, PLW2901:
 #   idiom rules whose findings were applied repo-wide and are now gated so
 #   they cannot drift back. All were zero-hit after the sweep; none were in
-#   ruff's default set. Deliberately NOT included: SIM300 (its fix turns
-#   `CONST == value` into the yoda form `value == CONST` for SCREAMING_CASE
-#   names -- worse to read, not better) and PLW0108 (19 hits in test
-#   doubles, where inlining a lambda can change late-binding / mock-call
-#   semantics; needs per-site review).
+#   ruff's default set. PLW0108's fix is marked unsafe: inlining a lambda
+#   binds the name when the line runs, not when it is called, so keep the
+#   lambda with a `# noqa: PLW0108` where a later patch must be seen.
+#   Deliberately NOT included: SIM300 (its fix turns `CONST == value` into
+#   the yoda form `value == CONST` for SCREAMING_CASE names -- worse to
+#   read, not better).
 extend-select = [
     "C901", "B904", "RUF100",
     "RUF005", "ISC003", "FURB171", "RET504", "Q000", "PLC0207", "PLR1714", "C416", "SIM108",
+    "PLW0108", "PLW2901",
 ]
 # CQA codes belong to this repo's own pattern checks (tooling/pattern_checks.py,
 # D1247), which read `# noqa: CQA00N` the way ruff reads its own codes; marked

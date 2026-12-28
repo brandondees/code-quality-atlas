@@ -108,7 +108,7 @@ Neither form keeps itself current: see "How updates reach you" below.
 
 > **Pinning (issue #388).** The snippet above names no `ref`, so the marketplace
 > follows `main`: an install takes whatever commit is there at that moment,
-> including the three `SessionStart`/`PostToolUse`/`SessionEnd` hooks that then
+> including its `SessionStart`/`PostToolUse`/`PreToolUse`/`SessionEnd` hooks that then
 > run unattended in every session. Claude Code's **marketplace**-source schema (what
 > `extraKnownMarketplaces` uses) accepts a `ref` — but only a **branch or
 > tag, not a commit SHA**: exact-commit pinning exists only one level down,
@@ -171,8 +171,8 @@ how it reaches your copy, and the known limit below applies to both:
 > **Known limit (issue #1490).** `plugin.json` carries a fixed `version` (`0.1.0`), and
 > `claude plugin update` compares that string, not the commit. While it stays fixed, an
 > update refreshes the marketplace copy but reports `already at the latest version` and
-> leaves the installed plugin as it was; `keep-plugin-current.sh` prints `Done.` over the
-> same result. Auto-update is expected to make the same comparison; that was not tested.
+> leaves the installed plugin as it was; `keep-plugin-current.sh` names such a copy as
+> `Still behind`. Auto-update is expected to make the same comparison; that was not tested.
 > To move an installed copy to the current commit, refresh the marketplace
 > and then reinstall, with the same `--scope` in both commands (`user` if you gave none):
 > `claude plugin marketplace update code-quality-atlas`, then
@@ -205,15 +205,17 @@ the collapsed form by re-enabling its account skills or re-running
 
 If you stay on an interactive install and don't want to enable auto-update,
 [`../tooling/keep-plugin-current.sh`](../tooling/keep-plugin-current.sh) refreshes
-the marketplace clone and runs the plugin update for **every** scope (user + each
-project). While the known limit above stands, that leaves an installed copy of this
-plugin as it was, and the reinstall there is what moves it. It reads the scopes from `~/.claude/plugins/installed_plugins.json`,
-so new projects are picked up automatically. A Claude restart still applies the
+the marketplace clone and updates **every** recorded install at its own scope (user,
+project, local), saying for each whether it moved, or that it cannot tell (a plugin
+whose marketplace entry names another repo). With no install it does nothing.
+While the known limit above stands, that leaves an installed copy of this plugin as it
+was, and the reinstall there is what moves it. It reads the installs from
+`~/.claude/plugins/installed_plugins.json`, so new projects are picked up automatically. A Claude restart still applies the
 staged update — the script only stages it for the next session.
 
 ```bash
-tooling/keep-plugin-current.sh                       # this plugin, all scopes
-tooling/keep-plugin-current.sh --user-only           # skip project scopes
+tooling/keep-plugin-current.sh                       # this plugin, every install
+tooling/keep-plugin-current.sh --user-only           # only the user-scope install
 tooling/keep-plugin-current.sh other@some-marketplace # any plugin
 ```
 
@@ -269,7 +271,7 @@ For Claude Code, the plugin ships a `SessionStart` hook
 so the suite is used as designed without you having to name a skill first. On each
 session it injects one line of routing guidance into context.
 
-**Both plugin forms carry this hook (and the two below).** The collapsed plugin
+**Both plugin forms carry this hook (and the four below).** The collapsed plugin
 has its own copy at [`../collapsed/hooks/`](../collapsed/hooks/), auto-discovered
 the same way under its own plugin root — the only difference is `route.sh`'s
 message text, which names this form's 4 entrypoint skills (`reviewing-a-change`,
@@ -317,7 +319,7 @@ The two pair together.
 
 ## Self-improvement telemetry (PostToolUse / SessionEnd hooks) — opt-in, off by default
 
-The plugin also ships two more hooks, unrelated to routing: a `PostToolUse` hook
+The plugin also ships two telemetry hooks, unrelated to routing: a `PostToolUse` hook
 scoped to the `Skill` tool ([`../hooks/log-skill-invocation.sh`](../hooks/log-skill-invocation.sh))
 and a `SessionEnd` hook ([`../hooks/queue-session-retro.sh`](../hooks/queue-session-retro.sh)).
 Both are stage 1 of the self-improvement loop
@@ -341,6 +343,30 @@ is an absolute local path). Nothing here is transmitted anywhere
 by itself; at tier `local` it stays a file in your own repo for your own team's use
 (design doc §5's "D17 note"). Both hooks degrade to a clean no-op (never blocking or
 crashing the session) if `jq` is missing or a hook receives malformed input.
+
+## Lens-coverage gate (opt-in, off by default)
+
+Two more hooks check that a posted review used the lenses it names.
+[`gate-lens-coverage.sh`](../hooks/lens-coverage/gate-lens-coverage.sh) (`PreToolUse`,
+ahead of the GitHub review-posting tools) blocks a review post that credits a finding
+to a lens the session never loaded, and says which.
+[`track-lens-reads.sh`](../hooks/lens-coverage/track-lens-reads.sh) (`PostToolUse` on
+`Skill` and `Read`) keeps the record the gate checks. Both do nothing until the repo's
+own `.code-quality-atlas/preferences.md` has the line
+
+```text
+lens-coverage-gate: on
+```
+
+While it is on, the tracker writes one file per session,
+`.claude/.atlas-lens-coverage/<session id>.txt`, holding the names of the atlas skills
+loaded so far and nothing else. Keep that folder out of Git: `/atlas-init` adds the
+ignore line. A session that loaded no atlas skill at all is not blocked. Neither is any
+session on a machine without `jq` (the gate then says on stderr that it did not check)
+or in a project whose `.claude` is a symlink (the tracker says it did not write).
+
+Cloud sessions don't load the plugin. There, `tooling/vendor-skills.sh <target-repo-dir>
+--with-lens-coverage-hook` commits the same two hooks into the repo.
 
 ## Uninstalling
 

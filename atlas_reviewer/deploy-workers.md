@@ -101,7 +101,9 @@ after a clean exit keeps it running, and billing.
 
 Set `ATLAS_REVIEW_DISPATCH=postgres` on the service (with
 `DATABASE_URL` already set) and deploy the service. Its boot log names
-the inputs port and whether the scaler is on. Then post `/atlas review`
+the inputs port and whether the scaler is on, and says so when
+`ATLAS_REVIEW_CONCURRENCY` is higher than the number of worker Machines:
+the reviews past that number wait for a free one. Then post `/atlas review`
 on a pull request and watch one review end to end: the service log
 shows `started 1 worker Machine(s)`, `fly logs -a atlas-reviewer-workers`
 shows the claim, and the review posts as before.

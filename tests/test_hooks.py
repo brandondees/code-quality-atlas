@@ -13,6 +13,11 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from tooling.generate_lens_list import generate_lens_list
+from tooling.manifest import load_manifest
+
 ROOT = Path(__file__).resolve().parent.parent
 LOG_HOOK = ROOT / "hooks" / "log-skill-invocation.sh"
 RETRO_HOOK = ROOT / "hooks" / "queue-session-retro.sh"
@@ -936,13 +941,98 @@ def test_route_hook_json_stays_valid_when_plugin_root_is_not_a_git_checkout(tmp_
         capture_output=True,
         text=True,
         timeout=10,
-        env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(tmp_path)},
+        env={
+            **os.environ,
+            "CLAUDE_PLUGIN_ROOT": str(tmp_path),
+            "HOME": str(tmp_path),
+        },
         check=False,
     )
     assert result.returncode == 0
     payload = json.loads(result.stdout)
     context = payload["hookSpecificOutput"]["additionalContext"]
-    assert "code-quality-atlas build " not in context
+    assert "(code-quality-atlas build unknown)" in context
+
+
+# --- #1547: a real install is a copy without .git, under the home folder.
+
+_RECORDED_SHA = "42a2f89cabca" + "0" * 28
+
+
+def _installed_copy(home, folder, *, recorded):
+    """A home folder that is a git repository of its own, holding a cached
+    copy of the plugin. Returns the copy and the outer repository's commit."""
+    copy = home / ".claude" / "plugins" / "cache" / "m" / "code-quality-atlas" / folder
+    shutil.copytree(ROOT / "hooks", copy / "hooks")
+    git = ["git", "-C", str(home), "-c", "user.name=t", "-c", "user.email=t@e.x"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    outer = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    if recorded:
+        entries = [
+            {"scope": "user", "installPath": "/elsewhere", "gitCommitSha": "f" * 40},
+            {
+                "scope": "project",
+                "installPath": str(copy),
+                "gitCommitSha": _RECORDED_SHA,
+            },
+        ]
+        (home / ".claude" / "plugins" / "installed_plugins.json").write_text(
+            json.dumps({"version": 2, "plugins": {"code-quality-atlas@m": entries}})
+        )
+    return copy, outer
+
+
+def _build_note(copy, home, env_extra=None):
+    env = {"CLAUDE_PLUGIN_ROOT": str(copy), **(env_extra or {})}
+    result = _run(copy / "hooks" / "route.sh", home, "", env)
+    context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    return context.partition("(code-quality-atlas build ")[2].partition(")")[0]
+
+
+def test_route_hook_never_names_the_commit_of_an_unrelated_outer_repo(tmp_path):
+    copy, outer = _installed_copy(tmp_path, "0.1.0", recorded=False)
+    note = _build_note(copy, tmp_path)
+    assert note == "unknown"
+    assert outer[:7] not in note
+
+
+def test_installed_copy_reports_the_commit_claude_code_recorded(tmp_path):
+    copy, _ = _installed_copy(tmp_path, "0.1.0", recorded=True)
+    assert _build_note(copy, tmp_path) == _RECORDED_SHA[:12]
+    env = {
+        "CODE_QUALITY_ATLAS_FEEDBACK_TIER": "local",
+        "CLAUDE_PLUGIN_ROOT": str(copy),
+    }
+    _run(copy / "hooks" / LOG_HOOK.name, tmp_path, _SKILL_INPUT, env_extra=env)
+    log = _learnings_dir(tmp_path) / "invocations.jsonl"
+    assert json.loads(log.read_text())["plugin_sha"] == _RECORDED_SHA
+
+
+def test_installed_copy_ignores_a_git_dir_the_caller_exported(tmp_path):
+    copy, _ = _installed_copy(tmp_path, "0.1.0", recorded=False)
+    env = {"GIT_DIR": str(tmp_path / ".git"), "GIT_WORK_TREE": str(copy)}
+    assert _build_note(copy, tmp_path, env) == "unknown"
+
+
+def test_installed_copy_with_two_recorded_commits_is_unknown(tmp_path):
+    copy, _ = _installed_copy(tmp_path, "0.1.0", recorded=True)
+    records = tmp_path / ".claude" / "plugins" / "installed_plugins.json"
+    data = json.loads(records.read_text())
+    entries = data["plugins"]["code-quality-atlas@m"]
+    entries.append({**entries[1], "scope": "user"})
+    records.write_text(json.dumps(data))
+    assert _build_note(copy, tmp_path) == _RECORDED_SHA[:12]
+    entries[2]["gitCommitSha"] = "e" * 40
+    records.write_text(json.dumps(data))
+    assert _build_note(copy, tmp_path) == "unknown"
+
+
+def test_installed_copy_falls_back_to_a_commit_named_cache_folder(tmp_path):
+    copy, _ = _installed_copy(tmp_path, "32ad2fdbbb47", recorded=False)
+    assert _build_note(copy, tmp_path) == "32ad2fdbbb47"
 
 
 def test_collapsed_route_hook_includes_build_note_when_plugin_root_is_a_git_checkout():
@@ -1005,6 +1095,7 @@ def _lens_coverage_state(cwd, session_id="s1"):
 
 
 def test_track_records_a_skill_tool_invocation_of_a_lens(tmp_path):
+    _enable_gate(tmp_path)
     # The Major finding itself: a lens invoked via Skill (tool_input.skill),
     # not Read, must still be recorded.
     stdin = json.dumps(
@@ -1021,6 +1112,7 @@ def test_track_records_a_skill_tool_invocation_of_a_lens(tmp_path):
 
 
 def test_track_records_a_standalone_skill_md_read(tmp_path):
+    _enable_gate(tmp_path)
     stdin = json.dumps(
         {
             "session_id": "s1",
@@ -1035,6 +1127,7 @@ def test_track_records_a_standalone_skill_md_read(tmp_path):
 
 
 def test_track_records_a_collapsed_entrypoint_lens_body_read(tmp_path):
+    _enable_gate(tmp_path)
     stdin = json.dumps(
         {
             "session_id": "s1",
@@ -1051,6 +1144,7 @@ def test_track_records_a_collapsed_entrypoint_lens_body_read(tmp_path):
 
 
 def test_track_ignores_an_unrelated_read(tmp_path):
+    _enable_gate(tmp_path)
     stdin = json.dumps(
         {
             "session_id": "s1",
@@ -1063,6 +1157,7 @@ def test_track_ignores_an_unrelated_read(tmp_path):
 
 
 def test_track_dedupes_repeat_reads_of_the_same_lens(tmp_path):
+    _enable_gate(tmp_path)
     stdin = json.dumps(
         {
             "session_id": "s1",
@@ -1078,6 +1173,7 @@ def test_track_dedupes_repeat_reads_of_the_same_lens(tmp_path):
 
 
 def test_track_rejects_a_path_traversal_shaped_session_id(tmp_path):
+    _enable_gate(tmp_path)
     # Copilot review, PR #398: session_id is interpolated straight into a
     # filesystem path -- confirm a hostile-shaped value is rejected rather
     # than escaping the intended state directory.
@@ -1090,6 +1186,57 @@ def test_track_rejects_a_path_traversal_shaped_session_id(tmp_path):
     )
     _run(TRACK_HOOK, tmp_path, stdin)
     assert not (tmp_path / ".claude" / ".atlas-lens-coverage").exists()
+
+
+def _skill_call(skill):
+    return json.dumps(
+        {"session_id": "s1", "tool_name": "Skill", "tool_input": {"skill": skill}}
+    )
+
+
+def test_track_writes_nothing_unless_the_gate_is_on(tmp_path):
+    # #1548: every skill call in every project left a file in .claude/, for a
+    # check that is off by default.
+    lens = _skill_call("checking-restraint")
+    _run(TRACK_HOOK, tmp_path, lens)
+    _enable_gate(tmp_path, "lens-coverage-gate: off\n")
+    _run(TRACK_HOOK, tmp_path, lens)
+    assert not (tmp_path / ".claude").exists()
+
+
+def test_track_records_the_suites_own_skills_and_no_others(tmp_path):
+    # The suite's skills that are not lenses still count as "the suite was in
+    # use": without a record the gate passes everything.
+    _enable_gate(tmp_path)
+    _run(TRACK_HOOK, tmp_path, _skill_call("docx"))
+    assert not (tmp_path / ".claude").exists()
+    manifest = load_manifest(str(ROOT / "skills" / "manifest.yaml"))
+    assert manifest.router and manifest.prepass and manifest.synthesizer
+    own = [manifest.router.name, manifest.prepass.name, manifest.synthesizer.name]
+    own += [entrypoint.name for entrypoint in manifest.entrypoints]
+    for skill in own:
+        _run(TRACK_HOOK, tmp_path, _skill_call(skill))
+    assert _lens_coverage_state(tmp_path).read_text().splitlines() == own
+
+
+@pytest.mark.parametrize("link", ["claude-dir", "state-dir", "state-file"])
+def test_track_refuses_to_write_through_a_symlink(tmp_path, link):
+    project = tmp_path / "project"
+    project.mkdir()
+    _enable_gate(project)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    state_file = _lens_coverage_state(project)
+    path, target = {
+        "claude-dir": (project / ".claude", outside),
+        "state-dir": (state_file.parent, outside),
+        "state-file": (state_file, outside / "s1.txt"),
+    }[link]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+    result = _run(TRACK_HOOK, project, _skill_call("checking-restraint"))
+    assert "symlink" in result.stderr
+    assert list(outside.iterdir()) == []
 
 
 def _run_gate(cwd, stdin, env_extra=None):
@@ -1123,12 +1270,6 @@ def _enable_gate(cwd, prefs_text="lens-coverage-gate: on\n"):
     (prefs_dir / "preferences.md").write_text(prefs_text)
 
 
-def _make_known_lens(cwd, name):
-    lens_dir = cwd / "skills" / name
-    lens_dir.mkdir(parents=True, exist_ok=True)
-    (lens_dir / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
-
-
 def _record_prior_read(cwd, lens, session_id="s1"):
     # Writes the state file directly rather than via track-lens-reads.sh --
     # these gate tests exercise gate-lens-coverage.sh in isolation (the
@@ -1144,7 +1285,6 @@ def _record_prior_read(cwd, lens, session_id="s1"):
 
 
 def test_gate_off_by_default_even_with_a_missing_lens_citation(tmp_path):
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 0
@@ -1154,7 +1294,6 @@ def test_gate_commented_out_template_example_stays_inert(tmp_path):
     # Same shape as the shipped preferences template: the whole example lives
     # inside an HTML comment block. A gate line in there must never activate.
     _enable_gate(tmp_path, "<!--\nlens-coverage-gate: on\n-->\n")
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 0
@@ -1162,7 +1301,6 @@ def test_gate_commented_out_template_example_stays_inert(tmp_path):
 
 def test_gate_ratified_line_blocks_a_missing_lens_citation(tmp_path):
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 2
@@ -1181,7 +1319,6 @@ def test_gate_template_shaped_trailing_comment_still_activates(tmp_path):
         "#                     lens)\n"
         "decided: 2026-01-01, @alice\n",
     )
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 2
@@ -1189,7 +1326,6 @@ def test_gate_template_shaped_trailing_comment_still_activates(tmp_path):
 
 def test_gate_passes_when_the_cited_lens_was_actually_read(tmp_path):
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "hunting-silent-failures")
     _run(
         TRACK_HOOK,
         tmp_path,
@@ -1207,7 +1343,6 @@ def test_gate_passes_when_the_cited_lens_was_actually_read(tmp_path):
 
 def test_gate_ignores_a_benign_parenthetical_that_is_not_a_known_lens(tmp_path):
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     _record_prior_read(tmp_path, "some-other-lens")
     result = _run_gate(
         tmp_path,
@@ -1223,39 +1358,161 @@ def test_gate_ignores_a_benign_parenthetical_that_is_not_a_known_lens(tmp_path):
     assert result.returncode == 0
 
 
-def test_gate_ignores_a_skills_directory_with_no_skill_md_marker(tmp_path):
-    # Copilot review, PR #398: known_lenses must be built from the marker
-    # FILE each lens shape actually carries (SKILL.md/body.md), not just the
-    # containing directory -- otherwise an unrelated skills/<name>/ a
-    # consumer repo happens to have (no SKILL.md at all, e.g. a non-atlas
-    # skills/todo/) is misread as a "known lens," and a benign "(todo)"
-    # parenthetical in review prose falsely trips the gate.
+def test_gate_ignores_a_repos_own_skill_named_in_brackets(tmp_path):
+    # Copilot review, PR #398, then #1549: a consumer repo's own skills are
+    # not lenses, whether their folder holds a SKILL.md (docs) or not (todo).
+    # Only the shipped lens list decides, so "fix(docs):" is no citation.
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     (tmp_path / "skills" / "todo").mkdir(parents=True)
+    docs_skill = tmp_path / ".claude" / "skills" / "docs"
+    docs_skill.mkdir(parents=True)
+    (docs_skill / "SKILL.md").write_text("---\nname: docs\n---\n")
     _record_prior_read(tmp_path, "some-other-lens")
-    result = _run_gate(
-        tmp_path,
-        json.dumps(
-            {
-                "session_id": "s1",
-                "tool_input": {"body": "See the todo list (todo) for details."},
-            }
-        ),
-    )
+    for body in ("See the todo list (todo).", "Title should be `fix(docs): y`."):
+        result = _run_gate(
+            tmp_path, json.dumps({"session_id": "s1", "tool_input": {"body": body}})
+        )
+        assert (result.returncode, result.stderr) == (0, "")
+
+
+def test_gate_checks_every_lens_in_a_bracketed_list(tmp_path):
+    # #1549: only a name alone in its brackets was checked, so adding a
+    # second one let an unread lens through.
+    _enable_gate(tmp_path)
+    _record_prior_read(tmp_path, "checking-restraint")
+    for cited in (
+        "checking-restraint, hunting-silent-failures",
+        "`hunting-silent-failures`, `checking-restraint`",
+        "checking-restraint and hunting-silent-failures",
+        "checking-restraint + hunting-silent-failures",
+        "checking-restraint / hunting-silent-failures",
+        "hunting-silent-failures: confirmed",
+        "hunting-silent-failures — high, checking-restraint",
+        "checking-restraint, hunting-silent-failures (new)",
+    ):
+        result = _run_gate(tmp_path, _gate_body(cited))
+        assert result.returncode == 2, cited
+        assert "to hunting-silent-failures," in result.stderr
+
+
+def test_gate_says_how_to_list_lenses_that_did_not_run(tmp_path):
+    # A coverage section names them; in brackets the names read as citations.
+    _enable_gate(tmp_path)
+    _record_prior_read(tmp_path, "checking-restraint")
+    not_run = "reviewing-llm-integration, reviewing-agentic-safety"
+    for text, code in (
+        (f"Not selected ({not_run}): no model call.", 2),
+        (f"Not selected: {not_run} (no model call).", 0),
+    ):
+        stdin = json.dumps({"session_id": "s1", "tool_input": {"body": text}})
+        result = _run_gate(tmp_path, stdin)
+        assert result.returncode == code
+        assert ("write that list without brackets" in result.stderr) == (code == 2)
+
+
+def test_gate_does_not_read_a_bracketed_path_as_a_citation(tmp_path):
+    _enable_gate(tmp_path)
+    _record_prior_read(tmp_path, "some-other-lens")
+    result = _run_gate(tmp_path, _gate_body("skills/checking-restraint/SKILL.md"))
     assert result.returncode == 0
+
+
+def test_gate_does_not_take_a_longer_name_for_the_cited_lens(tmp_path):
+    _enable_gate(tmp_path)
+    _record_prior_read(tmp_path, "checking-restraint-and-more")
+    result = _run_gate(tmp_path, _gate_body("checking-restraint"))
+    assert result.returncode == 2
+
+
+def test_gate_one_line_comment_neither_opts_in_nor_hides_the_real_line(tmp_path):
+    _record_prior_read(tmp_path, "some-other-lens")
+    _enable_gate(tmp_path, "<!-- lens-coverage-gate: on -->\n")
+    assert _run_gate(tmp_path, _gate_body("checking-restraint")).returncode == 0
+    _enable_gate(tmp_path, "<!-- agreed in June -->\nlens-coverage-gate: on\n")
+    assert _run_gate(tmp_path, _gate_body("checking-restraint")).returncode == 2
+
+
+def test_gate_that_is_on_but_cannot_check_says_so(tmp_path):
+    # #1549: a repo that turned the gate on is told when a post went unchecked.
+    hook = tmp_path / "plugin" / GATE_HOOK.name
+    hook.parent.mkdir()
+    shutil.copy(GATE_HOOK, hook)
+    _record_prior_read(tmp_path, "some-other-lens")
+    stdin = _gate_body("checking-restraint")
+    assert "preference.sh is missing" in _run(hook, tmp_path, stdin).stderr
+    shutil.copy(ROOT / "hooks" / "lib" / "preference.sh", hook.parent)
+    assert _run(hook, tmp_path, stdin).stderr == ""
+    _enable_gate(tmp_path)
+    assert "lenses.txt is missing" in _run(hook, tmp_path, stdin).stderr
+
+    no_jq = tmp_path / "bin"
+    no_jq.mkdir()
+    for tool in ("bash", "cat", "awk", "sed", "grep", "dirname"):
+        (no_jq / tool).symlink_to(shutil.which(tool))
+    result = _run(GATE_HOOK, tmp_path, stdin, env_extra={"PATH": str(no_jq)})
+    assert "jq is not on PATH" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "feedback: local <!-- agreed in June -->",
+        "- feedback: local",
+        "* feedback: local",
+        'feedback: "local"',
+        "feedback: 'local'  # note",
+        "<!-- a --> feedback: local <!-- b",
+    ],
+)
+def test_a_setting_written_a_little_differently_still_counts(tmp_path, line):
+    # #1551: each of these resolved to "off" without a word. The gate reads
+    # its own setting with the same parser.
+    _enable_gate(tmp_path, line + "\n" + "-->\n" * line.endswith("b"))
+    result = _run(LOG_HOOK, tmp_path, _SKILL_INPUT)
+    assert (_learnings_dir(tmp_path) / "invocations.jsonl").exists()
+    assert result.stderr == ""
+    gate_line = line.replace("feedback", "lens-coverage-gate").replace("local", "on")
+    _enable_gate(tmp_path, gate_line + "\n")
+    _record_prior_read(tmp_path, "some-other-lens")
+    assert _run_gate(tmp_path, _gate_body("checking-restraint")).returncode == 2
+
+
+@pytest.mark.parametrize("value", ["locla", "", "local please"])
+def test_a_setting_that_is_not_understood_says_so(tmp_path, value):
+    _enable_gate(tmp_path, f"feedback: {value}\n")
+    result = _run(LOG_HOOK, tmp_path, _SKILL_INPUT)
+    assert not _learnings_dir(tmp_path).exists()
+    assert "is not one of: off local draft auto. Treated as off." in result.stderr
+
+
+def test_the_shipped_preferences_template_turns_nothing_on(tmp_path):
+    template = ROOT / "templates" / "preferences-template.md"
+    _enable_gate(tmp_path, template.read_text(encoding="utf-8"))
+    for hook in (LOG_HOOK, TRACK_HOOK):
+        assert _run(hook, tmp_path, _SKILL_INPUT).stderr == ""
+    assert not _learnings_dir(tmp_path).exists()
+    assert not (tmp_path / ".claude").exists()
+
+
+def test_shipped_lens_list_is_the_manifests(tmp_path):
+    manifest = load_manifest(str(ROOT / "skills" / "manifest.yaml"))
+    names = sorted(skill.name for skill in manifest.skills)
+    assert GATE_HOOK.with_name("lenses.txt").read_text().splitlines() == names
+    assert generate_lens_list(manifest, tmp_path) is None  # ships no hooks
+    (tmp_path / "hooks" / "lens-coverage").mkdir(parents=True)
+    out = generate_lens_list(manifest, tmp_path)
+    assert out is not None
+    assert out.read_text().splitlines() == names
 
 
 def test_gate_fails_open_when_no_state_file_exists_yet_for_this_session(tmp_path):
     # Distinct code path from test_gate_ratified_line_blocks_a_missing_lens_citation:
-    # there, a state file exists (created by _make_known_lens's session having
-    # tracked something) but doesn't list the cited lens, and the gate
+    # there, a state file exists (written by _record_prior_read) but doesn't list the cited lens, and the gate
     # correctly blocks. Here, track-lens-reads.sh has never run at all for
     # this session_id -- no state file on disk -- and the gate must fail
     # open rather than block, per its own stated design (the common case for
     # a repo where the suite isn't vendored/available locally at all).
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
     assert not _lens_coverage_state(tmp_path).exists()
     result = _run_gate(tmp_path, _gate_body("tracing-correctness-and-invariants"))
     assert result.returncode == 0
@@ -1265,13 +1522,16 @@ def test_gate_rejects_a_path_traversal_shaped_session_id(tmp_path):
     # Copilot review, PR #398: same interpolation-into-a-path pattern as the
     # tracker's own regression test above. A hostile-shaped session_id must
     # fail open (harmlessly), never touch a path outside the state directory.
+    # The file it points at exists and lists another lens, so a gate that
+    # followed the path would block (#1549: without it this could not fail).
     _enable_gate(tmp_path)
-    _make_known_lens(tmp_path, "tracing-correctness-and-invariants")
+    _lens_coverage_state(tmp_path).parent.mkdir(parents=True)
+    (tmp_path / "evil.txt").write_text("some-other-lens\n")
     result = _run_gate(
         tmp_path,
         json.dumps(
             {
-                "session_id": "../../../../tmp/evil",
+                "session_id": "../../evil",
                 "tool_input": {
                     "body": "Major\n- x.py:1 (tracing-correctness-and-invariants)"
                 },
@@ -1290,6 +1550,7 @@ def test_gate_rejects_a_path_traversal_shaped_session_id(tmp_path):
 
 
 def test_track_strips_plugin_prefix_from_a_skill_invocation(tmp_path):
+    _enable_gate(tmp_path)
     stdin = json.dumps(
         {
             "session_id": "s1",
@@ -1304,6 +1565,7 @@ def test_track_strips_plugin_prefix_from_a_skill_invocation(tmp_path):
 
 
 def test_track_collapses_a_stray_dot_slash_path_segment(tmp_path):
+    _enable_gate(tmp_path)
     stdin = json.dumps(
         {
             "session_id": "s1",
@@ -1318,6 +1580,7 @@ def test_track_collapses_a_stray_dot_slash_path_segment(tmp_path):
 
 
 def test_track_rejects_a_lens_value_shaped_like_an_injection_attempt(tmp_path):
+    _enable_gate(tmp_path)
     # An embedded newline in tool_input.skill could otherwise let a crafted
     # value inject an extra, fabricated "line" into the state file gate-
     # lens-coverage.sh trusts as a record of what was actually read.
@@ -1343,6 +1606,7 @@ def test_track_and_gate_agree_on_claude_project_dir_over_cwd(tmp_path):
     other_cwd.mkdir()
     (project_dir / "skills" / "hunting-silent-failures").mkdir(parents=True)
     env = {"CLAUDE_PROJECT_DIR": str(project_dir)}
+    _enable_gate(project_dir)
 
     _run(
         TRACK_HOOK,
@@ -1363,6 +1627,5 @@ def test_track_and_gate_agree_on_claude_project_dir_over_cwd(tmp_path):
     ).read_text().strip() == "hunting-silent-failures"
     assert not (other_cwd / ".claude").exists()
 
-    _enable_gate(project_dir)
     result = _run_gate(other_cwd, _gate_body("hunting-silent-failures"), env_extra=env)
     assert result.returncode == 0

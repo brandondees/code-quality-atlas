@@ -612,12 +612,7 @@ class FundingSelector:
         try:
             status = self._probe(key)
         except KeyRefusedError as exc:
-            if exc.review_error not in _REFUSAL_CAUSES:
-                return (
-                    f"{source.name}: the probe refused for a reason "
-                    "that is not a key refusal"
-                )
-            return exc.review_error
+            return _refused_outcome(source, exc)
         except (BoundaryError, PricingUnknownError):
             # A 500, a non-JSON 200, or an unlimited key is not a refusal.
             # The selection fails closed and the next claim can try again.
@@ -648,9 +643,7 @@ class FundingSelector:
         try:
             self._go_probe(key)
         except KeyRefusedError as exc:
-            if exc.review_error not in _REFUSAL_CAUSES:
-                return f"{source.name}: the probe refused for a reason that is not a key refusal"
-            return exc.review_error
+            return _refused_outcome(source, exc)
         except (BoundaryError, PricingUnknownError):
             return f"{source.name}: the usage probe failed"
         return FundingChoice(
@@ -677,6 +670,17 @@ class FundingSelector:
         )
 
 
+def _refused_outcome(source: FundingSource, exc: KeyRefusedError) -> str:
+    """What a probe's refusal means for the source: the D92 cause, which
+    marks it unavailable, or a skip reason when the refusal is not about
+    the key."""
+    if exc.review_error not in _REFUSAL_CAUSES:
+        return (
+            f"{source.name}: the probe refused for a reason that is not a key refusal"
+        )
+    return exc.review_error
+
+
 def _source(item: object, index: int) -> FundingSource:
     where = f"{ENV_FUNDING_SOURCES} source {index}"
     if not isinstance(item, dict):
@@ -686,17 +690,7 @@ def _source(item: object, index: int) -> FundingSource:
         raise ValueError(f"{where} has an unknown kind")
     if kind == KIND_OPENCODE_GO:
         return _go_source(item, where)
-    extra = set(item) - _FIELDS - {"kind"}
-    missing = _FIELDS - set(item)
-    if extra:
-        raise ValueError(f"{where} has an extra field")
-    if missing:
-        raise ValueError(f"{where} is missing a field")
-    name = item["name"]
-    if not isinstance(name, str) or _NAME.fullmatch(name) is None:
-        raise ValueError(f"{where} has a name that is not a short token")
-    if name.startswith("atlas-tenant"):
-        raise ValueError(f"{where} name is in the tenant namespace")
+    name = _checked_name(item, _FIELDS, _FIELDS | {"kind"}, where)
     key_env = _key_env(item["key_env"], where)
     providers = _providers(item["providers"], where)
     require_zdr = _bool(item["require_zdr"], where, "require_zdr")
@@ -712,17 +706,7 @@ def _source(item: object, index: int) -> FundingSource:
 
 
 def _go_source(item: dict[str, object], where: str) -> FundingSource:
-    extra = set(item) - _GO_FIELDS
-    missing = _GO_FIELDS - set(item)
-    if extra:
-        raise ValueError(f"{where} has an extra field")
-    if missing:
-        raise ValueError(f"{where} is missing a field")
-    name = item["name"]
-    if not isinstance(name, str) or _NAME.fullmatch(name) is None:
-        raise ValueError(f"{where} has a name that is not a short token")
-    if name.startswith("atlas-tenant"):
-        raise ValueError(f"{where} name is in the tenant namespace")
+    name = _checked_name(item, _GO_FIELDS, _GO_FIELDS, where)
     model = item["model_filter"]
     # One exact OpenRouter id: the price table entry the reservation uses.
     if not isinstance(model, str) or _MODEL_ID.fullmatch(model) is None:
@@ -741,6 +725,26 @@ def _go_source(item: dict[str, object], where: str) -> FundingSource:
         KIND_OPENCODE_GO,
         wire,
     )
+
+
+def _checked_name(
+    item: dict[str, object],
+    required: frozenset[str],
+    allowed: frozenset[str],
+    where: str,
+) -> str:
+    """The source's name, once the entry's fields are the ones its kind
+    takes."""
+    if set(item) - allowed:
+        raise ValueError(f"{where} has an extra field")
+    if required - set(item):
+        raise ValueError(f"{where} is missing a field")
+    name = item["name"]
+    if not isinstance(name, str) or _NAME.fullmatch(name) is None:
+        raise ValueError(f"{where} has a name that is not a short token")
+    if name.startswith("atlas-tenant"):
+        raise ValueError(f"{where} name is in the tenant namespace")
+    return name
 
 
 def _key_env(value: object, where: str) -> str:

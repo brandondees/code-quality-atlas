@@ -92,14 +92,19 @@ class ServedCall:
     facts: CallFacts | None
 
 
+def _take[T](marker: ContextVar[T], empty: T) -> T:
+    """Read a per-context marker and clear it, so it is consumed once."""
+    value = marker.get()
+    marker.set(empty)
+    return value
+
+
 def note_call(facts: CallFacts) -> None:
     _FACTS.set(facts)
 
 
 def take_call() -> CallFacts | None:
-    facts = _FACTS.get()
-    _FACTS.set(None)
-    return facts
+    return _take(_FACTS, None)
 
 
 def note_usage_sink(sink: Callable[[ServedCall], None]) -> None:
@@ -153,9 +158,7 @@ def note_nudge(label: str) -> None:
 
 
 def take_nudge() -> str:
-    label = _NUDGE.get()
-    _NUDGE.set("")
-    return label
+    return _take(_NUDGE, "")
 
 
 def note_page_mask(note: str) -> None:
@@ -166,9 +169,7 @@ def note_page_mask(note: str) -> None:
 
 
 def take_page_mask() -> str:
-    note = _PAGE_MASK.get()
-    _PAGE_MASK.set("")
-    return note
+    return _take(_PAGE_MASK, "")
 
 
 def note_timeout_retry() -> None:
@@ -177,9 +178,7 @@ def note_timeout_retry() -> None:
 
 
 def take_timeout_retries() -> int:
-    retries = _RETRIES.get()
-    _RETRIES.set(0)
-    return retries
+    return _take(_RETRIES, 0)
 
 
 def note_call_retry(attempt: int) -> None:
@@ -191,9 +190,7 @@ def note_call_retry(attempt: int) -> None:
 
 
 def take_call_retries() -> int:
-    retries = _CALL_RETRIES.get()
-    _CALL_RETRIES.set(0)
-    return retries
+    return _take(_CALL_RETRIES, 0)
 
 
 def note_cache_wait(seconds: float) -> None:
@@ -205,9 +202,7 @@ def note_cache_wait(seconds: float) -> None:
 
 
 def take_cache_wait() -> float:
-    seconds = _CACHE_WAIT.get()
-    _CACHE_WAIT.set(0.0)
-    return seconds
+    return _take(_CACHE_WAIT, 0.0)
 
 
 def reset_events() -> None:

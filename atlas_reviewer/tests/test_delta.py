@@ -1466,6 +1466,19 @@ def test_the_ranges_hunks_say_where_a_cited_line_went(after, span, place):
         assert (str(finding.location), result.notes) == (place, ())
 
 
+def test_a_later_hunk_is_read_by_its_old_side_numbers():
+    """Three lines added at the top make the second hunk's old and new
+    starts differ. Line 19 was kept and moves by three; line 20 was
+    rewritten, so it cannot be followed."""
+    after = ["a", "b", "c", *BEFORE[:19], "x", *BEFORE[20:]]
+    kept = followed_to_head(_kept(19), _push(BEFORE, after))
+    ((_label, finding),) = kept.unanchored
+    assert (str(finding.location), kept.notes) == ("calc.py:22", ())
+    result = followed_to_head(_kept(20), _push(BEFORE, after))
+    assert result.unanchored == _kept(20).unanchored
+    assert "could not be followed" in result.notes[0]
+
+
 def test_a_line_that_cannot_be_followed_keeps_its_number_and_says_so():
     moved = ["x", *BEFORE]
     cut = _push(BEFORE, moved, patch="@@ -1,30 +1,31 @@\n+x\n line 1\n")
@@ -1480,6 +1493,27 @@ def test_a_line_that_cannot_be_followed_keeps_its_number_and_says_so():
 def test_a_file_the_range_left_alone_keeps_its_numbers_without_a_note():
     scope = _push(BEFORE, ["x", *BEFORE], filename="other.py")
     assert followed_to_head(_kept(10), scope) == _kept(10)
+
+
+def test_a_file_past_a_cut_ranges_cap_is_not_taken_as_left_alone():
+    """Issue #1588: a range at GitHub's cap that stands as a delta can miss a
+    changed file outside the pull request, and a finding there kept its old
+    line numbers with no note."""
+    merged = [
+        _changed_file(f"base{i}.py", "c", "@@ -1 +1 @@\n-a\n+b") for i in range(300)
+    ]
+    own = _changed_file("own.py", "b1", "@@ -1 +1 @@\n-old\n+new")
+    # calc.py is not the pull request's: whether the range changed it is unknown.
+    cut = _merged_base(merged, [own], [own], ("own.py",))
+    assert cut.note == ""
+    result = followed_to_head(_kept(10), cut)
+    assert result.unanchored == _kept(10).unanchored
+    assert "P1: the cited lines could not be followed" in result.notes[0]
+    # The pull request's own file is proved unchanged, and a list under the
+    # cap is whole.
+    assert followed_to_head(_kept(10), _merged_base(merged, [OWN], [OWN])) == _kept(10)
+    whole = _merged_base(merged[:9], [own], [own], ("own.py",))
+    assert followed_to_head(_kept(10), whole) == _kept(10)
 
 
 def test_a_finding_follows_a_renamed_file():

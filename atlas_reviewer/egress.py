@@ -46,6 +46,7 @@ from urllib.parse import SplitResult, urlsplit
 from atlas_reviewer.http import (
     HttpResponse,
     WallClock,
+    _target,
     check_headers,
     read_body,
     transport_error,
@@ -239,10 +240,6 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         except (OSError, ValueError):
             sock.close()
             raise
-
-
-def _target(parts: SplitResult) -> str:
-    return f"{parts.path or '/'}{'?' + parts.query if parts.query else ''}"
 
 
 Connect = Callable[[str, int, float, Pinned], PinnedHTTPSConnection]

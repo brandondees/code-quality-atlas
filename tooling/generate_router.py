@@ -8,12 +8,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
-
 from tooling.generate_common import (
     _escape_table_cell,
-    _gen_trailer,
     _generate_composition,
+    _skill_md,
     modes_section,
 )
 from tooling.manifest import Entrypoint, Manifest, Router
@@ -84,7 +82,12 @@ _RIDE_ALONG = (
     "any change that adds or edits documentation (a README, a `docs/**` "
     "page, a plan, a decision record, a changelog — prose files, not code "
     "comments) always adds `checking-doc-claims-against-code`, with or "
-    "without code in the same change; a "
+    "without code in the same change; "
+    "any change to source code always adds `reading-every-changed-line`; a "
+    "diff whose added lines carry a regular expression always adds "
+    "`checking-regular-expressions`; a pull request whose body closes an "
+    "issue with a closing keyword always adds "
+    "`checking-linked-issue-requirements`, when you can read that issue; a "
     "docs-only change always adds `auditing-documentation-health` (scoped "
     "to the changed files); an ADR/RFC/decision-record change always adds "
     "`reviewing-decision-lifecycle`, plus `auditing-decision-record-"
@@ -316,14 +319,6 @@ def build_router_md(manifest: Manifest) -> str:
     # this prose. Counting the manifest keeps the sentence true by construction
     # the next time a repo-shaped lens is added.
     n_repo_audits = sum(1 for s in manifest.skills if s.shape == "repo")
-    front = {
-        "name": r.name,
-        "description": r.description,
-        "provenance": {"taxonomy_version": manifest.taxonomy_version, "built_from": []},
-    }
-    fm = yaml.safe_dump(
-        front, sort_keys=False, default_flow_style=False, allow_unicode=True
-    ).strip()
     body = (
         f"# {r.name}\n\n"
         "## When to use\n\n"
@@ -333,7 +328,7 @@ def build_router_md(manifest: Manifest) -> str:
         + _routes_table_section(r)
         + _catalog_section(manifest)
     )
-    return f"---\n{fm}\n---\n\n{body}" + _gen_trailer()
+    return _skill_md(r.name, r.description, manifest.taxonomy_version, body)
 
 
 def generate_router(manifest: Manifest, skills_root: str = "skills") -> Path:

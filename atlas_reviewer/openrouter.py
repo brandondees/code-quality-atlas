@@ -615,20 +615,12 @@ def select_endpoints(data: Json, route: ModelRoute) -> SelectedEndpoints:
     omits `reasoning`. `cache_control` is not decided here: Anthropic-family
     routes send it anyway (D57). `max_tokens` is not optional.
     """
-    items = _endpoint_rows(data, route.model_id)
-    grouped: dict[str, list[Mapping[str, Any]]] = {}
-    for item in items:
-        if item.get("model_id") != route.model_id:
-            continue
-        tag = _row_tag(item)
-        if tag is None:
-            continue
-        grouped.setdefault(tag, []).append(item)
+    grouped = _rows_by_tag(data, route.model_id)
     problems: list[str] = []
     chosen: list[Json] = []
     for tag in route.providers:
         rows = grouped.get(tag, [])
-        children = sorted(child for child in grouped if child.startswith(tag + "/"))
+        children = _child_tags(grouped, tag)
         child_rows = [row for child in children for row in grouped[child]]
         if not rows:
             kind = "ZDR row" if route.require_zdr else "endpoint"
@@ -681,6 +673,24 @@ def select_endpoints(data: Json, route: ModelRoute) -> SelectedEndpoints:
     )
 
 
+def _rows_by_tag(data: Json, model_id: str) -> dict[str, list[Mapping[str, Any]]]:
+    """This model's rows of an endpoint list, keyed by exact provider tag."""
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for item in _endpoint_rows(data, model_id):
+        if item.get("model_id") != model_id:
+            continue
+        tag = _row_tag(item)
+        if tag is None:
+            continue
+        grouped.setdefault(tag, []).append(item)
+    return grouped
+
+
+def _child_tags(grouped: Mapping[str, object], tag: str) -> list[str]:
+    """The `<tag>/...` tags that `provider.only` of `tag` can expand to."""
+    return sorted(child for child in grouped if child.startswith(tag + "/"))
+
+
 def _parameter_intersection(rows: Sequence[Mapping[str, Any]]) -> frozenset[str]:
     sets = [_row_parameters(row) for row in rows]
     if not sets:
@@ -710,18 +720,10 @@ def _refuse_marked_safety_retention(data: Json, route: ModelRoute) -> None:
     The opt-in allows a marked tag. A present flag that is not a
     boolean refuses the call.
     """
-    items = _endpoint_rows(data, route.model_id)
-    grouped: dict[str, list[Mapping[str, Any]]] = {}
-    for item in items:
-        if item.get("model_id") != route.model_id:
-            continue
-        tag = _row_tag(item)
-        if tag is None:
-            continue
-        grouped.setdefault(tag, []).append(item)
+    grouped = _rows_by_tag(data, route.model_id)
     problems: list[str] = []
     for tag in route.providers:
-        children = sorted(child for child in grouped if child.startswith(tag + "/"))
+        children = _child_tags(grouped, tag)
         scope = [
             *grouped.get(tag, []),
             *[row for child in children for row in grouped[child]],
@@ -1254,18 +1256,7 @@ class OpenRouterProvider:
             remaining = self._key_status.limit_remaining
         last: BoundaryError | None = None
         retry_after: str | None = None
-        # A step budget bounds each completion's attempts at one planned
-        # call plus its retry allowance, so one call's burst of retryable
-        # failures cannot spend a later planned call's slots; a review's
-        # limits keep the whole call cap as the bound, retries drawing
-        # from it as they always have.
-        per_call = self.budget.limits.attempts_per_call
-        attempts = (
-            self.budget.limits.max_calls
-            if per_call is None
-            else min(self.budget.limits.max_calls, per_call)
-        )
-        for attempt in range(attempts):
+        for attempt in range(self.budget.limits.attempts_for_one_call()):
             if attempt:
                 self._sleep(_retry_wait(retry_after, attempt))
             try:

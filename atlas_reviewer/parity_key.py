@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
-from atlas_reviewer.eval_harness import EvalFormatError
+from atlas_reviewer.eval_harness import EvalFormatError, maximum_assignment
 from atlas_reviewer.quotes import QuoteSource
 
 KEY_DIR = Path(__file__).resolve().parent / "fixtures" / "parity-key"
@@ -581,7 +581,7 @@ def _assign(
         else []
         for ref, finding in enumerate(findings)
     ]
-    for cand_index, ref_index in enumerate(_assignment(edges, len(candidates))):
+    for cand_index, ref_index in enumerate(maximum_assignment(edges, len(candidates))):
         if ref_index == -1:
             continue
         grades[ref_index] = grade
@@ -660,26 +660,6 @@ def _overlaps(span: Span, candidate: CitedFinding) -> bool:
     return span.line_start - SPAN_SLACK <= cand_end and (
         line <= cast(int, span.line_end) + SPAN_SLACK
     )
-
-
-def _assignment(edges: Sequence[Sequence[int]], n_candidates: int) -> list[int]:
-    """``assigned[candidate]`` is the reference index, or -1."""
-    assigned = [-1] * n_candidates
-
-    def visit(ref_index: int, seen: list[bool]) -> bool:
-        for cand_index in edges[ref_index]:
-            if seen[cand_index]:
-                continue
-            seen[cand_index] = True
-            prior = assigned[cand_index]
-            if prior == -1 or visit(prior, seen):
-                assigned[cand_index] = ref_index
-                return True
-        return False
-
-    for ref_index in range(len(edges)):
-        visit(ref_index, [False] * n_candidates)
-    return assigned
 
 
 @dataclass(frozen=True)

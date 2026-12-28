@@ -73,9 +73,12 @@ clone.
 carries a `version` field (currently a static `0.1.0`, added for marketplace-listing
 display) — that is *not* what tells you which build you're actually running. The
 "per-commit" update story in the table above is real and is reported separately by
-`hooks/route.sh`, which resolves `git rev-parse --short HEAD` against the plugin's
-own installed checkout specifically because a hand-maintained version string can
-drift from it. Treat `plugin.json`'s `version` as cosmetic marketplace metadata;
+`hooks/route.sh`, because a hand-maintained version string can drift from the content.
+An installed copy has no `.git` folder, so the hook takes the commit that Claude Code
+recorded for that copy (`gitCommitSha` in `~/.claude/plugins/installed_plugins.json`;
+reading it needs `jq`), or else the copy's cache folder name when that is a commit. In a
+checkout of this repository it asks git. When none of these gives a commit the note says
+`build unknown`. Treat `plugin.json`'s `version` as cosmetic marketplace metadata;
 treat the commit SHA `route.sh` reports as the actual installed build identifier.
 [`docs/open-questions.md`](open-questions.md)'s D9 (the original commit-SHA call,
 plus its 2026-09-07 addendum on this static field) and D23 (the 2026-09-25
@@ -229,7 +232,7 @@ Ship `SKILL.md` and the files a lens loads at runtime — `reference/` and
 code-quality-atlas clone:
 
 ```bash
-# from inside the code-quality-atlas clone; pass the OTHER repo
+# the clone's script, from any directory; pass the OTHER repo
 tooling/vendor-skills.sh ~/code/my-service              # 49 standalone skills
 tooling/vendor-skills.sh ~/code/my-service --collapsed  # OR the 4 collapsed entrypoints
 ( cd ~/code/my-service && git add .claude/skills && git commit -m "vendor code-quality-atlas review suite" )

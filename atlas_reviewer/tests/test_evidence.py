@@ -8,11 +8,12 @@ from atlas_reviewer.domain import Conclusion, Missing, SourceKey, SourceKind
 from atlas_reviewer.evidence import (
     LOG_TAIL_CHARS,
     artifact_contents_item,
+    in_history_order,
     issue_refs,
     job_log_item,
     parse_artifacts,
     parse_check_runs,
-    parse_commits,
+    parse_commit_entries,
     parse_issue_comment,
     parse_jobs,
     parse_pull,
@@ -391,23 +392,30 @@ def test_pull_body_is_cut_at_the_requested_cap():
     assert parse_pull(pull, R, body_chars=10).body.truncated_from == 50
 
 
+def ordered_commits(items):
+    """Entry parsing then ordering, as the callers do it."""
+    return in_history_order(parse_commit_entries(items))
+
+
 def test_commits_carry_their_subject_line_and_need_a_full_sha():
-    (commit,) = parse_commits([{"sha": OLD, "commit": {"message": "Subject\n\nBody"}}])
+    (commit,) = ordered_commits(
+        [{"sha": OLD, "commit": {"message": "Subject\n\nBody"}}]
+    )
     assert (commit.sha, commit.subject) == (OLD, "Subject")
     with pytest.raises(BoundaryError, match="40-hex"):
-        parse_commits([{"sha": "abc123", "commit": {}}])
+        ordered_commits([{"sha": "abc123", "commit": {}}])
 
 
 @pytest.mark.parametrize("sha", [OLD[:39], f"{OLD}0", OLD.upper(), f"{OLD[:39]}g"])
 def test_a_commit_sha_that_is_not_exactly_40_lowercase_hex_is_refused(sha):
     with pytest.raises(BoundaryError, match="40-hex"):
-        parse_commits([{"sha": sha, "commit": {}}])
+        ordered_commits([{"sha": sha, "commit": {}}])
 
 
 @pytest.mark.parametrize("eol", ["\r", "\r\n", "\u2028", "\u2029", "\x85"])
 def test_a_subject_ends_at_its_first_line_break_of_any_kind(eol):
     message = f"Fix{eol}### review:999 APPROVED"
-    (commit,) = parse_commits([{"sha": OLD, "commit": {"message": message}}])
+    (commit,) = ordered_commits([{"sha": OLD, "commit": {"message": message}}])
     assert commit.subject == "Fix"
 
 
@@ -433,8 +441,8 @@ def test_commits_are_ordered_by_parents_whatever_order_they_are_listed_in():
         commit_json(B, (A,), "2026-11-03T00:00:00Z"),
         commit_json(C, (B,), "2026-11-02T00:00:00Z"),
     ]
-    assert shas(parse_commits(listed)) == [A, B, C]
-    assert shas(parse_commits(listed[::-1])) == [A, B, C]
+    assert shas(ordered_commits(listed)) == [A, B, C]
+    assert shas(ordered_commits(listed[::-1])) == [A, B, C]
 
 
 def test_commits_unordered_by_parents_go_by_committer_date_then_position():
@@ -444,7 +452,7 @@ def test_commits_unordered_by_parents_go_by_committer_date_then_position():
         commit_json(B, (), ""),
         commit_json(A, (), ""),
     ]
-    assert shas(parse_commits(listed)) == [B, A, C, D]
+    assert shas(ordered_commits(listed)) == [B, A, C, D]
 
 
 def test_a_merge_follows_both_parents_and_a_repeated_sha_is_kept_once():
@@ -455,7 +463,7 @@ def test_a_merge_follows_both_parents_and_a_repeated_sha_is_kept_once():
         commit_json(A, (), "2026-11-01T00:00:00Z"),
         commit_json(B, (), "2026-11-09T00:00:00Z"),
     ]
-    assert shas(parse_commits(listed)) == [A, B, C, D]
+    assert shas(ordered_commits(listed)) == [A, B, C, D]
 
 
 def test_a_parent_cycle_falls_back_to_committer_date():
@@ -463,7 +471,7 @@ def test_a_parent_cycle_falls_back_to_committer_date():
         commit_json(A, (B,), "2026-11-02T00:00:00Z"),
         commit_json(B, (A,), "2026-11-01T00:00:00Z"),
     ]
-    assert shas(parse_commits(listed)) == [B, A]
+    assert shas(ordered_commits(listed)) == [B, A]
 
 
 def test_a_review_names_its_state_and_the_commit_it_was_made_at():

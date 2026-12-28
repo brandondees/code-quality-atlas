@@ -209,7 +209,19 @@ def _maximum_match(reference: EvalReview, candidate: EvalReview) -> set[int]:
         [i for i, other in enumerate(candidate.findings) if finding.same_issue(other)]
         for finding in reference.findings
     ]
-    assigned = [-1] * len(candidate.findings)
+    assigned = maximum_assignment(edges, len(candidate.findings))
+    return {index for index, owner in enumerate(assigned) if owner != -1}
+
+
+def maximum_assignment(edges: Sequence[Sequence[int]], n_candidates: int) -> list[int]:
+    """A maximum one-to-one matching, shared with the parity grader.
+
+    ``edges[ref]`` lists the candidate indexes reference ``ref`` accepts, in
+    the order they are tried; only the match count is maximised, so a later
+    reference may still displace an earlier choice. ``assigned[candidate]`` is
+    its reference index, or -1.
+    """
+    assigned = [-1] * n_candidates
 
     def visit(ref_index: int, seen: list[bool]) -> bool:
         for cand_index in edges[ref_index]:
@@ -222,9 +234,9 @@ def _maximum_match(reference: EvalReview, candidate: EvalReview) -> set[int]:
                 return True
         return False
 
-    for ref_index in range(len(reference.findings)):
-        visit(ref_index, [False] * len(candidate.findings))
-    return {index for index, owner in enumerate(assigned) if owner != -1}
+    for ref_index in range(len(edges)):
+        visit(ref_index, [False] * n_candidates)
+    return assigned
 
 
 def gate_failures(

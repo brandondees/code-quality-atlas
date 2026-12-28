@@ -654,3 +654,46 @@ def test_diff_file_paths_names_both_sides_of_a_rename_and_a_copy():
         ("b.py", "a.py"),
         ("c.py",),
     )
+
+
+@pytest.mark.parametrize(
+    "ranks, said",
+    [
+        (
+            PathRanks(include=("src/*",), exclude=("src/*",)),
+            (
+                "review_path_include: ranked nothing ahead: its 1 matching file(s) "
+                "were deprioritized by review_path_exclude. "
+            ),
+        ),
+        (
+            PathRanks(include=("*",)),
+            (
+                "review_path_include: ranked all 2 file(s) first; nothing ranks "
+                "behind them."
+            ),
+        ),
+        (
+            PathRanks(include=("src/*",), generated=True),
+            (
+                "review_path_include: ranked 1 matching file(s) ahead of the other 1 "
+                "file(s) ranking behind them, listed highest risk first: [docs] "
+                '`"docs/a.md"`. the review_generated_files: deprioritize setting '
+                "ranked nothing: none of this diff's 2 file(s) match."
+            ),
+        ),
+        (
+            PathRanks(include=("src/*",), exclude=("docs/*",), generated=True),
+            (
+                "review_path_include: ranked 1 matching file(s) ahead of the other 1 "
+                "file(s) ranking behind them. review_path_exclude: and the "
+                "review_generated_files: deprioritize setting ranked 1 file(s) last, "
+                'listed highest risk first: [docs] `"docs/a.md"`.'
+            ),
+        ),
+    ],
+)
+def test_the_rerank_note_says_what_each_setting_did(ranks, said):
+    files = split_files(file_diff("src/a.py") + file_diff("docs/a.md"))
+    note = rerank_note(files, ranks, scrub=lambda text: text)
+    assert said in note

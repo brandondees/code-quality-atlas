@@ -2832,6 +2832,8 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
 
     def serve(config, env, **kwargs):
         seen["sources"] = kwargs.get("secret_sources", ())
+        # `serve` binds these to the log's scrubber itself.
+        seen["known"] = service_mod._service_secrets(config, env)
         return 0
 
     monkeypatch.setattr(service_mod, "serve", serve)
@@ -2884,7 +2886,7 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
     assert main(env=env) == 0
     sources = seen["sources"]
     assert isinstance(sources, tuple) and sources
-    scrubbed = Redactor(known_secrets=("webhook-secret-value",), sources=sources)(
+    scrubbed = Redactor(known_secrets=seen["known"], sources=sources)(
         f"stderr saw {sprite} and minted-app-credential"
     )
     assert sprite not in scrubbed.text
@@ -5767,7 +5769,7 @@ def test_the_admission_read_shares_the_handlers_read_budget(tmp_path, monkeypatc
             board,
             _newer_body(SHA_B, "2026-11-12T20:00:00Z"),
             admission_reader=slow_read,
-            classifier=lambda running, new: _code_push(running, new),
+            classifier=_code_push,
             telemetry=telemetry,
         )
         # The spent budget is the keep default, flagged as the gap.
@@ -6498,9 +6500,7 @@ def _spend(tmp_path, *, budget=Decimal("100.00"), cap=None):
     return DailySpend(
         tmp_path,
         budget,
-        cap_for=(lambda installation: caps.get(installation))
-        if cap is not None
-        else no_installation_cap,
+        cap_for=caps.get if cap is not None else no_installation_cap,
         today=lambda: _BUDGET_DAY,
     )
 

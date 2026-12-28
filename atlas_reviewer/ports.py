@@ -7,6 +7,7 @@ Each port has one fake/offline implementation (used by tests and
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import copy_context
@@ -209,6 +210,18 @@ def _drop_open_quoted_value(text: str) -> str:
         # whole for the scrubber and drop only the `=`/`:` and the value.
         return text[:opened_at].rstrip()
     return text[: key.start()].rstrip()
+
+
+def is_directory_listing(raw: bytes) -> bool:
+    """Whether a raw contents-API read answered a directory: the API sends
+    a JSON array of entries then, the raw accept ignored. A file that merely
+    opens with a ``[`` (a Markdown badge link) fails the parse."""
+    if raw.lstrip()[:1] != b"[":
+        return False
+    try:
+        return isinstance(json.loads(raw), list)
+    except ValueError:
+        return False
 
 
 BODY_DETAIL_MARKER = " (body: "
