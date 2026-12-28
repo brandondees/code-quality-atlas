@@ -641,6 +641,12 @@ def test_the_fence_walk_follows_the_commonmark_subset():
     assert "review_after_tilde:" in note
     assert "review_tilde_example:" not in note
 
+    # A backtick after the opening run makes the line a sentence with a code
+    # span, not a fence (issue #1528).
+    span = b"```review_mode``` is a key\nreview_after_span: 1\n"
+    note = read_repo_config(_tarball({"REVIEW.md": span})).unsupported_notes[0]
+    assert "review_after_span:" in note
+
     # A closing fence is the same character at at least the open fence's
     # length: a ``` line does not close a ```` fence, and a `~~~` line
     # does not close a ``` fence.

@@ -864,13 +864,13 @@ review. The condition to know: a plan's derived wall can reach
 `ATLAS_LENS_WALL_S × ⌈planned lenses ÷ pool⌉` (D68 raises the configured
 wall to that, never lowers it), and the parent cannot see the plan
 before the picker runs. `ATLAS_SERVICE_DEADLINE_S` sets the deadline
-between 60 and 14,400 seconds; an explicit value below the child's
-*configured* wall refuses to start, and an operator who expects
+between 60 and 14,400 seconds; an explicit value less than 90 seconds
+above the child's *configured* wall refuses to start, and an operator who expects
 multi-wave plans sets it to cover the walls those plans derive. At pool
 1, plans of 13 or more lenses derive more than even 14,400 seconds
 (1,200 × 13); raise `ATLAS_POOL_SIZE` or lower `ATLAS_LENS_WALL_S` for
-those — and a configured `ATLAS_REVIEW_WALL_S` above that ceiling
-refuses to start, since no in-bounds deadline can cover it. D69 removes
+those — and a configured `ATLAS_REVIEW_WALL_S` less than 90 seconds
+below that ceiling refuses to start, since no in-bounds deadline can cover it. D69 removes
 the picker's fixed 8-lens cap, so a plan with more lenses is now an
 ordinary outcome of the guideline, not a misconfiguration; the same two
 levers cover it, and no lens-count cap was added to keep plans inside

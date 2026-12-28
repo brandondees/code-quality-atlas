@@ -198,13 +198,13 @@ from atlas_reviewer.service_redeliver import Redeliverer, app_jwt
 from atlas_reviewer.service_redeliver import start_after as start_redelivery
 from atlas_reviewer.service_run import (
     APP_KEY_ENV,
-    CLEANUP_WAIT_S,
     DEFAULT_SERVICE_MODE,
     LENS_SUMMARY_KEYS,
     MAX_SERVICE_DEADLINE_S,
     MIN_SERVICE_DEADLINE_S,
     MODE_AGENTIC,
     MODE_ONESHOT,
+    STOP_WAIT_S,
     WEBHOOK_SECRET_ENV,
     DraftParseError,
     ReviewReport,
@@ -295,9 +295,10 @@ before_send: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.Con
 _POLL_S = 0.2
 # How long a stop waits for the running review before it cancels it
 # (#1142). Fly sends the kill signal, waits ``kill_timeout`` (300 s, its
-# maximum) and then ends the Machine. The drain, the cancelled child's
-# Sprite cleanup (``CLEANUP_WAIT_S``, 90 s) and 30 s for the parent to
-# exit have to fit inside that, so the drain gets what is left: 180 s.
+# maximum) and then ends the Machine. The drain, the wait for the
+# cancelled child's Sprite cleanup and its last log lines
+# (``STOP_WAIT_S``, 100 s) and 20 s for the parent to exit have to fit
+# inside that, so the drain gets what is left: 180 s.
 SHUTDOWN_DRAIN_S = 180.0
 # The job states that hold paid work in flight. A stop that lands while
 # one of them is set throws that work away, so the drain waits on them
@@ -2171,15 +2172,17 @@ class Worker:
                 superseded.append(job)
         return tuple(superseded)
 
-    def stop(self, timeout: float = CLEANUP_WAIT_S) -> None:
+    def stop(self, timeout: float = STOP_WAIT_S) -> None:
         """Cancel an in-flight review so its child can delete the Sprite,
-        then wait for the workers. ``timeout`` is per worker thread, and
-        the default is the child's Sprite cleanup wait."""
+        then wait for the workers. ``timeout`` is for all of them together,
+        since every review is cancelled at once, and the default covers the
+        child's Sprite cleanup and the lines the worker logs after it."""
         self._stop.set()
         self._board.cancel_active()
         self._board.wake()
+        ends = time.monotonic() + timeout
         for thread in self._threads:
-            thread.join(timeout=timeout)
+            thread.join(timeout=max(ends - time.monotonic(), 0))
 
     @property
     def draining(self) -> bool:

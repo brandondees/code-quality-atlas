@@ -65,7 +65,7 @@ after a clean exit keeps it running, and billing.
    service doesn't send it). With `ATLAS_SERVICE_DEADLINE_S`, also set
    `ATLAS_REVIEW_WALL_S` and `ATLAS_REVIEW_WALL_MAX_S` where the service has
    them: a worker checks its deadline against its own walls when it starts,
-   and stops with an error when the deadline is shorter.
+   and stops with an error when the deadline is not at least 90 seconds longer.
 
    `ATLAS_TOOLCHAIN_ARCHIVE` is a path on the Machine, so the service
    doesn't send it: set it on the workers if they hold the file.

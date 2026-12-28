@@ -6,8 +6,9 @@ app = "atlas-reviewer-service"
 primary_region = "iad"
 # A stop first drains: the running review gets up to 180s to finish
 # (SHUTDOWN_DRAIN_S, #1142). Then it is cancelled, and its Sprite cleanup
-# may take 60s plus one 30s Sprites call, which the parent waits out.
-# 300s is Fly's maximum and covers both plus 30s for the exit, so Fly's
+# may take 60s plus one 30s Sprites call, which the parent waits out, with
+# 10s more for a kill and the review's last log lines (STOP_WAIT_S).
+# 300s is Fly's maximum and covers both plus 20s for the exit, so Fly's
 # own kill does not land while that cleanup is still running.
 kill_signal = "SIGINT"
 kill_timeout = "300s"

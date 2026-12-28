@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -68,6 +69,8 @@ from atlas_reviewer.service_run import (
     DraftParseError,
     ReviewRun,
     RunConfig,
+    RunTrace,
+    _outcome,
     _read_token,
     _stop,
     apply_severity_floor,
@@ -838,8 +841,8 @@ def test_an_agentic_deadline_below_the_child_wall_refuses_at_boot():
         service_deadline({SERVICE_DEADLINE_ENV: "1200"}, mode=MODE_AGENTIC)
     assert "review wall" in str(refused.value)
     assert str(int(DEFAULT_REVIEW_WALL_S)) in str(refused.value)
-    # At or above the configured wall is accepted, and the ceiling holds.
-    assert service_deadline({SERVICE_DEADLINE_ENV: "3600"}, mode=MODE_AGENTIC) == 3600.0
+    # The headroom above the configured wall is accepted, and the ceiling holds.
+    assert service_deadline({SERVICE_DEADLINE_ENV: "3690"}, mode=MODE_AGENTIC) == 3690.0
     with pytest.raises(ValueError):
         service_deadline({SERVICE_DEADLINE_ENV: "20000"}, mode=MODE_AGENTIC)
     # A configured child wall the ceiling cannot cover refuses too -- on
@@ -854,6 +857,46 @@ def test_an_agentic_deadline_below_the_child_wall_refuses_at_boot():
             service_deadline(env, mode=MODE_AGENTIC)
         assert "ATLAS_REVIEW_WALL_S" in str(refused.value)
         assert "lower ATLAS_REVIEW_WALL_S" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        # At its wall the child still ends its lenses and writes its draft.
+        {SERVICE_DEADLINE_ENV: "3600"},
+        {SERVICE_DEADLINE_ENV: "3689"},
+        {SERVICE_DEADLINE_ENV: "14400", "ATLAS_REVIEW_WALL_S": "14400"},
+        # The unset deadline is the ceiling, which leaves no headroom either.
+        {"ATLAS_REVIEW_WALL_S": "14400"},
+        {"ATLAS_REVIEW_WALL_S": "14311"},
+    ],
+)
+def test_an_agentic_deadline_with_no_headroom_over_the_wall_refuses(env):
+    """Issue #1528: such a review is stopped by the deadline and posts nothing."""
+    with pytest.raises(ValueError, match="90 s") as refused:
+        service_deadline(env, mode=MODE_AGENTIC)
+    assert "ATLAS_REVIEW_WALL_S" in str(refused.value)
+
+
+def test_the_longest_wall_with_headroom_boots():
+    wall = {"ATLAS_REVIEW_WALL_S": "14310"}
+    assert service_deadline(wall, mode=MODE_AGENTIC) == MAX_SERVICE_DEADLINE_S
+
+
+def test_a_child_killed_by_a_hangup_did_not_miss_its_deadline(tmp_path):
+    """Issue #1528: `Popen` returns -1 for a child that SIGHUP ended."""
+    # The default action, in case these tests run under `nohup`.
+    script = (
+        "import os, signal; signal.signal(signal.SIGHUP, signal.SIG_DFL); "
+        "os.kill(os.getpid(), signal.SIGHUP)"
+    )
+    argv = [sys.executable, "-c", script]
+    code = run_process(argv, {}, threading.Event(), tmp_path / "stderr.log")
+    assert code == -signal.SIGHUP
+    draft = tmp_path / "draft.md"
+    result = _outcome(code, False, draft, MODE_AGENTIC, RunTrace(tmp_path), ())
+    assert result.error.startswith("review exited -1:")
+    assert result.reason == INTERNAL_ERROR
 
 
 def test_an_invalid_child_wall_refusal_names_the_variable():

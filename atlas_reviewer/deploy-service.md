@@ -194,11 +194,12 @@ upper bound, because there the parent deadline is a backstop, not the
 real limit — the child's own derived wall and D68's dollar ceiling are
 what stop a review. A plan's derived wall can reach
 `ATLAS_LENS_WALL_S × ⌈planned lenses ÷ pool⌉`; an explicit deadline
-must cover the plans you expect (a value below the child's *configured*
-wall refuses to start), and at pool 1, plans of 13 or more lenses
+must cover the plans you expect (a value less than 90 seconds above the
+child's *configured* wall refuses to start: the child needs that time to
+write its draft), and at pool 1, plans of 13 or more lenses
 exceed even 14,400 seconds — raise `ATLAS_POOL_SIZE` or lower
 `ATLAS_LENS_WALL_S` for those, and a configured `ATLAS_REVIEW_WALL_S`
-above that ceiling refuses to start, since no in-bounds deadline can
+less than 90 seconds below that ceiling refuses to start, since no in-bounds deadline can
 cover it. A review the parent kills at the deadline posts no review: the job fails,
 the failure is a telemetry event, the status layer (issue #910) names the
 deadline class on the pull request, and the child's own stop has already

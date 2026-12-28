@@ -5,6 +5,7 @@ command's wait for idle."""
 
 import json
 import threading
+import time
 import urllib.error
 from datetime import UTC, datetime
 
@@ -78,6 +79,22 @@ def test_a_drain_lets_the_running_review_finish(tmp_path):
         worker.stop(timeout=2)
     assert cancelled == []
     assert board.states() == ((SHA_A, JobState.DONE),)
+
+
+def test_the_stop_wait_is_one_budget_for_every_worker_thread(tmp_path):
+    """Issue #1528: a full wait per thread would outlast Fly's kill timeout."""
+    waits: list[float] = []
+
+    class Stuck:
+        def join(self, timeout: float) -> None:
+            waits.append(timeout)
+            time.sleep(0.05)
+
+    worker = _worker(Board(tmp_path / "queue.json"), lambda e, c: None, tmp_path)
+    worker._threads = [Stuck(), Stuck(), Stuck()]
+    worker.stop(timeout=0.06)
+    assert 0 < waits[1] < waits[0] <= 0.06
+    assert waits[2] == 0
 
 
 def test_a_spent_drain_budget_leaves_the_review_to_stop(tmp_path):
