@@ -141,6 +141,35 @@ def _observed(exc: TokenBoundError, note: str) -> str:
     return f"{exc.observed} (bound from {note})"
 
 
+def _limit_refusal(
+    exc: TokenBoundError, terms: ModelTerms, bounds: ResolvedCall, note: str
+) -> LimitRefused:
+    """`check_tokens`' refusal as the loop's limit stop, naming the
+    endpoints whose term set the limit. An input cap that the model's
+    `max_prompt_tokens` set is reported under that name."""
+    limit = exc.limit
+    prompt_binds = (
+        terms.max_prompt_tokens is not None
+        and bounds.max_input_tokens == terms.max_prompt_tokens
+        and terms.max_prompt_tokens < terms.context_length - bounds.max_output_tokens
+    )
+    if limit == "max_input_tokens" and prompt_binds:
+        limit = "max_prompt_tokens"
+    tags = {
+        "max_prompt_tokens": terms.prompt_limit_tags,
+        "context_length": terms.context_limit_tags,
+        "max_output_tokens": terms.completion_limit_tags,
+    }
+    return LimitRefused(
+        hit(
+            limit,
+            exc.configured,
+            _observed(exc, note),
+            bound_by=tags.get(limit, ""),
+        )
+    )
+
+
 class _UsageTracker:
     """What a model adapter carries between turns from the reported usage:
     the input meter's baseline and the cache diagnostics (issue #695).
@@ -253,6 +282,25 @@ class OpenRouterLensModel:
             )
         return ReasoningSetting(self.per_call.reasoning_effort)
 
+    def _payload_for(
+        self,
+        request: TurnRequest,
+        terms: ModelTerms,
+        bounds: ResolvedCall,
+        selected: SelectedEndpoints,
+    ) -> dict[str, Any]:
+        """The body this adapter would send for `request` under `bounds`,
+        with the reasoning setting those bounds give: the one build that
+        both the pricing and the send go through."""
+        return _payload(
+            self.provider,
+            request,
+            terms,
+            bounds,
+            selected,
+            self._reasoning(bounds, selected),
+        )
+
     def _input_bound(
         self,
         request: TurnRequest,
@@ -272,18 +320,7 @@ class OpenRouterLensModel:
         )
         return self._usage.meter.bound(
             len(json.dumps(payload)),
-            len(
-                json.dumps(
-                    _payload(
-                        self.provider,
-                        prefix,
-                        terms,
-                        bounds,
-                        selected,
-                        self._reasoning(bounds, selected),
-                    )
-                )
-            ),
+            len(json.dumps(self._payload_for(prefix, terms, bounds, selected))),
             len(request.messages),
         )
 
@@ -295,14 +332,7 @@ class OpenRouterLensModel:
         call's."""
         terms, _counts_byok, selected = self._ready()
         bounds = _bounds(self.per_call, terms, request)
-        payload = _payload(
-            self.provider,
-            request,
-            terms,
-            bounds,
-            selected,
-            self._reasoning(bounds, selected),
-        )
+        payload = self._payload_for(request, terms, bounds, selected)
         bound, _note = self._input_bound(request, payload, terms, bounds, selected)
         return bound
 
@@ -313,14 +343,7 @@ class OpenRouterLensModel:
         # turns in the review.
         self._ready_for_turn = (terms, counts_byok, selected)
         bounds = _bounds(self.per_call, terms, request)
-        payload = _payload(
-            self.provider,
-            request,
-            terms,
-            bounds,
-            selected,
-            self._reasoning(bounds, selected),
-        )
+        payload = self._payload_for(request, terms, bounds, selected)
         self._usage.reset_if_new(request.system)
         bound, self._bound_note = self._input_bound(
             request, payload, terms, bounds, selected
@@ -328,31 +351,7 @@ class OpenRouterLensModel:
         try:
             check_tokens(bound, terms, bounds)
         except TokenBoundError as exc:
-            limit = exc.limit
-            bound_by = ""
-            prompt_binds = (
-                terms.max_prompt_tokens is not None
-                and bounds.max_input_tokens == terms.max_prompt_tokens
-                and terms.max_prompt_tokens
-                < terms.context_length - bounds.max_output_tokens
-            )
-            if limit == "max_input_tokens" and prompt_binds:
-                limit = "max_prompt_tokens"
-                bound_by = terms.prompt_limit_tags
-            elif limit == "context_length":
-                bound_by = terms.context_limit_tags
-            elif limit == "max_output_tokens":
-                bound_by = terms.completion_limit_tags
-            elif limit == "max_prompt_tokens":
-                bound_by = terms.prompt_limit_tags
-            raise LimitRefused(
-                hit(
-                    limit,
-                    exc.configured,
-                    _observed(exc, self._bound_note),
-                    bound_by=bound_by,
-                )
-            ) from exc
+            raise _limit_refusal(exc, terms, bounds, self._bound_note) from exc
         return worst_case_usd(bound, terms, bounds)
 
     @property
@@ -379,14 +378,7 @@ class OpenRouterLensModel:
         terms, _, selected = self._ready()
         uncapped = replace(request, max_output_tokens=None)
         bounds = _bounds(self.per_call, terms, uncapped)
-        payload = _payload(
-            self.provider,
-            uncapped,
-            terms,
-            bounds,
-            selected,
-            self._reasoning(bounds, selected),
-        )
+        payload = self._payload_for(uncapped, terms, bounds, selected)
         fixed = input_token_bound(json.dumps(payload)) * terms.input_rate
         left = budget_usd - fixed - terms.request_fee
         # The rate is positive by parse: `parse_model_terms` refuses a zero
@@ -446,14 +438,7 @@ class OpenRouterLensModel:
         same per-token maximum `worst_case_usd` prices."""
         capped = replace(request, max_output_tokens=cap)
         capped_bounds = _bounds(self.per_call, terms, capped)
-        payload = _payload(
-            self.provider,
-            capped,
-            terms,
-            capped_bounds,
-            selected,
-            self._reasoning(capped_bounds, selected),
-        )
+        payload = self._payload_for(capped, terms, capped_bounds, selected)
         input_tokens = input_token_bound(json.dumps(payload))
         price = (
             input_tokens * terms.input_rate
@@ -474,14 +459,7 @@ class OpenRouterLensModel:
         self._ready_for_turn = None
         terms, counts_byok, selected = self._ready() if cached is None else cached
         bounds = _bounds(self.per_call, terms, request)
-        payload = _payload(
-            self.provider,
-            request,
-            terms,
-            bounds,
-            selected,
-            self._reasoning(bounds, selected),
-        )
+        payload = self._payload_for(request, terms, bounds, selected)
         url = f"{self.provider._api_url}/chat/completions"
         body = json.dumps(payload).encode()
         resp = self._send(
