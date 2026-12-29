@@ -630,11 +630,7 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
     turns = data["turns"]
     if isinstance(turns, bool) or not isinstance(turns, int):
         raise TypeError("turns must be an integer")
-    unread = data.get("unread", [])
-    if not isinstance(unread, list) or not all(
-        isinstance(path, str) for path in unread
-    ):
-        raise TypeError("unread must be a list of strings")
+    unread = _strings_from(data.get("unread", []), "unread")
     resume = data.get("resume", [])
     if not isinstance(resume, list) or not all(
         isinstance(pair, list)
@@ -653,33 +649,13 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         raise TypeError("changed_files must be an integer")
     if isinstance(changed, int) and changed < 0:
         raise TypeError("changed_files must be an integer")
-    test_runs = data.get("test_runs", 0)
-    mutants_survived = data.get("mutants_survived", 0)
-    for name, count in (
-        ("test_runs", test_runs),
-        ("mutants_survived", mutants_survived),
-    ):
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise TypeError(f"{name} must be a non-negative integer")
-    nudges = data.get("nudges", [])
-    if not isinstance(nudges, list) or not all(isinstance(n, str) for n in nudges):
-        raise TypeError("nudges must be a list of strings")
-    noted_tools = data.get("noted_tools", [])
-    if not isinstance(noted_tools, list) or not all(
-        isinstance(name, str) and name for name in noted_tools
-    ):
-        raise TypeError("noted_tools must be a list of non-empty strings")
-    timed_out_tools = data.get("timed_out_tools", [])
-    if not isinstance(timed_out_tools, list) or not all(
-        isinstance(name, str) and name for name in timed_out_tools
-    ):
-        raise TypeError("timed_out_tools must be a list of non-empty strings")
-    diff_prefix = data.get("diff_prefix", "")
-    if not isinstance(diff_prefix, str):
-        raise TypeError("diff_prefix must be a string")
-    page_masks = data.get("page_masks", "")
-    if not isinstance(page_masks, str):
-        raise TypeError("page_masks must be a string")
+    test_runs = _count_from(data.get("test_runs", 0), "test_runs")
+    mutants_survived = _count_from(data.get("mutants_survived", 0), "mutants_survived")
+    nudges = _strings_from(data.get("nudges", []), "nudges")
+    noted_tools = _names_from(data.get("noted_tools", []), "noted_tools")
+    timed_out_tools = _names_from(data.get("timed_out_tools", []), "timed_out_tools")
+    diff_prefix = _text_from(data.get("diff_prefix", ""), "diff_prefix")
+    page_masks = _text_from(data.get("page_masks", ""), "page_masks")
     setup_failed = data.get("setup_failed", False)
     if not isinstance(setup_failed, bool):
         raise TypeError("setup_failed must be a boolean")
@@ -690,16 +666,16 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         tuple(ToolUse(*map(_str, t)) for t in data["tools"]),
         turns,
         _str(data["detail"]),
-        tuple(unread),
+        unread,
         changed,
         test_runs,
         mutants_survived,
         _limit_from(data.get("limit")),
-        _dropped_from(data.get("dropped", ())),
-        tuple(nudges),
+        _strings_from(data.get("dropped", []), "dropped"),
+        nudges,
         diff_prefix,
-        tuple(noted_tools),
-        tuple(timed_out_tools),
+        noted_tools,
+        timed_out_tools,
         _withdrawn_from(data.get("withdrawn", ())),
         _revises_from(data.get("revises", ())),
         page_masks,
@@ -750,12 +726,31 @@ def _revises_from(data: object) -> tuple[tuple[int, str, str], ...]:
     return tuple(refs)
 
 
-def _dropped_from(data: object) -> tuple[str, ...]:
-    if isinstance(data, tuple):
-        data = list(data)
-    if not isinstance(data, list) or not all(isinstance(note, str) for note in data):
-        raise TypeError("dropped must be a list of strings")
+def _count_from(data: object, field_name: str) -> int:
+    if isinstance(data, bool) or not isinstance(data, int) or data < 0:
+        raise TypeError(f"{field_name} must be a non-negative integer")
+    return data
+
+
+def _strings_from(data: object, field_name: str) -> tuple[str, ...]:
+    if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+        raise TypeError(f"{field_name} must be a list of strings")
     return tuple(data)
+
+
+def _names_from(data: object, field_name: str) -> tuple[str, ...]:
+    """A list of strings none of which is empty."""
+    if not isinstance(data, list) or not all(
+        isinstance(item, str) and item for item in data
+    ):
+        raise TypeError(f"{field_name} must be a list of non-empty strings")
+    return tuple(data)
+
+
+def _text_from(data: object, field_name: str) -> str:
+    if not isinstance(data, str):
+        raise TypeError(f"{field_name} must be a string")
+    return data
 
 
 def _limit_json(
