@@ -25,6 +25,7 @@ from atlas_reviewer.budget import (
     SKIP_BUDGET_REASON,
     STORE_UNAVAILABLE,
     DailySpend,
+    known_bill_usd,
     no_installation_cap,
     repo_daily_budget_usd,
     skip_reason,
@@ -946,3 +947,11 @@ def test_the_probe_steps_sizing_never_loosens_a_review_s_cap():
     review.reserve(Decimal("0.01"))
     with pytest.raises(BudgetRefusedError, match="per review"):
         review.reserve(Decimal("0.01"))
+
+
+@pytest.mark.parametrize(
+    ("settled", "held", "billed"),
+    [("0.10", "0.03", "0.07"), ("0.10", "0.10", "0"), ("0.03", "0.10", "0")],
+)
+def test_a_known_bill_is_settled_less_held_and_never_below_zero(settled, held, billed):
+    assert known_bill_usd(Decimal(settled), Decimal(held)) == Decimal(billed)

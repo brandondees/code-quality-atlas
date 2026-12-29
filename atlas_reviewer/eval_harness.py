@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from atlas_reviewer.lens_contract import SEVERITIES
 from atlas_reviewer.redact import redact
 
 # A reference finding is recalled when a candidate finding is on the same
@@ -43,7 +44,6 @@ RECALL_THRESHOLD = 1.0
 _RAN = frozenset({"clean", "partial"})
 RUNS = frozenset({"lens-fan-out", "coordinator-verified", "unrecorded"})
 _VERDICTS = frozenset({"APPROVE", "COMMENT", "REQUEST_CHANGES"})
-_SEVERITIES = frozenset({"blocker", "major", "minor", "nit"})
 _ROUND = re.compile(r"^## Round\s+(\d+)\s+[—–-]\s+(.*)\s*$", re.MULTILINE)
 _MARKER = re.compile(r"<!--\s*atlas-review round:(\d+)\b")
 _HEADING = re.compile(r"^\*\*(Blocker|Major|Minor|Nit)\s*·\s*([^*\n]+?)\*\*\s*(.*)$")
@@ -1051,7 +1051,7 @@ def _parse_finding(value: object, name: str) -> EvalFinding:
         raise EvalFormatError(f"{name} has a finding that is not an object")
     severity = value.get("severity")
     path = value.get("path")
-    if not isinstance(severity, str) or severity.lower() not in _SEVERITIES:
+    if not isinstance(severity, str) or severity.lower() not in SEVERITIES:
         raise EvalFormatError(f"{name} finding severity is not blocker|major|minor|nit")
     if not isinstance(path, str) or not path:
         raise EvalFormatError(f"{name} finding needs a path")

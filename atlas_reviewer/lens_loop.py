@@ -181,7 +181,12 @@ from atlas_reviewer.bridge_args import (
     arg_names,
     required_args,
 )
-from atlas_reviewer.budget import BudgetRefusedError, refused_bill, valid_cost
+from atlas_reviewer.budget import (
+    BudgetRefusedError,
+    known_bill_usd,
+    refused_bill,
+    valid_cost,
+)
 from atlas_reviewer.call_facts import (
     note_cache_wait,
     note_call_retry,
@@ -2093,11 +2098,8 @@ class Spend:
             return (self.committed_usd, self.settled_usd, self.held_usd)
 
     def billed_usd(self) -> Decimal:
-        """Known bills: settled spend minus the part held because the
-        request was written and never answered. A served call with no
-        usable cost is included, at its reservation."""
-        amount = self.settled_usd - self.held_usd
-        return amount if amount > 0 else Decimal(0)
+        """This review's known bills (`known_bill_usd`)."""
+        return known_bill_usd(self.settled_usd, self.held_usd)
 
     def settle_failure(self, worst_usd: Decimal, reported_usd: Any) -> None:
         """Settle a call that was never served: the worst case the

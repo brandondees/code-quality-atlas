@@ -28,7 +28,6 @@ their builder; `guidelines_block` builds the `AGENTS.md` block alone.
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -43,6 +42,7 @@ from atlas_reviewer.evidence import (
     parse_issue_comment,
     parse_review,
     parse_review_comment,
+    quoted_field,
 )
 from atlas_reviewer.gather import Collected
 from atlas_reviewer.notes import quote_untrusted
@@ -298,24 +298,17 @@ class _Section:
         return "\n".join(self.blocks)
 
 
-def _value(text: str) -> str:
-    """A one-line PR-written field as a JSON string: every line terminator
-    (`\\r`, U+2028, ...) and every non-ASCII character is escaped, so the
-    field cannot start a line of its own."""
-    return json.dumps(text, ensure_ascii=True)
-
-
 def _header(pull: PullInfo) -> str:
     def names(values: tuple[str, ...]) -> str:
-        return ", ".join(map(_value, values)) or "none"
+        return ", ".join(map(quoted_field, values)) or "none"
 
     return "\n".join(
         (
-            f"Title: {_value(pull.title.text)}",
-            f"Author: {_value(pull.author)}",
+            f"Title: {quoted_field(pull.title.text)}",
+            f"Author: {quoted_field(pull.author)}",
             (
-                f"Base branch: {_value(pull.base_ref)}; head branch: "
-                f"{_value(pull.head_ref)}; draft: {'yes' if pull.draft else 'no'}"
+                f"Base branch: {quoted_field(pull.base_ref)}; head branch: "
+                f"{quoted_field(pull.head_ref)}; draft: {'yes' if pull.draft else 'no'}"
             ),
             f"Labels: {names(pull.labels)}",
             (
@@ -359,7 +352,7 @@ def _commit_section(
     clipped = [_clip(r.text, SUBJECT_CHARS) for r in redacted]
     lines = [
         f"- `{c.sha[:12]}`{' (reviewed head)' if c.sha == head_sha else ''} "
-        f"{_value(subject)}"
+        f"{quoted_field(subject)}"
         for c, (subject, _) in zip(commits, clipped, strict=True)
     ]
     keep = _newest_that_fit([len(line) + 1 for line in reversed(lines)], budget)

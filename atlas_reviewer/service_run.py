@@ -102,7 +102,7 @@ from atlas_reviewer.openrouter import (
     ENV_PROVIDERS,
     ENV_REQUIRE_ZDR,
 )
-from atlas_reviewer.picker import FLOOR_TIER
+from atlas_reviewer.picker import FLOOR_TIER, LENS_NAME
 from atlas_reviewer.ports import (
     EXIT_HEAD_MOVED,
     EXIT_SOURCE_REFUSED,
@@ -1551,7 +1551,6 @@ _FINDING_LINE = re.compile(
     r"`(?P<location>[^`]*)` "
     r"\((?P<lenses>`[^`]*`|[^)]*)\): "
 )
-_LENS_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 # Every tag that says nothing about where the quote was found. The rest are
 # the quote check's own (a removed line, a drift label), and one this parser
 # does not know reads as such a tag too: it costs a suggestion block, never
@@ -1607,7 +1606,7 @@ def finding_class(line: str) -> tuple[Severity | None, str]:
     if match is None:
         return None, ""
     lenses = _span_text(match.group("lenses").strip("`"))
-    if not all(_LENS_NAME.fullmatch(name) for name in lenses.split(", ")):
+    if not all(LENS_NAME.fullmatch(name) for name in lenses.split(", ")):
         return None, ""
     return _named_severity(match.group("tags").split(", ")), lenses
 

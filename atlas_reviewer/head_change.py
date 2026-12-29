@@ -61,6 +61,7 @@ from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
 
+from atlas_reviewer.budget import known_bill_usd
 from atlas_reviewer.diffs import DOCS, TESTS, risk_tier
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.funding import accepted_source_name
@@ -250,10 +251,8 @@ class Progress:
 
     @property
     def billed_usd(self) -> Decimal:
-        """Known bills: settled spend minus holds. A served call with no
-        usage is in `settled_usd` and not in `held_usd`, so it counts."""
-        amount = self.settled_usd - self.held_usd
-        return amount if amount > 0 else Decimal(0)
+        """The recorded progress's known bills (`known_bill_usd`)."""
+        return known_bill_usd(self.settled_usd, self.held_usd)
 
 
 def read_progress(*paths: Path, max_bytes: int = PROGRESS_MAX_BYTES) -> Progress | None:

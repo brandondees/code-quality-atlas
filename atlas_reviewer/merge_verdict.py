@@ -25,13 +25,17 @@ and degrades every failed read into an unevaluated check.
 from __future__ import annotations
 
 import fnmatch
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from atlas_reviewer.ports import GitHubReader
-from atlas_reviewer.risk_policy import CRITICAL, ELEVATED, RiskAssessment
+from atlas_reviewer.risk_policy import (
+    BINARY_SECTION,
+    CRITICAL,
+    ELEVATED,
+    RiskAssessment,
+)
 
 CLEAN = "clean"
 NEEDS_REVIEW = "needs_review"
@@ -235,13 +239,10 @@ def decide(
     return MergeVerdict(CLEAN, checks)
 
 
-_BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)", re.MULTILINE)
-
-
 def has_binary_section(diff: str) -> bool:
     """True when the diff holds a binary change, whose size the line
     counts cannot see."""
-    return _BINARY.search(diff) is not None
+    return BINARY_SECTION.search(diff) is not None
 
 
 def _sensitive_paths(paths: Sequence[str]) -> list[str]:

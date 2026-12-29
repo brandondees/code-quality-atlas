@@ -92,6 +92,10 @@ class Severity(StrEnum):
         return list(Severity).index(self)
 
 
+SEVERITIES = frozenset(severity.value for severity in Severity)
+"""The severity words, for a reader that checks a string it was given."""
+
+
 class Valence(StrEnum):
     DEFECT = "defect"
     IMPROVEMENT = "improvement"

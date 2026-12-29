@@ -22,7 +22,6 @@ going without that context. Nothing is cut without being named.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -32,7 +31,9 @@ from atlas_reviewer.evidence import (
     MAX_ISSUE_REFS,
     PullInfo,
     Remark,
+    optional_str,
     parse_issue_comment,
+    quoted_field,
 )
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
@@ -85,10 +86,6 @@ class _Issue:
     head: str
     body: str
     comments: tuple[str, ...]
-
-
-def _value(text: str) -> str:
-    return json.dumps(text, ensure_ascii=True)
 
 
 def left_out_note(pull: PullInfo | None) -> str:
@@ -174,7 +171,7 @@ def _read_issue(
     if "pull_request" in data:
         # `Closes #N` may name a pull request; its text is not an ask.
         return None
-    body = redactor(_text(data, "body"), BODY_CHARS)
+    body = redactor(optional_str(data, "body"), BODY_CHARS)
     if body.truncated_from is not None:
         omissions.append(
             Omission(
@@ -187,13 +184,8 @@ def _read_issue(
     return _Issue(number, _head(data, number, redactor), body.text, comments)
 
 
-def _text(data: Json, key: str) -> str:
-    value = data.get(key)
-    return value if isinstance(value, str) else ""
-
-
 def _head(data: Json, number: int, redactor: Redactor) -> str:
-    state = _text(data, "state") or "unknown"
+    state = optional_str(data, "state") or "unknown"
     labels = data.get("labels")
     names = [
         redactor(label.get("name", "")).text
@@ -201,14 +193,14 @@ def _head(data: Json, number: int, redactor: Redactor) -> str:
         if isinstance(label, dict) and isinstance(label.get("name"), str)
     ]
     user = data.get("user")
-    author = _text(user, "login") if isinstance(user, dict) else ""
-    shown = _value(redactor(author).text)
+    author = optional_str(user, "login") if isinstance(user, dict) else ""
+    shown = quoted_field(redactor(author).text)
     return "\n".join(
         (
             f"## Issue #{number}",
-            f"Title: {_value(redactor(_text(data, 'title')).text)}",
-            f"Author: {shown} ({_role(data)}); state: {_value(state)}",
-            f"Labels: {', '.join(map(_value, names)) or 'none'}",
+            f"Title: {quoted_field(redactor(optional_str(data, 'title')).text)}",
+            f"Author: {shown} ({_role(data)}); state: {quoted_field(state)}",
+            f"Labels: {', '.join(map(quoted_field, names)) or 'none'}",
         )
     )
 
@@ -259,7 +251,7 @@ def _comments(
         text = _quote_lines(body.text) if body.text else "> (no text)"
         author = redactor(remark.author).text
         rendered.append(
-            f"### {remark.source_id} by {_value(author)} ({role}) at "
+            f"### {remark.source_id} by {quoted_field(author)} ({role}) at "
             f"{remark.at or 'an unreported time'}\n{text}"
         )
     if cut:
