@@ -468,7 +468,7 @@ def _trim(
     return kept, skipped, spent
 
 
-def _blocker(
+def _refusal_reason(
     ranked: Sequence[Shard],
     plannable: Sequence[Shard],
     settings: AuditSettings,
@@ -594,9 +594,9 @@ def plan_audit(
         )
 
     plannable = [sh for sh in ranked if not sh.oversize]
-    blocker = _blocker(ranked, plannable, settings, hours_since_last)
-    if blocker:
-        return refuse(blocker)
+    reason = _refusal_reason(ranked, plannable, settings, hours_since_last)
+    if reason:
+        return refuse(reason)
 
     budget, used_up = _run_budget(
         settings, spent_today_usd, spent_month_usd, repo_cap_usd
