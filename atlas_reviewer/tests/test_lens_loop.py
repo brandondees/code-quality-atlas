@@ -32,7 +32,7 @@ from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.budget import BudgetRefusedError
 from atlas_reviewer.domain import RunnerStatus
 from atlas_reviewer.fakes import MemoryLedger, ScriptedLensModel
-from atlas_reviewer.grounding import GroundingPlan
+from atlas_reviewer.grounding import GroundingCommand, GroundingPlan, GroundingResult
 from atlas_reviewer.lens_loop import (
     CALL_RETRY_BACKOFF_S,
     CONTRACT_HEADING,
@@ -143,6 +143,43 @@ class _NoSweepBridge:
 
     def grounding_plan(self):
         return GroundingPlan((), ())
+
+
+_SUITE_AND_LINT = (
+    GroundingCommand(
+        "test",
+        "python3 -m pytest tests/ -q --cov=tooling",
+        "pytest",
+        ".github/workflows/ci.yml",
+        ci_job="ci / test",
+    ),
+    GroundingCommand("lint", "ruff check .", "ruff", ".github/workflows/ci.yml"),
+)
+
+
+class _PlanBridge(_NoSweepBridge):
+    """The bridge surface the grounding pass reads: `commands` as its plan,
+    a head tree holding only `calc.py`, the same `exit` and `tail` for every
+    command it is handed, and `runs`, the command lines of each pass."""
+
+    def __init__(self, *commands, exit=1, tail="F401 unused"):
+        self.commands = commands
+        self.exit = exit
+        self.tail = tail
+        self.runs: list[list[str]] = []
+
+    def grounding_plan(self):
+        return GroundingPlan(self.commands)
+
+    def head_files(self):
+        return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+    def grounding(self, commands, *, clock, budget_s=None):
+        self.runs.append([command.command for command in commands])
+        return tuple(
+            GroundingResult(command, exit=self.exit, tail=self.tail)
+            for command in commands
+        )
 
 
 KEYS_PAGE = ("diff_file", {"path": "config/keys.py"})
@@ -5881,60 +5918,21 @@ def test_the_grounding_pass_runs_only_what_ci_has_no_result_for():
     no result for are executed here. The fallback is named on the review
     span, not only in the block."""
     from atlas_reviewer.domain import Conclusion
-    from atlas_reviewer.grounding import (
-        GroundingCommand,
-        GroundingPlan,
-        GroundingResult,
-    )
     from atlas_reviewer.tracing import memory_trace
 
-    class GroundingBridge:
-        session_limits = SessionLimits()
-
-        def __init__(self, runs: list[list[str]]):
-            self.runs = runs
-
-        def grounding_plan(self):
-            return GroundingPlan(
-                (
-                    GroundingCommand(
-                        "test",
-                        "python3 -m pytest tests/ -q --cov=tooling",
-                        "pytest",
-                        ".github/workflows/ci.yml",
-                        ci_job="ci / test",
-                    ),
-                    GroundingCommand(
-                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
-                    ),
-                )
-            )
-
-        def head_files(self):
-            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
-
-        def grounding(self, commands, *, clock, budget_s=None):
-            self.runs.append([command.command for command in commands])
-            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
-
-        setup_failed = False
-
-        def sweep_plan(self, diff):
-            return ()
-
-    runs: list[list[str]] = []
+    bridge = _PlanBridge(*_SUITE_AND_LINT)
     share = SharedGrounding()
     trace, exporter = memory_trace(str)
     try:
         with trace.review("example-org/example-app", 7, HEAD) as span:
             text = _grounding_evidence(
-                GroundingBridge(runs), job(), FakeClock(), share, 60,
+                bridge, job(), FakeClock(), share, 60,
                 {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
             )  # fmt: skip
             span.set("atlas.probe", "sentinel")
     finally:
         trace.shutdown()
-    assert runs == [["ruff check --force-exclude -- calc.py"]]
+    assert bridge.runs == [["ruff check --force-exclude -- calc.py"]]
     assert (
         "- python3 -m pytest tests/ -q --cov=tooling -- the CI job passed "
         "(clean, ran over the tree; in CI: ci / test)" in text
@@ -5952,55 +5950,27 @@ def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
     pre-pass: a command CI's green job at the head already ran is not run
     again in the runner, and its result reaches the first turn."""
     from atlas_reviewer.domain import Conclusion
-    from atlas_reviewer.grounding import (
-        GroundingCommand,
-        GroundingPlan,
-        GroundingResult,
+
+    bridge = _PlanBridge(
+        GroundingCommand(
+            "lint",
+            "ruff check .",
+            "ruff",
+            ".github/workflows/ci.yml",
+            ci_job="ci / lint gate",
+        )
     )
-
-    class Bridge:
-        session_limits = SessionLimits()
-
-        def __init__(self, runs: list[list[str]]):
-            self.runs = runs
-
-        def grounding_plan(self):
-            return GroundingPlan(
-                (
-                    GroundingCommand(
-                        "lint",
-                        "ruff check .",
-                        "ruff",
-                        ".github/workflows/ci.yml",
-                        ci_job="ci / lint gate",
-                    ),
-                )
-            )
-
-        def head_files(self):
-            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
-
-        def grounding(self, commands, *, clock, budget_s=None):
-            self.runs.append([command.command for command in commands])
-            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
-
-        setup_failed = False
-
-        def sweep_plan(self, diff):
-            return ()
-
-    runs: list[list[str]] = []
     model = ScriptedLensModel([final()])
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv(SWEEP_LENSES_ENV, "some-other-lens")
         run_attempt(
-            job(), Bridge(runs), model, Spend(LIMITS.resolve()), FakeClock(),
+            job(), bridge, model, Spend(LIMITS.resolve()), FakeClock(),
             review_deadline=600, review_started=0,
             ci_backing={
                 (".github/workflows/ci.yml", "ci / lint gate"): Conclusion.SUCCESS
             },
         )  # fmt: skip
-    assert runs == []
+    assert bridge.runs == []
     assert (
         "- ruff check . -- the CI job passed "
         "(clean, ran over the tree; in CI: ci / lint gate)"
@@ -6107,51 +6077,9 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
     nothing: every declared command runs in the runner, the block names
     no CI stand-in, and the touched paths are named on the review span."""
     from atlas_reviewer.domain import Conclusion
-    from atlas_reviewer.grounding import (
-        GroundingCommand,
-        GroundingPlan,
-        GroundingResult,
-    )
     from atlas_reviewer.tracing import memory_trace
 
-    class GroundingBridge:
-        session_limits = SessionLimits()
-
-        def __init__(self, runs: list[list[str]]):
-            self.runs = runs
-
-        def grounding_plan(self):
-            return GroundingPlan(
-                (
-                    GroundingCommand(
-                        "test",
-                        "python3 -m pytest tests/ -q --cov=tooling",
-                        "pytest",
-                        ".github/workflows/ci.yml",
-                        ci_job="ci / test",
-                    ),
-                    GroundingCommand(
-                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
-                    ),
-                )
-            )
-
-        def head_files(self):
-            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
-
-        def grounding(self, commands, *, clock, budget_s=None):
-            self.runs.append([command.command for command in commands])
-            return tuple(
-                GroundingResult(command, exit=1, tail="F401 unused")
-                for command in commands
-            )
-
-        setup_failed = False
-
-        def sweep_plan(self, diff):
-            return ()
-
-    runs: list[list[str]] = []
+    bridge = _PlanBridge(*_SUITE_AND_LINT)
     workflow_diff = DIFF + (
         "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
         "index 1111111..2222222 100644\n"
@@ -6170,13 +6098,13 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
     try:
         with trace.review("example-org/example-app", 7, HEAD) as span:
             text = _grounding_evidence(
-                GroundingBridge(runs), the_job, FakeClock(), SharedGrounding(), 60,
+                bridge, the_job, FakeClock(), SharedGrounding(), 60,
                 {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
             )  # fmt: skip
             span.set("atlas.probe", "sentinel")
     finally:
         trace.shutdown()
-    assert runs == [
+    assert bridge.runs == [
         ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
     ]  # fmt: skip
     assert "in CI:" not in text
@@ -6197,51 +6125,9 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
     must not reopen a gate the review's own diff holds shut. Verified to
     fail when the gate reads the job's `changed` again."""
     from atlas_reviewer.domain import Conclusion
-    from atlas_reviewer.grounding import (
-        GroundingCommand,
-        GroundingPlan,
-        GroundingResult,
-    )
     from atlas_reviewer.tracing import memory_trace
 
-    class GroundingBridge:
-        session_limits = SessionLimits()
-
-        def __init__(self, runs: list[list[str]]):
-            self.runs = runs
-
-        def grounding_plan(self):
-            return GroundingPlan(
-                (
-                    GroundingCommand(
-                        "test",
-                        "python3 -m pytest tests/ -q --cov=tooling",
-                        "pytest",
-                        ".github/workflows/ci.yml",
-                        ci_job="ci / test",
-                    ),
-                    GroundingCommand(
-                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
-                    ),
-                )
-            )
-
-        def head_files(self):
-            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
-
-        def grounding(self, commands, *, clock, budget_s=None):
-            self.runs.append([command.command for command in commands])
-            return tuple(
-                GroundingResult(command, exit=1, tail="F401 unused")
-                for command in commands
-            )
-
-        setup_failed = False
-
-        def sweep_plan(self, diff):
-            return ()
-
-    runs: list[list[str]] = []
+    bridge = _PlanBridge(*_SUITE_AND_LINT)
     workflow_diff = DIFF + (
         "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
         "index 1111111..2222222 100644\n"
@@ -6257,13 +6143,13 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
     try:
         with trace.review("example-org/example-app", 7, HEAD) as span:
             text = _grounding_evidence(
-                GroundingBridge(runs), the_job, FakeClock(), SharedGrounding(), 60,
+                bridge, the_job, FakeClock(), SharedGrounding(), 60,
                 {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
             )  # fmt: skip
             span.set("atlas.probe", "sentinel")
     finally:
         trace.shutdown()
-    assert runs == [
+    assert bridge.runs == [
         ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
     ]  # fmt: skip
     assert "in CI:" not in text
@@ -6283,33 +6169,9 @@ def test_the_rerun_span_list_carries_only_commands_that_ran():
     the evidence block's Not-run line to state, and never a rerun. The
     not-run command's absence from the list is the pin: reverting the
     filter puts it back and fails here."""
-    from atlas_reviewer.grounding import (
-        GroundingCommand,
-        GroundingPlan,
-        GroundingResult,
-    )
     from atlas_reviewer.tracing import memory_trace
 
-    class MixedBridge:
-        def grounding_plan(self):
-            return GroundingPlan(
-                (
-                    GroundingCommand(
-                        "test",
-                        "python3 -m pytest tests/ -q --cov=tooling",
-                        "pytest",
-                        ".github/workflows/ci.yml",
-                        ci_job="ci / test",
-                    ),
-                    GroundingCommand(
-                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
-                    ),
-                )
-            )
-
-        def head_files(self):
-            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
-
+    class MixedBridge(_PlanBridge):
         def grounding(self, commands, *, clock, budget_s=None):
             # The test command ran (a red exit, its tail captured); the
             # lint command never started -- the pass's wall was spent.
@@ -6320,16 +6182,11 @@ def test_the_rerun_span_list_carries_only_commands_that_ran():
                 ),
             )
 
-        setup_failed = False
-
-        def sweep_plan(self, diff):
-            return ()
-
     the_job = replace(job(), changed=frozenset({"calc.py"}))
     trace, exporter = memory_trace(str)
     try:
         with trace.review("example-org/example-app", 7, HEAD) as span:
-            _grounding_evidence(MixedBridge(), the_job, FakeClock())
+            _grounding_evidence(MixedBridge(*_SUITE_AND_LINT), the_job, FakeClock())
             span.set("atlas.probe", "sentinel")
     finally:
         trace.shutdown()
@@ -6353,11 +6210,6 @@ def test_the_span_names_step_gated_and_swallowed_commands_in_separate_lists():
     a command in the wrong list and fails the equalities; and the plain
     command is in neither."""
     from atlas_reviewer.domain import Conclusion
-    from atlas_reviewer.grounding import (
-        GroundingCommand,
-        GroundingPlan,
-        GroundingResult,
-    )
     from atlas_reviewer.tracing import memory_trace
 
     workflow = ".github/workflows/ci.yml"
@@ -6365,41 +6217,27 @@ def test_the_span_names_step_gated_and_swallowed_commands_in_separate_lists():
     swallowed = "python3 -m pytest tests_swallowed/ -q || true"
     plain = "python3 -m pytest tests_plain/ -q"
 
-    class GatedBridge:
-        def grounding_plan(self):
-            return GroundingPlan(
-                (
-                    GroundingCommand(
-                        "test", gated, "pytest", workflow,
-                        ci_job="ci / test", step_skipped=True,
-                    ),
-                    GroundingCommand(
-                        "test", swallowed, "pytest", workflow,
-                        ci_job="ci / test", failure_swallowed=True,
-                    ),
-                    GroundingCommand(
-                        "test", plain, "pytest", workflow, ci_job="ci / test"
-                    ),
-                )
-            )  # fmt: skip
-
-        def head_files(self):
-            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
-
-        def grounding(self, commands, *, clock, budget_s=None):
-            return tuple(GroundingResult(command, exit=0) for command in commands)
-
-        setup_failed = False
-
-        def sweep_plan(self, diff):
-            return ()
+    bridge = _PlanBridge(
+        GroundingCommand(
+            "test", gated, "pytest", workflow,
+            ci_job="ci / test", step_skipped=True,
+        ),
+        GroundingCommand(
+            "test", swallowed, "pytest", workflow,
+            ci_job="ci / test", failure_swallowed=True,
+        ),
+        GroundingCommand(
+            "test", plain, "pytest", workflow, ci_job="ci / test"
+        ),
+        exit=0, tail="",
+    )  # fmt: skip
 
     the_job = replace(job(), changed=frozenset({"calc.py"}))
     trace, exporter = memory_trace(str)
     try:
         with trace.review("example-org/example-app", 7, HEAD) as span:
             _grounding_evidence(
-                GatedBridge(), the_job, FakeClock(),
+                bridge, the_job, FakeClock(),
                 ci_backing={(workflow, "ci / test"): Conclusion.SUCCESS},
             )  # fmt: skip
             span.set("atlas.probe", "sentinel")
