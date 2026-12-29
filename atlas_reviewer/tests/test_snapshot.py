@@ -1227,8 +1227,8 @@ def test_a_fixture_missing_either_history_file_is_the_no_history_gap(tmp_path, m
 def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
     """The real `eval-run` over a committed anchor hands the fixture's
     own history to the bridge's staging: the bundle uploader receives the
-    exact committed bytes and the fetch is built with the manifest's
-    merge base, so the history tools read the anchor's real commits
+    exact committed bytes and the manifest's merge base reaches
+    staging, so the history tools read the anchor's real commits
     (revert-check: the same run over a fixture whose `history-base.txt`
     is missing records no upload at all -- the named no-history gap).
     Both halves run with the grounding pre-pass's declared commands

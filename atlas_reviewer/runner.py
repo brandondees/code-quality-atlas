@@ -1378,6 +1378,8 @@ class Swept:
 def _sweep_one(
     api: SpritesApi, ledger: RunnerLedger, name: str, telemetry: Telemetry
 ) -> Swept:
+    """For a runner no live review is creating: whatever create the
+    review that recorded it made is taken to have settled by now."""
     destroyer = _Destroyer(
         api, ledger, name, telemetry, _Create("settled"), SystemClock()
     )
