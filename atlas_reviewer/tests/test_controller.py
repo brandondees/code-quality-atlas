@@ -1046,7 +1046,7 @@ def test_a_lens_too_big_for_the_budget_left_is_not_run_and_a_smaller_one_still_i
     assert (
         "Lenses run whole: tracing-correctness-and-invariants, "
         f"{small}; NOT RUN: sweeping-for-security (did not fit the "
-        "60000-character lens budget whole ("
+        "64000-character lens budget whole ("
     ) in notes
     assert "left); critical tier), reviewing-migration" in notes
 
@@ -1467,8 +1467,8 @@ def test_picked_lenses_follow_the_critical_tier_and_are_attributed():
     assert "| picker rank 4 |" in table.split("| checking-restraint |", 1)[1]
     assert "| hunting-silent-failures | NOT RUN |" in table
     assert (
-        "| picker rank 3 | did not fit the 60000-character lens budget whole "
-        "(70000 characters, 59855 left) |"
+        "| picker rank 3 | did not fit the 64000-character lens budget whole "
+        "(70000 characters, 63855 left) |"
     ) in table
     assert "=== lens: checking-restraint ===\nBODY-checking-restraint" in system
     assert "`choosing-review-lenses` ran as one model call at review depth" in (

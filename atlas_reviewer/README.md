@@ -3127,7 +3127,7 @@ delete-plus-add is not detected, and no shape is stated for it.
 
 `lenses.py` then reads each chosen lens's `reference/lenses/<lens>/body.md`
 and inlines it into the trusted system prompt, in priority order, under a
-**60,000-character budget**. A lens is never cut:
+**64,000-character budget**. A lens is never cut:
 a lens runs only if its whole body fits what is left of the budget, and
 otherwise it is **NOT RUN** and the next one is tried, so a smaller later
 lens can still fit. No lens-count cap remains (D69): the budget, not a
@@ -3139,12 +3139,12 @@ picker rank, and why it did not run, and the prompt tells the model that
 only inlined lenses ran.
 
 With today's bodies the critical tier alone does not fit:
-`tracing-correctness-and-invariants` (34,750 characters) and
-`sweeping-for-security` (15,000) run whole, leaving 10,250, so
+`tracing-correctness-and-invariants` (44,075 characters) and
+`sweeping-for-security` (17,509) run whole, leaving 2,416, so
 `reviewing-migration-and-data-safety` (22,656) and
-`reviewing-concurrency-and-async` (10,984) are NOT RUN. The smallest other
-lens, `reviewing-test-quality`, is 11,015 characters, so no picked lens could
-fit either. When that is so, `select_lenses` makes no picker call, the
+`reviewing-concurrency-and-async` (11,463) are NOT RUN. The smallest other
+lens, `reviewing-test-quality`, is 11,838 characters, so no picked lens could
+fit either. The budget was 60,000 until D1654 grew the tracing lens past it. When that is so, `select_lenses` makes no picker call, the
 controller notes say why, and the call goes to diff review instead (D35).
 Every depth runs the same two lenses today. When the picker does run, PR
 text can steer the pick, but only within the closed set of lens names in the

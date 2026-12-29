@@ -25,7 +25,9 @@ from atlas_reviewer.prompt import LoadedLens
 
 _COLLAPSED = Path(__file__).resolve().parent.parent / "collapsed" / "skills"
 BUNDLE_ROOT = _COLLAPSED / "reviewing-a-change"
-LENS_BUDGET_CHARS = 60_000
+# Sized so the critical tier's first two lenses (tracing, security) fit
+# whole with room for their growth (D1654); the other two do not.
+LENS_BUDGET_CHARS = 64_000
 
 
 @dataclass(frozen=True)
@@ -184,7 +186,7 @@ def plan_lenses(
 
 
 def plan_agentic_lenses(library: LensLibrary, ranked: Iterable[LensChoice]) -> LensPlan:
-    """Every chosen lens that has a body. The 60,000-character budget is
+    """Every chosen lens that has a body. The 64,000-character budget is
     for a one-shot prompt that inlines every body. An agentic lens is its
     own conversation, so that budget does not apply and does not drop the
     critical tier, and the lens count is uncapped (D69)."""

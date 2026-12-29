@@ -160,13 +160,13 @@ def test_a_thin_pick_cannot_drop_a_critical_lens_except_by_it_not_fitting():
         use = by[name]
         assert use.why.startswith("critical tier")
         if use.status is LensStatus.NOT_RUN:
-            assert use.reason.startswith("did not fit the 60000-character")
+            assert use.reason.startswith("did not fit the 64000-character")
             assert f"{name} (did not fit" in plan.coverage()
     assert [u.name for u in plan.uses[: len(CRITICAL_TIER)]] == list(CRITICAL_TIER)
 
 
 def test_the_real_bundle_runs_exactly_two_critical_lenses_whole():
-    """With today's bodies and the 60,000-character budget; a change to a
+    """With today's bodies and the 64,000-character budget; a change to a
     critical lens's size shows up here as a change in coverage."""
     for depth in (Depth.TRIAGE, Depth.REVIEW):
         plan = _bundle_plan(depth)
@@ -179,9 +179,9 @@ def test_the_real_bundle_runs_exactly_two_critical_lenses_whole():
         ):
             assert by[name].status is LensStatus.NOT_RUN
             assert by[name].reason.startswith(
-                "did not fit the 60000-character lens budget whole ("
+                "did not fit the 64000-character lens budget whole ("
             )
-            assert f"{name} (did not fit the 60000-character" in plan.coverage()
+            assert f"{name} (did not fit the 64000-character" in plan.coverage()
 
 
 def test_a_lens_name_cannot_reach_outside_the_bundle(tmp_path):
