@@ -6838,7 +6838,7 @@ def test_parse_history_refuses_a_wrong_head_verdict():
     bundle actually carried (the round-1 review's mutant silenced the
     verdict and survived the suite -- this pins the branch)."""
     with pytest.raises(BoundaryError) as excinfo:
-        parse_history(0, "atlas-history:wrong-head:" + "d" * 40 + "\n", "c" * 40)
+        parse_history(0, "atlas-history:wrong-head:" + "d" * 40 + "\n")
     assert "not the pull request's" in str(excinfo.value)
     assert "d" * 40 in str(excinfo.value)
 

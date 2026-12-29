@@ -1236,7 +1236,7 @@ def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
     set -- this test exists for the history wiring, not the anchor's own
     suite, so neither half is a full eval-run's inner cost, and the
     revert half's second driver pass rides the same scaling."""
-    from atlas_reviewer import bridge_staging
+    from atlas_reviewer import bridge, bridge_staging, fleet
 
     _require_fixture_binaries(PR640)
     _scale_the_declared_commands(monkeypatch)
@@ -1249,10 +1249,20 @@ def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
         recorded["bundle"] = bytes(bundle)
         return real_upload(session, bundle, root)
 
-    def fetch_script(root, git, base, head):
-        recorded["base"] = base
+    def fetch_script(root, git, head):
         recorded["head"] = head
-        return real_script(root, git, base, head)
+        return real_script(root, git, head)
+
+    real_stage = bridge.stage
+
+    def stage(*args, **kwargs):
+        staged = real_stage(*args, **kwargs)
+        if staged.history_head:
+            recorded["base"] = staged.history_base
+        return staged
+
+    monkeypatch.setattr(bridge, "stage", stage)
+    monkeypatch.setattr(fleet, "stage", stage)
 
     monkeypatch.setattr(bridge_staging, "upload_history_bundle", upload)
     monkeypatch.setattr(bridge_staging, "history_fetch_script", fetch_script)

@@ -89,7 +89,6 @@ def trees(default=None):
         OLD,
         HEAD,
         None if default is None else tarball(default),
-        None if default is None else "d" * 40,
     )
 
 
