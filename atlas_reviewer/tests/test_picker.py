@@ -1132,7 +1132,7 @@ def test_the_picker_is_not_called_when_no_other_real_lens_can_fit_whole():
         assert not chosen.used_call
         assert [c.name for c in chosen.choices] == list(CRITICAL_TIER)
         assert re.search(
-            r"the critical tier leaves \d+ of the 60000-character lens budget and "
+            r"the critical tier leaves \d+ of the 64000-character lens budget and "
             r"the smallest other lens is \d+ characters, so no pick could add a "
             r"lens and the lens picker was not called",
             chosen.note,
