@@ -117,6 +117,7 @@ from atlas_reviewer.service_run import (
     run_dir,
     without_suggestion,
 )
+from atlas_reviewer.service_status import app_review_id, status_key
 from atlas_reviewer.suggestions import checked_replacement, suggestion_block
 from atlas_reviewer.threads import (
     INLINE_FINDING_CHARS,
@@ -542,11 +543,8 @@ def _inline_batch(
 
 
 def post_key(event: PrEvent) -> str:
-    """The post's idempotency key. A review the requester asked for again
-    on an already-reviewed head (#1112) has its own key, named by the
-    comment that asked, so the head's first post does not answer for it."""
-    key = f"{event.repo}#{event.pr_number}#{event.head_sha}"
-    return f"{key}#rerun-{event.rerun}" if event.rerun else key
+    """The post's idempotency key, the same key the head's status carries."""
+    return status_key(event)
 
 
 def marker_for(key: str) -> str:
@@ -1570,7 +1568,7 @@ class ReviewPoster:
             if not isinstance(data, list):
                 raise BoundaryError("GitHub review list returned a non-array")
             for item in data:
-                found = _marked(item, marker, event.head_sha, self._bot_login)
+                found = app_review_id(item, (marker,), event.head_sha, self._bot_login)
                 if found is not None:
                     return found
             pages += 1
@@ -1971,25 +1969,6 @@ def _created_id(response: HttpResponse, what: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise BoundaryError(f"GitHub {what} create returned no id")
     return value
-
-
-def _marked(item: object, marker: str, sha: str, bot_login: str) -> int | None:
-    """A review already posted for this commit by this App. A review a
-    person wrote, one from another App, or one attached to another commit,
-    does not count, so planting the marker cannot suppress this post."""
-    if not bot_login or not isinstance(item, dict) or item.get("commit_id") != sha:
-        return None
-    user = item.get("user")
-    if not isinstance(user, dict) or user.get("type") != "Bot":
-        return None
-    if user.get("login") != bot_login:
-        return None
-    body, review_id = item.get("body"), item.get("id")
-    if not isinstance(body, str) or marker not in body:
-        return None
-    if isinstance(review_id, bool) or not isinstance(review_id, int):
-        return None
-    return review_id
 
 
 def repository_names(allowlist: frozenset[str]) -> tuple[str, ...]:
