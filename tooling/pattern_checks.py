@@ -26,10 +26,24 @@ current tree:
   `isascii()` on the same value (`and`, or its `not ... or not` form): both are true for '²' or '½',
   which `int()` rejects, so the check a boundary relies on lets a crash
   through.
+- CQA007 (D1651): a `subprocess` call that runs `git` with no `env=`, so it inherits
+  `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the other
+  repository-location variables. Run from a git hook, a worktree or another
+  repository's session, it then reads that repository instead of the one its
+  `-C` or `cwd` names. Pass an environment without them
+  (`tooling.git_env.git_env()`, or `atlas_reviewer.snapshot.checkout_git_env()`).
+- CQA008 (D1651): a `git` command that lists paths (`ls-files`, `ls-tree`, `status
+  --porcelain` or `--short`, or any command with `--name-only` /
+  `--name-status`) without `-z`. Without it git quotes a path holding a
+  newline, a tab, a quote or a non-ASCII byte, so splitting the output on
+  lines yields names that do not exist.
 
 CQA002, CQA003 and CQA006 skip test modules: their handlers and calls
 serve loopback fixtures, and their digit checks parse the suite's own
-inputs rather than a boundary's. A hit is silenced on its own line with
+inputs rather than a boundary's. CQA007 skips them too, for scope only: test
+git calls inherit the variables like any other (82 in 24 modules when it was
+added), and holding them to the rule is a change of its own. CQA008 covers test modules too: a test that lists the
+repo's own files is exactly where a quoted path goes unread. A hit is silenced on its own line with
 `# noqa: CQA00N` plus a reason; ruff treats the CQA prefix as external
 (`lint.external` in pyproject.toml), so RUF100 leaves those markers alone.
 
@@ -53,6 +67,8 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from tooling.git_env import git_env
+
 ROOT = Path(__file__).resolve().parent.parent
 
 RULES = {
@@ -62,7 +78,24 @@ RULES = {
     "CQA004": "assert that cannot fail",
     "CQA005": "duplicate except-handler body",
     "CQA006": "isdigit/isnumeric without an isascii guard",
+    "CQA007": "git subprocess inherits the repository-location variables",
+    "CQA008": "git path listing without -z",
 }
+
+_SUBPROCESS_CALLS = frozenset({"run", "check_output", "check_call", "call", "Popen"})
+
+# Git's global options that take a separate value (`-C <path>`), so the
+# subcommand is the first word after them.
+_GIT_VALUE_OPTIONS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+)
+
+# Short options of the listing commands whose value can be attached in the
+# same word (`-Ssize`, `-U3`, `-xpattern`): letters after one are its value.
+_GIT_SHORT_VALUE_LETTERS = frozenset("SGOUlMCBnxXe")
+
+# Subcommands whose output is a path listing even without a flag saying so.
+_GIT_LISTING_COMMANDS = frozenset({"ls-files", "ls-tree"})
 
 # The stdlib request handler bases whose connections read with no timeout
 # unless the subclass sets one.
@@ -127,6 +160,8 @@ def check_source(text: str, path: str) -> list[Hit]:
         found.extend(_handlers_without_timeout(tree))
         found.extend(_calls_without_timeout(tree))
         found.extend(_unguarded_digit_checks(tree, parents))
+        found.extend(_git_without_env(tree))
+    found.extend(_git_listing_without_z(tree))
     found.extend(_vacuous_asserts(tree))
     found.extend(_duplicate_handlers(tree))
     # Not `splitlines()`: it also breaks at a form feed or U+2028, which `ast`
@@ -381,12 +416,139 @@ def _is_isascii(node: ast.expr, receiver: str, *, negated: bool) -> bool:
     )
 
 
+def _subprocess_names(tree: ast.AST) -> frozenset[str]:
+    """The local names `from subprocess import run [as x]` binds to one of
+    the subprocess functions, so a bare call is read as subprocess's only
+    when the module imported it from there."""
+    return frozenset(
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "subprocess"
+        for alias in node.names
+        if alias.name in _SUBPROCESS_CALLS
+    )
+
+
+def _git_argv(node: ast.Call, bare: frozenset[str]) -> list[ast.expr] | None:
+    """The argv elements of a `subprocess.run(["git", ...])`-shaped call
+    whose first argument is a list or tuple literal starting with "git",
+    else None. A bare name counts only when it is in `bare`."""
+    if isinstance(node.func, ast.Attribute):
+        if node.func.attr not in _SUBPROCESS_CALLS:
+            return None
+        if _base_name(node.func.value) != "subprocess":
+            return None
+    elif not (isinstance(node.func, ast.Name) and node.func.id in bare):
+        return None
+    if not node.args or not isinstance(node.args[0], (ast.List, ast.Tuple)):
+        return None
+    elts = node.args[0].elts
+    first = elts[0] if elts else None
+    if isinstance(first, ast.Constant) and first.value == "git":
+        return list(elts)
+    return None
+
+
+def _git_without_env(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    """CQA007: a git subprocess given no `env` keyword (nor `**kwargs` that
+    could carry one)."""
+    bare = _subprocess_names(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or _git_argv(node, bare) is None:
+            continue
+        if any(kw.arg in ("env", None) for kw in node.keywords):
+            continue
+        yield (
+            node.lineno,
+            "CQA007",
+            (
+                "git runs with the caller's GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE; "
+                "pass env= without the repository-location variables"
+            ),
+        )
+
+
+def _git_options(
+    words: list[str | None],
+) -> tuple[str | None, set[str], set[str]]:
+    """Split a git argv (after "git") into its subcommand, the long options
+    after it (name only, before any `=`) and the letters of its short
+    options. Global options' values are skipped; reading stops at `--`, so
+    a path operand is never read as a flag; a short cluster stops at a
+    letter whose value is attached (`-Ssize` gives only `S`). A word that is
+    not a literal is skipped."""
+    rest = iter(words)
+    subcommand = None
+    for word in rest:
+        if word in _GIT_VALUE_OPTIONS:
+            next(rest, None)
+            continue
+        if word is None or word.startswith("-"):
+            continue
+        subcommand = word
+        break
+    long: set[str] = set()
+    letters: set[str] = set()
+    for word in rest:
+        if word == "--":
+            break
+        if word is None or not word.startswith("-") or word == "-":
+            continue
+        if word.startswith("--"):
+            long.add(word.split("=", 1)[0])
+            continue
+        for letter in word[1:]:
+            letters.add(letter)
+            if letter in _GIT_SHORT_VALUE_LETTERS:
+                break
+    return subcommand, long, letters
+
+
+def _git_listing_without_z(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    """CQA008: a git argv literal that lists paths and has no `-z`. An argv
+    with a `*args` splice is skipped: the flag may be inside it."""
+    bare = _subprocess_names(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        elts = _git_argv(node, bare)
+        if elts is None or any(isinstance(e, ast.Starred) for e in elts):
+            continue
+        words: list[str | None] = [
+            e.value
+            if isinstance(e, ast.Constant) and isinstance(e.value, str)
+            else None
+            for e in elts[1:]
+        ]
+        subcommand, long, letters = _git_options(words)
+        if "z" in letters or "--null" in long:
+            continue
+        listing = (
+            subcommand in _GIT_LISTING_COMMANDS
+            or bool(long & {"--name-only", "--name-status"})
+            or (
+                subcommand == "status"
+                and ("s" in letters or bool(long & {"--porcelain", "--short"}))
+            )
+        )
+        if listing:
+            yield (
+                node.lineno,
+                "CQA008",
+                (
+                    f"`git {subcommand}` lists paths without -z, so a path git "
+                    "quotes is split into a name that does not exist"
+                ),
+            )
+
+
 def tracked_python_files(root: Path = ROOT, within: str = ".") -> list[str]:
     """Every tracked `.py` path under the directory `within`, relative to the
     repo root."""
     result = subprocess.run(
         ["git", "--literal-pathspecs", "ls-files", "-z", "--", within],
         cwd=root,
+        env=git_env(),
         capture_output=True,
         check=True,
     )

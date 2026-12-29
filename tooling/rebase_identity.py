@@ -43,6 +43,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from tooling.git_env import git_env
+
 ROOT = Path(__file__).resolve().parent.parent
 _DOCS = "docs/"
 # The file modes a text merge applies to; not a symlink, not a submodule.
@@ -62,7 +64,12 @@ def _run(
 ) -> subprocess.CompletedProcess[bytes]:
     """Git's output as bytes: text mode would rewrite line endings."""
     return subprocess.run(
-        ["git", *args], capture_output=True, cwd=str(repo), check=False, input=stdin
+        ["git", *args],
+        capture_output=True,
+        cwd=str(repo),
+        check=False,
+        input=stdin,
+        env=git_env(),
     )
 
 

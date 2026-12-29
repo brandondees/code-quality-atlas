@@ -1459,7 +1459,7 @@ def _run_copy(clone, cwd, *args):
 
 def _changed_paths(clone):
     return subprocess.run(
-        ["git", "status", "--porcelain"],
+        ["git", "status", "--porcelain", "-z"],
         cwd=clone,
         capture_output=True,
         text=True,
