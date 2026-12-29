@@ -8220,7 +8220,14 @@ def test_a_decision_call_past_the_deadline_is_neither_priced_nor_sent():
     from atlas_reviewer.coordinator import DecisionCallRefused, _decision_call
     from atlas_reviewer.lens_loop import Spend
 
-    model = ScriptedLensModel([])
+    priced = []
+
+    class Pricer(ScriptedLensModel):
+        def worst_case_usd(self, request):
+            priced.append(request)
+            return super().worst_case_usd(request)
+
+    model = Pricer([])
     spend = Spend(LIMITS.resolve(cross_limits=False))
     with pytest.raises(DecisionCallRefused) as refused:
         _decision_call(
@@ -8239,6 +8246,7 @@ def test_a_decision_call_past_the_deadline_is_neither_priced_nor_sent():
     assert str(refused.value) == (
         "the review's deadline passed before the lens decisions could be made"
     )
+    assert priced == []
     assert model.requests == []
     assert spend.calls == 0
 

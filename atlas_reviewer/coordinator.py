@@ -5147,10 +5147,10 @@ def _reserved_model_turn(
     carry-forward's, the merge call's -- sent and settled exactly as a
     lens turn is: the wall check before the reservation (round-5 review
     of #748), the worst-case reservation against the review's shared
-    spend (D68), the settle paths D92's fix round settled, and the
-    FinalReply contract check. Raises `refusal` when the review's own
-    limits refused the call before it was sent (`late_for` words what a
-    passed deadline left no time for); every other failure re-raises
+    spend (D68), and the settle paths D92's fix round settled. The reply
+    is returned unchecked. Raises `refusal` when the review's own limits
+    refused the call before it was sent (`late_for` words what a passed
+    deadline left no time for); every other failure re-raises
     after its settle, so the caller's fallback can name what happened
     while the spend stays honest. Each settled call is reported to the
     eval run's usage sink under `usage_lens`, when one is installed, so
