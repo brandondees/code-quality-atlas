@@ -25,12 +25,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from atlas_reviewer.eval_harness import EvalFormatError, maximum_assignment
+from atlas_reviewer.lens_contract import SEVERITIES
 from atlas_reviewer.quotes import QuoteSource
 
 KEY_DIR = Path(__file__).resolve().parent / "fixtures" / "parity-key"
 BODY = "pull_request.body"
 _NEEDS = frozenset({"ci", "read", "run_tests", "mutate"})
-_SEVERITIES = frozenset({"blocker", "major", "minor", "nit"})
 _FILE_KEYS = frozenset({"pr", "reviewed_commit", "source", "findings"})
 _FINDING_KEYS = frozenset(
     {
@@ -362,7 +362,7 @@ def _finding(value: object, name: str, pr: int, commit: str) -> KeyFinding:
     body = _object(value, name)
     _unknown(body, _FINDING_KEYS, name)
     severity = body.get("severity")
-    if not isinstance(severity, str) or severity not in _SEVERITIES:
+    if not isinstance(severity, str) or severity not in SEVERITIES:
         raise EvalFormatError(f"{name} severity must be blocker, major, minor or nit")
     spans = _spans(body.get("spans"), f"{name} spans", allow_body=True)
     encloses = _spans(body.get("encloses"), f"{name} encloses", allow_body=False)
@@ -1028,7 +1028,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
     if not isinstance(severity, str):
         raise EvalFormatError(f"{name} severity must be blocker, major, minor or nit")
     folded = severity.casefold()
-    if folded in _SEVERITIES:
+    if folded in SEVERITIES:
         severity = folded
     verified = body.get("verified")
     if not isinstance(verified, bool):

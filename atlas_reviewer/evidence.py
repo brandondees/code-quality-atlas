@@ -72,7 +72,14 @@ def _text(redactor: Redactor, raw: str) -> str:
     return redactor(raw, NAME_CHARS).text
 
 
-def _optional_str(data: Json, key: str) -> str:
+def quoted_field(text: str) -> str:
+    """A one-line PR-written field as a JSON string: every line terminator
+    (`\\r`, U+2028, ...) and every non-ASCII character is escaped, so the
+    field cannot start a line of its own."""
+    return json.dumps(text, ensure_ascii=True)
+
+
+def optional_str(data: Json, key: str) -> str:
     value = data.get(key)
     return value if isinstance(value, str) else ""
 
@@ -130,7 +137,7 @@ def parse_pull(
     agentic path sizes the block against and names when it binds -- is
     the only remaining bound."""
     head = _field(data, "head", dict)
-    body = _optional_str(data, "body")
+    body = optional_str(data, "body")
     changed = data.get("changed_files")
     closes = _closing_refs(body, repo)
     return PullInfo(
@@ -148,8 +155,8 @@ def parse_pull(
             else None
         ),
         author=_login(data.get("user"), redactor),
-        base_ref=_text(redactor, _optional_str(_mapping(data, "base"), "ref")),
-        base_sha=_sha_or_empty(_optional_str(_mapping(data, "base"), "sha")),
+        base_ref=_text(redactor, optional_str(_mapping(data, "base"), "ref")),
+        base_sha=_sha_or_empty(optional_str(_mapping(data, "base"), "sha")),
         labels=_names(data, "labels", "name", redactor),
         reviewers=_names(data, "requested_reviewers", "login", redactor),
         teams=_names(data, "requested_teams", "slug", redactor),
@@ -352,7 +359,7 @@ def _check_run(run: Json, fetched_at: datetime, redactor: Redactor) -> EvidenceI
     output: Json = raw_output if isinstance(raw_output, Mapping) else {}
     slug = app.get("slug") if isinstance(app, Mapping) else None
     text = "\n".join(
-        filter(None, (_optional_str(output, "title"), _optional_str(output, "summary")))
+        filter(None, (optional_str(output, "title"), optional_str(output, "summary")))
     )
     return EvidenceItem(
         head_sha=_field(run, "head_sha", str),
@@ -366,7 +373,7 @@ def _check_run(run: Json, fetched_at: datetime, redactor: Redactor) -> EvidenceI
         ),
         fetched_at=fetched_at,
         conclusion=_conclusion(
-            _field(run, "status", str), _optional_str(run, "conclusion")
+            _field(run, "status", str), optional_str(run, "conclusion")
         ),
         detail=redactor(text, DETAIL_CHARS),
     )
@@ -398,12 +405,12 @@ def _commit(data: Json) -> PrCommit:
     if not _SHA.fullmatch(sha):
         raise BoundaryError("GitHub commit sha is not a full 40-hex id")
     commit = _mapping(data, "commit")
-    lines = _optional_str(commit, "message").splitlines()
+    lines = optional_str(commit, "message").splitlines()
     return PrCommit(
         sha,
         lines[0] if lines else "",
         _parent_shas(data),
-        _optional_str(_mapping(commit, "committer"), "date"),
+        optional_str(_mapping(commit, "committer"), "date"),
     )
 
 
@@ -464,7 +471,7 @@ def parse_issue_comment(data: Json, head_sha: str) -> Remark:
         _field(data, "created_at", str),
         _optional_login(data),
         "conversation comment",
-        _optional_str(data, "body"),
+        optional_str(data, "body"),
     )
 
 
@@ -474,10 +481,10 @@ def parse_review(data: Json, head_sha: str) -> Remark:
     state = _field(data, "state", str)
     return Remark(
         f"review:{review_id}",
-        _optional_str(data, "submitted_at"),
+        optional_str(data, "submitted_at"),
         _optional_login(data),
-        f"review, state {_quoted(state)}, {_commit_label(data, head_sha)}",
-        _optional_str(data, "body"),
+        f"review, state {quoted_field(state)}, {_commit_label(data, head_sha)}",
+        optional_str(data, "body"),
     )
 
 
@@ -488,19 +495,15 @@ def parse_review_comment(data: Json, head_sha: str) -> Remark:
         f"review_comment:{comment_id}",
         _field(data, "created_at", str),
         _optional_login(data),
-        f"review comment on {_quoted(path)}{_line_label(data)}, "
+        f"review comment on {quoted_field(path)}{_line_label(data)}, "
         f"{_commit_label(data, head_sha)}{_thread_label(data)}",
-        _optional_str(data, "body"),
+        optional_str(data, "body"),
     )
 
 
 def _optional_login(data: Json) -> str:
     login = _mapping(data, "user").get("login")
     return login if isinstance(login, str) else "(unknown user)"
-
-
-def _quoted(text: str) -> str:
-    return json.dumps(text, ensure_ascii=True)
 
 
 def _int_field(data: Json, key: str) -> int | None:
@@ -518,7 +521,7 @@ def _line_label(data: Json) -> str:
 
 
 def _commit_label(data: Json, head_sha: str) -> str:
-    commit = _optional_str(data, "commit_id")
+    commit = optional_str(data, "commit_id")
     if commit == head_sha:
         return "at the reviewed head SHA"
     return (
@@ -546,16 +549,14 @@ def parse_workflow_runs(
 
 
 def _workflow_tool(run: Json, head_sha: str, redactor: Redactor) -> ToolInfo:
-    path = _text(redactor, _optional_str(run, "path")) or "unknown-workflow"
+    path = _text(redactor, optional_str(run, "path")) or "unknown-workflow"
     return ToolInfo("github-actions", f"{path}@{head_sha[:12]}")
 
 
 def _workflow_run(run: Json, fetched_at: datetime, redactor: Redactor) -> WorkflowRun:
     run_id = _field(run, "id", int)
     head_sha = _field(run, "head_sha", str)
-    detail = (
-        f"event={_optional_str(run, 'event')} attempt={run.get('run_attempt', '?')}"
-    )
+    detail = f"event={optional_str(run, 'event')} attempt={run.get('run_attempt', '?')}"
     item = EvidenceItem(
         head_sha=head_sha,
         provenance=Provenance(
@@ -567,7 +568,7 @@ def _workflow_run(run: Json, fetched_at: datetime, redactor: Redactor) -> Workfl
         tool=_workflow_tool(run, head_sha, redactor),
         fetched_at=fetched_at,
         conclusion=_conclusion(
-            _field(run, "status", str), _optional_str(run, "conclusion")
+            _field(run, "status", str), optional_str(run, "conclusion")
         ),
         detail=redactor(detail, DETAIL_CHARS),
     )
@@ -606,7 +607,7 @@ def _job(job: Json, run: WorkflowRun, fetched_at: datetime, redactor: Redactor) 
         tool=run.item.tool,
         fetched_at=fetched_at,
         conclusion=_conclusion(
-            _field(job, "status", str), _optional_str(job, "conclusion")
+            _field(job, "status", str), optional_str(job, "conclusion")
         ),
         detail=redactor(f"workflow_run={run.run_id}", DETAIL_CHARS),
     )

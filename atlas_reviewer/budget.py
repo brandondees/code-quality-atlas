@@ -411,6 +411,14 @@ def refused_bill(reported: object) -> Decimal:
     return Decimal(0)
 
 
+def known_bill_usd(settled_usd: Decimal, held_usd: Decimal) -> Decimal:
+    """Known bills: settled spend minus the part held because the request
+    was written and never answered. A served call with no usable cost is
+    included, at its reservation. Never below zero."""
+    amount = settled_usd - held_usd
+    return amount if amount > 0 else Decimal(0)
+
+
 @dataclass
 class ReviewBudget:
     limits: CallLimits = field(default_factory=CallLimits)
