@@ -3143,8 +3143,8 @@ With today's bodies the critical tier alone does not fit:
 `sweeping-for-security` (17,509) run whole, leaving 2,416, so
 `reviewing-migration-and-data-safety` (22,656) and
 `reviewing-concurrency-and-async` (11,463) are NOT RUN. The smallest other
-lens, `reviewing-test-quality`, is 11,838 characters, so no picked lens could
-fit either. The budget was 60,000 until D1654 grew the tracing lens past it. When that is so, `select_lenses` makes no picker call, the
+lens, `reviewing-performance-and-efficiency`, is 11,449 characters, so no
+picked lens could fit either. The budget was 60,000 until D1654 grew the tracing lens past it. When that is so, `select_lenses` makes no picker call, the
 controller notes say why, and the call goes to diff review instead (D35).
 Every depth runs the same two lenses today. When the picker does run, PR
 text can steer the pick, but only within the closed set of lens names in the
