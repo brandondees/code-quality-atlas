@@ -272,6 +272,22 @@ def _unread(path: Path, raw: Mapping[str, object]) -> frozenset[str]:
     return frozenset(unread)
 
 
+def _reply_object(
+    path: Path, raw: object, label: str, keys: tuple[str, str]
+) -> Mapping[str, object]:
+    """One scripted reply's object, refused when it holds a key outside the
+    reply's two."""
+    if not isinstance(raw, dict):
+        raise LensScriptError(f"lens script {path}: {label} must be an object")
+    unknown = set(raw) - set(keys)
+    if unknown:
+        raise LensScriptError(
+            f"lens script {path}: {label} has keys outside {' and '.join(keys)}: "
+            f"{', '.join(sorted(unknown))}"
+        )
+    return raw
+
+
 def _reassessment(path: Path, raw: object) -> ReassessScript:
     """The scenario's D73 re-assessment reply, validated entry by entry
     with the real re-assessment parser: an entry that breaks the reply's
@@ -279,14 +295,7 @@ def _reassessment(path: Path, raw: object) -> ReassessScript:
     mid-run. The prior-finding labels an entry names are not resolved
     here -- they resolve against the prior findings the run composes --
     only the shape is checked."""
-    if not isinstance(raw, dict):
-        raise LensScriptError(f"lens script {path}: reassessment must be an object")
-    unknown = set(raw) - {"findings", "withdrawn"}
-    if unknown:
-        raise LensScriptError(
-            f"lens script {path}: reassessment has keys outside findings "
-            f"and withdrawn: {', '.join(sorted(unknown))}"
-        )
+    raw = _reply_object(path, raw, "reassessment", ("findings", "withdrawn"))
     return ReassessScript(
         _reassess_findings(path, raw.get("findings", {})),
         _reassess_withdrawn(path, raw.get("withdrawn", {})),
@@ -362,14 +371,7 @@ def _carryforward(path: Path, raw: object) -> CarryScript:
     the reply's shape is refused at load, not discovered as a contract
     refusal mid-run. The reply is controller-level, so the entries are
     not mapped by lens."""
-    if not isinstance(raw, dict):
-        raise LensScriptError(f"lens script {path}: carryforward must be an object")
-    unknown = set(raw) - {"findings", "withdrawn"}
-    if unknown:
-        raise LensScriptError(
-            f"lens script {path}: carryforward has keys outside findings "
-            f"and withdrawn: {', '.join(sorted(unknown))}"
-        )
+    raw = _reply_object(path, raw, "carryforward", ("findings", "withdrawn"))
     findings = raw.get("findings", [])
     withdrawn = raw.get("withdrawn", [])
     if not isinstance(findings, list) or not isinstance(withdrawn, list):
@@ -438,14 +440,7 @@ def _merge(path: Path, raw: object) -> MergeScript:
     against the findings the review being scripted holds -- so the
     parser is called with a reply whose membership check cannot run:
     the shape rules are what loads."""
-    if not isinstance(raw, dict):
-        raise LensScriptError(f"lens script {path}: merge must be an object")
-    unknown = set(raw) - {"clusters", "dispositions"}
-    if unknown:
-        raise LensScriptError(
-            f"lens script {path}: merge has keys outside clusters and "
-            f"dispositions: {', '.join(sorted(unknown))}"
-        )
+    raw = _reply_object(path, raw, "merge", ("clusters", "dispositions"))
     clusters = raw.get("clusters", [])
     dispositions = raw.get("dispositions", [])
     if not isinstance(clusters, list) or not isinstance(dispositions, list):

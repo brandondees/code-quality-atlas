@@ -420,30 +420,17 @@ def _bool_flag(value: bool) -> bool:
     return value
 
 
-def _safety_retention_flag(raw: str | None) -> bool:
-    """Unset is off. Only `true` and `false` (any case) are values."""
+def _env_flag(name: str, raw: str | None, *, unset: bool) -> bool:
+    """The environment flag `name`: blank or unset is `unset`, and only
+    `true` and `false` (any case) are values."""
     if raw is None or raw.strip() == "":
-        return False
+        return unset
     value = raw.strip().lower()
     if value == "true":
         return True
     if value == "false":
         return False
-    raise BudgetRefusedError(
-        f"{ENV_ALLOW_SAFETY_RETENTION} must be true or false, not {raw!r}"
-    )
-
-
-def _require_zdr_flag(raw: str | None) -> bool:
-    """Unset is on. Only `true` and `false` (any case) are values."""
-    if raw is None or raw.strip() == "":
-        return True
-    value = raw.strip().lower()
-    if value == "true":
-        return True
-    if value == "false":
-        return False
-    raise BudgetRefusedError(f"{ENV_REQUIRE_ZDR} must be true or false, not {raw!r}")
+    raise BudgetRefusedError(f"{name} must be true or false, not {raw!r}")
 
 
 def model_route(
@@ -466,7 +453,7 @@ def model_route(
     variable does not keep the requirement on."""
     _bool_flag(allow_safety_retention)
     if require_zdr is None:
-        required = _require_zdr_flag(env.get(ENV_REQUIRE_ZDR))
+        required = _env_flag(ENV_REQUIRE_ZDR, env.get(ENV_REQUIRE_ZDR), unset=True)
     elif isinstance(require_zdr, bool):
         required = require_zdr
     else:
@@ -493,8 +480,8 @@ def model_route(
             if raw_providers is None or raw_providers.strip() == ""
             else _split_providers(raw_providers)
         )
-    allow = allow_safety_retention or _safety_retention_flag(
-        env.get(ENV_ALLOW_SAFETY_RETENTION)
+    allow = allow_safety_retention or _env_flag(
+        ENV_ALLOW_SAFETY_RETENTION, env.get(ENV_ALLOW_SAFETY_RETENTION), unset=False
     )
     return ModelRoute(model_id, slugs, allow, required)
 
