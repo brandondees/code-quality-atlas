@@ -52,7 +52,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import TypedDict, Unpack
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -265,6 +265,17 @@ class InstallationRecord:
             f"model_tier_floor={self.model_tier_floor!r}, "
             f"review_mode_cap={self.review_mode_cap!r})"
         )
+
+
+class _Changes(TypedDict, total=False):
+    """The record fields `InstallationStore._change` may write."""
+
+    daily_cap_usd: Decimal | None
+    consent_acknowledged_at: datetime
+    review_ceiling_usd: Decimal | None
+    review_wall_s: int | None
+    model_tier_floor: str | None
+    review_mode_cap: str | None
 
 
 @dataclass
@@ -523,7 +534,7 @@ class InstallationStore:
             )
         return self._change(ident, model_tier_floor=floor)
 
-    def _change(self, ident: str, **changes: Any) -> InstallationRecord:
+    def _change(self, ident: str, **changes: Unpack[_Changes]) -> InstallationRecord:
         """Write `changes` onto the installation's record, starting from
         a blank one when it has none, and stamp `updated_at`."""
         record = self._write_record(
