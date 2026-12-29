@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from atlas_reviewer.lens_contract import SEVERITIES
+from atlas_reviewer.picker import LENS_NAME
 from atlas_reviewer.redact import redact
 
 # A reference finding is recalled when a candidate finding is on the same
@@ -95,7 +96,6 @@ _BODY_ANCHORED = re.compile(
 _BODY_PATH = re.compile(r"^\*\*`([^`]+)`:\s*(.*?)\*\*\s*$")
 _SECTION = re.compile(r"^###\s+(Blocker|Major|Minor|Nit)\b", re.IGNORECASE)
 _PATH_LINE = re.compile(r"(.+):(\d+)(?:-(\d+))?$")
-_LENS = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _LENS_TICK = re.compile(r"`([a-z0-9]+(?:-[a-z0-9]+)+)`")
 _SUMMARY_CHARS = 240
 _CODERABBIT = "coderabbit-ai-generated"
@@ -537,7 +537,7 @@ def _heading_fields(first: str) -> tuple[str, tuple[str, ...], str] | None:
                 piece.strip().strip("`").rstrip(".")
                 for piece in lens_text.split("(")[0].split("/")
             )
-            if _LENS.fullmatch(part) and part.startswith(_LENS_PREFIX)
+            if LENS_NAME.fullmatch(part) and part.startswith(_LENS_PREFIX)
         )
         inline = after_colon.strip() if sep else ""
         trailing = heading.group(3).strip()

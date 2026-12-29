@@ -302,12 +302,12 @@ def write_snapshot(
     # review_setup_files.
     # An absent file is also removed from `out`, so a rebuild into the
     # same directory never replays a stale copy the manifest calls absent.
-    # D1255: the default-branch CLAUDE.md the guidelines blocks read, at
-    # the fixture root the fixture's `get_file` serves it from by name.
     guidance = (
         # (name in the manifest's `absent`, fixture file, content)
         ("REVIEW.md", "REVIEW.md", review_md),
         ("AGENTS.md", "agents-md.txt", agents_md),
+        # D1255: the default-branch CLAUDE.md the guidelines blocks read, at
+        # the fixture root the fixture's `get_file` serves it from by name.
         ("CLAUDE.md", "CLAUDE.md", claude_md),
     )
     absent: list[str] = []
