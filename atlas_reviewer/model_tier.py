@@ -42,11 +42,12 @@ model answers. Both only raise (`TierScale`).
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from fnmatch import fnmatchcase
+
+from atlas_reviewer.model_ids import MODEL_ID_PATTERN
 
 FAST = "fast"
 STANDARD = "standard"
@@ -64,8 +65,6 @@ TIER_WALL_ENV = {FAST: ENV_FAST_WALL_FACTOR, STRONG: ENV_STRONG_WALL_FACTOR}
 # longest wall (`ATLAS_REVIEW_WALL_MAX_S`) still caps the result.
 MAX_WALL_FACTOR = 10.0
 
-_MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$")
-
 
 def tier_models(env: Mapping[str, str]) -> dict[str, str]:
     """The models the operator set for the fast and strong tiers, by tier
@@ -77,7 +76,7 @@ def tier_models(env: Mapping[str, str]) -> dict[str, str]:
         raw = env.get(name, "").strip()
         if not raw:
             continue
-        if _MODEL_ID.fullmatch(raw) is None:
+        if MODEL_ID_PATTERN.fullmatch(raw) is None:
             raise ValueError(f"{name} is not an OpenRouter model id")
         models[tier] = raw
     return models

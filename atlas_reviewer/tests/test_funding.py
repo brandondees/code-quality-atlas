@@ -7,8 +7,6 @@ from decimal import Decimal
 import pytest
 
 from atlas_reviewer.funding import (
-    _MODEL_ID,
-    _PROVIDER,
     ENV_FUNDING_BYOK,
     ENV_FUNDING_SOURCE,
     ENV_FUNDING_SOURCES,
@@ -28,14 +26,10 @@ from atlas_reviewer.funding import (
 )
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.openrouter import (
-    _MODEL_ID as ROUTE_MODEL_ID,
-)
-from atlas_reviewer.openrouter import (
-    _PROVIDER_SLUG,
-    MODEL_ID,
-)
-from atlas_reviewer.openrouter import (
     ENV_MODEL as ROUTE_MODEL_ENV,
+)
+from atlas_reviewer.openrouter import (
+    MODEL_ID,
 )
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
@@ -349,12 +343,9 @@ def test_a_bad_provider_filter_or_ceiling_is_refused():
     assert loaded[0].key_ceiling_usd == Decimal(10000)
 
 
-def test_the_provider_slug_grammar_matches_the_route_layer():
-    """A slug, a model id, and the model variable the registry accepts
-    are the ones the route layer accepts. Kills a second grammar that
-    drifts from ``openrouter``."""
-    assert _PROVIDER.pattern == _PROVIDER_SLUG.pattern
-    assert _MODEL_ID.pattern == ROUTE_MODEL_ID.pattern
+def test_the_model_variable_matches_the_route_layer():
+    """The model variable the registry reads is the route layer's. The
+    slug and model id patterns are shared through ``model_ids``."""
     assert ENV_MODEL == ROUTE_MODEL_ENV
 
 
