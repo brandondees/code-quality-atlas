@@ -364,6 +364,57 @@ def size_factor(diff_bytes: int) -> Decimal:
     return max(Decimal(1), ratio.quantize(Decimal("0.01"), rounding=ROUND_CEILING))
 
 
+def _scale_ceiling(
+    configured: Decimal | None,
+    repo_ceiling: Decimal | None,
+    usd_factor: Decimal,
+    ceiling_max: Decimal | None,
+) -> tuple[Decimal, bool]:
+    """The review's dollar ceiling and whether scaling raised it. Only the
+    default ceiling scales: one the operator, the repo or the installation
+    set is that party's own figure (D1163, D1177)."""
+    ceiling = resolve_ceiling(configured, repo_ceiling)
+    if repo_ceiling is not None or configured is not None or usd_factor <= 1:
+        return ceiling, False
+    cap = DEFAULT_REPO_CEILING_MAX_USD if ceiling_max is None else ceiling_max
+    scaled = max(ceiling, min(ceiling * usd_factor, cap))
+    return scaled, scaled > ceiling
+
+
+def _review_wall(
+    resolved: Limits,
+    waves: int,
+    *,
+    derived: bool,
+    size: float,
+    tier: float,
+    wall_max_s: float | None,
+    repo_wall_s: float | None,
+    repo_wall_source: str,
+) -> tuple[float, str]:
+    """The review wall in seconds, and the note naming a repo wall that was
+    moved (`""` otherwise). A `derived` wall is the count-derived one raised
+    by the `size` and `tier` factors up to the cap; else it is the explicit one.
+    A `repo_wall_s` then replaces either (D1165)."""
+    cap_s = DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s
+    unscaled = resolved.review_wall_s
+    wall_s = unscaled
+    if derived:
+        unscaled = max(resolved.review_wall_s, resolved.lens_wall_s * waves)
+        wall_s = max(unscaled, min(unscaled * size * tier, cap_s))
+    if repo_wall_s is None:
+        return wall_s, ""
+    # The lens wall is in the bound: an explicit review wall and a cap both
+    # below it would otherwise clamp a usable repo wall under one lens
+    # attempt (review round 2).
+    return clamp_repo_wall(
+        repo_wall_s,
+        resolved.lens_wall_s,
+        max(unscaled, resolved.lens_wall_s, cap_s),
+        repo_wall_source,
+    )
+
+
 def derive_review_wide(
     limits: AgenticLimits,
     planned_lenses: int,
@@ -441,14 +492,10 @@ def derive_review_wide(
     if picker_calls < 0 or picker_usd < 0:
         raise ValueError("the picker's committed spend cannot be negative")
     factor = size_factor(diff_bytes)
-    ceiling = resolve_ceiling(resolved.review_ceiling_usd, repo_ceiling)
-    ceiling_scaled = False
     usd_factor = factor * scale.usd
-    if repo_ceiling is None and resolved.review_ceiling_usd is None and usd_factor > 1:
-        cap = DEFAULT_REPO_CEILING_MAX_USD if ceiling_max is None else ceiling_max
-        scaled = max(ceiling, min(ceiling * usd_factor, cap))
-        ceiling_scaled = scaled > ceiling
-        ceiling = scaled
+    ceiling, ceiling_scaled = _scale_ceiling(
+        resolved.review_ceiling_usd, repo_ceiling, usd_factor, ceiling_max
+    )
     waves = -(-planned_lenses // resolved.pool_size)
     per_lens_calls = resolved.per_lens_calls or DEFAULT_PER_LENS_CALLS
     per_lens_usd = resolved.per_lens_usd or DEFAULT_PER_LENS_USD
@@ -467,29 +514,16 @@ def derive_review_wide(
     raw_reservation = derived_usd if reservation_derived else resolved.reservation_usd
     clamped = raw_reservation > ceiling
     reservation = min(raw_reservation, ceiling)
-    wall_derived = "review_wall_s" not in limits.explicit
-    review_wall_s = resolved.review_wall_s
-    if wall_derived:
-        by_count = max(resolved.review_wall_s, resolved.lens_wall_s * waves)
-        cap_s = DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s
-        by_size = min(by_count * float(factor) * scale.wall, cap_s)
-        review_wall_s = max(by_count, by_size)
-    wall_note = ""
-    if repo_wall_s is not None:
-        unscaled = by_count if wall_derived else resolved.review_wall_s
-        review_wall_s, wall_note = clamp_repo_wall(
-            repo_wall_s,
-            resolved.lens_wall_s,
-            # The lens wall is in the bound: an explicit review wall and a
-            # cap both below it would otherwise clamp a usable repo wall
-            # under one lens attempt (review round 2).
-            max(
-                unscaled,
-                resolved.lens_wall_s,
-                DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s,
-            ),
-            repo_wall_source,
-        )
+    review_wall_s, wall_note = _review_wall(
+        resolved,
+        waves,
+        derived="review_wall_s" not in limits.explicit,
+        size=float(factor),
+        tier=scale.wall,
+        wall_max_s=wall_max_s,
+        repo_wall_s=repo_wall_s,
+        repo_wall_source=repo_wall_source,
+    )
     derived = replace(
         resolved,
         max_calls=max_calls,
