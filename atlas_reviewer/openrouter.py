@@ -195,6 +195,7 @@ from atlas_reviewer.completions import (
 )
 from atlas_reviewer.http import HttpResponse, Transport, answered, safe_url
 from atlas_reviewer.lens_loop import ReasoningSetting
+from atlas_reviewer.model_ids import MODEL_ID_PATTERN, PROVIDER_SLUG_PATTERN
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
     KEY_OUT_OF_CREDIT,
@@ -247,8 +248,6 @@ PINNED_PROVIDERS = (
 # that list, at Sonnet's rates, it was also the cheapest (read $0.10,
 # write $2.50 per million against $0.11/$2.75).
 ANTHROPIC_PINNED_PROVIDERS = ("google-vertex/global",)
-_MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$")
-_PROVIDER_SLUG = re.compile(r"^[a-z0-9][a-z0-9._+-]*(?:/[a-z0-9][a-z0-9._+-]*)*$")
 # The statuses that refuse the key itself (D92, as its fix round 3
 # settles the mapping): credit exhausted and the authentication refusal.
 # A 403 is NOT here: OpenRouter also returns it for a request whose input
@@ -379,7 +378,7 @@ class SelectedEndpoints:
 
 def _model_id(raw: str) -> str:
     model = raw.strip()
-    if _MODEL_ID.fullmatch(model) is None:
+    if MODEL_ID_PATTERN.fullmatch(model) is None:
         raise BudgetRefusedError(
             f"refusing inference: {model!r} is not an OpenRouter model id"
         )
@@ -394,7 +393,7 @@ def _provider_slugs(slugs: Sequence[str]) -> tuple[str, ...]:
     cleaned: list[str] = []
     for slug in slugs:
         text = slug.strip()
-        if _PROVIDER_SLUG.fullmatch(text) is None:
+        if PROVIDER_SLUG_PATTERN.fullmatch(text) is None:
             raise BudgetRefusedError(
                 f"refusing inference: {slug!r} is not a provider slug"
             )
