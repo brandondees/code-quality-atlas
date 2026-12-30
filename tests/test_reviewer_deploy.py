@@ -1389,6 +1389,27 @@ def test_workflow_keeps_the_failed_release_between_runs() -> None:
     assert "permissions" not in wf["jobs"]["deploy"]
 
 
+# The only triggers whose runs may save a cache for main unless the workflow
+# asks for more ("Cache access for low-trust workflow triggers" in GitHub's
+# dependency caching reference). The save is refused with a warning alone.
+SAVES_CACHES_BY_DEFAULT = {
+    "push",
+    "schedule",
+    "workflow_dispatch",
+    "repository_dispatch",
+    "delete",
+    "registry_package",
+    "page_build",
+}
+
+
+def test_workflow_can_save_the_failed_release_on_every_trigger() -> None:
+    wf = _workflow()
+    # The deploy after a merge is a workflow_run, the case #1657 is about.
+    assert set(wf[True]) - SAVES_CACHES_BY_DEFAULT == {"workflow_run"}
+    assert wf["jobs"]["deploy"].get("cache-mode") == "write"
+
+
 def test_workflow_deploys_only_commits_on_main() -> None:
     steps = _workflow()["jobs"]["deploy"]["steps"]
     choose = next(s for s in steps if s.get("name") == "Choose the commit")["run"]
