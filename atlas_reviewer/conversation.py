@@ -23,7 +23,7 @@ This module also builds the reviewed repo's coding-guidelines blocks
 `CLAUDE.md` and `REVIEW.md`, one untrusted block each, by the same
 assembly rules — fenced, budgeted, their omissions named — but never cut:
 each goes in whole or is reported not run (#1054). `guidelines_blocks` is
-their builder; `guidelines_block` builds the `AGENTS.md` block alone.
+their builder.
 """
 
 from __future__ import annotations
@@ -587,13 +587,44 @@ def guidelines_blocks(
     scrub: Callable[[str], str],
     room: int | None,
 ) -> tuple[tuple[UntrustedBlock, ...], tuple[Omission, ...]]:
-    """Every guideline file the repo's default branch carries, one fenced
-    block each, in `GUIDELINE_FILES` order (D1255). The default branch is
-    resolved once; each file then follows `guidelines_block`'s rules --
-    absent is no block and no omission, never cut, left out whole and
-    named when the room left cannot hold it -- with each block spending
-    the room the earlier ones left. A CLAUDE.md byte-identical to the
-    AGENTS.md already delivered (a mirror) is not delivered twice."""
+    """Every guideline file the repo's default branch carries
+    (`GUIDELINE_FILES`, D1255), one fenced context block each, in that
+    order, for the agentic first turn (config slice S6, D81 Q8).
+
+    Read source: the repo's **default branch**, never the PR head and
+    never the merge-base. The content tells the lenses how the repo wants
+    its code reviewed, and a same-repo or stacked PR controls both its own
+    head and its merge-base, so a read from either would let a PR carry
+    instructions into its own review; the default branch changes only
+    through reviewed merges -- the read-source rule D84 recorded for the
+    post settings and #756 for admission, applied to the block's content
+    rather than a setting's value (D87). The branch is resolved once.
+
+    The content is repository data, sent as repository content is
+    (`RepoText`, D33) and fenced as untrusted by the review's one nonce
+    fence (D65) like every other block (D52/D67/D73's assembly); it never
+    reaches trusted controller text, and the fence's nonce replacement
+    keeps a content-borne closing tag from ending the element.
+
+    `room` is the characters of the model's input room the context blocks
+    still hold after the conversation, CI-evidence and delta-highlight
+    blocks are spent (the first turn's budget order), so all of them
+    together cannot exceed the fit; each block spends the room the earlier
+    ones left. None: the model names no input room, so every block goes in
+    whole and the per-call token check stays the only bound. A block is
+    never cut (#1054): when its bytes exceed the room left, or that room
+    is under the fit gate, it is left out whole and named, the CI block's
+    rule. A CLAUDE.md byte-identical to the AGENTS.md already delivered
+    (a mirror) is not delivered twice.
+
+    A file the default branch does not carry is the ordinary unconfigured
+    repo: no block and no omission -- the absence of optional content is
+    not a gap (the reasoning D74 recorded for a missing round log; naming
+    it would hold every first review at COMMENT, D42). What is named is
+    everything else: a default branch that cannot be resolved, a fetch
+    that failed, a file over the read bound, and a block the room cannot
+    hold. Error text is quoted data; the guideline content itself is never
+    echoed into an omission."""
     branch, omissions = _default_branch(repo, github, scrub, ", ".join(GUIDELINE_FILES))
     if branch is None:
         return (), omissions
@@ -619,56 +650,6 @@ def guidelines_blocks(
         if fit is not None:
             left = fit - len(block.content.text.encode("utf-8"))
     return tuple(blocks), tuple(notes)
-
-
-def guidelines_block(
-    repo: str,
-    github: GuidelineSource,
-    scrub: Callable[[str], str],
-    room: int | None,
-) -> tuple[UntrustedBlock | None, tuple[Omission, ...]]:
-    """The reviewed repo's `AGENTS.md` as one fenced context block for the
-    agentic first turn (config slice S6, D81 Q8).
-
-    Read source: the repo's **default branch**, never the PR head and
-    never the merge-base. The content tells the lenses how the repo wants
-    its code reviewed, and a same-repo or stacked PR controls both its own
-    head and its merge-base, so a read from either would let a PR carry
-    instructions into its own review; the default branch changes only
-    through reviewed merges -- the read-source rule D84 recorded for the
-    post settings and #756 for admission, applied to the block's content
-    rather than a setting's value (D87).
-
-    The content is repository data, sent as repository content is
-    (`RepoText`, D33) and fenced as untrusted by the review's one nonce
-    fence (D65) like every other block (D52/D67/D73's assembly); it never
-    reaches trusted controller text, and the fence's nonce replacement
-    keeps a content-borne closing tag from ending the element.
-
-    `room` is the characters of the model's input room the context blocks
-    still hold after the conversation, CI-evidence and delta-highlight
-    blocks are spent (the first turn's budget order), so all four together
-    cannot exceed the fit. None: the model names no input room, so the
-    block goes in whole and the per-call token check stays the only
-    bound. The block is never cut (#1054): when its bytes exceed `room`,
-    or `room` is under the fit gate, it is left out whole and named, the
-    CI block's rule.
-
-    A repo whose default branch carries no `AGENTS.md` is the ordinary
-    unconfigured repo: no block and no omission -- the absence of optional
-    content is not a gap (the reasoning D74 recorded for a missing round
-    log; naming it would hold every first review at COMMENT, D42). What
-    is named is everything else: a default branch that cannot be resolved,
-    a fetch that failed, a file over the read bound, and a block the
-    room cannot hold. Error text is quoted data; the guideline
-    content itself is never echoed into an omission."""
-    branch, omissions = _default_branch(repo, github, scrub, AGENTS_MD)
-    if branch is None:
-        return None, omissions
-    raw, omissions = _fetch_file(repo, github, scrub, branch, AGENTS_MD)
-    if raw is None:
-        return None, omissions
-    return _file_block(AGENTS_MD, raw, room)
 
 
 def _file_block(

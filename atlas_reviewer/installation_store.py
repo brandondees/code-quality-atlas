@@ -933,8 +933,8 @@ def _decode(ident: str, payload: object) -> InstallationRecord:
     ):
         raise _corrupt(ident)
     cap = _decode_cap(payload["daily_cap_usd"])
-    consent = _decode_time(payload["consent_acknowledged_at"], ident, "consent")
-    updated = _decode_time(payload["updated_at"], ident, "updated_at")
+    consent = _decode_time(payload["consent_acknowledged_at"], ident)
+    updated = _decode_time(payload["updated_at"], ident)
     if updated is None:
         # updated_at is written on every record; its absence is corruption.
         raise _corrupt(ident)
@@ -991,7 +991,7 @@ def _decode_wall(raw: object) -> int | None:
     return raw
 
 
-def _decode_time(raw: object, ident: str, what: str) -> datetime | None:
+def _decode_time(raw: object, ident: str) -> datetime | None:
     if raw is None:
         return None
     if not isinstance(raw, str):

@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 from atlas_reviewer import cli, snapshot
-from atlas_reviewer.conversation import guidelines_block
+from atlas_reviewer.conversation import guidelines_blocks
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.history_source import fixture_history
@@ -763,10 +763,10 @@ def test_snapshot_build_tolerates_a_repo_without_the_guidance_files(
     assert (proposals, notes) == ((), ())
     spec, spec_notes = cli._setup_commands(replay, PrEvent(spec_repo, 9, head))
     assert spec is None and spec_notes == ()
-    block, block_notes = guidelines_block(
+    blocks, block_notes = guidelines_blocks(
         spec_repo, replay, scrub=lambda s: s, room=None
     )
-    assert block is None and block_notes == ()
+    assert blocks == () and block_notes == ()
 
 
 def test_snapshot_build_still_aborts_when_the_guidance_read_fails_otherwise(
