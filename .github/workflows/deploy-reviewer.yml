@@ -60,6 +60,12 @@ jobs:
           github.event.workflow_run.event == 'push' &&
           github.event.workflow_run.head_repository.full_name == github.repository))))
     runs-on: ubuntu-24.04
+    # GitHub lets a `workflow_run` run read the default branch's caches but
+    # not save one unless the job asks for it, and the refused save is only a
+    # warning: the record of a failed release (the last step) was lost on the
+    # deploys that follow a merge (#1657). Safe to ask for here: this job
+    # runs only commits that are on main.
+    cache-mode: write
     # Up to 30 min for a hand-started release, 40 for reviews, 35 for the
     # service's own wait-idle, plus two builds.
     timeout-minutes: 150
@@ -134,7 +140,8 @@ jobs:
 
       # The commits of the releases that failed, so that the next hourly
       # run does not deploy them again (#1340). A cache entry needs no extra
-      # permission, and a run on main reads only entries saved on main.
+      # token permission (only `cache-mode` above), and a run on main reads
+      # only entries saved on main.
       # Losing it costs one more try each. An entry is never overwritten: each
       # save has a key of its own, no entry has this run's key yet, and so
       # the prefix in restore-keys finds the one saved last.

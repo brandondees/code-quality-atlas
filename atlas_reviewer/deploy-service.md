@@ -375,8 +375,9 @@ catch-up, and by hand from the Actions tab. It runs
   manual run tries the failed one once more, for a failure that was not
   the commit's own (a builder outage, a missing secret). A rollback made
   only because Fly could not be read does not count as a failure. The
-  workflow keeps the failed commit in the Actions cache; if GitHub drops
-  the entry, the release is tried once more. Once a run sees that release
+  workflow keeps the failed commit in the Actions cache (the job's
+  `cache-mode: write` lets the runs that follow a merge save it too); if
+  GitHub drops the entry, the release is tried once more. Once a run sees that release
   live and healthy on both apps, it clears the entry, so a later revert to
   it is deployed as usual.
 - waits out a release still in progress on either app (a hand deploy),
