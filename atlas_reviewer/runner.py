@@ -2074,6 +2074,22 @@ def _scrub_bytes(raw: bytes, scrub: Callable[[str], str]) -> bytes:
     return scrub(text).encode("utf-8", "surrogateescape")
 
 
+def run_joined(threads: Sequence[threading.Thread]) -> None:
+    """Start every thread and join them all. A start that raised must not
+    leave its started siblings running past this call: the caller's
+    bookkeeping (review lock, telemetry sink) moves on when it returns, so
+    whatever started is joined here first -- its Sprite destroyed with the
+    rest -- before the error propagates."""
+    started: list[threading.Thread] = []
+    try:
+        for thread in threads:
+            thread.start()
+            started.append(thread)
+    finally:
+        for thread in started:
+            thread.join()
+
+
 def probe_concurrently(
     api: SpritesApi,
     ledger: RunnerLedger,
@@ -2115,20 +2131,7 @@ def probe_concurrently(
         )
         for index, name in enumerate(names)
     ]
-    started: list[threading.Thread] = []
-    try:
-        for thread in threads:
-            thread.start()
-            started.append(thread)
-    finally:
-        # A start that raised must not leave its started siblings running
-        # past this call: the caller's bookkeeping moves on when it
-        # returns, so whatever started is joined here first -- its
-        # Sprite destroyed with the rest -- before the error propagates.
-        for thread in started:
-            thread.join()
-    for thread in threads:
-        thread.join()
+    run_joined(threads)
     if failures:
         # Thread-completion order is arbitrary, so the one error raised is
         # the lowest-index runner's, and a note names the siblings that

@@ -101,6 +101,7 @@ from atlas_reviewer.runner import (
     probe_runner,
     probe_script,
     run_disposable,
+    run_joined,
     run_session,
     runner_name,
     strip_start,
@@ -5117,6 +5118,22 @@ def test_the_probe_recovers_a_truncated_upload_payload():
         "ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
     )
     assert outcome.report.status is RunnerStatus.COMPLETED
+
+
+def test_run_joined_joins_the_started_threads_when_a_later_start_raises():
+    finished: list[str] = []
+
+    class Refused(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    def slow() -> None:
+        time.sleep(0.05)
+        finished.append("first")
+
+    with pytest.raises(RuntimeError, match="new thread"):
+        run_joined([threading.Thread(target=slow), Refused()])
+    assert finished == ["first"]
 
 
 def test_probes_run_concurrently_and_every_sprite_is_destroyed():
