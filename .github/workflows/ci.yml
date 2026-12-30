@@ -116,7 +116,9 @@ jobs:
   # pip-audit/pip-licenses, and the checksum-verified upstream shellcheck
   # and actionlint tarballs below -- the apt-pin breakage those two
   # replaced was itself caused by coupling to a runner OS archive), so an
-  # image refresh changes the VM, not what the gates enforce.
+  # image refresh changes the VM, not what the gates enforce. The exception
+  # is `reviewer-queue-postgres`: it tests against the Postgres its image
+  # ships, so it names a dated image and checks the server's major version.
   #
   # Nothing below is arch-specific either way: the only steps that fetch a
   # prebuilt binary are `shellcheck` and `actionlint` in the `lint` job,
@@ -1385,7 +1387,8 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       needs.changes.outputs.reviewer == 'true' ||
       needs.changes.outputs.requirements == 'true')
-    runs-on: ubuntu-latest
+    # Dated, not `ubuntu-latest`: 24.04 ships Postgres 16, 26.04 ships 18.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1398,17 +1401,24 @@ jobs:
           cache: 'pip'
       - run: pip install --require-hashes --ignore-installed -r requirements.txt
       - name: Start the runner's own Postgres 16
-        # The ubuntu-latest image ships PostgreSQL 16, installed and switched
+        # The ubuntu-24.04 image ships PostgreSQL 16, installed and switched
         # off. It replaces a `postgres` service container, whose image pull
         # failed this job before any test ran: Docker Hub answered 429, and
         # Amazon ECR Public "Data limit exceeded". The role is a superuser, as
-        # the container's POSTGRES_USER was.
+        # the container's POSTGRES_USER was. The version check stops a changed
+        # image from moving these tests to another major version unnoticed.
         run: |
           sudo systemctl start postgresql.service
           timeout 60 sh -c 'until pg_isready -q -h 127.0.0.1 -p 5432; do sleep 1; done'
           sudo -u postgres psql -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE atlas LOGIN SUPERUSER PASSWORD 'atlas'" \
             -c "CREATE DATABASE atlas OWNER atlas"
+          version=$(sudo -u postgres psql -v ON_ERROR_STOP=1 -tAc "SHOW server_version")
+          echo "PostgreSQL $version"
+          case "$version" in
+            16.*) ;;
+            *) echo "::error::expected PostgreSQL 16, found $version"; exit 1 ;;
+          esac
       - name: reviewer queue tests on Postgres
         env:
           ATLAS_TEST_DATABASE_URL: postgresql://atlas:atlas@127.0.0.1:5432/atlas
