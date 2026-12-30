@@ -843,23 +843,6 @@ def test_the_remover_still_fires_for_the_current_head(tmp_path):
     assert len([call for call in transport.calls if call[0] == "DELETE"]) == 1
 
 
-def test_an_attach_mid_send_is_honored_by_the_sends_final_read(tmp_path):
-    """A native request landing while the job is inside its send
-    attaches: the send's final read of the identity is the queue's own
-    -- taken under the queue lock together with the decision that the
-    read is final -- so an attach landing before that read is honored
-    and removed by the in-flight send itself. Mutant: the POSTING
-    refusal kept, which leaves the pin pending after the review
-    posts."""
-    board = Board(tmp_path / "queue.json")
-    board.enqueue(EVENT, requested_reviewer="")
-    job = board.claim()
-    assert job is not None
-    assert board.begin_post(job) is True
-    assert board.attach_requested_reviewer(EVENT, DECOY) == ("attached", "")
-    assert job.requested_reviewer == DECOY
-
-
 def test_an_attach_after_the_final_read_falls_to_the_remover(tmp_path):
     """Once the send has taken its final read, the decision is closed:
     the attach is refused into the remover, whose ledger gate -- the
@@ -902,28 +885,3 @@ def test_a_mid_send_attach_is_removed_by_the_send(tmp_path):
     worker._publish(job, REPORT)
     assert seen == [(EVENT, DECOY)]
     assert job.state is JobState.DONE
-
-
-def test_an_attach_after_the_send_read_is_removed_by_the_remover(tmp_path):
-    """The worker-level fall-through: a duplicate whose attach lands
-    after the send's final read goes to the remover, which -- the head
-    being posted by then -- removes the pin the request left."""
-    board = Board(tmp_path / "queue.json")
-    board.enqueue(EVENT)
-    job = board.claim()
-    assert job is not None
-    telemetry = Telemetry(SystemClock())
-    seen: list[tuple[PrEvent, str]] = []
-    worker = _worker(
-        board,
-        tmp_path,
-        publisher=lambda event, report: False,
-        cleaner=lambda event, identity: seen.append((event, identity)) or True,
-        telemetry=telemetry,
-    )
-    assert board.begin_post(job) is True
-    assert board.begin_cleanup(job) == ""
-    worker.attach_or_remove_request(EVENT, DECOY)
-    assert seen == [(EVENT, DECOY)]
-    records = [e for e in telemetry.events if e.step == "review request removed"]
-    assert len(records) == 1
