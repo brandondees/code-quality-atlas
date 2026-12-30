@@ -1843,28 +1843,9 @@ def _live_probe_argv(rows: Path, fixture: Path, tmp_path: Path) -> list[str]:
     ]
 
 
-def test_a_probe_judge_needing_more_calls_than_a_review_completes(
-    tmp_path, monkeypatch
-):
-    """The probe's judge and verify step are not reviews: each carries its
-    own budget, sized to the calls its inputs need -- the judge one call
-    per generated comment each dataset version with rows for the PR
-    grades -- so a probe whose judge makes more calls than a review's
-    per-review cap allows completes and writes its report. Fails on
-    revert, where the providers kept the review's default limits: the
-    judge's next call past that cap is refused, the probe exits at the
-    boundary, and no report is written."""
-    from atlas_reviewer.openrouter import MODEL_ID, OpenRouterProvider
-    from atlas_reviewer.tests.test_openrouter import (
-        OpenRouterFake,
-        catalog,
-        completion,
-        key_status,
-        reply,
-        zdr_payload,
-    )
-
-    rows, fixture = _live_probe_fixture(tmp_path)
+def _stub_review_with_five_findings(monkeypatch, tmp_path: Path) -> None:
+    """Stand in for the probe's review: it writes a run file carrying five
+    verified findings on the fixture's ``calc.py`` and succeeds."""
     run_file = tmp_path / "probe" / "run.json"
     findings = [
         {
@@ -1888,15 +1869,45 @@ def test_a_probe_judge_needing_more_calls_than_a_review_completes(
 
     monkeypatch.setattr(cli, "_probe_review", review)
 
+
+def _judge_routes() -> tuple[str, dict, dict]:
+    """The judge model's id and catalog entry, and one ZDR list serving both
+    providers' routes: the judge's named model and the verify step's default."""
+    from atlas_reviewer.tests.test_openrouter import catalog, zdr_payload
+
     judge_id = "fixture/judge-model"
     judge_catalog = catalog()
     judge_catalog["data"]["id"] = judge_id
-    # One ZDR list serving both providers' routes: the judge's named
-    # model and the verify step's default.
     zdr = {
         "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
         + zdr_payload()["data"],
     }
+    return judge_id, judge_catalog, zdr
+
+
+def test_a_probe_judge_needing_more_calls_than_a_review_completes(
+    tmp_path, monkeypatch
+):
+    """The probe's judge and verify step are not reviews: each carries its
+    own budget, sized to the calls its inputs need -- the judge one call
+    per generated comment each dataset version with rows for the PR
+    grades -- so a probe whose judge makes more calls than a review's
+    per-review cap allows completes and writes its report. Fails on
+    revert, where the providers kept the review's default limits: the
+    judge's next call past that cap is refused, the probe exits at the
+    boundary, and no report is written."""
+    from atlas_reviewer.openrouter import MODEL_ID, OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import (
+        OpenRouterFake,
+        completion,
+        key_status,
+        reply,
+    )
+
+    rows, fixture = _live_probe_fixture(tmp_path)
+    _stub_review_with_five_findings(monkeypatch, tmp_path)
+
+    judge_id, judge_catalog, zdr = _judge_routes()
     fake = OpenRouterFake(
         # The chat list is shared and popped in order: the judge's
         # replies first, then the verify step's, then spares.
@@ -2012,43 +2023,14 @@ def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
     ceiling: the probe runs on and spends."""
     from atlas_reviewer.tests.test_openrouter import (
         OpenRouterFake,
-        catalog,
         key_status,
         reply,
-        zdr_payload,
     )
 
     rows, fixture = _live_probe_fixture(tmp_path)
-    run_file = tmp_path / "probe" / "run.json"
-    findings = [
-        {
-            "path": "calc.py",
-            "quote": f"generated comment {number} about the rounding",
-            "severity": "major",
-            "verified": True,
-            "line": 3,
-            "end_line": 3,
-        }
-        for number in range(5)
-    ]
+    _stub_review_with_five_findings(monkeypatch, tmp_path)
 
-    def review(args, run, fixture_path):
-        run_file.parent.mkdir(parents=True, exist_ok=True)
-        run_file.write_text(
-            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
-            encoding="utf-8",
-        )
-        return cli.EXIT_OK
-
-    monkeypatch.setattr(cli, "_probe_review", review)
-
-    judge_id = "fixture/judge-model"
-    judge_catalog = catalog()
-    judge_catalog["data"]["id"] = judge_id
-    zdr = {
-        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
-        + zdr_payload()["data"],
-    }
+    judge_id, judge_catalog, zdr = _judge_routes()
     fake = OpenRouterFake(
         key=reply(key_status(limit=20, remaining=20)),
         catalogs={judge_id: reply(judge_catalog)},
@@ -2111,30 +2093,13 @@ def _ceiling_probe_world(tmp_path):
     from atlas_reviewer.openrouter import OpenRouterProvider
     from atlas_reviewer.tests.test_openrouter import (
         OpenRouterFake,
-        catalog,
         completion,
         key_status,
         reply,
-        zdr_payload,
     )
 
     rows, fixture = _live_probe_fixture(tmp_path)
-    judge_id = "fixture/judge-model"
-    judge_catalog = catalog()
-    judge_catalog["data"]["id"] = judge_id
-    # The judge pins temperature and top_p (#1147), so its endpoints list them.
-    judge_params = zdr_payload(
-        model=judge_id,
-        parameters=[
-            "reasoning",
-            "include_reasoning",
-            "max_tokens",
-            "tools",
-            "temperature",
-            "top_p",
-        ],
-    )["data"]
-    zdr = {"data": judge_params + zdr_payload()["data"]}
+    judge_id, judge_catalog, zdr = _judge_routes()
     fake = OpenRouterFake(
         *[reply(completion(model=judge_id)) for _ in range(5)],
         reply(completion()),
@@ -2189,27 +2154,7 @@ def test_a_cheap_probe_fits_a_small_ceiling_and_prints_its_figures(
     spend it observed. Fails on revert of the sizing, where the five judge
     calls reserve the default cap and the plan is refused over $0.50."""
     rows, fixture, _fake, factory = _ceiling_probe_world(tmp_path)
-    run_file = tmp_path / "probe" / "run.json"
-    findings = [
-        {
-            "path": "calc.py",
-            "quote": f"generated comment {number} about the rounding",
-            "severity": "major",
-            "verified": True,
-            "line": 3,
-            "end_line": 3,
-        }
-        for number in range(5)
-    ]
-
-    def review(args, run, fixture_path):
-        run_file.parent.mkdir(parents=True, exist_ok=True)
-        run_file.write_text(
-            json.dumps({**_RUN_FILE_BODY, "findings": findings}), encoding="utf-8"
-        )
-        return cli.EXIT_OK
-
-    monkeypatch.setattr(cli, "_probe_review", review)
+    _stub_review_with_five_findings(monkeypatch, tmp_path)
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         [*_live_probe_argv(rows, fixture, tmp_path), "--probe-ceiling-usd", "0.50"],
@@ -2375,44 +2320,15 @@ def test_a_judges_spend_past_its_plan_degrades_the_verify_step(tmp_path, monkeyp
     from atlas_reviewer.openrouter import OpenRouterProvider
     from atlas_reviewer.tests.test_openrouter import (
         OpenRouterFake,
-        catalog,
         completion,
         key_status,
         reply,
-        zdr_payload,
     )
 
     rows, fixture = _live_probe_fixture(tmp_path)
-    run_file = tmp_path / "probe" / "run.json"
-    findings = [
-        {
-            "path": "calc.py",
-            "quote": f"generated comment {number} about the rounding",
-            "severity": "major",
-            "verified": True,
-            "line": 3,
-            "end_line": 3,
-        }
-        for number in range(5)
-    ]
+    _stub_review_with_five_findings(monkeypatch, tmp_path)
 
-    def review(args, run, fixture_path):
-        run_file.parent.mkdir(parents=True, exist_ok=True)
-        run_file.write_text(
-            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
-            encoding="utf-8",
-        )
-        return cli.EXIT_OK
-
-    monkeypatch.setattr(cli, "_probe_review", review)
-
-    judge_id = "fixture/judge-model"
-    judge_catalog = catalog()
-    judge_catalog["data"]["id"] = judge_id
-    zdr = {
-        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
-        + zdr_payload()["data"],
-    }
+    judge_id, judge_catalog, zdr = _judge_routes()
     # The judge's last reply settles a reported cost just under the
     # ceiling, far above its reservation: the budget's own tripwire
     # moves the committed spend there, and the verify step's cap is what
@@ -2476,44 +2392,15 @@ def test_a_verify_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     from atlas_reviewer.ports import BoundaryError
     from atlas_reviewer.tests.test_openrouter import (
         OpenRouterFake,
-        catalog,
         completion,
         key_status,
         reply,
-        zdr_payload,
     )
 
     rows, fixture = _live_probe_fixture(tmp_path)
-    run_file = tmp_path / "probe" / "run.json"
-    findings = [
-        {
-            "path": "calc.py",
-            "quote": f"generated comment {number} about the rounding",
-            "severity": "major",
-            "verified": True,
-            "line": 3,
-            "end_line": 3,
-        }
-        for number in range(5)
-    ]
+    _stub_review_with_five_findings(monkeypatch, tmp_path)
 
-    def review(args, run, fixture_path):
-        run_file.parent.mkdir(parents=True, exist_ok=True)
-        run_file.write_text(
-            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
-            encoding="utf-8",
-        )
-        return cli.EXIT_OK
-
-    monkeypatch.setattr(cli, "_probe_review", review)
-
-    judge_id = "fixture/judge-model"
-    judge_catalog = catalog()
-    judge_catalog["data"]["id"] = judge_id
-    zdr = {
-        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
-        + zdr_payload()["data"],
-    }
+    judge_id, judge_catalog, zdr = _judge_routes()
     # The judge's settled spend sits just under the ceiling, so the
     # verify step's cap is what is left: enough for one attempt, not for
     # the retry a timed-out attempt's held reservation would need (a
@@ -2585,44 +2472,15 @@ def test_the_verify_plan_is_priced_with_the_run_s_own_nonce(tmp_path, monkeypatc
     from atlas_reviewer.openrouter import OpenRouterProvider
     from atlas_reviewer.tests.test_openrouter import (
         OpenRouterFake,
-        catalog,
         completion,
         key_status,
         reply,
-        zdr_payload,
     )
 
     rows, fixture = _live_probe_fixture(tmp_path)
-    run_file = tmp_path / "probe" / "run.json"
-    findings = [
-        {
-            "path": "calc.py",
-            "quote": f"generated comment {number} about the rounding",
-            "severity": "major",
-            "verified": True,
-            "line": 3,
-            "end_line": 3,
-        }
-        for number in range(5)
-    ]
+    _stub_review_with_five_findings(monkeypatch, tmp_path)
 
-    def review(args, run, fixture_path):
-        run_file.parent.mkdir(parents=True, exist_ok=True)
-        run_file.write_text(
-            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
-            encoding="utf-8",
-        )
-        return cli.EXIT_OK
-
-    monkeypatch.setattr(cli, "_probe_review", review)
-
-    judge_id = "fixture/judge-model"
-    judge_catalog = catalog()
-    judge_catalog["data"]["id"] = judge_id
-    zdr = {
-        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
-        + zdr_payload()["data"],
-    }
+    judge_id, judge_catalog, zdr = _judge_routes()
     fake = OpenRouterFake(
         *[reply(completion(model=judge_id)) for _ in range(5)],
         reply(completion()),
@@ -2674,44 +2532,15 @@ def test_a_judge_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     from atlas_reviewer.openrouter import OpenRouterProvider
     from atlas_reviewer.tests.test_openrouter import (
         OpenRouterFake,
-        catalog,
         completion,
         key_status,
         reply,
-        zdr_payload,
     )
 
     rows, fixture = _live_probe_fixture(tmp_path)
-    run_file = tmp_path / "probe" / "run.json"
-    findings = [
-        {
-            "path": "calc.py",
-            "quote": f"generated comment {number} about the rounding",
-            "severity": "major",
-            "verified": True,
-            "line": 3,
-            "end_line": 3,
-        }
-        for number in range(5)
-    ]
+    _stub_review_with_five_findings(monkeypatch, tmp_path)
 
-    def review(args, run, fixture_path):
-        run_file.parent.mkdir(parents=True, exist_ok=True)
-        run_file.write_text(
-            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
-            encoding="utf-8",
-        )
-        return cli.EXIT_OK
-
-    monkeypatch.setattr(cli, "_probe_review", review)
-
-    judge_id = "fixture/judge-model"
-    judge_catalog = catalog()
-    judge_catalog["data"]["id"] = judge_id
-    zdr = {
-        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
-        + zdr_payload()["data"],
-    }
+    judge_id, judge_catalog, zdr = _judge_routes()
     fake = OpenRouterFake(
         reply({}, status=400),
         reply(completion()),
