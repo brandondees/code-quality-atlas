@@ -378,6 +378,26 @@ def test_a_resolution_whose_evidence_partially_matches_is_refused():
     assert result.unanchored == (("P1", prior[0][1]),)
 
 
+def test_a_label_resolved_twice_is_judged_on_its_first_proposal():
+    prior = [_prior("P1", "rounds early")]
+    result = apply_carry(
+        prior,
+        [],
+        [],
+        [
+            ("P1", "first", "return sum(xs)"),
+            ("P1", "second", "unrelated_line()"),
+            ("P9", "no such finding", "return sum(xs)"),
+        ],
+        frozenset({"calc.py"}),
+        _removed((2, "    return sum(xs)")),
+        tolerance=3,
+    )
+    # Mutant: a later proposal replacing the first would refuse this one.
+    assert result.resolved == (("P1", "first", prior[0][1]),)
+    assert result.notes == ("P9: the resolution named no prior finding",)
+
+
 def test_a_resolution_off_the_delta_is_recorded_as_a_proposal():
     prior = [_prior("P1", "rounds early", path="docs/notes.md")]
     result = apply_carry(

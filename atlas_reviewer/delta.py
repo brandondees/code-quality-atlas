@@ -1378,91 +1378,91 @@ def apply_carry(
             "revises label; they are not carried -- new findings on the "
             "delta are the lenses' work"
         )
-    withdrawn_labels = {label for label, _reason, _evidence in withdrawn}
+    proposals: dict[str, tuple[str, str]] = {}
+    for label, reason, evidence in withdrawn:
+        proposals.setdefault(label, (reason, evidence))
     for identifier, finding in prior:
         if identifier in restated:
-            replacement = restated[identifier]
-            if _weakens(replacement.finding, finding):
-                # A re-statement may re-anchor and revise wording, but it
-                # cannot lower the recorded severity, or trade the
-                # defect-introduced shape for one that leaves the
-                # verdict-setting set, on model say-so -- the D73
-                # re-assessment path's own rule (round-3 review of #748,
-                # Major C): the composed finding carries the recorded
-                # severity, valence and attribution with the re-anchored
-                # location, evidence and wording, and the proposed
-                # weakening is named. Mutant: the guard dropped -- a
-                # carried Blocker restated as a nit flips the verdict to
-                # approve.
-                composed = replace(
-                    replacement.finding,
-                    severity=finding.severity,
-                    valence=finding.valence,
-                    attribution=finding.attribution,
-                )
-                carried.append(
-                    (
-                        identifier,
-                        CheckedFinding(
-                            composed,
-                            replacement.source,
-                            drift=replacement.drift,
-                        ),
-                    )
-                )
-                notes.append(
-                    f"{identifier}: a re-statement proposed "
-                    f"{_weakened_as(finding, replacement.finding)}; the "
-                    "recorded severity and shape stand"
-                )
-            else:
-                carried.append((identifier, replacement))
+            replacement, note = _composed_restatement(restated[identifier], finding)
+            carried.append((identifier, replacement))
+            if note:
+                notes.append(f"{identifier}: {note}")
             continue
-        if identifier in withdrawn_labels:
-            proposal = next(
-                (label, reason, evidence)
-                for label, reason, evidence in withdrawn
-                if label == identifier
+        if identifier in proposals:
+            reason, evidence = proposals[identifier]
+            refusal = _resolution_refusal(
+                finding,
+                evidence,
+                resolution_paths,
+                removed_lines,
+                gate_reason,
+                tolerance,
+                description,
             )
-            _label, reason, evidence = proposal
-            if isinstance(finding.location, PullBody):
-                stands = gate_reason or _description_stands(
-                    finding.evidence, description
-                )
-                if not stands:
-                    resolved.append((identifier, reason, finding))
-                    continue
-                unanchored.append((identifier, finding))
-                notes.append(
-                    f"{identifier}: a resolution was proposed, but {stands}, "
-                    "so it stands"
-                )
-                continue
-            path = _cited_path(finding.location)
-            quoted = _quoted_removed(
-                evidence, finding.location, path, removed_lines, tolerance
-            )
-            if path is not None and path in resolution_paths and quoted:
+            if not refusal:
                 resolved.append((identifier, reason, finding))
                 continue
-            unanchored.append((identifier, finding))
-            if path is None or path not in resolution_paths:
-                why = gate_reason or "the delta did not touch the file it cites"
-                notes.append(
-                    f"{identifier}: a resolution was proposed, but {why}, so it stands"
-                )
-            else:
-                notes.append(
-                    f"{identifier}: a resolution was proposed, but its quoted "
-                    "code is not among the lines the delta removed, so it "
-                    "stands"
-                )
-            continue
+            notes.append(
+                f"{identifier}: a resolution was proposed, but {refusal}, so it stands"
+            )
         unanchored.append((identifier, finding))
-    for label, _reason, _evidence in withdrawn:
-        if label not in {identifier for identifier, _finding in prior}:
-            notes.append(f"{label}: the resolution named no prior finding")
+    known = {identifier for identifier, _finding in prior}
+    notes.extend(
+        f"{label}: the resolution named no prior finding"
+        for label, _reason, _evidence in withdrawn
+        if label not in known
+    )
     return CarryResult(tuple(carried), tuple(unanchored), tuple(resolved), tuple(notes))
+
+
+def _composed_restatement(
+    replacement: CheckedFinding, prior: Finding
+) -> tuple[CheckedFinding, str]:
+    """The finding a verified re-statement carries, with the note to make
+    when it proposed a weakening, "" when it did not.
+
+    A re-statement may re-anchor and revise wording, but it cannot lower
+    the recorded severity, or trade the defect-introduced shape for one
+    that leaves the verdict-setting set, on model say-so -- the D73
+    re-assessment path's own rule (round-3 review of #748, Major C): the
+    composed finding carries the recorded severity, valence and
+    attribution with the re-anchored location, evidence and wording, and
+    the proposed weakening is named. Mutant: the guard dropped -- a
+    carried Blocker restated as a nit flips the verdict to approve."""
+    if not _weakens(replacement.finding, prior):
+        return replacement, ""
+    composed = replace(
+        replacement.finding,
+        severity=prior.severity,
+        valence=prior.valence,
+        attribution=prior.attribution,
+    )
+    note = (
+        f"a re-statement proposed {_weakened_as(prior, replacement.finding)}; "
+        "the recorded severity and shape stand"
+    )
+    return CheckedFinding(composed, replacement.source, drift=replacement.drift), note
+
+
+def _resolution_refusal(
+    finding: Finding,
+    evidence: str,
+    resolution_paths: frozenset[str],
+    removed_lines: Mapping[str, tuple[tuple[int, str], ...]],
+    gate_reason: str,
+    tolerance: int,
+    description: str,
+) -> str:
+    """Why a proposed resolution of `finding` is refused, "" when it is
+    accepted. `apply_carry` states what acceptance takes."""
+    if isinstance(finding.location, PullBody):
+        return gate_reason or _description_stands(finding.evidence, description)
+    path = _cited_path(finding.location)
+    if path is None or path not in resolution_paths:
+        return gate_reason or "the delta did not touch the file it cites"
+    if not _quoted_removed(evidence, finding.location, path, removed_lines, tolerance):
+        return "its quoted code is not among the lines the delta removed"
+    return ""
 
 
 def _description_stands(quote: str, description: str) -> str:
