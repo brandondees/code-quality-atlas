@@ -158,6 +158,9 @@ class Sprites2Client(SpritesClient):
     def _headers(self) -> dict[str, str]:
         return {**super()._headers(), BETA_HEADER: BETA_VERSION}
 
+    def _json_headers(self) -> dict[str, str]:
+        return {**self._headers(), "Content-Type": "application/json"}
+
     def create(self, name: str) -> None:
         """`POST /v1/sprites`, returning once the Sprite is running, with
         the memory cap in the create's own config (see the module
@@ -167,17 +170,13 @@ class Sprites2Client(SpritesClient):
         minutes; the caller's deadline still bounds the review."""
         self._path(name)
         url = f"{self._api_url}/v1/sprites"
-        headers = {**self._headers(), "Content-Type": "application/json"}
+        headers = self._json_headers()
         body = json.dumps(
             {"name": name, "config": {"max_ram_gb": self._ram_gb}}
         ).encode()
-        try:
-            resp = self._transport.stream(
-                "POST", url, headers, body, StreamWindow(self._create_timeout_s)
-            )
-        except BoundaryError as exc:
-            mark_failure(exc, "POST", url, None)
-            raise
+        resp = self._send(
+            "POST", url, headers, body, StreamWindow(self._create_timeout_s)
+        )
         checked_response("POST", url, resp)
 
     def exec(
@@ -209,15 +208,11 @@ class Sprites2Client(SpritesClient):
         """The JSON argv form, whose 200 answers an NDJSON event stream
         (see the module docstring)."""
         url = f"{self._api_url}{self._path(name)}/exec"
-        headers = {**self._headers(), "Content-Type": "application/json"}
+        headers = self._json_headers()
         body = json.dumps({"argv": list(argv)}).encode()
-        try:
-            resp = self._transport.stream(
-                "POST", url, headers, body, StreamWindow(timeout_s, first_byte_s)
-            )
-        except BoundaryError as exc:
-            mark_failure(exc, "POST", url, None)
-            raise
+        resp = self._send(
+            "POST", url, headers, body, StreamWindow(timeout_s, first_byte_s)
+        )
         return self._exec_body(checked_response("POST", url, resp), url)
 
     def _exec_body(self, resp: HttpResponse, url: str) -> bytes:
@@ -240,13 +235,9 @@ class Sprites2Client(SpritesClient):
         open."""
         self._path(name)
         url = f"{self._api_url}{self._path(name)}?stream=true"
-        try:
-            resp = self._transport.stream(
-                "DELETE", url, self._headers(), None, StreamWindow(self._timeout_s)
-            )
-        except BoundaryError as exc:
-            mark_failure(exc, "DELETE", url, None)
-            raise
+        resp = self._send(
+            "DELETE", url, self._headers(), None, StreamWindow(self._timeout_s)
+        )
         resp = checked_response("DELETE", url, resp)
         if resp.status == 204:
             return
@@ -295,16 +286,16 @@ class Sprites2Client(SpritesClient):
         clock = SystemClock()
         ends = clock.monotonic() + timeout_s
         url = f"{self._api_url}{self._path(name)}/checkpoint"
-        headers = {**self._headers(), "Content-Type": "application/json"}
+        headers = self._json_headers()
         body = json.dumps({"id": checkpoint_id}).encode()
         lost: BoundaryError | None = None
         try:
-            resp = self._transport.stream(
+            resp = self._send(
                 "POST", url, headers, body,
                 StreamWindow(timeout_s * CHECKPOINT_SEND_SHARE),
             )  # fmt: skip
         except BoundaryError as exc:
-            lost = mark_failure(exc, "POST", url, None)
+            lost = exc
         else:
             try:
                 checked_response("POST", url, resp)
@@ -346,15 +337,9 @@ class Sprites2Client(SpritesClient):
         a stream this adapter does not understand."""
         self._path(name)
         url = f"{self._api_url}{self._path(name)}/fork"
-        headers = {**self._headers(), "Content-Type": "application/json"}
+        headers = self._json_headers()
         body = json.dumps({"id": checkpoint_id, "new_sprite_name": new_name}).encode()
-        try:
-            resp = self._transport.stream(
-                "POST", url, headers, body, StreamWindow(timeout_s)
-            )
-        except BoundaryError as exc:
-            mark_failure(exc, "POST", url, None)
-            raise
+        resp = self._send("POST", url, headers, body, StreamWindow(timeout_s))
         events = _stream_events(
             checked_response("POST", url, resp).body, "POST", url, resp
         )
@@ -379,15 +364,9 @@ class Sprites2Client(SpritesClient):
         a lease is latency insurance, not correctness."""
         self._path(name)
         url = f"{self._api_url}{self._path(name)}/keep-awake"
-        headers = {**self._headers(), "Content-Type": "application/json"}
+        headers = self._json_headers()
         body = json.dumps({"duration_ms": duration_ms}).encode()
-        try:
-            resp = self._transport.stream(
-                "POST", url, headers, body, StreamWindow(self._timeout_s)
-            )
-        except BoundaryError as exc:
-            mark_failure(exc, "POST", url, None)
-            raise
+        resp = self._send("POST", url, headers, body, StreamWindow(self._timeout_s))
         checked_response("POST", url, resp)
 
     def set_memory_limit(self, name: str, limit_mb: int) -> None:

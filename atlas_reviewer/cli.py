@@ -5096,7 +5096,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         version_rows = [row for row in pr_rows if row.version == version]
         scored = bench_score_run(bench_run_from_parity(recorded), version_rows, version)
         vendor = _probe_vendor(
-            args, run, recorded, version_rows, judge_script, judge_provider
+            args, recorded, version_rows, judge_script, judge_provider
         )
         benchmarks.append(
             bench_report(
@@ -5330,7 +5330,6 @@ def _probe_leak_guard(fixture: Path) -> None:
 
 def _probe_vendor(
     args: argparse.Namespace,
-    run: _Run,
     recorded: ParityRun,
     version_rows: Sequence[BenchRow],
     judge_script: Mapping[str, tuple[int, ...]] | None,

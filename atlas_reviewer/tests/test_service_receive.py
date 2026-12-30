@@ -5651,6 +5651,42 @@ def test_the_operator_log_line_carries_a_skip_reason():
     assert "reason=repo-skip-event" in lines[0]
 
 
+def test_the_operator_log_line_carries_its_fields_in_one_order():
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.telemetry import Event, NullSink
+
+    lines: list[str] = []
+    _LoggingSink(NullSink(), lines.append).emit(
+        Event(
+            seq=1,
+            phase="service",
+            step="review skipped",
+            status="ok",
+            start_s=0.0,
+            duration_s=0.0,
+            fields={
+                "reason": "r",
+                "retry_s": 0,
+                "attempts": 3,
+                "latency_s": 1.5,
+                "attempt": 2,
+                "request_id": "q",
+                "http_status": 500,
+                "endpoint": "e",
+                "sha12": "abc",
+                "pr": 7,
+            },
+        )
+    )
+    assert lines == [
+        (
+            "atlas-reviewer: review skipped status=ok pr=7 sha=abc endpoint=e "
+            "http_status=500 request_id=q attempt=2 latency_s=1.5 attempts=3 "
+            "retry_s=0 reason=r"
+        )
+    ]
+
+
 def _summary_line(fields):
     from atlas_reviewer.service import _LoggingSink
     from atlas_reviewer.telemetry import Event, NullSink

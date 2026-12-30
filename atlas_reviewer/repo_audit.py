@@ -468,6 +468,77 @@ def _trim(
     return kept, skipped, spent
 
 
+def _refusal_reason(
+    ranked: Sequence[Shard],
+    plannable: Sequence[Shard],
+    settings: AuditSettings,
+    hours_since_last: float | None,
+) -> str:
+    """Why no audit can start whatever the budget, or "" when one can."""
+    if not ranked:
+        return "no reviewable files after exclusions"
+    if not plannable:
+        return (
+            f"every file is larger than one shard ({ENV_PREFIX}SHARD_TOKENS is "
+            f"{settings.shard_tokens})"
+        )
+    if hours_since_last is not None and hours_since_last < settings.min_interval_hours:
+        return f"last audit was {hours_since_last:.1f}h ago; minimum interval is {settings.min_interval_hours}h"
+    return ""
+
+
+def _run_budget(
+    settings: AuditSettings,
+    spent_today_usd: Decimal,
+    spent_month_usd: Decimal,
+    repo_cap_usd: Decimal | None,
+) -> tuple[Decimal, str]:
+    """What this run may spend, and which limit is used up when that is
+    nothing ("" otherwise)."""
+    cap = (
+        settings.daily_cap_usd
+        if repo_cap_usd is None
+        else min(settings.daily_cap_usd, repo_cap_usd)
+    )
+    day_room = cap * settings.daily_share - spent_today_usd
+    month_room = settings.monthly_backstop_usd - spent_month_usd
+    budget = min(settings.run_ceiling_usd, day_room, month_room)
+    if budget > 0:
+        return budget, ""
+    which = (
+        "audit share of the daily cap" if day_room <= 0 else "monthly audit backstop"
+    )
+    return budget, which
+
+
+def _choose_tier(
+    plannable: Sequence[Shard],
+    settings: AuditSettings,
+    requested: str,
+    strong_ok: bool,
+    budget: Decimal,
+) -> tuple[str, list[Shard], bool]:
+    """The tier, its shards and whether it runs on the strong model: the
+    most costly candidate up to `requested` whose estimate fits `budget`,
+    or smoke, which is returned even over budget for `_trim` to cut."""
+    # Most to least costly: deep on the strong model (if allowed), deep on
+    # the standard model, then each lower tier. Allowing the strong model
+    # therefore never reduces coverage compared with disallowing it.
+    for tier in reversed(TIERS[1 : TIERS.index(requested) + 1]):
+        picks = _select(plannable, tier, settings)
+        for strong in (True, False) if tier == DEEP and strong_ok else (False,):
+            estimate = sum(
+                (
+                    _cost(sh.tokens, settings.lenses[tier], settings, strong)
+                    for sh in picks
+                ),
+                Decimal(0),
+            )
+            if estimate <= budget:
+                return tier, picks, strong
+    return SMOKE, _select(plannable, SMOKE, settings), False
+
+
 def plan_audit(
     files: Iterable[FileEntry],
     settings: AuditSettings,
@@ -522,61 +593,25 @@ def plan_audit(
             excluded,
         )
 
-    if not ranked:
-        return refuse("no reviewable files after exclusions")
     plannable = [sh for sh in ranked if not sh.oversize]
-    if not plannable:
-        return refuse(
-            f"every file is larger than one shard ({ENV_PREFIX}SHARD_TOKENS is "
-            f"{settings.shard_tokens})"
-        )
-    if hours_since_last is not None and hours_since_last < settings.min_interval_hours:
-        return refuse(
-            f"last audit was {hours_since_last:.1f}h ago; minimum interval is {settings.min_interval_hours}h"
-        )
+    reason = _refusal_reason(ranked, plannable, settings, hours_since_last)
+    if reason:
+        return refuse(reason)
 
-    cap = (
-        settings.daily_cap_usd
-        if repo_cap_usd is None
-        else min(settings.daily_cap_usd, repo_cap_usd)
+    budget, used_up = _run_budget(
+        settings, spent_today_usd, spent_month_usd, repo_cap_usd
     )
-    day_room = cap * settings.daily_share - spent_today_usd
-    month_room = settings.monthly_backstop_usd - spent_month_usd
-    budget = min(settings.run_ceiling_usd, day_room, month_room)
-    if budget <= 0:
-        which = (
-            "audit share of the daily cap"
-            if day_room <= 0
-            else "monthly audit backstop"
-        )
-        return refuse(f"no budget left: {which} is used up")
+    if used_up:
+        return refuse(f"no budget left: {used_up} is used up")
 
     strong_ok = (
         settings.allow_strong
         if mode_allows_strong is None
         else (settings.allow_strong and mode_allows_strong)
     )
-    # Most to least costly: deep on the strong model (if allowed), deep on
-    # the standard model, then each lower tier. Allowing the strong model
-    # therefore never reduces coverage compared with disallowing it.
-    candidates: list[tuple[str, bool]] = []
-    for tier_name in reversed(TIERS[: TIERS.index(requested) + 1]):
-        if tier_name == DEEP and strong_ok:
-            candidates.append((DEEP, True))
-        candidates.append((tier_name, False))
-    chosen, selection, strong = SMOKE, _select(plannable, SMOKE, settings), False
-    for candidate, use_strong in candidates:
-        picks = _select(plannable, candidate, settings)
-        est = sum(
-            (
-                _cost(sh.tokens, settings.lenses[candidate], settings, use_strong)
-                for sh in picks
-            ),
-            Decimal(0),
-        )
-        if est <= budget or candidate == SMOKE:
-            chosen, selection, strong = candidate, picks, use_strong
-            break
+    chosen, selection, strong = _choose_tier(
+        plannable, settings, requested, strong_ok, budget
+    )
     if chosen != requested:
         notes.append(
             f"stepped down from {requested} to {chosen}: the {requested} estimate exceeds the ${budget:.2f} budget"

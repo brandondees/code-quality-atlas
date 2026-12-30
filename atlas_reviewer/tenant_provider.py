@@ -108,7 +108,7 @@ from atlas_reviewer.pricing import (
     ModelTerms,
     PricingUnknownError,
     max_rate,
-    optional_rate,
+    model_terms,
     tiers,
 )
 from atlas_reviewer.prompt import Prompt
@@ -215,27 +215,8 @@ def terms_from_catalog(data: Json, model_id: str) -> ModelTerms:
     completion = max_rate(priced, "completion", required=True)
     if prompt < 0 or completion < 0:
         raise PricingUnknownError("the price table entry has a negative rate")
-    cache_write = max(
-        max_rate(priced, "input_cache_write", required=False),
-        max_rate(priced, "input_cache_write_1h", required=False),
-    )
-    top = model.get("top_provider")
-    return ModelTerms(
-        model_id=model_id,
-        input_rate=max(prompt, cache_write),
-        prompt_rate=prompt,
-        completion_rate=completion,
-        reasoning_rate=max_rate(priced, "internal_reasoning", required=False),
-        request_fee=max_rate(priced, "request", required=False),
-        context_length=_count(model.get("context_length"), "context_length"),
-        max_completion_tokens=_count(
-            top.get("max_completion_tokens") if isinstance(top, dict) else None,
-            "top_provider.max_completion_tokens",
-        ),
-        cache_read_rate=optional_rate(priced, "input_cache_read"),
-        cache_write_rate=optional_rate(
-            priced, "input_cache_write", "input_cache_write_1h"
-        ),
+    return model_terms(
+        model_id, model, priced, prompt=prompt, completion=completion, count=_count
     )
 
 

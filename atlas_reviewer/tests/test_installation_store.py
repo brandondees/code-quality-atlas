@@ -1135,3 +1135,63 @@ def test_a_base_url_that_does_not_parse_is_the_named_error(tmp_path):
     store.record_consent("5")
     with pytest.raises(InstallationStoreError, match="not a usable URL"):
         store.store_credentials("5", "https://[bad", TENANT_KEY, "openai/gpt-4o")
+
+
+_STORED = {
+    "base_url": "",
+    "key": "",
+    "model": "",
+    "daily_cap_usd": None,
+    "consent_acknowledged_at": None,
+    "updated_at": NOW.isoformat(),
+}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"daily_cap_usd": 5},
+        {"daily_cap_usd": "ten"},
+        {"daily_cap_usd": "0"},
+        {"daily_cap_usd": "Infinity"},
+        {"review_wall_s": True},
+        {"model_tier_floor": "opus"},
+    ],
+)
+def test_an_unusable_stored_value_is_the_corrupt_record_error(tmp_path, extra):
+    _seed_raw(tmp_path, "12345", {**_STORED, **extra})
+    with pytest.raises(InstallationStoreError) as exc:
+        _store(tmp_path).load("12345")
+    assert str(exc.value) == (
+        "the installation record is corrupt: not a document this store wrote"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"unknown": 1},
+        {"key": None},
+        {"updated_at": None},
+        {"updated_at": 5},
+        {"updated_at": "yesterday"},
+        {"consent_acknowledged_at": "2026-01-01T00:00:00"},
+    ],
+)
+def test_an_unusable_stored_shape_is_the_corrupt_error_naming_the_id(tmp_path, extra):
+    _seed_raw(tmp_path, "12345", {**_STORED, **extra})
+    with pytest.raises(InstallationStoreError) as exc:
+        _store(tmp_path).load("12345")
+    assert str(exc.value) == (
+        "the installation record for 12345 is corrupt: not a document this store wrote"
+    )
+
+
+@pytest.mark.parametrize("value", [True, 5, 5.0, Decimal(0), Decimal("NaN")])
+def test_a_dollar_setting_that_is_not_a_positive_decimal_is_refused(tmp_path, value):
+    store = _store(tmp_path)
+    with pytest.raises(InstallationStoreError, match="daily cap"):
+        store.set_cap("12345", value)
+    with pytest.raises(InstallationStoreError, match="per-review ceiling"):
+        store.set_review_limits("12345", value, None)
+    assert store.load("12345") is None

@@ -27,7 +27,7 @@ unknown), non-finite or of an unexpected type raises `PricingUnknownError`.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -146,20 +146,42 @@ def parse_model_terms(data: Json, expected_id: str) -> ModelTerms:
     completion = max_rate(priced, "completion", required=True)
     if completion == ZERO:
         raise PricingUnknownError("pricing.completion is zero")
+    return model_terms(
+        expected_id,
+        model,
+        priced,
+        prompt=prompt,
+        completion=completion,
+        count=positive_count,
+    )
+
+
+def model_terms(
+    model_id: str,
+    model: Json,
+    priced: list[Json],
+    *,
+    prompt: Decimal,
+    completion: Decimal,
+    count: Callable[[Any, str], int],
+) -> ModelTerms:
+    """The terms of one catalog entry whose `prompt` and `completion` rates
+    the caller has already judged; `count` reads the two token limits and
+    words their refusal."""
     cache_write = max(
         max_rate(priced, "input_cache_write", required=False),
         max_rate(priced, "input_cache_write_1h", required=False),
     )
     top = model.get("top_provider")
     return ModelTerms(
-        model_id=expected_id,
+        model_id=model_id,
         input_rate=max(prompt, cache_write),
         prompt_rate=prompt,
         completion_rate=completion,
         reasoning_rate=max_rate(priced, "internal_reasoning", required=False),
         request_fee=max_rate(priced, "request", required=False),
-        context_length=positive_count(model.get("context_length"), "context_length"),
-        max_completion_tokens=positive_count(
+        context_length=count(model.get("context_length"), "context_length"),
+        max_completion_tokens=count(
             top.get("max_completion_tokens") if isinstance(top, Mapping) else None,
             "top_provider.max_completion_tokens",
         ),

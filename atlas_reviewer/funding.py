@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from atlas_reviewer.http import UrllibTransport, safe_url, usable_key
+from atlas_reviewer.model_ids import MODEL_ID_PATTERN, PROVIDER_SLUG_PATTERN
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
     KEY_OUT_OF_CREDIT,
@@ -73,11 +74,6 @@ NOTICE_SEPARATOR = "; "
 NOTICE_CAUSE_MARK = ": "
 UNAVAILABLE_CAUSE = "unavailable"
 _KEY_ENV = re.compile(r"^ATLAS_[A-Z0-9_]+$")
-# The same slug grammar ``openrouter._PROVIDER_SLUG`` uses. A test pins
-# the two patterns together so a route the child would refuse cannot
-# pass the registry.
-_PROVIDER = re.compile(r"^[a-z0-9][a-z0-9._+-]*(?:/[a-z0-9][a-z0-9._+-]*)*$")
-_MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$")
 # A dollar amount: digits, or digits with one decimal point. This rejects
 # the forms ``Decimal`` would otherwise accept, such as ``1e3`` and ``1_000``.
 _DOLLAR_AMOUNT = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
@@ -212,7 +208,7 @@ def load_funding_sources(env: Mapping[str, str]) -> tuple[FundingSource, ...] | 
 
 def sources_cover(sources: tuple[FundingSource, ...], model_id: str) -> None:
     """Fail when no source's filter matches the model the service will ask for."""
-    if _MODEL_ID.fullmatch(model_id) is None:
+    if MODEL_ID_PATTERN.fullmatch(model_id) is None:
         raise ValueError(f"{ENV_MODEL} is not an OpenRouter model id")
     if any(source.allows(model_id) for source in sources):
         return
@@ -230,7 +226,7 @@ def configured_model(env: Mapping[str, str], default: str) -> str:
     if raw is None or raw.strip() == "":
         return default
     model = raw.strip()
-    if _MODEL_ID.fullmatch(model) is None:
+    if MODEL_ID_PATTERN.fullmatch(model) is None:
         raise ValueError(f"{ENV_MODEL} is not an OpenRouter model id")
     return model
 
@@ -709,7 +705,7 @@ def _go_source(item: dict[str, object], where: str) -> FundingSource:
     name = _checked_name(item, _GO_FIELDS, _GO_FIELDS, where)
     model = item["model_filter"]
     # One exact OpenRouter id: the price table entry the reservation uses.
-    if not isinstance(model, str) or _MODEL_ID.fullmatch(model) is None:
+    if not isinstance(model, str) or MODEL_ID_PATTERN.fullmatch(model) is None:
         raise ValueError(f"{where} model filter must be one exact model id")
     wire = item["wire_model"]
     if not isinstance(wire, str) or _WIRE_MODEL.fullmatch(wire) is None:
@@ -766,7 +762,7 @@ def _providers(value: object, where: str) -> tuple[str, ...]:
         raise ValueError(f"{where} needs a non-empty providers list")
     slugs: list[str] = []
     for slug in value:
-        if not isinstance(slug, str) or _PROVIDER.fullmatch(slug) is None:
+        if not isinstance(slug, str) or PROVIDER_SLUG_PATTERN.fullmatch(slug) is None:
             raise ValueError(f"{where} has a provider slug that is not a slug")
         if slug in slugs:
             raise ValueError(f"{where} repeats the provider slug")
@@ -789,10 +785,10 @@ def _filter(value: object, where: str) -> str:
         return value
     if value.endswith("/*"):
         prefix = value[:-2]
-        if _PROVIDER.fullmatch(prefix) is None or "/" in prefix:
+        if PROVIDER_SLUG_PATTERN.fullmatch(prefix) is None or "/" in prefix:
             raise ValueError(f"{where} model filter is not a vendor prefix")
         return value
-    if _MODEL_ID.fullmatch(value) is None:
+    if MODEL_ID_PATTERN.fullmatch(value) is None:
         raise ValueError(f"{where} model filter is not a model id or a prefix")
     return value
 

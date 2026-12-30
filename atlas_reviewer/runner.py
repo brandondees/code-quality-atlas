@@ -447,7 +447,6 @@ DETACHED_RELAUNCH_MAX = 3
 DETACHED_DIR_FMT = "/tmp/atlas-detach-{}"
 DETACHED_LAUNCH_TAG = "atlas-detach-launch"
 DETACHED_POLL_TAG = "atlas-detach-poll"
-DETACHED_STARTED_TAG = "atlas-detach-started"
 DETACHED_WAIT_TAG = "__ATLAS_DETACHED_WAIT__"
 DETACHED_NOT_STARTED_TAG = "__ATLAS_DETACHED_NOT_STARTED__"
 DETACHED_RC_TAG = "__ATLAS_DETACHED_RC__="
@@ -1363,17 +1362,6 @@ def read_retries[T](
     )  # fmt: skip
 
 
-def destroy_runner(
-    api: SpritesApi,
-    ledger: RunnerLedger,
-    name: str,
-    telemetry: Telemetry | None = None,
-) -> CleanupStatus:
-    """For a runner no live review is creating (a sweep): whatever create
-    the review that recorded it made is taken to have settled by now."""
-    return _sweep_one(api, ledger, name, telemetry or _quiet()).cleanup
-
-
 @dataclass(frozen=True)
 class Swept:
     """`deleted` is False when the runner was already absent. `kept` is
@@ -1390,6 +1378,8 @@ class Swept:
 def _sweep_one(
     api: SpritesApi, ledger: RunnerLedger, name: str, telemetry: Telemetry
 ) -> Swept:
+    """For a runner no live review is creating: whatever create the
+    review that recorded it made is taken to have settled by now."""
     destroyer = _Destroyer(
         api, ledger, name, telemetry, _Create("settled"), SystemClock()
     )
@@ -2378,11 +2368,6 @@ VERDICT_BACKOFF = Backoff(
 )
 
 
-def _create_waits(retries: int) -> tuple[float, ...]:
-    """The 429 create schedule's waits for a run given `retries`."""
-    return replace(CREATE_BACKOFF, retries=retries).waits()
-
-
 def _retry_losses[T](
     run: _Run,
     backoff: Backoff,
@@ -2550,7 +2535,7 @@ def _create_with_backoff(run: _Run) -> None:
     The #636 live run refused two of ten creates before anything existed,
     and the #690 runs of 2026-11-14 crashed three reviews when about 12
     pooled lenses started at once, so a 429 is waited out and tried again
-    on a longer, bounded schedule (`_create_waits`), honoring the server's
+    on a longer, bounded schedule (`CREATE_BACKOFF`), honoring the server's
     Retry-After when it names one, with jitter so pooled lenses do not
     retry in step, and only while the runner's deadline has time left.
     When the review passes a `create_gate`, this runner waits its turn

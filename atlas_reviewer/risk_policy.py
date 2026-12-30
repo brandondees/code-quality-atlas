@@ -138,7 +138,7 @@ _CODE_IN_DIFF = re.compile(
     re.IGNORECASE,
 )
 
-_BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)", re.MULTILINE)
+BINARY_SECTION = re.compile(r"^(Binary files .* differ|GIT binary patch)", re.MULTILINE)
 
 _INTENT_WORDS = {
     "hotfix": re.compile(r"\b(hot-?fix|security fix|cve-\d|vulnerab)", re.IGNORECASE),
@@ -510,7 +510,7 @@ def assess_risk_from_diff(
             risky_code=risky,
             pr_text=pr_text,
             sensitive_paths=sensitive_paths,
-            unmeasured=_BINARY.search(diff) is not None,
+            unmeasured=BINARY_SECTION.search(diff) is not None,
         )
     except (ValueError, TypeError):
         return None

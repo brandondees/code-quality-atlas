@@ -540,6 +540,33 @@ def test_a_refused_checkpoint_is_not_read_back():
         assert len(t.requests) == 1
 
 
+@pytest.mark.parametrize(
+    "operation, method, path",
+    [
+        (lambda c: c.create(NAME), "POST", "/v1/sprites"),
+        (lambda c: c.exec(NAME, ("true",), b"", 5.0), "POST", f"/{NAME}/exec"),
+        (lambda c: c.delete(NAME), "DELETE", f"/{NAME}"),
+        (lambda c: c.fork(NAME, "review", f"{NAME}-f", 5.0), "POST", f"/{NAME}/fork"),
+        (lambda c: c.keep_awake(NAME, 1000), "POST", f"/{NAME}/keep-awake"),
+    ],
+    ids=["create", "exec", "delete", "fork", "keep-awake"],
+)
+def test_a_transport_failure_names_the_operations_endpoint(operation, method, path):
+    """No response arrived: the endpoint is still named, no status invented."""
+    dropped = BoundaryError("the connection dropped")
+
+    class _Reset:
+        def stream(self, *_args, **_kwargs):
+            raise dropped
+
+    with pytest.raises(BoundaryError) as failed:
+        operation(Sprites2Client(_Reset(), "t"))
+    assert failed.value is dropped
+    assert failed.value.endpoint.startswith(f"{method} {API_S}/v1/sprites")
+    assert failed.value.endpoint.endswith(path)
+    assert failed.value.http_status is None
+
+
 @pytest.fixture
 def clock(monkeypatch):
     """The adapter's clock, which every retry's wait moves."""

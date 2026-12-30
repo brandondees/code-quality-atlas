@@ -8214,6 +8214,43 @@ def test_a_decision_call_crossing_the_deadline_mid_reservation_releases_the_room
     assert spend.committed_usd == Decimal("0.00")
 
 
+def test_a_decision_call_past_the_deadline_is_neither_priced_nor_sent():
+    """The wall check before the reservation, and the refusal's own
+    wording: the draft prints it with the exception's name."""
+    from atlas_reviewer.coordinator import DecisionCallRefused, _decision_call
+    from atlas_reviewer.lens_loop import Spend
+
+    priced = []
+
+    class Pricer(ScriptedLensModel):
+        def worst_case_usd(self, request):
+            priced.append(request)
+            return super().worst_case_usd(request)
+
+    model = Pricer([])
+    spend = Spend(LIMITS.resolve(cross_limits=False))
+    with pytest.raises(DecisionCallRefused) as refused:
+        _decision_call(
+            EVENT,
+            [(LENS, "concern", False)],
+            _delta_scope(),
+            frozenset(),
+            model,
+            spend,
+            LIMITS.resolve(cross_limits=False),
+            FakeClock(),
+            0.0,
+            "f00dfeed",
+            (),
+        )
+    assert str(refused.value) == (
+        "the review's deadline passed before the lens decisions could be made"
+    )
+    assert priced == []
+    assert model.requests == []
+    assert spend.calls == 0
+
+
 def test_a_dropped_restatement_is_named_in_the_draft(tmp_path):
     """A carry entry the parser drops -- an unknown severity -- leaves
     the prior finding standing AND names the drop (round-5 review of

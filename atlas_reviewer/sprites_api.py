@@ -395,18 +395,27 @@ class SpritesClient:
             body = json.dumps(payload).encode()
         url = f"{self._api_url}{path}"
         window = self._timeout_s if timeout_s is None else timeout_s
+        resp = self._send(method, url, headers, body, StreamWindow(window))
+        return checked_response(method, url, resp)
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        window: StreamWindow,
+    ) -> HttpResponse:
+        """One request through the transport, the response unchecked. A
+        transport failure -- a reset connection, an SSL read cut short, a
+        stall -- before or during the response still names its
+        endpoint, so the failure telemetry carries what the request was
+        even when the server never answered."""
         try:
-            resp = self._transport.stream(
-                method, url, headers, body, StreamWindow(window)
-            )
+            return self._transport.stream(method, url, headers, body, window)
         except BoundaryError as exc:
-            # A transport failure -- a reset connection, an SSL read cut
-            # short, a stall -- raised before any response arrived: it
-            # still names its endpoint, so the failure telemetry carries
-            # what the request was even when the server never answered.
             mark_failure(exc, method, url, None)
             raise
-        return checked_response(method, url, resp)
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -466,17 +475,13 @@ class SpritesClient:
         first_byte_s: float | None = None,
     ) -> bytes:
         request = exec_request(self._api_url, self._path(name), argv, stdin)
-        try:
-            resp = self._transport.stream(
-                "POST",
-                request.url,
-                {**self._headers(), **request.headers},
-                request.body,
-                StreamWindow(timeout_s, first_byte_s),
-            )
-        except BoundaryError as exc:
-            mark_failure(exc, "POST", request.url, None)
-            raise
+        resp = self._send(
+            "POST",
+            request.url,
+            {**self._headers(), **request.headers},
+            request.body,
+            StreamWindow(timeout_s, first_byte_s),
+        )
         return self._exec_body(checked_response("POST", request.url, resp), request.url)
 
     def _exec_body(self, resp: HttpResponse, url: str) -> bytes:
@@ -509,13 +514,7 @@ class SpritesClient:
             if timeout_s is None
             else min(self._timeout_s, max(timeout_s, 0.0))
         )
-        try:
-            resp = self._transport.stream(
-                "PUT", url, headers, data, StreamWindow(window)
-            )
-        except BoundaryError as exc:
-            mark_failure(exc, "PUT", url, None)
-            raise
+        resp = self._send("PUT", url, headers, data, StreamWindow(window))
         return _write_response_size(checked_response("PUT", url, resp))
 
     def delete(self, name: str) -> None:

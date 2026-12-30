@@ -251,15 +251,21 @@ from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 # into, not a second file to add beside it.
 REVIEW_MD = "REVIEW.md"
 
-# The `REVIEW.md` line the reviewed repo sets its ceiling with. The value
-# runs to a `#` comment or the end of the line, as the file's other
-# settings do; the separator after the colon is optional (`review_ceiling_usd:15`
-# parses, round-2 review of #717, m-7), and a bare `review_ceiling_usd:`
-# with no value matches too -- a line present with nothing usable in it.
-CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+
+def setting_pattern(key: str) -> re.Pattern[str]:
+    """The pattern one `key: value` settings line is matched with. The value
+    is group 1; it runs to a `#` comment or the end of the line, without the
+    spaces around it, and the separator after the colon is optional
+    (`review_ceiling_usd:15` parses). A line with no value matches too, so
+    that the caller can report a line present with nothing usable in it."""
+    return re.compile(rf"^{key}:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+
+
+# The `REVIEW.md` line the reviewed repo sets its ceiling with.
+CEILING_LINE = setting_pattern("review_ceiling_usd")
 # The `REVIEW.md` line the reviewed repo sets its review's wall time
 # with (D1165): whole seconds, the ceiling line's value grammar.
-WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+WALL_LINE = setting_pattern("review_wall_seconds")
 # A dollar amount below a million, `.50` and `5.` included. A bare `Decimal`
 # also read `1E+999999`, whose clamp note was a million characters long (#1449).
 _CEILING_VALUE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{0,6})?|\.[0-9]{1,6}")
@@ -268,67 +274,45 @@ _WALL_VALUE = re.compile(r"[0-9]{1,6}")
 # wall budget with (issue #1012): whole seconds, the wall line's grammar,
 # held to GROUNDING_BUDGET_MAX_S -- the review wall's own default, so one
 # repo line cannot ask for a pass longer than a default review.
-GROUNDING_BUDGET_LINE = re.compile(
-    r"^review_grounding_budget_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+GROUNDING_BUDGET_LINE = setting_pattern("review_grounding_budget_seconds")
 GROUNDING_BUDGET_MAX_S = 3600
 # The `REVIEW.md` lines the reviewed repo names its review's model tier
 # with (D1172): one of the three tier names, and a comma-separated list
 # of path patterns whose changes run on the strong tier.
-MODEL_TIER_LINE = re.compile(r"^review_model_tier:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-STRONG_PATHS_LINE = re.compile(
-    r"^review_strong_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
-FAST_PATHS_LINE = re.compile(r"^review_fast_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+MODEL_TIER_LINE = setting_pattern("review_model_tier")
+STRONG_PATHS_LINE = setting_pattern("review_strong_paths")
+FAST_PATHS_LINE = setting_pattern("review_fast_paths")
 # The review-mode lines (D1303): the mode the repo's reviews start from,
 # and the path patterns whose changes run in the deep mode.
-MODE_LINE = re.compile(r"^review_mode:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-DEEP_PATHS_LINE = re.compile(r"^review_deep_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+MODE_LINE = setting_pattern("review_mode")
+DEEP_PATHS_LINE = setting_pattern("review_deep_paths")
 # The sibling-search line (D1308): on or off.
-SIBLING_LINE = re.compile(r"^review_sibling_search:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-SUGGESTIONS_LINE = re.compile(r"^review_suggestions:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-ADVISORIES_LINE = re.compile(
-    r"^review_dependency_advisories:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+SIBLING_LINE = setting_pattern("review_sibling_search")
+SUGGESTIONS_LINE = setting_pattern("review_suggestions")
+ADVISORIES_LINE = setting_pattern("review_dependency_advisories")
 # The linked-issue requirements line: optional, required or off.
-ISSUE_REQUIREMENTS_LINE = re.compile(
-    r"^review_issue_requirements:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+ISSUE_REQUIREMENTS_LINE = setting_pattern("review_issue_requirements")
 ISSUE_REQUIREMENTS = ("optional", "required", "off")
 # The risk-policy lines (D1301): extra sensitive path patterns, and the
 # repo owner's opt-in to the expedited-process recommendation.
-RISK_PATHS_LINE = re.compile(r"^review_risk_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-CI_BYPASS_LINE = re.compile(r"^review_ci_bypass:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-MERGE_VERDICT_LINE = re.compile(
-    r"^review_merge_verdict:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
-MERGE_MAX_LINES_LINE = re.compile(
-    r"^review_merge_verdict_max_lines:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+RISK_PATHS_LINE = setting_pattern("review_risk_paths")
+CI_BYPASS_LINE = setting_pattern("review_ci_bypass")
+MERGE_VERDICT_LINE = setting_pattern("review_merge_verdict")
+MERGE_MAX_LINES_LINE = setting_pattern("review_merge_verdict_max_lines")
 # The `REVIEW.md` lines the reviewed repo overrides the picker's guideline
 # with (D69): each value is a comma-separated list of lens names, same
 # value grammar as the ceiling line's.
-LENS_INCLUDE_LINE = re.compile(
-    r"^review_lens_include:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
-LENS_EXCLUDE_LINE = re.compile(
-    r"^review_lens_exclude:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+LENS_INCLUDE_LINE = setting_pattern("review_lens_include")
+LENS_EXCLUDE_LINE = setting_pattern("review_lens_exclude")
 # The `REVIEW.md` lines that re-rank the diff's paths (config slice S5,
 # D81 Q6): each value is a comma-separated list of path patterns, same
 # value grammar as the lens lines', and the generated-file line's value is
 # one of two words. Ordering only, never exclusion -- no pattern drops a
 # file from review, and whether anything may be excluded from review at
 # all is Q25's undecided question, untouched here.
-PATH_INCLUDE_LINE = re.compile(
-    r"^review_path_include:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
-PATH_EXCLUDE_LINE = re.compile(
-    r"^review_path_exclude:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
-GENERATED_FILES_LINE = re.compile(
-    r"^review_generated_files:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+PATH_INCLUDE_LINE = setting_pattern("review_path_include")
+PATH_EXCLUDE_LINE = setting_pattern("review_path_exclude")
+GENERATED_FILES_LINE = setting_pattern("review_generated_files")
 
 
 def setting_lines(text: str) -> list[str]:
@@ -381,12 +365,8 @@ MAX_CHECKED_BYTES = 64 * 1024
 # The service's two post-window lines (config slice S3, D84): the value
 # grammar is the file's -- one line per key, running to a `#` comment or
 # the end of the line, the separator after the colon optional.
-SEVERITY_FLOOR_LINE = re.compile(
-    r"^review_severity_floor:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
-POST_VERBOSITY_LINE = re.compile(
-    r"^review_post_verbosity:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+SEVERITY_FLOOR_LINE = setting_pattern("review_severity_floor")
+POST_VERBOSITY_LINE = setting_pattern("review_post_verbosity")
 # The default-branch line that proposes additions to the #734
 # execution-tool allow-list (config slice S7, D88): the value is a
 # comma-separated list of declared test commands, each one program token
@@ -395,9 +375,7 @@ POST_VERBOSITY_LINE = re.compile(
 # installation admins pre-approve on the S10 settings page, part B; no
 # live approval during a review), never a grant, and the
 # argv it may become is built by the bridge from these tokens alone.
-TEST_COMMANDS_LINE = re.compile(
-    r"^review_test_commands:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+TEST_COMMANDS_LINE = setting_pattern("review_test_commands")
 # The verbosity dial's closed set (D84): the current post body is the
 # ceiling of verbosity, so the dial is lowering-only by construction --
 # `brief` is the one value below it, and every other value fails open to
@@ -605,10 +583,8 @@ def parse_run_proposals(text: str | None) -> RunProposalsRead:
 # branch**, never the merge-base and never the PR head: a PR that could
 # carry its own setup commands would name installs into its own review's
 # runner while the network is open.
-SETUP_COMMANDS_LINE = re.compile(
-    r"^review_setup_commands:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
-SETUP_FILES_LINE = re.compile(r"^review_setup_files:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+SETUP_COMMANDS_LINE = setting_pattern("review_setup_commands")
+SETUP_FILES_LINE = setting_pattern("review_setup_files")
 _SETUP_PLACEHOLDER = "{python}"
 _SETUP_UV_PLACEHOLDER = "{uv}"
 _MAX_SETUP_COMMANDS = 4
@@ -634,9 +610,7 @@ _SETUP_ARG_CHARS = re.compile(r"[A-Za-z0-9_.+/-]+")
 # A checkout-relative output is moved out of the setup directory before
 # the deny-all flip and linked into every execution copy
 # (`env_paths`). The default branch's text, like every setup key.
-SETUP_OUTPUTS_LINE = re.compile(
-    r"^review_setup_outputs:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+SETUP_OUTPUTS_LINE = setting_pattern("review_setup_outputs")
 _MAX_SETUP_OUTPUTS = 4
 
 
@@ -969,9 +943,7 @@ def parse_setup_commands(text: str | None) -> SetupRead:
 # placeholders included, and the same default-branch read source. Read
 # today by the owner-side validator (`env_validate.py`) only; no review
 # runs them yet.
-VERIFY_COMMANDS_LINE = re.compile(
-    r"^review_verify_commands:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
-)
+VERIFY_COMMANDS_LINE = setting_pattern("review_verify_commands")
 
 
 def _unusable_verify_note(lines: int, problem: str = "") -> str:

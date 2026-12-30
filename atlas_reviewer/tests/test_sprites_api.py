@@ -254,6 +254,17 @@ def test_a_transport_failure_on_an_exec_names_the_exec_endpoint_too():
     assert caught.value.http_status is None
 
 
+def test_a_transport_failure_on_a_file_write_names_the_write_endpoint():
+    class _Reset:
+        def stream(self, *_args, **_kwargs):
+            raise BoundaryError("the connection dropped")
+
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(_Reset(), "t").write_file(NAME, "/tmp/f", b"x")
+    assert caught.value.endpoint.startswith(f"PUT {API_S}/v1/sprites/{NAME}/fs/write")
+    assert caught.value.http_status is None
+
+
 @pytest.mark.parametrize("status", [400, 409, 422])
 def test_a_create_answered_with_a_4xx_is_refused(status):
     with pytest.raises(RefusedError, match=f"HTTP {status}"):

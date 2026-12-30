@@ -282,24 +282,12 @@ def write_snapshot(
     _write_json(out / "issue-comments.json", issue_comments)
     _write_json(out / "reviews.json", reviews)
     _write_json(out / "review-comments.json", review_comments)
-    _write_json(
-        out / "check-runs.json",
-        {"total_count": len(check_runs), "check_runs": check_runs},
-    )
-    _write_json(
-        out / "workflow-runs.json",
-        {"total_count": len(workflow_runs), "workflow_runs": workflow_runs},
-    )
+    _write_listing(out / "check-runs.json", "check_runs", check_runs)
+    _write_listing(out / "workflow-runs.json", "workflow_runs", workflow_runs)
     for run_id, entries in sorted(jobs.items()):
-        _write_json(
-            out / f"jobs-{run_id}.json",
-            {"total_count": len(entries), "jobs": entries},
-        )
+        _write_listing(out / f"jobs-{run_id}.json", "jobs", entries)
     for run_id, entries in sorted(artifacts.items()):
-        _write_json(
-            out / f"artifacts-{run_id}.json",
-            {"total_count": len(entries), "artifacts": entries},
-        )
+        _write_listing(out / f"artifacts-{run_id}.json", "artifacts", entries)
     for job_id, text in sorted(logs.items()):
         (out / f"job-log-{job_id}.txt").write_bytes(text)
     _write_json(out / "repository.json", {"default_branch": default_branch})
@@ -314,24 +302,21 @@ def write_snapshot(
     # review_setup_files.
     # An absent file is also removed from `out`, so a rebuild into the
     # same directory never replays a stale copy the manifest calls absent.
+    guidance = (
+        # (name in the manifest's `absent`, fixture file, content)
+        ("REVIEW.md", "REVIEW.md", review_md),
+        ("AGENTS.md", "agents-md.txt", agents_md),
+        # D1255: the default-branch CLAUDE.md the guidelines blocks read, at
+        # the fixture root the fixture's `get_file` serves it from by name.
+        ("CLAUDE.md", "CLAUDE.md", claude_md),
+    )
     absent: list[str] = []
-    if review_md is None:
-        absent.append("REVIEW.md")
-        (out / "REVIEW.md").unlink(missing_ok=True)
-    else:
-        (out / "REVIEW.md").write_bytes(review_md)
-    if agents_md is None:
-        absent.append("AGENTS.md")
-        (out / "agents-md.txt").unlink(missing_ok=True)
-    else:
-        (out / "agents-md.txt").write_bytes(agents_md)
-    # D1255: the default-branch CLAUDE.md the guidelines blocks read, at
-    # the fixture root the fixture's `get_file` serves it from by name.
-    if claude_md is None:
-        absent.append("CLAUDE.md")
-        (out / "CLAUDE.md").unlink(missing_ok=True)
-    else:
-        (out / "CLAUDE.md").write_bytes(claude_md)
+    for name, filename, content in guidance:
+        if content is None:
+            absent.append(name)
+            (out / filename).unlink(missing_ok=True)
+        else:
+            (out / filename).write_bytes(content)
     # The default-branch files the setup spec's `review_setup_files:`
     # line declares (D98): the replayed setup phase fetches each from
     # the fixture root exactly as a live review fetches it from the
@@ -408,6 +393,11 @@ def _write_json(path: Path, payload: object) -> None:
     path.write_text(
         json.dumps(payload, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+
+
+def _write_listing(path: Path, key: str, entries: list[Json]) -> None:
+    """A list endpoint's recorded reply, in GitHub's `total_count` envelope."""
+    _write_json(path, {"total_count": len(entries), key: entries})
 
 
 # --- the GitHub side (the build step's network reads) ---

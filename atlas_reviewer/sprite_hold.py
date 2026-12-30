@@ -51,7 +51,6 @@ SOCKET_PATH = "/.sprite/api.sock"
 # The first line every `hold_script` exec carries: the marker the fake
 # and the tests classify hold traffic by, before any decoding.
 HOLD_SCRIPT_TAG = "# atlas-task-hold"
-HOST = "sprite"
 EXPIRE = "5m"
 REFRESH_S = 60.0
 # How long a detached exec's hold may go without a landed refresh before a
