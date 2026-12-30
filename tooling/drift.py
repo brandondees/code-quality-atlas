@@ -89,7 +89,7 @@ def _changed_source(name: str, b: object, docs_root: str) -> Source | None:
     # skill, like every other malformed-input case in this function --
     # not a bare KeyError/ValueError traceback with no skill context
     # (mirrors the missing-source-file and renumbered-section guards
-    # just below, and issue #107's original fix for this same function).
+    # just below, and issue #107's original fix for `check_drift`).
     try:
         src = Source(category=b["category"], source=b["source"])
         expected_hash = b["hash"]

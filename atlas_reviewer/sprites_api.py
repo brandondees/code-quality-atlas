@@ -408,7 +408,7 @@ class SpritesClient:
     ) -> HttpResponse:
         """One request through the transport, the response unchecked. A
         transport failure -- a reset connection, an SSL read cut short, a
-        stall -- raised before any response arrived: it still names its
+        stall -- before or during the response still names its
         endpoint, so the failure telemetry carries what the request was
         even when the server never answered."""
         try:

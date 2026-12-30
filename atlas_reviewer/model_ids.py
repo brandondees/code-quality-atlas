@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 """The grammar of an OpenRouter model id and provider slug (#1656).
 
-The funding registry, the model tiers and the route layer check the same
-names, so a value one accepts is never refused by another. This module
-imports nothing from ``atlas_reviewer``.
+The funding registry, the model tiers and the route layer share one
+grammar for these names. Each may still refuse a well-formed name for its
+own reasons. This module imports nothing from ``atlas_reviewer``.
 """
 
 from __future__ import annotations
