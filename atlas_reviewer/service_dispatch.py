@@ -940,22 +940,8 @@ class RemoteRunner:
                 mirror.apply(chunk)
             if len(state.chunks) == POLL_CHUNKS:
                 continue
-            if state.state == DONE:
-                run = self._collect(run_id, state)
-                if cancelled and not run.ok:
-                    return ReviewRun(
-                        False,
-                        error="superseded",
-                        reason=SUPERSEDED,
-                        sprites_failures=run.sprites_failures,
-                    )
-                return run
-            if state.state == ABANDONED:
-                return ReviewRun(
-                    False,
-                    error="superseded" if cancelled else WORKER_LOST,
-                    reason=SUPERSEDED if cancelled else service_status.WORKER_LOST,
-                )
+            if state.state in (DONE, ABANDONED):
+                return self._ended(run_id, state, cancelled)
             now = self._clock()
             overdue = now - submitted >= self._queue_wait_s
             may_wait = state.state == QUEUED and not overdue
@@ -986,6 +972,25 @@ class RemoteRunner:
                 return ReviewRun(False, error="review deadline", reason=DEADLINE)
             # The last poll falls at the deadline, never after it.
             self._sleep(min(self._poll_s, max(0.0, until - self._clock())))
+
+    def _ended(self, run_id: int, state: RunState, cancelled: bool) -> ReviewRun:
+        """What a run that is done or abandoned means to the coordinator.
+        After a cancel, a run that did not succeed was superseded."""
+        if state.state == DONE:
+            run = self._collect(run_id, state)
+            if cancelled and not run.ok:
+                return ReviewRun(
+                    False,
+                    error="superseded",
+                    reason=SUPERSEDED,
+                    sprites_failures=run.sprites_failures,
+                )
+            return run
+        return ReviewRun(
+            False,
+            error="superseded" if cancelled else WORKER_LOST,
+            reason=SUPERSEDED if cancelled else service_status.WORKER_LOST,
+        )
 
     def _collect(self, run_id: int, state: RunState) -> ReviewRun:
         """A finished run's result; its row is dropped."""
@@ -1139,7 +1144,6 @@ def run_claimed(
     if claim.lens_ledger is not None:
         path, given = directory / LENS_LEDGER, len(claim.lens_ledger)
         tails.append(FileTail(path, LENS_LEDGER, sent=given))
-    ledger = next(tail for tail in tails if tail.name == f"state/{RUNNER_LEDGER}")
     cancel = threading.Event()
     outcome: list[ReviewRun] = []
 
@@ -1163,6 +1167,50 @@ def run_claimed(
         target=child, name=f"atlas-run-{claim.run_id}", daemon=True
     )
     thread.start()
+    lost = _renew_while_running(
+        store,
+        claim,
+        thread,
+        tails,
+        stop=stop,
+        cancel=cancel,
+        renew_s=renew_s,
+        lease_s=lease_s,
+        clock=clock,
+        log=log,
+    )
+    thread.join()
+    run = (
+        outcome[0]
+        if outcome
+        else ReviewRun(False, error="the review did not return", reason=INTERNAL_ERROR)
+    )
+    if stop.is_set() and not run.ok:
+        run = dataclasses.replace(
+            run, error=WORKER_STOPPED, reason=service_status.WORKER_LOST
+        )
+    if not lost:
+        _finish(store, claim, run, tails, sleeper=sleeper, log=log)
+    _clean(directory, round_log)
+
+
+def _renew_while_running(
+    store: PgDispatch,
+    claim: Claim,
+    thread: threading.Thread,
+    tails: Sequence[FileTail],
+    *,
+    stop: threading.Event,
+    cancel: threading.Event,
+    renew_s: float,
+    lease_s: float,
+    clock: Callable[[], float],
+    log: Callable[[str], None],
+) -> bool:
+    """Renew the claim's lease and stream its files until the child's
+    thread ends, setting ``cancel`` when the worker or the coordinator
+    says to stop. Returns whether the lease was lost."""
+    ledger = next(tail for tail in tails if tail.name == f"state/{RUNNER_LEDGER}")
     lost = False
     renew_at = clock() + renew_s
     retry_at = 0.0
@@ -1195,19 +1243,7 @@ def run_claimed(
             renew_at = min(renew_at, retry_at)
             for tail in tails:
                 tail.rewind()
-    thread.join()
-    run = (
-        outcome[0]
-        if outcome
-        else ReviewRun(False, error="the review did not return", reason=INTERNAL_ERROR)
-    )
-    if stop.is_set() and not run.ok:
-        run = dataclasses.replace(
-            run, error=WORKER_STOPPED, reason=service_status.WORKER_LOST
-        )
-    if not lost:
-        _finish(store, claim, run, tails, sleeper=sleeper, log=log)
-    _clean(directory, round_log)
+    return lost
 
 
 def _set_up(directory: Path, round_log: Path, claim: Claim) -> None:
