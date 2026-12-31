@@ -36,7 +36,7 @@ from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import Any
 
-from atlas_reviewer.lens_loop import (
+from atlas_reviewer.lens_limits import (
     LENS_FRAMINGS,
     MAX_CALL_RETRIES,
     REASONING_EFFORTS,

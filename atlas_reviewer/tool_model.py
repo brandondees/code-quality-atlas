@@ -78,25 +78,27 @@ from atlas_reviewer.cache_stats import CacheLedger, CacheSession
 from atlas_reviewer.call_facts import CallFacts, note_call
 from atlas_reviewer.completions import named_wait
 from atlas_reviewer.http import answered, safe_url
-from atlas_reviewer.lens_loop import (
+from atlas_reviewer.lens_limits import (
     AgenticLimits,
+    Limits,
+    ReasoningSetting,
+    ResolvedCall,
+    default_reasoning_tokens,
+    resolve_per_call,
+)
+from atlas_reviewer.lens_model import (
     AssistantCalls,
     AssistantText,
     FinalReply,
-    Limits,
     Message,
     ModelTurn,
     ReasoningDetails,
-    ReasoningSetting,
-    ResolvedCall,
     ToolCalls,
     ToolRequest,
     ToolResults,
     ToolSchema,
     TurnRequest,
     UserText,
-    default_reasoning_tokens,
-    resolve_per_call,
 )
 from atlas_reviewer.limit_stop import LENGTH_STOP, LimitRefused, hit
 from atlas_reviewer.openrouter import (

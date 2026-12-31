@@ -81,15 +81,8 @@ from atlas_reviewer.egress import (
 from atlas_reviewer.funding import FundingChoice
 from atlas_reviewer.http import HttpResponse, UrllibTransport, answered, safe_url
 from atlas_reviewer.installation_store import TenantCredentials
-from atlas_reviewer.lens_loop import (
-    AgenticLimits,
-    FinalReply,
-    Limits,
-    ModelTurn,
-    ResolvedCall,
-    ToolCalls,
-    TurnRequest,
-)
+from atlas_reviewer.lens_limits import AgenticLimits, Limits, ResolvedCall
+from atlas_reviewer.lens_model import FinalReply, ModelTurn, ToolCalls, TurnRequest
 from atlas_reviewer.limit_stop import LENGTH_STOP, LimitRefused, hit
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,

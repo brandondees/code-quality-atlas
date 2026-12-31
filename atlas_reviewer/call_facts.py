@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from atlas_reviewer.lens_loop import ReasoningEffort
+    from atlas_reviewer.lens_limits import ReasoningEffort
 
 _FACTS: ContextVar[CallFacts | None] = ContextVar("atlas_call_facts", default=None)
 _NUDGE: ContextVar[str] = ContextVar("atlas_nudge", default="")

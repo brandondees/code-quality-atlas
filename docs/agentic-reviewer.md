@@ -335,7 +335,7 @@ derivation. The other rows are unchanged: a working default stands where one
 is named, and a row still marked none stays unset until Brandon sets it.
 Until each of those is set, the phase that needs it does not run live.
 The five are fields of
-`lens_loop.AgenticLimits` (`reservation_usd`, `max_calls`, `max_turns`,
+`lens_limits.AgenticLimits` (`reservation_usd`, `max_calls`, `max_turns`,
 `lens_wall_s`, `review_wall_s`). The same object holds the three
 per-call token fields. Left unset, they are filled from the model at
 the call.

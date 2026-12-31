@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from atlas_reviewer.lens_loop import ToolRequest, ToolSchema
+from atlas_reviewer.lens_model import ToolRequest, ToolSchema
 from atlas_reviewer.runner import refused_archive
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
