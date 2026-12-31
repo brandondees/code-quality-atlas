@@ -3,6 +3,7 @@
 kept on the volume and answered at once; the intake thread admits it
 later under a longer read budget, retrying a failed head read."""
 
+import dataclasses
 import errno
 import json
 import os
@@ -24,6 +25,7 @@ from atlas_reviewer.ports import (
 )
 from atlas_reviewer.service import (
     INTAKE_READ_BUDGET_S,
+    NO_ADMISSION_DEPS,
     CommentHead,
     ReviewServer,
     ServiceError,
@@ -369,7 +371,9 @@ def test_the_intake_budget_admits_a_read_the_handler_budget_would_drop(
         body,
         config,
         board,
-        comment_head_reader=_slow_reader(0.3),
+        deps=dataclasses.replace(
+            NO_ADMISSION_DEPS, comment_head_reader=_slow_reader(0.3)
+        ),
     )
     assert direct.detail == "ignored:head"
     assert tuple(board.states()) == ()
@@ -379,7 +383,7 @@ def test_the_intake_budget_admits_a_read_the_handler_budget_would_drop(
         _entry(tmp_path, body),
         config,
         board,
-        comment_head_reader=_slow_reader(0.3),
+        dataclasses.replace(NO_ADMISSION_DEPS, comment_head_reader=_slow_reader(0.3)),
     )
     assert outcome.retry is False
     assert (SHA_A, JobState.QUEUED) in board.states()
@@ -397,7 +401,10 @@ def test_a_failed_head_read_is_retried_not_dropped(tmp_path):
         raise OSError("connection reset")
 
     outcome = admit_entry(
-        _entry(tmp_path, body), config, board, comment_head_reader=failing
+        _entry(tmp_path, body),
+        config,
+        board,
+        dataclasses.replace(NO_ADMISSION_DEPS, comment_head_reader=failing),
     )
     assert outcome.retry is True
     assert "ignored:head" in outcome.line
@@ -457,11 +464,21 @@ def test_a_requester_read_that_failed_for_now_is_tried_again(tmp_path, which, er
     readers[f"{which}_reader"] = _failing_once(
         POLICY if which == "admission" else "write", error
     )
-    first = admit_entry(entry, _config(tmp_path), board, **readers)
+    first = admit_entry(
+        entry,
+        _config(tmp_path),
+        board,
+        dataclasses.replace(NO_ADMISSION_DEPS, **readers),
+    )
     assert first.retry is True
     assert f"ignored:{which}-read" in first.line
     assert board.states() == ()
-    again = admit_entry(entry, _config(tmp_path), board, **readers)
+    again = admit_entry(
+        entry,
+        _config(tmp_path),
+        board,
+        dataclasses.replace(NO_ADMISSION_DEPS, **readers),
+    )
     assert again.retry is False
     assert board.states() == ((SHA_A, JobState.QUEUED),)
 
@@ -485,9 +502,12 @@ def test_a_requester_who_may_not_ask_is_refused_for_good(
         _entry(tmp_path, _comment_body(login="someone-else", association="NONE")),
         _config(tmp_path),
         Board(tmp_path / "queue.json"),
-        admission_reader=admission,
-        permission_reader=permission,
-        comment_head_reader=_slow_reader(0),
+        dataclasses.replace(
+            NO_ADMISSION_DEPS,
+            admission_reader=admission,
+            permission_reader=permission,
+            comment_head_reader=_slow_reader(0),
+        ),
     )
     assert outcome.retry is False
     assert "ignored:commenter" in outcome.line
@@ -499,8 +519,11 @@ def test_the_owner_is_let_through_while_the_policy_cannot_be_read(tmp_path):
         _entry(tmp_path, _comment_body()),
         _config(tmp_path),
         board,
-        admission_reader=_failing_once(POLICY, TransportTimeoutError("timed out")),
-        comment_head_reader=_slow_reader(0),
+        dataclasses.replace(
+            NO_ADMISSION_DEPS,
+            admission_reader=_failing_once(POLICY, TransportTimeoutError("timed out")),
+            comment_head_reader=_slow_reader(0),
+        ),
     )
     assert outcome.retry is False
     assert board.states() == ((SHA_A, JobState.QUEUED),)
@@ -513,7 +536,7 @@ def test_an_ignored_delivery_is_final(tmp_path):
         _entry(tmp_path, body),
         config,
         Board(tmp_path / "queue.json"),
-        comment_head_reader=_slow_reader(0),
+        dataclasses.replace(NO_ADMISSION_DEPS, comment_head_reader=_slow_reader(0)),
     )
     assert outcome.retry is False
 
@@ -526,8 +549,18 @@ def test_a_replayed_entry_is_a_duplicate_not_a_second_review(tmp_path):
     board = Board(tmp_path / "queue.json")
     entry = _entry(tmp_path, body)
     reader = _slow_reader(0)
-    admit_entry(entry, config, board, comment_head_reader=reader)
-    again = admit_entry(entry, config, board, comment_head_reader=reader)
+    admit_entry(
+        entry,
+        config,
+        board,
+        dataclasses.replace(NO_ADMISSION_DEPS, comment_head_reader=reader),
+    )
+    again = admit_entry(
+        entry,
+        config,
+        board,
+        dataclasses.replace(NO_ADMISSION_DEPS, comment_head_reader=reader),
+    )
     assert again.retry is False
     assert board.states().count((SHA_A, JobState.QUEUED)) == 1
 

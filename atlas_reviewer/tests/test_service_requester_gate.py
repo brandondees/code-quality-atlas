@@ -10,6 +10,7 @@ policy -- no ``review_requesters`` line, no command login -- admits the
 user-owned repository's owner and no one else, which is the D105
 behavior unchanged."""
 
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.service import (
     HEAD_READ_REASON,
+    NO_ADMISSION_DEPS,
     CommentHead,
     ServiceConfig,
     ServiceError,
@@ -153,12 +155,15 @@ def _deliver(
         body,
         config,
         board,
-        comment_head_reader=head_reader,
-        admission_reader=admission_reader,
-        permission_reader=permission_reader,
-        classifier=classifier,
-        telemetry=telemetry,
-        spend=spend,
+        deps=dataclasses.replace(
+            NO_ADMISSION_DEPS,
+            comment_head_reader=head_reader,
+            admission_reader=admission_reader,
+            permission_reader=permission_reader,
+            classifier=classifier,
+            telemetry=telemetry,
+            spend=spend,
+        ),
     )
 
 

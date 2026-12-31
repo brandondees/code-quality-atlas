@@ -15,6 +15,7 @@ from atlas_reviewer import service_wait_idle
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.service import (
+    NO_ADMISSION_DEPS,
     SHUTDOWN_DRAIN_S,
     Worker,
     _drain_on_stop,
@@ -207,10 +208,14 @@ def test_status_shows_the_drain(tmp_path):
 
 def test_the_status_route_needs_no_signature(tmp_path):
     board = Board(tmp_path / "queue.json")
-    result = handle_delivery("GET", "/status", {}, b"", _config(tmp_path), board)
+    result = handle_delivery(
+        "GET", "/status", {}, b"", _config(tmp_path), board, deps=NO_ADMISSION_DEPS
+    )
     assert result.status == 200
     assert json.loads(result.body)["idle"] is True
-    post = handle_delivery("POST", "/status", {}, b"", _config(tmp_path), board)
+    post = handle_delivery(
+        "POST", "/status", {}, b"", _config(tmp_path), board, deps=NO_ADMISSION_DEPS
+    )
     assert post.status == 404
 
 

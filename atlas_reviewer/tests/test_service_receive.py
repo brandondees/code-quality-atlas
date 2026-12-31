@@ -38,6 +38,7 @@ from atlas_reviewer.service import (
     _MAX_BODY_READS,
     _MAX_CLIENT_BODY_READS,
     _MAX_HTTP_HANDLERS,
+    NO_ADMISSION_DEPS,
     PostAuthError,
     PostNotCurrent,
     RateLimited,
@@ -151,12 +152,15 @@ def _deliver(
         body,
         config,
         board,
-        worker=worker,
-        classifier=classifier,
-        telemetry=telemetry,
-        admission_reader=admission_reader,
-        spend=spend,
-        installations=installations,
+        deps=dataclasses.replace(
+            NO_ADMISSION_DEPS,
+            worker=worker,
+            classifier=classifier,
+            telemetry=telemetry,
+            admission_reader=admission_reader,
+            spend=spend,
+            installations=installations,
+        ),
     )
 
 
@@ -199,8 +203,18 @@ def test_a_bad_signature_is_refused(tmp_path):
     tiny = ServiceConfig(
         secret=SECRET, allowlist=frozenset({REPO}), state_dir=tmp_path, max_body_bytes=4
     )
-    assert handle_delivery("POST", "/webhook", {}, b"12345", tiny, board).status == 413
-    assert handle_delivery("GET", "/nope", {}, b"", config, board).status == 404
+    assert (
+        handle_delivery(
+            "POST", "/webhook", {}, b"12345", tiny, board, deps=NO_ADMISSION_DEPS
+        ).status
+        == 413
+    )
+    assert (
+        handle_delivery(
+            "GET", "/nope", {}, b"", config, board, deps=NO_ADMISSION_DEPS
+        ).status
+        == 404
+    )
 
 
 def test_the_signature_compare_is_constant_time_behind_a_length_gate(monkeypatch):
@@ -1426,7 +1440,7 @@ def test_a_dead_worker_fails_health(tmp_path):
     thread.start()
     thread.join()
     worker._threads.append(thread)
-    server.worker = worker
+    server.deps = dataclasses.replace(NO_ADMISSION_DEPS, worker=worker)
     server.timeout = 0.2
     listener = threading.Thread(target=server.serve_forever, daemon=True)
     listener.start()
@@ -2297,7 +2311,7 @@ def test_a_persistent_save_failure_does_not_hot_loop(tmp_path, monkeypatch):
     )
     config = _config(tmp_path)
     server = ReviewServer(config, board, lambda line: None)
-    server.worker = worker
+    server.deps = dataclasses.replace(NO_ADMISSION_DEPS, worker=worker)
     listener = threading.Thread(target=server.serve_forever, daemon=True)
     listener.start()
     host, port = server.server_address
@@ -2470,7 +2484,7 @@ def _health(server):
 @contextlib.contextmanager
 def _serving(tmp_path, board, worker):
     server = ReviewServer(_config(tmp_path), board, lambda line: None)
-    server.worker = worker
+    server.deps = dataclasses.replace(NO_ADMISSION_DEPS, worker=worker)
     listener = threading.Thread(target=server.serve_forever, daemon=True)
     listener.start()
     worker.start()
@@ -9515,7 +9529,15 @@ def _context_of(tmp_path, body, *, event="pull_request", delivery=_DELIVERY_ID):
     if delivery is not None:
         headers["X-GitHub-Delivery"] = delivery
     board = Board(tmp_path / "queue.json")
-    return handle_delivery("POST", "/webhook", headers, body, _config(tmp_path), board)
+    return handle_delivery(
+        "POST",
+        "/webhook",
+        headers,
+        body,
+        _config(tmp_path),
+        board,
+        deps=NO_ADMISSION_DEPS,
+    )
 
 
 def test_an_ignored_delivery_carries_its_event_action_and_delivery(tmp_path):
@@ -9578,6 +9600,7 @@ def test_the_replies_sent_before_the_signature_check_carry_no_context(tmp_path):
         body,
         config,
         board,
+        deps=NO_ADMISSION_DEPS,
     )
     assert (bad.status, bad.context) == (401, "")
     big = handle_delivery(
@@ -9587,9 +9610,15 @@ def test_the_replies_sent_before_the_signature_check_carry_no_context(tmp_path):
         b"x" * (config.max_body_bytes + 1),
         config,
         board,
+        deps=NO_ADMISSION_DEPS,
     )
     assert (big.status, big.context) == (413, "")
-    assert handle_delivery("GET", "/health", {}, b"", config, board).context == ""
+    assert (
+        handle_delivery(
+            "GET", "/health", {}, b"", config, board, deps=NO_ADMISSION_DEPS
+        ).context
+        == ""
+    )
 
 
 def test_the_http_log_line_ends_with_the_context(tmp_path):
