@@ -97,7 +97,7 @@ from atlas_reviewer.ports import (
     SecretTokenSource,
     TransportError,
 )
-from atlas_reviewer.service_admit import valid_app_slug
+from atlas_reviewer.service_admit import app_installation
 
 API_URL = "https://api.github.com"
 _JSON = "application/vnd.github+json"
@@ -1023,22 +1023,16 @@ def status_publisher_from_env(
         # another App's run.
         raise ValueError("ATLAS_GITHUB_APP_ID must be the App's numeric id")
     private_key = normalize_pem_key(_required(env, "ATLAS_GITHUB_APP_PRIVATE_KEY"))
-    installation = _required(env, "ATLAS_GITHUB_INSTALLATION_ID")
-    if (
-        not installation.isascii()
-        or not installation.isdigit()
-        or int(installation) < 1
-    ):
-        raise ValueError("ATLAS_GITHUB_INSTALLATION_ID must be a positive integer")
-    slug = _required(env, "ATLAS_GITHUB_APP_SLUG")
-    if not valid_app_slug(slug):
-        raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
+    installation_id, slug = app_installation(
+        _required(env, "ATLAS_GITHUB_INSTALLATION_ID"),
+        _required(env, "ATLAS_GITHUB_APP_SLUG"),
+    )
     tokens = AppInstallationTokens(
         transport,
         clock,
         app_id=app_id,
         private_key=private_key,
-        installation_id=int(installation),
+        installation_id=installation_id,
         permissions=POST_PERMISSIONS,
         writable=POST_WRITABLE,
         repositories=repositories,
@@ -1049,7 +1043,7 @@ def status_publisher_from_env(
         clock,
         app_id=app_id,
         private_key=private_key,
-        installation_id=int(installation),
+        installation_id=installation_id,
         repositories=repositories,
         bot_login=f"{slug}[bot]",
     )

@@ -106,7 +106,7 @@ from atlas_reviewer.service import (
     RateLimited,
     before_send,
 )
-from atlas_reviewer.service_admit import valid_app_slug
+from atlas_reviewer.service_admit import app_installation
 from atlas_reviewer.service_run import (
     SETTINGS_NOTE_CHARS,
     ParsedFinding,
@@ -2011,22 +2011,16 @@ def publisher_from_env(
     Major 1)."""
     app_id = _env(env, "ATLAS_GITHUB_APP_ID")
     private_key = normalize_pem_key(_env(env, "ATLAS_GITHUB_APP_PRIVATE_KEY"))
-    installation = _env(env, "ATLAS_GITHUB_INSTALLATION_ID")
-    if (
-        not installation.isascii()
-        or not installation.isdigit()
-        or int(installation) < 1
-    ):
-        raise ValueError("ATLAS_GITHUB_INSTALLATION_ID must be a positive integer")
-    slug = _env(env, "ATLAS_GITHUB_APP_SLUG")
-    if not valid_app_slug(slug):
-        raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
+    installation_id, slug = app_installation(
+        _env(env, "ATLAS_GITHUB_INSTALLATION_ID"),
+        _env(env, "ATLAS_GITHUB_APP_SLUG"),
+    )
     tokens = AppInstallationTokens(
         transport,
         clock,
         app_id=app_id,
         private_key=private_key,
-        installation_id=int(installation),
+        installation_id=installation_id,
         permissions=POST_PERMISSIONS,
         writable=POST_WRITABLE,
         repositories=repository_names(allowlist),
@@ -2042,7 +2036,7 @@ def publisher_from_env(
         clock,
         app_id=app_id,
         private_key=private_key,
-        installation_id=int(installation),
+        installation_id=installation_id,
         permissions=DIFF_READ_PERMISSIONS,
         repositories=repository_names(allowlist),
     )
@@ -2055,7 +2049,7 @@ def publisher_from_env(
         clock,
         app_id=app_id,
         private_key=private_key,
-        installation_id=int(installation),
+        installation_id=installation_id,
         permissions=STATUS_CHECK_PERMISSIONS,
         writable=STATUS_CHECK_WRITABLE,
         repositories=repository_names(allowlist),
@@ -2065,7 +2059,7 @@ def publisher_from_env(
         clock,
         app_id=app_id,
         private_key=private_key,
-        installation_id=int(installation),
+        installation_id=installation_id,
         permissions=STATUS_WRITE_PERMISSIONS,
         writable=STATUS_WRITE_WRITABLE,
         repositories=repository_names(allowlist),

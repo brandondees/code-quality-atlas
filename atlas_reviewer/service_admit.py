@@ -455,6 +455,21 @@ def valid_app_slug(slug: str) -> bool:
     return slug.isascii() and slug.replace("-", "").isalnum()
 
 
+def app_installation(installation: str, slug: str) -> tuple[int, str]:
+    """The installation id and App slug the poster and the status
+    publisher each read from the environment, checked. Raises
+    ``ValueError`` naming the variable that is wrong."""
+    if (
+        not installation.isascii()
+        or not installation.isdigit()
+        or int(installation) < 1
+    ):
+        raise ValueError("ATLAS_GITHUB_INSTALLATION_ID must be a positive integer")
+    if not valid_app_slug(slug):
+        raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
+    return int(installation), slug
+
+
 REVIEW_MD = "REVIEW.md"
 # The read bound the file is fetched under, the same 64 KiB
 # ``review_wide.py`` reads its merge-base copy under. Named locally
