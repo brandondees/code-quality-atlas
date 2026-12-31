@@ -550,6 +550,49 @@ def call_script(
 # timeout and the byte/line caps), and never touch the working copy.
 
 
+def _guarded_copy_script(
+    staged: Staged,
+    limits: ToolLimits,
+    *,
+    argv: str,
+    exports: str,
+    after_copy: tuple[str, ...] = (),
+    before_run: tuple[str, ...] = (),
+) -> str:
+    """The frame `bash`, `run_tests` and `run_probe` share: a disposable
+    copy of the head tree, then `argv` run in it under the output caps and
+    the clock, reported as one STAGE block and, when the copy was built,
+    one RUN block; the copy is removed at the end. `argv` arrives already
+    behind the no-root guard. `after_copy` steps run before the staging
+    status is read, `before_run` steps only when the copy was built."""
+    scratch = quote(staged.scratch)
+    root = quote(staged.root)
+    return "\n".join(
+        (
+            f"cd {root}",
+            stage_copy(
+                staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
+            ),
+            *after_copy,
+            "stage=$?",
+            f'echo "{STAGE_HEADER} $stage"',
+            'if [ "$stage" = 0 ]; then',
+            *before_run,
+            f"  ( cd {scratch}; {FILE_LIMIT_CMDS};",
+            exports,
+            "  export PYTHONDONTWRITEBYTECODE=1;",
+            f"  exec timeout -k {KILL_AFTER_S} {limits.timeout_s} {argv} ) > out 2> err",
+            "  s=$?",
+            f"  tail -c {limits.max_bytes} out > shown",
+            f'  echo "{RUN_HEADER} $s $(wc -c < out) $(wc -l < out) $(wc -c < shown)"',
+            "  base64 -w0 < shown; echo",
+            f"  head -c {STDERR_BYTES} err | base64 -w0; echo",
+            "fi",
+            f"rm -rf {root}/{SCRATCH_DIR} out err shown",
+        )
+    )
+
+
 def bash_script(
     staged: Staged, call: Call, limits: ToolLimits, path: str | None = None
 ) -> str:
@@ -568,8 +611,6 @@ def bash_script(
     pre-pass passes the setup-provisioned tools' own bin directory, so
     the repo's declared commands resolve the way the setup environment
     provides them; the model's bash keeps the minimal env."""
-    scratch = quote(staged.scratch)
-    root = quote(staged.root)
     assert staged.shim_python is not None  # the caller refuses the call before this
     command = call.get("command")
     guarded = as_nobody(staged.shim_python, f"/bin/sh -c {quote(command)}")
@@ -582,31 +623,12 @@ def bash_script(
         else ""
     )
     link = link_outputs_step(staged.scratch, staged.setup_outputs) if path else ""
-    return "\n".join(
-        (
-            f"cd {root}",
-            stage_copy(
-                staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
-            ),
-            *((link,) if link else ()),
-            "stage=$?",
-            f'echo "{STAGE_HEADER} $stage"',
-            'if [ "$stage" = 0 ]; then',
-            f"  ( cd {scratch}; {FILE_LIMIT_CMDS};",
-            env_exports,
-            "  export PYTHONDONTWRITEBYTECODE=1;",
-            (
-                f"  exec timeout -k {KILL_AFTER_S} {limits.timeout_s} "
-                f"{guarded} ) > out 2> err"
-            ),
-            "  s=$?",
-            f"  tail -c {limits.max_bytes} out > shown",
-            f'  echo "{RUN_HEADER} $s $(wc -c < out) $(wc -l < out) $(wc -c < shown)"',
-            "  base64 -w0 < shown; echo",
-            f"  head -c {STDERR_BYTES} err | base64 -w0; echo",
-            "fi",
-            f"rm -rf {root}/{SCRATCH_DIR} out err shown",
-        )
+    return _guarded_copy_script(
+        staged,
+        limits,
+        argv=guarded,
+        exports=env_exports,
+        after_copy=(link,) if link else (),
     )
 
 
@@ -1600,8 +1622,6 @@ def run_test_script(
     same disposable copy under the same `timeout`, output cap and
     environment, with no shell and no selector appended. Nothing about
     the copy, the framing or the caps changes with it."""
-    scratch = quote(staged.scratch)
-    root = quote(staged.root)
     if argv is None:
         # The built-in entry needs the pytest-capable interpreter the
         # staging resolved; an approved command does not name pytest, but
@@ -1623,31 +1643,12 @@ def run_test_script(
         "" if argv is None
         else f' {toolchain_path_preamble()}export PATH="$atlas_tc_path$PATH";'
     )  # fmt: skip
-    return "\n".join(
-        (
-            f"cd {root}",
-            stage_copy(
-                staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
-            ),
-            *((link,) if link else ()),
-            "stage=$?",
-            f'echo "{STAGE_HEADER} $stage"',
-            'if [ "$stage" = 0 ]; then',
-            f"  ( cd {scratch}; {FILE_LIMIT_CMDS};",
-            guarded_env_exports(staged.scratch) + toolchain,
-            "  export PYTHONDONTWRITEBYTECODE=1;",
-            (
-                f"  exec timeout -k {KILL_AFTER_S} {limits.timeout_s} "
-                f"{run_argv} ) > out 2> err"
-            ),
-            "  s=$?",
-            f"  tail -c {limits.max_bytes} out > shown",
-            f'  echo "{RUN_HEADER} $s $(wc -c < out) $(wc -l < out) $(wc -c < shown)"',
-            "  base64 -w0 < shown; echo",
-            f"  head -c {STDERR_BYTES} err | base64 -w0; echo",
-            "fi",
-            f"rm -rf {root}/{SCRATCH_DIR} out err shown",
-        )
+    return _guarded_copy_script(
+        staged,
+        limits,
+        argv=run_argv,
+        exports=guarded_env_exports(staged.scratch) + toolchain,
+        after_copy=(link,) if link else (),
     )
 
 
@@ -1669,7 +1670,6 @@ def run_probe_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
     file never reaches the repository, the trees, or any later call: it
     dies with the copy, exactly like the test-run writes it may make."""
     scratch = quote(staged.scratch)
-    root = quote(staged.root)
     assert staged.pytest is not None  # the caller refuses the call before this
     assert staged.shim_python is not None  # the caller refuses the call before this
     content = base64.b64encode(call.get("content").encode("utf-8")).decode()
@@ -1679,31 +1679,14 @@ def run_probe_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
     # path (`::test_x`), or empty for the whole file.
     selector = probe_path + call.get("selector")
     run_argv = as_nobody(staged.shim_python, _pytest_argv(staged, selector))
-    return "\n".join(
-        (
-            f"cd {root}",
-            stage_copy(
-                staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
-            ),
-            "stage=$?",
-            f'echo "{STAGE_HEADER} $stage"',
-            'if [ "$stage" = 0 ]; then',
+    return _guarded_copy_script(
+        staged,
+        limits,
+        argv=run_argv,
+        exports=guarded_env_exports(staged.scratch),
+        before_run=(
             f"  printf %s {quote(content)} | base64 -d > {scratch}/{quote(probe_path)}",
-            f"  ( cd {scratch}; {FILE_LIMIT_CMDS};",
-            guarded_env_exports(staged.scratch),
-            "  export PYTHONDONTWRITEBYTECODE=1;",
-            (
-                f"  exec timeout -k {KILL_AFTER_S} {limits.timeout_s} "
-                f"{run_argv} ) > out 2> err"
-            ),
-            "  s=$?",
-            f"  tail -c {limits.max_bytes} out > shown",
-            f'  echo "{RUN_HEADER} $s $(wc -c < out) $(wc -l < out) $(wc -c < shown)"',
-            "  base64 -w0 < shown; echo",
-            f"  head -c {STDERR_BYTES} err | base64 -w0; echo",
-            "fi",
-            f"rm -rf {root}/{SCRATCH_DIR} out err shown",
-        )
+        ),
     )
 
 
@@ -3440,12 +3423,8 @@ class Bridge:
         try:
             paths = self._diff_paths(call)
             reply = self._exec(call, limits, paths)
-        except StreamTimeoutError as exc:
-            return self._failed(call, Status.TIMED_OUT, str(exc), started)
-        except _LostOutputError as exc:
-            return self._failed(call, Status.FAILED, str(exc), started)
         except BoundaryError as exc:
-            return self._failed(call, Status.UNAVAILABLE, str(exc), started)
+            return self._failed_exec(call, exc, started)
         return self._result(call, reply, paths, self.clock.monotonic() - started)
 
     def _run_local(
@@ -3673,12 +3652,8 @@ class Bridge:
                             f"the mutant was refused: {refusal}",
                         )
             return self._run_result(call, blocks, started)
-        except StreamTimeoutError as exc:
-            return self._failed(call, Status.TIMED_OUT, str(exc), started)
-        except _LostOutputError as exc:
-            return self._failed(call, Status.FAILED, str(exc), started)
         except BoundaryError as exc:
-            return self._failed(call, Status.UNAVAILABLE, str(exc), started)
+            return self._failed_exec(call, exc, started)
 
     def _restage(self) -> None:
         """Rebuilds the runner's repository, trees and scratch from the
@@ -4057,12 +4032,8 @@ class Bridge:
                 if isinstance(block, _RunBlock) and (problem := block.problem()):
                     raise _LostOutputError(problem)
             stage, run = _single_run(blocks)
-        except StreamTimeoutError as exc:
-            return self._failed(call, Status.TIMED_OUT, str(exc), started)
-        except _LostOutputError as exc:
-            return self._failed(call, Status.FAILED, str(exc), started)
         except BoundaryError as exc:
-            return self._failed(call, Status.UNAVAILABLE, str(exc), started)
+            return self._failed_exec(call, exc, started)
         if stage.code != 0:
             return self._failed(
                 call,
@@ -4118,12 +4089,8 @@ class Bridge:
             problem = reply.problem()
             if problem is not None:
                 raise _LostOutputError(problem)
-        except StreamTimeoutError as exc:
-            return self._failed(call, Status.TIMED_OUT, str(exc), started)
-        except _LostOutputError as exc:
-            return self._failed(call, Status.FAILED, str(exc), started)
         except BoundaryError as exc:
-            return self._failed(call, Status.UNAVAILABLE, str(exc), started)
+            return self._failed_exec(call, exc, started)
         return self._result(call, reply, (), self.clock.monotonic() - started)
 
     def _diff_paths(self, call: Call) -> tuple[str, ...]:
@@ -4141,6 +4108,20 @@ class Bridge:
                 self._exec(Call("renames", ()), RENAME_LIMITS)
             )
         return self._renames
+
+    def _failed_exec(
+        self, call: Call, exc: BoundaryError, started: float
+    ) -> BridgeResult:
+        """The result of an exec that raised: a stalled stream is a timeout,
+        output that did not arrive intact is a failed tool, and any other
+        boundary error means the runner was not available."""
+        if isinstance(exc, StreamTimeoutError):
+            status = Status.TIMED_OUT
+        elif isinstance(exc, _LostOutputError):
+            status = Status.FAILED
+        else:
+            status = Status.UNAVAILABLE
+        return self._failed(call, status, str(exc), started)
 
     def _failed(
         self, call: Call, status: Status, detail: str, started: float
