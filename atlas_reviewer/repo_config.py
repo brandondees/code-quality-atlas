@@ -1034,46 +1034,26 @@ def parse_post_config(text: str | None) -> PostConfigRead:
     named, the keys independent the way the admission read's are."""
     if text is None:
         return DEFAULT_POST_CONFIG
-
-    def value(raw: str | None) -> str:
-        return raw.strip().lower() if raw else ""
-
-    floor: Severity | None = None
-    verbosity: str = POST_VERBOSITY_FULL
-    floor_seen = verbosity_seen = False
-    floor_bad = verbosity_bad = False
+    floor = _Choice(_SEVERITY_NAMES)
+    verbosity = _Choice(POST_VERBOSITIES)
     for line in setting_lines(text):
         match = SEVERITY_FLOOR_LINE.match(line)
         if match is not None:
-            if floor_seen:
-                floor_bad = True
-                floor = None
-            else:
-                floor_seen = True
-                name = value(match.group(1))
-                if name in _SEVERITY_NAMES:
-                    floor = Severity(name)
-                else:
-                    floor_bad = True
+            floor.read(match.group(1))
             continue
         match = POST_VERBOSITY_LINE.match(line)
         if match is not None:
-            if verbosity_seen:
-                verbosity_bad = True
-                verbosity = POST_VERBOSITY_FULL
-            else:
-                verbosity_seen = True
-                name = value(match.group(1))
-                if name in POST_VERBOSITIES:
-                    verbosity = name
-                else:
-                    verbosity_bad = True
+            verbosity.read(match.group(1))
     notes: list[str] = []
-    if floor_bad:
+    if floor.bad:
         notes.append(_FLOOR_UNUSABLE_NOTE)
-    if verbosity_bad:
+    if verbosity.bad:
         notes.append(_VERBOSITY_UNUSABLE_NOTE)
-    return PostConfigRead(floor, verbosity, tuple(notes))
+    return PostConfigRead(
+        None if floor.value is None else Severity(floor.value),
+        verbosity.value or POST_VERBOSITY_FULL,
+        tuple(notes),
+    )
 
 
 @dataclass(frozen=True)
@@ -1489,21 +1469,14 @@ def _risk(text: str, tree: _BaseTree | None = None) -> RiskRead:
     with one bad entry keeps the others, and its note still marks the
     owner's rules as not all read (`cli._with_merge_verdict`)."""
     paths = _PathList("review_risk_paths", keep_good=True)
-    bypass: str | None = None
-    bypass_bad = False
-    verdict: bool | None = None
-    verdict_bad = False
+    bypass = _Choice(("allow", "never"))
+    verdict = _Choice(_ON_OFF)
     cap: int | None = None
     cap_bad = False
     for line in setting_lines(text):
         match = MERGE_VERDICT_LINE.match(line)
         if match is not None:
-            raw = (match.group(1) or "").strip().lower()
-            if verdict is not None or verdict_bad or raw not in ("on", "off"):
-                verdict_bad = True
-                verdict = None
-            else:
-                verdict = raw == "on"
+            verdict.read(match.group(1))
             continue
         match = MERGE_MAX_LINES_LINE.match(line)
         if match is not None:
@@ -1526,30 +1499,25 @@ def _risk(text: str, tree: _BaseTree | None = None) -> RiskRead:
             continue
         match = CI_BYPASS_LINE.match(line)
         if match is not None:
-            raw = (match.group(1) or "").strip().lower()
-            if bypass is not None or bypass_bad or raw not in ("allow", "never"):
-                bypass_bad = True
-                bypass = None
-            else:
-                bypass = raw
+            bypass.read(match.group(1))
     notes = [
         paths.note(_UNUSABLE_RISK_PATHS_NOTE, tree or _BaseTree(b"")),
-        _UNUSABLE_CI_BYPASS_NOTE if bypass_bad else "",
+        _UNUSABLE_CI_BYPASS_NOTE if bypass.bad else "",
     ]
     merge_notes = [
         note
         for bad, note in (
-            (verdict_bad, _UNUSABLE_MERGE_VERDICT_NOTE),
+            (verdict.bad, _UNUSABLE_MERGE_VERDICT_NOTE),
             (cap_bad, _UNUSABLE_MERGE_MAX_LINES_NOTE),
         )
         if bad
     ]
     return RiskRead(
         paths=paths.paths,
-        ci_bypass=bypass,
+        ci_bypass=bypass.value,
         note="; ".join(note for note in notes if note),
         merge_note="; ".join(merge_notes),
-        merge_verdict=verdict,
+        merge_verdict=verdict.on,
         merge_max_lines=cap,
     )
 
