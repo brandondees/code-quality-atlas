@@ -210,6 +210,73 @@ def select_before(entries: list[Json], cutoff: str, field: str) -> list[Json]:
     ]
 
 
+def _anchor_pull(pull: Json, spec: SnapshotSpec, diff_paths: int) -> Json:
+    """The live `pull` object as it read at the spec's anchor."""
+    anchor_pull = dict(pull)
+    head = dict(anchor_pull.get("head") or {})
+    head["sha"] = spec.head_sha
+    head["ref"] = spec.branch
+    # The nested repository objects GitHub embeds under head/base carry
+    # the repo's live counters (issue count, size, pushed_at), which move
+    # on every rebuild; the loader reads only the SHAs and refs, so the
+    # volatile copies are dropped and a rebuild stays byte-stable.
+    head.pop("repo", None)
+    anchor_pull["head"] = head
+    base = dict(anchor_pull.get("base") or {})
+    base.pop("repo", None)
+    anchor_pull["base"] = base
+    anchor_pull["changed_files"] = diff_paths
+    if spec.body is not None:
+        # A `--body-file` override is a body reconstructed offline (e.g.
+        # #661's round-5 body), and the reconstruction file's leading
+        # HTML comment is provenance for the fixture's human reader — it
+        # names the graded finding and the deviations, so it must never
+        # ride into the body the replayed reviewer reads. The body text
+        # itself, its stale-CI citations included, is kept whole; the
+        # provenance lives in the fixture's FIXTURE.md and in the parity
+        # key's own copy of the file. A PR body that was never
+        # overridden (the `pull.json` GitHub serves today) is recorded
+        # verbatim, its own leading comments included.
+        anchor_pull["body"] = _reconstructed_body(spec.body)
+    return anchor_pull
+
+
+def _write_guidance(
+    out: Path,
+    review_md: bytes | None,
+    agents_md: bytes | None,
+    claude_md: bytes | None,
+) -> list[str]:
+    """Write the default-branch guidance files; returns the names of the
+    absent ones, for the manifest."""
+    # The default-branch guidance files are optional: a repo without
+    # REVIEW.md or AGENTS.md is a legitimate state for a benchmark repo,
+    # and the manifest records which were absent -- None is the absent
+    # state, never an empty-bytes sentinel a reader could mistake for a
+    # real empty file. The replayed review reads its absence through the
+    # fixture's own 404 (FixtureGitHub.get_file's NotFoundError) and
+    # treats it as the ordinary unconfigured repo: default settings, no
+    # review_setup_files.
+    # An absent file is also removed from `out`, so a rebuild into the
+    # same directory never replays a stale copy the manifest calls absent.
+    guidance = (
+        # (name in the manifest's `absent`, fixture file, content)
+        ("REVIEW.md", "REVIEW.md", review_md),
+        ("AGENTS.md", "agents-md.txt", agents_md),
+        # D1255: the default-branch CLAUDE.md the guidelines blocks read, at
+        # the fixture root the fixture's `get_file` serves it from by name.
+        ("CLAUDE.md", "CLAUDE.md", claude_md),
+    )
+    absent: list[str] = []
+    for name, filename, content in guidance:
+        if content is None:
+            absent.append(name)
+            (out / filename).unlink(missing_ok=True)
+        else:
+            (out / filename).write_bytes(content)
+    return absent
+
+
 def write_snapshot(
     out: Path,
     spec: SnapshotSpec,
@@ -245,32 +312,7 @@ def write_snapshot(
     re-lint. Everything else is the caller-fetched record, already
     filtered."""
     out.mkdir(parents=True, exist_ok=True)
-    anchor_pull = dict(pull)
-    head = dict(anchor_pull.get("head") or {})
-    head["sha"] = spec.head_sha
-    head["ref"] = spec.branch
-    # The nested repository objects GitHub embeds under head/base carry
-    # the repo's live counters (issue count, size, pushed_at), which move
-    # on every rebuild; the loader reads only the SHAs and refs, so the
-    # volatile copies are dropped and a rebuild stays byte-stable.
-    head.pop("repo", None)
-    anchor_pull["head"] = head
-    base = dict(anchor_pull.get("base") or {})
-    base.pop("repo", None)
-    anchor_pull["base"] = base
-    anchor_pull["changed_files"] = diff_paths
-    if spec.body is not None:
-        # A `--body-file` override is a body reconstructed offline (e.g.
-        # #661's round-5 body), and the reconstruction file's leading
-        # HTML comment is provenance for the fixture's human reader — it
-        # names the graded finding and the deviations, so it must never
-        # ride into the body the replayed reviewer reads. The body text
-        # itself, its stale-CI citations included, is kept whole; the
-        # provenance lives in the fixture's FIXTURE.md and in the parity
-        # key's own copy of the file. A PR body that was never
-        # overridden (the `pull.json` GitHub serves today) is recorded
-        # verbatim, its own leading comments included.
-        anchor_pull["body"] = _reconstructed_body(spec.body)
+    anchor_pull = _anchor_pull(pull, spec, diff_paths)
 
     _write_json(
         out / "event.json",
@@ -292,31 +334,7 @@ def write_snapshot(
         (out / f"job-log-{job_id}.txt").write_bytes(text)
     _write_json(out / "repository.json", {"default_branch": default_branch})
     _write_json(out / "compare.json", {"merge_base_commit": {"sha": spec.base_sha}})
-    # The default-branch guidance files are optional: a repo without
-    # REVIEW.md or AGENTS.md is a legitimate state for a benchmark repo,
-    # and the manifest records which were absent -- None is the absent
-    # state, never an empty-bytes sentinel a reader could mistake for a
-    # real empty file. The replayed review reads its absence through the
-    # fixture's own 404 (FixtureGitHub.get_file's NotFoundError) and
-    # treats it as the ordinary unconfigured repo: default settings, no
-    # review_setup_files.
-    # An absent file is also removed from `out`, so a rebuild into the
-    # same directory never replays a stale copy the manifest calls absent.
-    guidance = (
-        # (name in the manifest's `absent`, fixture file, content)
-        ("REVIEW.md", "REVIEW.md", review_md),
-        ("AGENTS.md", "agents-md.txt", agents_md),
-        # D1255: the default-branch CLAUDE.md the guidelines blocks read, at
-        # the fixture root the fixture's `get_file` serves it from by name.
-        ("CLAUDE.md", "CLAUDE.md", claude_md),
-    )
-    absent: list[str] = []
-    for name, filename, content in guidance:
-        if content is None:
-            absent.append(name)
-            (out / filename).unlink(missing_ok=True)
-        else:
-            (out / filename).write_bytes(content)
+    absent = _write_guidance(out, review_md, agents_md, claude_md)
     # The default-branch files the setup spec's `review_setup_files:`
     # line declares (D98): the replayed setup phase fetches each from
     # the fixture root exactly as a live review fetches it from the
