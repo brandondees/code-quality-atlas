@@ -373,6 +373,7 @@ from atlas_reviewer.runner import (
     probe_runner,
     refused_archive,
     run_disposable,
+    run_joined,
     run_session,
     runner_name,
     runners_named,
@@ -3566,21 +3567,7 @@ def _setup_timing_concurrently(
         )
         for index, name in enumerate(names)
     ]
-    started: list[threading.Thread] = []
-    try:
-        for thread in threads:
-            thread.start()
-            started.append(thread)
-    finally:
-        # A start that raised must not leave its started siblings running
-        # past this call: the caller's review lock and telemetry sink
-        # close when it returns, so whatever started is joined here
-        # first -- its Sprite destroyed with the rest -- before the
-        # error propagates.
-        for thread in started:
-            thread.join()
-    for thread in threads:
-        thread.join()
+    run_joined(threads)
     if failures:
         raise failures[0]
     if any(section is None for section in sections):
