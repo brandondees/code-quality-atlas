@@ -295,7 +295,7 @@ class AttemptOutcome:
     # ledger line from before it was recorded.
     setup_failed: bool = False
     # Run tools the runner had no way to run at all (no pytest-capable
-    # interpreter): noted in the draft, never a partial lens (D-NEW).
+    # interpreter): noted in the draft, never a partial lens (D1692).
     unrunnable_tools: tuple[str, ...] = ()
 
     @property

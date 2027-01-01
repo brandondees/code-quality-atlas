@@ -893,7 +893,7 @@ class BridgeResult:
     outcome_reason: str = ""
     head_sha: str = ""
     # This runner had no way to run the call's tool at all, as opposed to
-    # a run that broke: noted in the draft, not a coverage gap (D-NEW).
+    # a run that broke: noted in the draft, not a coverage gap (D1692).
     never_runnable: bool = False
     # Where a `read_file` result sits in its file (issue #1370), as the
     # rendered line says it: controller text, empty when the result is the
@@ -3529,7 +3529,7 @@ class Bridge:
                 call, Status.UNAVAILABLE, self.staged.environment_gap, started
             )
         if argv is None and self.staged.pytest is None:
-            # D-NEW: the tool never had anything to run on here, which the
+            # D1692: the tool never had anything to run on here, which the
             # draft notes, unlike a tool that broke.
             result = self._failed(
                 call,

@@ -5643,7 +5643,7 @@ def test_a_probe_timeout_is_noted_and_never_partial(tmp_path):
 
 
 def test_a_run_tool_with_no_interpreter_is_noted_and_never_partial(tmp_path):
-    """D-NEW: a repository the runner cannot run tests for (no
+    """D1692: a repository the runner cannot run tests for (no
     pytest-capable interpreter) is noted, and the lens stays CLEAN."""
     source, the_job = exec_source(CALC_ROUND)
     outcome, _, _ = attempt(

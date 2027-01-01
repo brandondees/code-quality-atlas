@@ -1273,7 +1273,7 @@ into its own review's runner while the network is open.
 
 With no such interpreter, a lens that calls `run_tests`, `mutate` or
 `run_probe` gets that refusal and is not marked partial for it: its line in
-the draft says the tool was not run and there is no test evidence (D-NEW). A
+the draft says the tool was not run and there is no test evidence (D1692). A
 declared setup that failed (D1203) still holds the lens partial.
 
 **The order is the guarantee.** A runner given a setup spec provisions in

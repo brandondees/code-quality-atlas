@@ -5181,7 +5181,7 @@ def _hold_back_finalize(
 def _record_status(result: BridgeResult, p: _Progress) -> None:
     """What a call's status costs the attempt's coverage."""
     if result.never_runnable:
-        # D-NEW: a repository the runner cannot run tests for is a
+        # D1692: a repository the runner cannot run tests for is a
         # standing condition, not a lens that failed to cover its files.
         p.unrunnable_tools.append(result.tool)
     elif result.status in GAP_STATUSES:
