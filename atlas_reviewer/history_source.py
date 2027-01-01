@@ -214,18 +214,19 @@ def bundle_from_repository(
             note(timed_out)
             return None
 
-    init = run("init", "-q", str(repo))
-    if init is None:
-        return None
-    if init.returncode != 0:
-        note(INIT_FAILED)
-        return None
+    def succeeded(
+        done: subprocess.CompletedProcess[bytes] | None, failure: str
+    ) -> bool:
+        """Whether a `run` call exited 0, noting `failure` for a nonzero
+        exit. A timeout (None) is already noted."""
+        if done is None:
+            return False
+        if done.returncode != 0:
+            note(failure)
+        return done.returncode == 0
 
-    def git(*argv: str) -> bool | None:
-        """False on a failure the caller names; None as `run` has it."""
-        done = run(*argv, cwd=repo)
-        return None if done is None else done.returncode == 0
-
+    if not succeeded(run("init", "-q", str(repo)), INIT_FAILED):
+        return None
     fetch = run(
         "fetch",
         "-q",
@@ -248,18 +249,12 @@ def bundle_from_repository(
     if fetched.returncode != 0 or fetched.stdout.strip() != head_sha.encode():
         note(HEAD_MOVED)
         return None
-    ran = git("update-ref", ATLAS_HISTORY_REF, head_sha)
-    if ran is None:
-        return None
-    if not ran:
-        note(UPDATE_REF_FAILED)
+    updated = run("update-ref", ATLAS_HISTORY_REF, head_sha, cwd=repo)
+    if not succeeded(updated, UPDATE_REF_FAILED):
         return None
     bundle_path = workdir / "history.bundle"
-    ran = git("bundle", "create", str(bundle_path), ATLAS_HISTORY_REF)
-    if ran is None:
-        return None
-    if not ran:
-        note(BUNDLE_FAILED)
+    created = run("bundle", "create", str(bundle_path), ATLAS_HISTORY_REF, cwd=repo)
+    if not succeeded(created, BUNDLE_FAILED):
         return None
     data = bundle_path.read_bytes()
     if len(data) > cap:

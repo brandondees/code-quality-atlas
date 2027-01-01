@@ -310,6 +310,50 @@ def test_a_timed_out_local_git_call_acquires_nothing(tmp_path, monkeypatch):
     assert reasons == [TIMED_OUT]
 
 
+@pytest.mark.parametrize(
+    ("step", "reason"),
+    [
+        ("init", "init_failed"),
+        ("update-ref", "update_ref_failed"),
+        ("bundle", "bundle_failed"),
+    ],
+)
+def test_a_local_git_step_that_exits_nonzero_is_named(
+    tmp_path, monkeypatch, step, reason
+):
+    """A local git call that exits nonzero acquires nothing, and the note
+    names the step that failed."""
+    import atlas_reviewer.history_source as hs
+
+    origin = tmp_path / "origin.git"
+    base, head, _branch = _repo_with_history(tmp_path / "work")
+    subprocess.run(
+        ["git", "clone", "-q", "--bare", str(tmp_path / "work"), str(origin)],
+        check=True,
+    )
+    real_run = subprocess.run
+
+    def run(argv, **kw):
+        if argv[1] == step:
+            return subprocess.CompletedProcess(argv, 1, b"", b"")
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(hs.subprocess, "run", run)
+    reasons = []
+    assert (
+        bundle_from_repository(
+            str(origin),
+            "refs/heads/main",
+            head,
+            base,
+            tmp_path / "work",
+            note=reasons.append,
+        )
+        is None
+    )
+    assert reasons == [reason]
+
+
 def test_the_fixture_loader_reads_the_bundle_and_its_base(tmp_path):
     (tmp_path / "history.bundle").write_bytes(b"bundle bytes")
     (tmp_path / "history-base.txt").write_text("a" * 40 + "\n")
