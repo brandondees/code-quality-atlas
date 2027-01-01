@@ -65,6 +65,10 @@ _REPO_PAGE = 100
 _VERIFIER_BYTES = 32
 _STATE_BYTES = 32
 
+# The fixed refusals of a check whose answer is not the expected one.
+_UNEXPECTED_ANSWER = "GitHub did not answer this check as it must"
+_ANSWER_REFUSED = f"{_UNEXPECTED_ANSWER}; the request is refused"
+
 
 class GitHubRefused(BoundaryError):
     """A GitHub read or exchange failed and the visitor is refused: the
@@ -282,16 +286,11 @@ class GitHubClient:
         if status == 404:
             return False, account
         if status != 200:
-            raise GitHubRefused(
-                "GitHub did not answer this check as it must; the request is refused",
-                status,
-            )
+            raise GitHubRefused(_ANSWER_REFUSED, status)
         member = data.get("user")
         ident = member.get("id") if isinstance(member, dict) else None
         if not _valid_id(ident):
-            raise GitHubRefused(
-                "GitHub did not answer this check as it must; the request is refused"
-            )
+            raise GitHubRefused(_ANSWER_REFUSED)
         if ident != user.id:
             raise GitHubLoginChanged
         role, state = data.get("role"), data.get("state")
@@ -395,10 +394,7 @@ class GitHubClient:
     ) -> dict[str, Any]:
         status, data = self._api_status(method, path, token)
         if status != 200:
-            raise GitHubRefused(
-                "GitHub did not answer this check as it must; the request is refused",
-                status,
-            )
+            raise GitHubRefused(_ANSWER_REFUSED, status)
         return data
 
     def _api_status(
@@ -421,9 +417,7 @@ class GitHubClient:
             raise GitHubRefused(
                 "GitHub could not be reached for this check; the request is refused"
             ) from exc
-        return resp.status, _json_body(
-            resp.body, "GitHub did not answer this check as it must", resp.status
-        )
+        return resp.status, _json_body(resp.body, _UNEXPECTED_ANSWER, resp.status)
 
 
 def _valid_id(ident: object) -> TypeGuard[int]:

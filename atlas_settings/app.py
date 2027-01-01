@@ -452,11 +452,8 @@ class SettingsApp:
                 # and the cookie is cleared with it; an authenticated
                 # session must not outlive the record it deleted.
                 self.sessions.destroy(session)
-                return Response(
-                    refused.response.status,
-                    refused.response.body,
-                    content_type=refused.response.content_type,
-                    set_cookie=cleared_cookie_header(),
+                return dataclasses.replace(
+                    refused.response, set_cookie=cleared_cookie_header()
                 )
             return refused.response
         # The record is gone; the session ends with the delete too, so the
@@ -714,7 +711,7 @@ class SettingsApp:
         ):
             return self._error("Refused", LOGIN_FAILED, 403, session)
         if not code:
-            return self._page(pages.error_page("Refused", LOGIN_FAILED), 400)
+            return self._login_failed(400)
         assert session.verifier is not None
         try:
             user = self.github.exchange_code(
@@ -722,7 +719,7 @@ class SettingsApp:
             )
         except GitHubRefused as exc:
             self._log_check_failure("sign-in", exc)
-            return self._page(pages.error_page("Refused", LOGIN_FAILED), 502)
+            return self._login_failed(502)
         try:
             self._require_admin_user(user, session)
             self._require_gate(user, session)
@@ -734,7 +731,7 @@ class SettingsApp:
             # An overlapping callback consumed this pre-login session
             # first; the loser answers the same fixed refusal a forged
             # state gets, never a 500.
-            return self._page(pages.error_page("Refused", LOGIN_FAILED), 403)
+            return self._login_failed(403)
         try:
             self.audit.record("login", self.config.installation_id, user.id)
         except OSError as exc:
@@ -755,6 +752,11 @@ class SettingsApp:
         # page started, and a browser sends no Strict cookie on one. That page
         # opens `/settings` itself, a navigation from this site.
         return self._redirect("/signed-in", set_cookie=cookie_header(value))
+
+    def _login_failed(self, status: int) -> Response:
+        """A sign-in refused past its state check: the fixed phrase, on a
+        page that names no signed-in user."""
+        return self._page(pages.error_page("Refused", LOGIN_FAILED), status)
 
     def _settings_page(self, cookie: str, *, shown: bool = True) -> Response:
         session = self.sessions.get(cookie)

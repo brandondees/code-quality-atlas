@@ -313,11 +313,14 @@ def _route_cell(route: Route, lens_names: set[str], elsewhere: dict[str, str]) -
     return cell
 
 
-def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
-    lenses = entrypoint_lenses(manifest, entrypoint)
-    lens_names = {s.name for s in lenses}
-    elsewhere = _bundled_elsewhere(manifest, lens_names)
-
+def _routes_table(
+    manifest: Manifest,
+    entrypoint: Entrypoint,
+    lens_names: set[str],
+    elsewhere: dict[str, str],
+) -> str:
+    """The `## Routes` table rows an entrypoint carries, or the catch-all row
+    when no route of the router applies to it."""
     # Routes from the router that (a) belong to this entrypoint's own shape
     # and (b) name a lens some entrypoint bundles. (a) is needed because lens
     # overlap can happen purely because `include_design` bundles every
@@ -343,9 +346,14 @@ def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
             ):
                 run = _route_cell(route, lens_names, elsewhere)
                 rows.append(f"| {_escape_table_cell(route.when)} | {run} |")
-    routes_table = (
-        "\n".join(rows) if rows else "| (any item in scope) | all lenses below |"
-    )
+    return "\n".join(rows) if rows else "| (any item in scope) | all lenses below |"
+
+
+def build_entrypoint_md(manifest: Manifest, entrypoint: Entrypoint) -> str:
+    lenses = entrypoint_lenses(manifest, entrypoint)
+    lens_names = {s.name for s in lenses}
+    elsewhere = _bundled_elsewhere(manifest, lens_names)
+    routes_table = _routes_table(manifest, entrypoint, lens_names, elsewhere)
 
     # Each lens links to its loadable bundle, so the entrypoint can Read it on
     # demand; ◆ marks design-capable lenses and the picker gives the one-liner.
@@ -446,6 +454,14 @@ def build_collapsed_synthesis(manifest: Manifest) -> str:
     return body.replace(" under *Going deeper*", "")
 
 
+def _prune_dirs(parent: Path, *, keep: set[str]) -> None:
+    """Delete every directory directly under `parent` whose name is not in
+    `keep`; files are left alone."""
+    for child in parent.iterdir():
+        if child.is_dir() and child.name not in keep:
+            shutil.rmtree(child)
+
+
 def generate_collapsed(
     manifest: Manifest,
     docs_root: str = ".",
@@ -473,11 +489,9 @@ def generate_collapsed(
             f"step would delete the standalone skills tree at {skills_root}; "
             f"collapsed_root must not overlap skills_root"
         )
-    current = {ep.name for ep in manifest.entrypoints}
     if skills_dir.exists():
-        for child in skills_dir.iterdir():
-            if child.is_dir() and child.name not in current:
-                shutil.rmtree(child)  # prune a removed entrypoint
+        # Prune a removed entrypoint.
+        _prune_dirs(skills_dir, keep={ep.name for ep in manifest.entrypoints})
     for ep in manifest.entrypoints:
         out = Path(collapsed_root, "skills", ep.name)
         lenses_dir = out / "reference" / "lenses"
@@ -501,14 +515,11 @@ def generate_collapsed(
         elif tool_evidence.exists():
             tool_evidence.unlink()
         ep_lenses = entrypoint_lenses(manifest, ep)
-        current_lens_names = {skill.name for skill in ep_lenses}
         # Prune a lens dropped from this entrypoint (deleted, reshaped, or
         # unbundled) the same way the loop above prunes a removed entrypoint —
         # otherwise its stale reference/lenses/<name>/ lingers in the committed
         # tree forever with nothing to remove it.
-        for child in lenses_dir.iterdir():
-            if child.is_dir() and child.name not in current_lens_names:
-                shutil.rmtree(child)
+        _prune_dirs(lenses_dir, keep={skill.name for skill in ep_lenses})
         for skill in ep_lenses:
             generate_lens_bundle(
                 skill,
