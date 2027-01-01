@@ -6927,6 +6927,8 @@ def _lens_record(r: LensResult) -> dict[str, str | int]:
                 f"{t.tool}:{t.status.lower()}"
                 for t in o.tools
                 if t.status in _GAP_STATUS_NAMES
+                # Noted on the lens line, never a gap (D1692).
+                and not (t.tool in o.unrunnable_tools and t.status == "UNAVAILABLE")
             ),
             "nudges": ",".join(o.nudges),
             "limit": o.limit_hit.limit if o.limit_hit is not None else "",
@@ -7915,6 +7917,37 @@ def _lens_line(
     return line
 
 
+def _tool_notes(o: AttemptOutcome) -> list[str]:
+    """What the lens line says of run tools that did not give evidence."""
+    parts: list[str] = []
+    if o.noted_tools:
+        # The timeout policy (Brandon's Nov 26 decision): a model-chosen
+        # exec that ran past its own clock is the cost of exploring --
+        # named here, never a partial-lens cause. The attestation's own
+        # tuple is the one source of truth (round 1 of #867): the draft
+        # renders exactly what the ledger carries, never a recount of
+        # the tool log.
+        names = " and ".join(sorted(set(o.noted_tools)))
+        parts.append(
+            f"{names} exploration call(s) timed out (noted; the tool stayed available)"
+        )
+    if o.unrunnable_tools:
+        names = " and ".join(sorted(set(o.unrunnable_tools)))
+        parts.append(
+            f"{names} not run: no pytest-capable interpreter for this "
+            "repository (noted; no test evidence)"
+        )
+    if o.timed_out_tools:
+        # The timeout policy's lens-scoped half (issue #940, Brandon's
+        # Dec 1 decision): the lens command that ran past its own clock
+        # is named here, and the lens's own state stays partial -- its
+        # verdict does not stand. The attestation's tuple is the one
+        # source of truth, as with `noted_tools`.
+        names = " and ".join(sorted(set(o.timed_out_tools)))
+        parts.append(f"{names} timed out (the lens stayed partial)")
+    return parts
+
+
 def _lens_line_parts(r: LensResult, scrub: Callable[[str], str]) -> list[str]:
     o = r.outcome
     assert o is not None
@@ -7934,25 +7967,7 @@ def _lens_line_parts(r: LensResult, scrub: Callable[[str], str]) -> list[str]:
         parts.append("its retry did not run before the review ended")
     if r.reassess_note:
         parts.append(f"re-assessment: {r.reassess_note}")
-    if o.noted_tools:
-        # The timeout policy (Brandon's Nov 26 decision): a model-chosen
-        # exec that ran past its own clock is the cost of exploring --
-        # named here, never a partial-lens cause. The attestation's own
-        # tuple is the one source of truth (round 1 of #867): the draft
-        # renders exactly what the ledger carries, never a recount of
-        # the tool log.
-        names = " and ".join(sorted(set(o.noted_tools)))
-        parts.append(
-            f"{names} exploration call(s) timed out (noted; the tool stayed available)"
-        )
-    if o.timed_out_tools:
-        # The timeout policy's lens-scoped half (issue #940, Brandon's
-        # Dec 1 decision): the lens command that ran past its own clock
-        # is named here, and the lens's own state stays partial -- its
-        # verdict does not stand. The attestation's tuple is the one
-        # source of truth, as with `noted_tools`.
-        names = " and ".join(sorted(set(o.timed_out_tools)))
-        parts.append(f"{names} timed out (the lens stayed partial)")
+    parts.extend(_tool_notes(o))
     repairs = o.nudges.count("quote-repair")
     if repairs:
         parts.append(f"{repairs} quote-repair turn(s)")

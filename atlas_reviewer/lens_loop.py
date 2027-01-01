@@ -2405,6 +2405,7 @@ class _Progress:
     # names ride the outcome the way `noted_tools` do: the draft renders
     # exactly this tuple, never a recount of the tool log.
     timed_out_tools: list[str] = field(default_factory=list)
+    unrunnable_tools: list[str] = field(default_factory=list)
     unread_nudges: int = 0
     # What the last unread-list nudge left unread: (files, bytes read so
     # far in them). A later nudge goes only when a reply moved it.
@@ -2575,6 +2576,7 @@ class _Progress:
                 nudges=tuple(self.nudges),
                 noted_tools=tuple(self.noted_tools),
                 timed_out_tools=tuple(self.timed_out_tools),
+                unrunnable_tools=tuple(self.unrunnable_tools),
             )
         best = held if held is not None and held.findings else self.finding_hold
         if best is not None and best.findings:
@@ -2598,6 +2600,7 @@ class _Progress:
                 nudges=tuple(self.nudges),
                 noted_tools=tuple(self.noted_tools),
                 timed_out_tools=tuple(self.timed_out_tools),
+                unrunnable_tools=tuple(self.unrunnable_tools),
             )
         return AttemptOutcome(
             Attestation.UNACKNOWLEDGED,
@@ -2614,6 +2617,7 @@ class _Progress:
             nudges=tuple(self.nudges),
             noted_tools=tuple(self.noted_tools),
             timed_out_tools=tuple(self.timed_out_tools),
+            unrunnable_tools=tuple(self.unrunnable_tools),
             diff_prefix=self.prefix_note,
         )
 
@@ -5174,22 +5178,13 @@ def _hold_back_finalize(
     messages.append(UserText(_limit_finalize_nudge(reserve)))
 
 
-def _tool(job: LensJob, bridge: Bridge, call: ToolRequest, p: _Progress) -> str:
-    result = bridge.call(call.tool, call.args)
-    if job.tool_log is not None:
-        job.tool_log(
-            json.dumps(
-                {
-                    "lens": job.lens,
-                    "tool": result.tool,
-                    "status": result.status.name,
-                    "text": render(result),
-                }
-            )
-        )
-    p.tools.append(ToolUse(result.tool, result.args, result.status.name))
-    p.secrets.extend(result.secrets)
-    if result.status in GAP_STATUSES:
+def _record_status(result: BridgeResult, p: _Progress) -> None:
+    """What a call's status costs the attempt's coverage."""
+    if result.never_runnable:
+        # D1692: a repository the runner cannot run tests for is a
+        # standing condition, not a lens that failed to cover its files.
+        p.unrunnable_tools.append(result.tool)
+    elif result.status in GAP_STATUSES:
         if result.status is Status.TIMED_OUT and result.tool in NOTED_TIMEOUT_TOOLS:
             # The timeout policy (Brandon's Nov 26 decision): a
             # model-chosen exec that ran past its own clock -- a bash
@@ -5218,6 +5213,24 @@ def _tool(job: LensJob, bridge: Bridge, call: ToolRequest, p: _Progress) -> str:
             p.timed_out_tools.append(result.tool)
         else:
             p.causes.add(Cause.TOOL_GAP)
+
+
+def _tool(job: LensJob, bridge: Bridge, call: ToolRequest, p: _Progress) -> str:
+    result = bridge.call(call.tool, call.args)
+    if job.tool_log is not None:
+        job.tool_log(
+            json.dumps(
+                {
+                    "lens": job.lens,
+                    "tool": result.tool,
+                    "status": result.status.name,
+                    "text": render(result),
+                }
+            )
+        )
+    p.tools.append(ToolUse(result.tool, result.args, result.status.name))
+    p.secrets.extend(result.secrets)
+    _record_status(result, p)
     if result.outcome is MutantOutcome.INCONCLUSIVE:
         # D80: the run proved nothing either way -- an execution gap like
         # any other tool gap, so a review with one open cannot approve.
@@ -5555,6 +5568,7 @@ def _held_with(
         mutants_survived=p.mutants_survived,
         noted_tools=tuple(p.noted_tools),
         timed_out_tools=tuple(p.timed_out_tools),
+        unrunnable_tools=tuple(p.unrunnable_tools),
     )
 
 
@@ -6060,6 +6074,7 @@ def _final(job: LensJob, text: str, p: _Progress, limits: Limits) -> AttemptOutc
             nudges=tuple(p.nudges),
             noted_tools=tuple(p.noted_tools),
             timed_out_tools=tuple(p.timed_out_tools),
+            unrunnable_tools=tuple(p.unrunnable_tools),
             diff_prefix=p.prefix_note,
             **kw,
         )

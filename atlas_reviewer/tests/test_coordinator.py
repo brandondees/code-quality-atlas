@@ -706,6 +706,18 @@ def test_a_keepalive_failure_after_a_clean_lens_cannot_approve(tmp_path):
     assert "DELETE failed" in draft
 
 
+def test_a_tool_that_could_never_run_names_itself_in_the_lens_line():
+    noted = AttemptOutcome(
+        Attestation.ATTESTED,
+        changed_files=1,
+        unrunnable_tools=("run_tests", "mutate", "run_tests"),
+    )
+    draft = render_draft(synthesize([lens_result(noted)]), Redactor())
+    line = next(line for line in draft.splitlines() if line.startswith(f"- L1 {LENS}:"))
+    assert "mutate and run_tests not run: no pytest-capable interpreter" in line
+    assert "no test evidence" in line
+
+
 def test_a_noted_timeout_names_itself_in_the_lens_line():
     """The timeout policy (Brandon's Nov 26 decision): the attestation's
     `noted_tools` tuple is the one source of truth (round 1 of #867) --

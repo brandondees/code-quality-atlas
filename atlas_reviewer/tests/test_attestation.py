@@ -357,6 +357,21 @@ def test_a_ledger_line_from_before_the_timeout_field_has_no_timed_out_tools(tmp_
     assert attempt.outcome.timed_out_tools == ()
 
 
+def test_the_unrunnable_tools_round_trip_and_an_old_line_has_none(tmp_path):
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    book.finish(KEY, 1, replace(outcome(), unrunnable_tools=("mutate",)), scrub=str)
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    assert attempt.outcome.unrunnable_tools == ("mutate",)
+    lines = book.path.read_text().splitlines()
+    finished = json.loads(lines[-1])
+    del finished["outcome"]["unrunnable_tools"]
+    lines[-1] = json.dumps(finished)
+    book.path.write_text("\n".join(lines) + "\n")
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    assert attempt.outcome.unrunnable_tools == ()
+
+
 def test_a_ledger_line_from_before_the_file_gate_has_no_unread_list(tmp_path):
     book = ledger(tmp_path)
     book.start(KEY, 1)
@@ -451,6 +466,7 @@ _REFUSED_FIELDS = [
     ("nudges", [None], "nudges must be a list of strings"),
     ("noted_tools", [""], "noted_tools must be a list of non-empty strings"),
     ("timed_out_tools", "x", "timed_out_tools must be a list of non-empty strings"),
+    ("unrunnable_tools", "x", "unrunnable_tools must be a list of non-empty strings"),
     ("diff_prefix", None, "diff_prefix must be a string"),
     ("page_masks", 2, "page_masks must be a string"),
     ("setup_failed", 1, "setup_failed must be a boolean"),
