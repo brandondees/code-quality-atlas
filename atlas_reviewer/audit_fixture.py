@@ -482,67 +482,34 @@ def _pull_body(shard_name: str, has_ceiling: bool, trimmed_to: int | None) -> st
     return body
 
 
-def build_shard_fixture(
-    root: Path,
-    tracked: Sequence[str],
-    shard_name: str,
-    shard_paths: Sequence[str],
+def _base_review_md(root: Path, base_paths: Sequence[str], ceiling_usd: Decimal) -> str:
+    """The base tree's REVIEW.md text: the checkout's own, when the base
+    tree holds a readable one, with the audit's ceiling in it. Raises as
+    `with_ceiling` does."""
+    text = ""
+    if "REVIEW.md" in base_paths and is_inside_checkout(root, "REVIEW.md"):
+        try:
+            with (root / "REVIEW.md").open(
+                encoding="utf-8", errors="surrogateescape", newline=""
+            ) as fh:
+                text = fh.read()
+        except OSError:
+            text = ""
+    return with_ceiling(text, ceiling_usd)
+
+
+def _write_github_record(
     out: Path,
     *,
-    repo: str = DEFAULT_REPO,
-    ceiling_usd: Decimal | None = None,
-    history_note: list[str] | None = None,
-) -> tuple[Path, tuple[str, ...]]:
-    """Write the fixture for one shard under `out` (created; refused when
-    it already holds files, so a rerun never mixes two shards). Returns the
-    directory and the shard paths left out (not UTF-8 text, or a symlink or
-    a path outside the checkout): the caller must report them as not
-    reviewed, never as clean. `ceiling_usd` is written into the base tree's
-    REVIEW.md, so the run's per-review ceiling is the audit's budget and
-    not the repo's PR-review ceiling. `history_note`, when given, receives one
-    line saying whether the git history was written or why not, then one
-    saying whether the setup files were."""
-    if out.exists() and any(out.iterdir()):
-        raise FileExistsError(f"{out} is not empty")
-    in_shard = set(shard_paths)
-    base_paths = [p for p in tracked if p not in in_shard]
-    base_review_md = None
-    if ceiling_usd is not None:
-        # Built, and refused if unusable, before anything is written.
-        text = ""
-        if "REVIEW.md" in base_paths and is_inside_checkout(root, "REVIEW.md"):
-            try:
-                with (root / "REVIEW.md").open(
-                    encoding="utf-8", errors="surrogateescape", newline=""
-                ) as fh:
-                    text = fh.read()
-            except OSError:
-                text = ""
-        base_review_md = with_ceiling(text, ceiling_usd)
-    out.mkdir(parents=True, exist_ok=True)
-    head_sha = _sha(f"audit-head:{repo}:{shard_name}")
-    base_sha = _sha(f"audit-base:{repo}:{shard_name}")
-    real = write_history(root, out, shard_name)
-    trimmed_to: int | None = None
-    if isinstance(real, str):
-        note = f"history: none ({real}); the history tools will report a gap"
-    else:
-        head_sha, base_sha, kept = real
-        trimmed_to = kept
-        note = (
-            "history: included (real history, one synthetic audit commit on top)"
-            if kept is None
-            else f"history: trimmed to the last {kept} commits (the full bundle is "
-            "over the runner's cap); older history is left out, blame on it shows a "
-            "'History before ... left out' commit, and the kept commits have new SHAs"
-        )
-    setup_line = write_setup_files(root, out, tracked)
-    if history_note is not None:
-        history_note.extend([note, setup_line])
-
-    sections, unreadable = _diff_sections(root, shard_paths)
-    (out / "pull.diff").write_text("".join(sections), encoding="utf-8")
-
+    repo: str,
+    shard_name: str,
+    head_sha: str,
+    base_sha: str,
+    body: str,
+    changed_files: int,
+) -> None:
+    """What GitHub would serve about the synthetic pull request: the event,
+    the pull and its one commit, no remarks or CI, and the comparison."""
     _write_json(
         out / "event.json", {"repo": repo, "pr_number": 1, "head_sha": head_sha}
     )
@@ -551,11 +518,11 @@ def build_shard_fixture(
         {
             "number": 1,
             "title": f"Audit of {shard_name}",
-            "body": _pull_body(shard_name, ceiling_usd is not None, trimmed_to),
+            "body": body,
             "user": {"login": "atlas-audit"},
             "head": {"sha": head_sha, "ref": "atlas-audit/shard"},
             "base": {"ref": "main", "sha": base_sha},
-            "changed_files": len(sections),
+            "changed_files": changed_files,
             "labels": [],
             "requested_reviewers": [],
             "requested_teams": [],
@@ -589,6 +556,69 @@ def build_shard_fixture(
         },
     )
     _write_json(out / "repository.json", {"default_branch": "main"})
+
+
+def build_shard_fixture(
+    root: Path,
+    tracked: Sequence[str],
+    shard_name: str,
+    shard_paths: Sequence[str],
+    out: Path,
+    *,
+    repo: str = DEFAULT_REPO,
+    ceiling_usd: Decimal | None = None,
+    history_note: list[str] | None = None,
+) -> tuple[Path, tuple[str, ...]]:
+    """Write the fixture for one shard under `out` (created; refused when
+    it already holds files, so a rerun never mixes two shards). Returns the
+    directory and the shard paths left out (not UTF-8 text, or a symlink or
+    a path outside the checkout): the caller must report them as not
+    reviewed, never as clean. `ceiling_usd` is written into the base tree's
+    REVIEW.md, so the run's per-review ceiling is the audit's budget and
+    not the repo's PR-review ceiling. `history_note`, when given, receives one
+    line saying whether the git history was written or why not, then one
+    saying whether the setup files were."""
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} is not empty")
+    in_shard = set(shard_paths)
+    base_paths = [p for p in tracked if p not in in_shard]
+    # Built, and refused if unusable, before anything is written.
+    base_review_md = (
+        None if ceiling_usd is None else _base_review_md(root, base_paths, ceiling_usd)
+    )
+    out.mkdir(parents=True, exist_ok=True)
+    head_sha = _sha(f"audit-head:{repo}:{shard_name}")
+    base_sha = _sha(f"audit-base:{repo}:{shard_name}")
+    real = write_history(root, out, shard_name)
+    trimmed_to: int | None = None
+    if isinstance(real, str):
+        note = f"history: none ({real}); the history tools will report a gap"
+    else:
+        head_sha, base_sha, kept = real
+        trimmed_to = kept
+        note = (
+            "history: included (real history, one synthetic audit commit on top)"
+            if kept is None
+            else f"history: trimmed to the last {kept} commits (the full bundle is "
+            "over the runner's cap); older history is left out, blame on it shows a "
+            "'History before ... left out' commit, and the kept commits have new SHAs"
+        )
+    setup_line = write_setup_files(root, out, tracked)
+    if history_note is not None:
+        history_note.extend([note, setup_line])
+
+    sections, unreadable = _diff_sections(root, shard_paths)
+    (out / "pull.diff").write_text("".join(sections), encoding="utf-8")
+
+    _write_github_record(
+        out,
+        repo=repo,
+        shard_name=shard_name,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        body=_pull_body(shard_name, ceiling_usd is not None, trimmed_to),
+        changed_files=len(sections),
+    )
     for name, target in (("REVIEW.md", "REVIEW.md"), ("AGENTS.md", "agents-md.txt")):
         if is_inside_checkout(root, name):
             shutil.copyfile(root / name, out / target)
