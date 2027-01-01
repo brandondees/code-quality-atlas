@@ -562,7 +562,6 @@ def test_the_benchmarks_first_turn_is_the_reviews_own():
         None,
         Recording(),
         Spend(limits),
-        limits,
         clock,
         clock.monotonic() + 600.0,
         _NONCE,
