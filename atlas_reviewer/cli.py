@@ -259,6 +259,7 @@ from atlas_reviewer.merge_verdict import Check, has_binary_section
 from atlas_reviewer.merge_verdict import decide as decide_merge
 from atlas_reviewer.merge_verdict import gather as gather_merge_checks
 from atlas_reviewer.model_tier import (
+    ENV_READING_PASS_MODEL,
     TIER_WALL_ENV,
     ChangedFile,
     TierChoice,
@@ -467,8 +468,6 @@ ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
 # phase exactly as before.
 ENV_TOOLCHAIN_ARCHIVE = "ATLAS_TOOLCHAIN_ARCHIVE"
 DEFAULT_STATE_DIR = Path(".atlas-reviewer-state")
-# D1694: a model for the line-reading lens alone. Unset or empty is off.
-ENV_READING_PASS_MODEL = "ATLAS_READING_PASS_MODEL"
 PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
 # The probe's own dollar ceiling on the judge's and the verify step's
 # spend: --probe-ceiling-usd over the env over the decided default. The
@@ -1508,6 +1507,7 @@ def _reading_pass(
     telemetry: Telemetry,
     event: PrEvent,
     live_models: list[OpenRouterLensModel | TenantLensModel],
+    planned: Sequence[str],
 ) -> tuple[dict[str, Callable[[], LensModel]], TierChoice]:
     """D1694: the line-reading lens on a model of its own, when the
     operator sets one, and the tier choice with the note that says so.
@@ -1517,6 +1517,7 @@ def _reading_pass(
     wanted = env.get(ENV_READING_PASS_MODEL, "").strip()
     if (
         not wanted
+        or GENERALIST_LENS not in planned
         or wanted == (env.get("ATLAS_MODEL") or MODEL_ID)
         or tier_provider is None
         or tier.model is not None
@@ -1534,6 +1535,10 @@ def _reading_pass(
             event,
         )
         assert isinstance(provider, OpenRouterProvider)
+        # The key check above does not look at the model: read its
+        # catalog entry and endpoints now, so a model no route serves
+        # falls back here and not at the lens's first call.
+        telemetry.span("model preflight", "price table", provider.load_terms)
     except Exception as exc:  # noqa: BLE001 -- the optional override (see above)
         telemetry.record(
             "model preflight",
@@ -1732,9 +1737,6 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         limits = _issue_requirements(limits, config)
         # A dry run has no provider, so its tier choice moved no model.
         run.tier_model = None if tier_provider is None else tier.model
-        reading_models, tier = _reading_pass(
-            args, env, tier, tier_provider, limits, telemetry, event, live_models
-        )
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
         # REVIEW.md -- proposals that only ever become operator-approval
@@ -1870,6 +1872,10 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 selection, plan = _plan_lenses(
                     args, depth, run_picker, library, scrub, pr_text,
                     lens_preferences.preferences, shapes, event, auto_includes,
+                )  # fmt: skip
+                reading_models, tier = _reading_pass(
+                    args, env, tier, tier_provider, limits, telemetry, event,
+                    live_models, tuple(loaded.name for loaded in plan.loaded),
                 )  # fmt: skip
                 settings_notes = _settings_notes(
                     config,

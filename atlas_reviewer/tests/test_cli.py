@@ -7466,7 +7466,9 @@ def test_the_reading_pass_model_is_off_by_default_and_never_fails_a_review(
         asked.append(args.model)
         if not preflight_ok:
             raise BoundaryError("no endpoint")
-        return object.__new__(cli.OpenRouterProvider)
+        made = object.__new__(cli.OpenRouterProvider)
+        made.load_terms = lambda: None
+        return made
 
     monkeypatch.setattr(cli, "_select_provider", select)
     monkeypatch.setattr(cli, "_picker_limits", lambda limits: None)
@@ -7477,9 +7479,12 @@ def test_the_reading_pass_model_is_off_by_default_and_never_fails_a_review(
         tier,
         object.__new__(cli.OpenRouterProvider),
         None,
-        SimpleNamespace(record=lambda *a, **k: None),
+        SimpleNamespace(
+            record=lambda *a, **k: None, span=lambda _name, _label, call: call()
+        ),
         None,
         [],
+        (cli.GENERALIST_LENS,),
     )
     assert list(models) == ([cli.GENERALIST_LENS] if overridden else [])
     assert bool(asked) == bool(value and tier_model is None)
@@ -7487,3 +7492,82 @@ def test_the_reading_pass_model_is_off_by_default_and_never_fails_a_review(
         assert chosen is tier
     else:
         assert ("runs on" if overridden else "could not use") in chosen.note
+
+
+def test_a_lens_not_planned_costs_no_preflight_and_gets_no_note(monkeypatch):
+    """D1694: a documentation-only change plans no line-reading lens."""
+    monkeypatch.setattr(cli, "_select_provider", pytest.fail)
+    tier = cli.TierChoice("standard", None, "")
+    models, chosen = cli._reading_pass(
+        argparse.Namespace(model=None),
+        {cli.ENV_READING_PASS_MODEL: "anthropic/claude-sonnet-5.6"},
+        tier,
+        object.__new__(cli.OpenRouterProvider),
+        None,
+        None,
+        None,
+        [],
+        ("checking-doc-claims-against-code",),
+    )
+    assert models == {} and chosen is tier
+
+
+@pytest.mark.parametrize("served", [True, False])
+def test_a_live_review_hands_the_reading_lens_its_model(tmp_path, monkeypatch, served):
+    """D1694, through the command: a served model reaches `review_lenses`;
+    one the catalog answers 404 for passes the key check and is dropped."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import OpenRouterFake, reply
+
+    wanted = "anthropic/claude-typo-9"
+
+    class Live(OpenRouterProvider):
+        def load_terms(self):
+            if served:
+                return None
+            return super().load_terms()
+
+        def complete(self, prompt):
+            return '{"lenses": ["reviewing-test-quality"]}'
+
+    class Reached(BaseException):
+        pass
+
+    seen = {}
+
+    def review_lenses(*args, **kwargs):
+        seen.update(kwargs)
+        for lens, factory in kwargs["lens_models"].items():
+            seen[lens] = factory()
+        raise Reached
+
+    built = []
+
+    def lens_model(provider, limits):
+        built.append(provider.model_id)
+        return object()
+
+    monkeypatch.setattr(
+        cli, "AppInstallationTokens",
+        lambda transport, clock, **kw: type("T", (), {"secrets": lambda self: ()})(),
+    )  # fmt: skip
+    monkeypatch.setattr(
+        cli, "GitHubClient", lambda transport, t: FixtureGitHub(FIXTURE)
+    )
+    monkeypatch.setattr(cli, "review_lenses", review_lenses)
+    monkeypatch.setattr(cli, "_live_lens_model", lens_model)
+    fake = OpenRouterFake(model=reply({}, status=404))
+    with pytest.raises(Reached):
+        cli.main(
+            ["--state-dir", str(tmp_path), "agentic-review", "--event", EVENT,
+             "--provider", "openrouter", "--allow-live-inference", "--depth",
+             "review"],
+            env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x",
+                 cli.ENV_READING_PASS_MODEL: wanted},
+            out=io.StringIO(), err=io.StringIO(),
+            sprites_factory=scripted_sprites,
+            openrouter_factory=lambda key, limits: Live(fake, key, limits=limits),
+        )  # fmt: skip
+    assert list(seen["lens_models"]) == ([cli.GENERALIST_LENS] if served else [])
+    assert built.count(wanted) == (1 if served else 0)

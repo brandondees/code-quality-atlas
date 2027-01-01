@@ -57,6 +57,8 @@ TIERS = (FAST, STANDARD, STRONG)
 ENV_MODEL_FAST = "ATLAS_MODEL_FAST"
 ENV_MODEL_STRONG = "ATLAS_MODEL_STRONG"
 TIER_ENV = {FAST: ENV_MODEL_FAST, STRONG: ENV_MODEL_STRONG}
+# D1694: a model for the line-reading lens alone. Unset or empty is off.
+ENV_READING_PASS_MODEL = "ATLAS_READING_PASS_MODEL"
 
 ENV_FAST_WALL_FACTOR = "ATLAS_MODEL_FAST_WALL_FACTOR"
 ENV_STRONG_WALL_FACTOR = "ATLAS_MODEL_STRONG_WALL_FACTOR"
@@ -282,6 +284,28 @@ def choose_tier(
     return TierChoice(
         wanted, model, f"the review ran on the {wanted} model tier, {model} ({why})"
     )
+
+
+def reading_pass_model(
+    env: Mapping[str, str],
+    standard: str,
+    allows: Sequence[Callable[[str], bool]],
+) -> str:
+    """The line-reading lens's own model (D1694), or "" when unset. Held
+    to what a tier model is held to: an OpenRouter model id, which every
+    funding source serving the standard model allows."""
+    raw = env.get(ENV_READING_PASS_MODEL, "").strip()
+    if not raw:
+        return ""
+    if MODEL_ID_PATTERN.fullmatch(raw) is None:
+        raise ValueError(f"{ENV_READING_PASS_MODEL} is not an OpenRouter model id")
+    for allow in allows:
+        if allow(standard) and not allow(raw):
+            raise ValueError(
+                f"{ENV_READING_PASS_MODEL} names a model that a funding source "
+                "serving the standard model does not allow"
+            )
+    return raw
 
 
 def tiers_fit_sources(

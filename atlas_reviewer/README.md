@@ -1281,8 +1281,12 @@ declared setup that failed (D1203) still holds the lens partial.
 `reading-every-changed-line` lens alone; every other lens and the merge
 keep the review's model. It applies only when the review would otherwise
 run on the standard model (no `--model`, no model tier), adds a model
-preflight, and the review's notes say which model the lens ran on. If that
-preflight fails, the lens runs on the review's model and the notes say so.
+preflight (key, catalog and endpoints) when the lens is planned, and the
+review's notes say which model the lens ran on. If that preflight fails, the
+lens runs on the review's model and the notes say so. A tenant endpoint
+(`--provider tenant`, including an OpenCode Go source) ignores the setting.
+The service refuses to boot on a value that is not an OpenRouter model id,
+or that a funding source serving the standard model does not allow.
 
 **The order is the guarantee.** A runner given a setup spec provisions in
 a different order: create, resolve the trusted interpreter, run each

@@ -24,6 +24,7 @@ from atlas_reviewer.model_tier import (
     choose_tier,
     matching_paths,
     price_factor,
+    reading_pass_model,
     tier_models,
     tier_wall_factors,
     tiers_fit_sources,
@@ -328,3 +329,22 @@ def test_a_mode_that_cannot_have_strong_leaves_the_review_its_own_model(
     assert fell_back == (tier != STRONG)
     if choice.model is not None:
         assert f"ran on the {tier} model tier, {model}" in choice.note
+
+
+@pytest.mark.parametrize(
+    ("value", "refused"),
+    [
+        ("", None),
+        ("vendor/allowed-1", None),
+        ("vendor/other-1", "does not allow"),
+        ("not a model id", "not an OpenRouter model id"),
+    ],
+)
+def test_the_reading_pass_model_is_held_to_the_funding_sources(value, refused):
+    env = {"ATLAS_READING_PASS_MODEL": value}
+    allows = (lambda model: model in {"vendor/standard", "vendor/allowed-1"},)
+    if refused is None:
+        assert reading_pass_model(env, "vendor/standard", allows) == value
+    else:
+        with pytest.raises(ValueError, match=refused):
+            reading_pass_model(env, "vendor/standard", allows)
