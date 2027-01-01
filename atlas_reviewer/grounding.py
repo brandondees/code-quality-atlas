@@ -883,142 +883,177 @@ def _workflow_commands(
         steps = job.get("steps")
         if not isinstance(steps, list):
             continue
+        context = _JobContext(
+            path=path,
+            ci_job=ci_job,
+            default_shell=job_shell or workflow_shell,
+            swallows=job_swallows,
+            checkout_unproven=checkout_unproven,
+        )
         for step in steps:
             if not isinstance(step, dict) or not isinstance(step.get("run"), str):
                 continue
-            step_swallows = job_swallows or _swallows_failure(
-                step.get("continue-on-error")
+            prefix = _step_prefix(parsed, job, step)
+            commands.extend(_step_commands(step, prefix, context, unrecognised))
+    return commands
+
+
+@dataclass(frozen=True)
+class _JobContext:
+    """What every step of one job shares: the workflow file, the name the
+    job's runs are listed under, and the job-level facts that decide
+    whether its green conclusion is evidence for a command."""
+
+    path: str
+    ci_job: str
+    default_shell: str | None
+    """The job's `defaults.run.shell`, else the workflow's."""
+    swallows: bool
+    checkout_unproven: bool
+
+
+def _chain_hides_exit(separators: list[str], index: int, pipefail_on: bool) -> bool:
+    """Whether the line's chain keeps the exit of the check at segment
+    `index` from failing the step. `separators` are the operators between
+    the line's segments."""
+    # The construct rule, not a literal list: a `||` after the
+    # classified segment runs whatever arm the check's failure
+    # would take, a `;`-chained later segment makes the step's
+    # exit that segment's, and a pipeline's exit is its last
+    # command's unless pipefail is on -- each leaves the job's
+    # green conclusion saying nothing about this command's own
+    # exit.
+    later = separators[index:]
+    # The continuation rule is total over the list operators:
+    # bash's errexit does not exit on a non-final left-side
+    # failure (`check && next` with a red check runs `next`
+    # and ends green), so a check with any `&&`, `||` or `;`
+    # after it in its line is not proven to fail the step. A
+    # pipeline's own `|` is not on this list -- its exit is
+    # the last command's, adjudicated by the pipefail state.
+    chained = any(separator in ("&&", "||", ";") for separator in later)
+    # Only a pipe at or after the classified segment makes
+    # its exit a pipeline's: the pipe joining it to the
+    # segment before it, or one in `later`. A pipe earlier in
+    # a `;` chain ends before the check starts.
+    piped = any(separator == "|" for separator in later) or (
+        index > 0 and separators[index - 1] == "|"
+    )
+    return chained or (piped and not pipefail_on)
+
+
+def _step_commands(
+    step: dict,
+    prefix: str,
+    context: _JobContext,
+    unrecognised: dict[tuple[str, str], None],
+) -> list[GroundingCommand]:
+    """The declared checks of one `run:` step, line by line, each behind
+    `prefix`, the step's own `working-directory` and `env`."""
+    commands: list[GroundingCommand] = []
+    step_swallows = context.swallows or _swallows_failure(step.get("continue-on-error"))
+    # A step-level `if:` can skip the step -- the job ends green
+    # over a command that never ran at the head -- so its commands
+    # are no evidence, whatever the condition reads, except
+    # `always()` and `success()`, which cannot skip it. A job-level
+    # `if:` needs no rule: a skipped job concludes `skipped`,
+    # which backs nothing.
+    step_skipped = "if" in step and not _if_cannot_skip(step["if"])
+    # The shell decides whether a pipeline's exit is the check's:
+    # GitHub's `shell: bash` sets pipefail, the default shell does
+    # not, an explicit `set -o pipefail` in the run text does, and
+    # any other override's semantics the parse cannot know -- the
+    # fail-closed reading marks it.
+    shell = (
+        step.get("shell") or context.default_shell
+        if isinstance(step.get("shell"), str) or step.get("shell") is None
+        else step.get("shell")
+    )
+    run_text = step["run"]
+    # Pipefail is a state along the run text: it counts for a
+    # pipeline only when set on an earlier line (the step's own
+    # `shell: bash` sets it from the first line).
+    pipefail_on = shell == "bash"
+    # `sh` runs as `sh -e {0}`: errexit on, no pipefail -- the
+    # default shell's semantics, so it needs no mark.
+    shell_marked = shell is not None and shell not in ("bash", "sh")
+    carried = _Carried(prefix)
+    # Shell control flow (`if`/`for`/`while`/`until`/`case`/
+    # `select`) around a check can end the step green without the
+    # check having run, so a command on a line inside one is
+    # marked. The depth is the openers minus the closers
+    # (`fi`/`done`/`esac`) leading a segment, so a one-line block
+    # balances itself.
+    control_depth = 0
+    for line in _joined_lines(run_text):
+        in_control = control_depth > 0
+        control_depth = max(0, control_depth + _control_depth_delta(line))
+        # The set-segments of a line govern the lines AFTER it, so
+        # the state updates before the line's own commands are
+        # classified -- a `set -o pipefail` above a pipeline makes
+        # the pipeline backable, one below it does not. A set to
+        # the right of a check on the same line is chained
+        # behind a `;`, `&&` or `||` after the check, which marks
+        # it; a set joined to the check by `|` is a subshell's
+        # and counts for nothing.
+        pipefail_on = _pipefail_after(pipefail_on, line)
+        chain = _CHAIN_SPLIT.split(line)
+        segments = chain[0::2]
+        separators = chain[1::2]
+        before, carried = carried, carried.after(line, in_control)
+        classified = next(
+            (
+                (index, found)
+                for index, segment in enumerate(segments)
+                if (found := _classify(segment))
+            ),
+            None,
+        )
+        if classified is None:
+            for segment in segments:
+                if (named := _named_unrecognised(segment)) is not None:
+                    unrecognised.setdefault(named)
+            continue
+        classified_index, (family, tool) = classified
+        provisions = any(
+            _provisions(segment) for segment in segments if segment.split()
+        )
+        # A GitHub Actions expression (`${{ ... }}`) is filled in
+        # by the Actions runner before the step ever runs; the
+        # sandbox has no such fill-in, so the command's shell
+        # would receive the literal brace text. The pass cannot
+        # reproduce it, so it names the command instead of
+        # running the literal as if it were the check. The step's
+        # own prefix (a `working-directory`, an `env` map) is part
+        # of the command text and carries the same literal -- the
+        # anchors' `tests/` step exports
+        # `CI_EVENT_NAME='${{ github.event_name }}'`, which a
+        # run-line-only check ran as a live command and reported
+        # as a real exit 1.
+        # So does an earlier line of the step that changed the
+        # directory or the environment in a way the parse cannot
+        # carry over (#1534).
+        unreproducible = provisions or (before.unknown or "${{" in before.prefix + line)
+        failure_swallowed = (
+            step_swallows
+            or in_control
+            or _chain_hides_exit(separators, classified_index, pipefail_on)
+            or _disables_errexit(run_text)
+        )
+        commands.append(
+            GroundingCommand(
+                family,
+                before.prefix + line,
+                tool,
+                context.path,
+                unreproducible=unreproducible,
+                ci_job=context.ci_job,
+                failure_swallowed=failure_swallowed,
+                step_skipped=step_skipped or shell_marked,
+                checkout_unproven=context.checkout_unproven,
+                own_environment=any(_unwrapped(segment)[1] for segment in segments),
             )
-            # A step-level `if:` can skip the step -- the job ends green
-            # over a command that never ran at the head -- so its commands
-            # are no evidence, whatever the condition reads, except
-            # `always()` and `success()`, which cannot skip it. A job-level
-            # `if:` needs no rule: a skipped job concludes `skipped`,
-            # which backs nothing.
-            step_skipped = "if" in step and not _if_cannot_skip(step["if"])
-            # The shell decides whether a pipeline's exit is the check's:
-            # GitHub's `shell: bash` sets pipefail, the default shell does
-            # not, an explicit `set -o pipefail` in the run text does, and
-            # any other override's semantics the parse cannot know -- the
-            # fail-closed reading marks it.
-            shell = (
-                step.get("shell") or job_shell or workflow_shell
-                if isinstance(step.get("shell"), str) or step.get("shell") is None
-                else step.get("shell")
-            )
-            run_text = step["run"]
-            # Pipefail is a state along the run text: it counts for a
-            # pipeline only when set on an earlier line (the step's own
-            # `shell: bash` sets it from the first line).
-            pipefail_on = shell == "bash"
-            # `sh` runs as `sh -e {0}`: errexit on, no pipefail -- the
-            # default shell's semantics, so it needs no mark.
-            shell_marked = shell is not None and shell not in ("bash", "sh")
-            carried = _Carried(_step_prefix(parsed, job, step))
-            # Shell control flow (`if`/`for`/`while`/`until`/`case`/
-            # `select`) around a check can end the step green without the
-            # check having run, so a command on a line inside one is
-            # marked. The depth is the openers minus the closers
-            # (`fi`/`done`/`esac`) leading a segment, so a one-line block
-            # balances itself.
-            control_depth = 0
-            for line in _joined_lines(run_text):
-                in_control = control_depth > 0
-                control_depth = max(0, control_depth + _control_depth_delta(line))
-                # The set-segments of a line govern the lines AFTER it, so
-                # the state updates before the line's own commands are
-                # classified -- a `set -o pipefail` above a pipeline makes
-                # the pipeline backable, one below it does not. A set to
-                # the right of a check on the same line is chained
-                # behind a `;`, `&&` or `||` after the check, which marks
-                # it; a set joined to the check by `|` is a subshell's
-                # and counts for nothing.
-                pipefail_on = _pipefail_after(pipefail_on, line)
-                chain = _CHAIN_SPLIT.split(line)
-                segments = chain[0::2]
-                separators = chain[1::2]
-                before, carried = carried, carried.after(line, in_control)
-                classified = next(
-                    (
-                        (index, found)
-                        for index, segment in enumerate(segments)
-                        if (found := _classify(segment))
-                    ),
-                    None,
-                )
-                if classified is None:
-                    for segment in segments:
-                        if (named := _named_unrecognised(segment)) is not None:
-                            unrecognised.setdefault(named)
-                    continue
-                classified_index, (family, tool) = classified
-                provisions = any(
-                    _provisions(segment) for segment in segments if segment.split()
-                )
-                # A GitHub Actions expression (`${{ ... }}`) is filled in
-                # by the Actions runner before the step ever runs; the
-                # sandbox has no such fill-in, so the command's shell
-                # would receive the literal brace text. The pass cannot
-                # reproduce it, so it names the command instead of
-                # running the literal as if it were the check. The step's
-                # own prefix (a `working-directory`, an `env` map) is part
-                # of the command text and carries the same literal -- the
-                # anchors' `tests/` step exports
-                # `CI_EVENT_NAME='${{ github.event_name }}'`, which a
-                # run-line-only check ran as a live command and reported
-                # as a real exit 1.
-                # So does an earlier line of the step that changed the
-                # directory or the environment in a way the parse cannot
-                # carry over (#1534).
-                unreproducible = provisions or (
-                    before.unknown or "${{" in before.prefix + line
-                )
-                # The construct rule, not a literal list: a `||` after the
-                # classified segment runs whatever arm the check's failure
-                # would take, a `;`-chained later segment makes the step's
-                # exit that segment's, and a pipeline's exit is its last
-                # command's unless pipefail is on -- each leaves the job's
-                # green conclusion saying nothing about this command's own
-                # exit.
-                later = separators[classified_index:]
-                # The continuation rule is total over the list operators:
-                # bash's errexit does not exit on a non-final left-side
-                # failure (`check && next` with a red check runs `next`
-                # and ends green), so a check with any `&&`, `||` or `;`
-                # after it in its line is not proven to fail the step. A
-                # pipeline's own `|` is not on this list -- its exit is
-                # the last command's, adjudicated by the pipefail state.
-                chained = any(separator in ("&&", "||", ";") for separator in later)
-                # Only a pipe at or after the classified segment makes
-                # its exit a pipeline's: the pipe joining it to the
-                # segment before it, or one in `later`. A pipe earlier in
-                # a `;` chain ends before the check starts.
-                piped = any(separator == "|" for separator in later) or (
-                    classified_index > 0 and separators[classified_index - 1] == "|"
-                )
-                failure_swallowed = (
-                    step_swallows
-                    or in_control
-                    or chained
-                    or (piped and not pipefail_on)
-                    or _disables_errexit(run_text)
-                )
-                commands.append(
-                    GroundingCommand(
-                        family,
-                        before.prefix + line,
-                        tool,
-                        path,
-                        unreproducible=unreproducible,
-                        ci_job=ci_job,
-                        failure_swallowed=failure_swallowed,
-                        step_skipped=step_skipped or shell_marked,
-                        checkout_unproven=checkout_unproven,
-                        own_environment=any(
-                            _unwrapped(segment)[1] for segment in segments
-                        ),
-                    )
-                )
+        )
     return commands
 
 
