@@ -56,7 +56,6 @@ class SessionError(RuntimeError):
 class Session:
     sid: str
     created: datetime
-    last_used: datetime
     csrf: str = field(repr=False)
     # Pre-login OAuth bindings, present until the callback consumes
     # them; repr-hidden with the CSRF token, whose values stay in this
@@ -69,7 +68,7 @@ class Session:
     # What the next settings page says once: the change just made.
     notice: str = ""
     # The monotonic timestamps the expiry comparisons run on, beside the
-    # wall-clock record above; 0.0 only for a hand-built session.
+    # wall-clock `created` above; 0.0 only for a hand-built session.
     created_mono: float = 0.0
     last_used_mono: float = 0.0
 
@@ -132,13 +131,11 @@ class SessionStore:
                     default=None,
                 )
                 if oldest is not None:
-                    del self._sessions[oldest.sid]
-                    self._pre_login_count -= 1
-            now, mono_now = self._now(), self._mono()
+                    self._drop(oldest)
+            mono_now = self._mono()
             session = Session(
                 sid=self._new_id(),
-                created=now,
-                last_used=now,
+                created=self._now(),
                 csrf=secrets.token_urlsafe(_ID_BYTES),
                 state=state,
                 verifier=verifier,
@@ -157,20 +154,28 @@ class SessionStore:
         only by its own cookie's return; below the cap an expired row
         leaves on its cookie's next presentation or the next sweep."""
         mono_now = self._mono()
-        for sid, session in list(self._sessions.items()):
-            age = mono_now - session.created_mono
-            idle = mono_now - session.last_used_mono
-            expired = (
-                age >= self._pre_login_ttl_s
-                if not session.signed_in
-                else (idle >= self._ttl_s or age >= self._absolute_s)
-            )
-            if expired:
-                del self._sessions[sid]
-                if session.signed_in:
-                    self._signed_in_count -= 1
-                else:
-                    self._pre_login_count -= 1
+        for session in list(self._sessions.values()):
+            if self._expired(session, mono_now):
+                self._drop(session)
+
+    def _expired(self, session: Session, mono_now: float) -> bool:
+        """Whether the row has outlived its lifetime: 10 minutes from
+        creation for a pre-login one, the idle TTL or the absolute cap for a
+        signed-in one."""
+        age = mono_now - session.created_mono
+        if not session.signed_in:
+            return age >= self._pre_login_ttl_s
+        idle = mono_now - session.last_used_mono
+        return idle >= self._ttl_s or age >= self._absolute_s
+
+    def _drop(self, session: Session) -> None:
+        """Remove a row that is in the table, under the caller's lock, and
+        take it off its table's count."""
+        del self._sessions[session.sid]
+        if session.signed_in:
+            self._signed_in_count -= 1
+        else:
+            self._pre_login_count -= 1
 
     def upgrade(
         self, session: Session, user_id: int, login: str
@@ -198,10 +203,9 @@ class SessionStore:
                 # refusal changes nothing, exactly like the consumed
                 # refusal above.
                 raise SessionError("the sign-in session has expired")
-            del self._sessions[session.sid]
             # The consumed pre-login row's slot moves to the signed-in
             # table with it.
-            self._pre_login_count -= 1
+            self._drop(session)
             if self._signed_in_count >= _MAX_SIGNED_IN_SESSIONS:
                 least_recent = min(
                     (s for s in self._sessions.values() if s.signed_in),
@@ -209,13 +213,11 @@ class SessionStore:
                     default=None,
                 )
                 if least_recent is not None:
-                    del self._sessions[least_recent.sid]
-                    self._signed_in_count -= 1
-            now, mono_now = self._now(), self._mono()
+                    self._drop(least_recent)
+            mono_now = self._mono()
             signed_in = Session(
                 sid=self._new_id(),
-                created=now,
-                last_used=now,
+                created=self._now(),
                 csrf=secrets.token_urlsafe(_ID_BYTES),
                 user_id=user_id,
                 login=login,
@@ -247,33 +249,20 @@ class SessionStore:
             session = self._sessions.get(sid)
             if session is None:
                 return None
-            now, mono_now = self._now(), self._mono()
-            age = mono_now - session.created_mono
+            mono_now = self._mono()
             # A pre-login session's whole life is one round trip to
-            # GitHub and back: it expires 10 minutes after it was
-            # created and is never refreshed by a repeat presentation.
-            if not session.signed_in:
-                if age >= self._pre_login_ttl_s:
-                    del self._sessions[sid]
-                    self._pre_login_count -= 1
-                    return None
-                return session
-            idle = mono_now - session.last_used_mono
-            if idle >= self._ttl_s or age >= self._absolute_s:
-                del self._sessions[sid]
-                self._signed_in_count -= 1
+            # GitHub and back, so a repeat presentation never refreshes it.
+            if self._expired(session, mono_now):
+                self._drop(session)
                 return None
-            session.last_used = now
-            session.last_used_mono = mono_now
+            if session.signed_in:
+                session.last_used_mono = mono_now
             return session
 
     def destroy(self, session: Session) -> None:
         with self._lock:
-            if self._sessions.pop(session.sid, None) is not None:
-                if session.signed_in:
-                    self._signed_in_count -= 1
-                else:
-                    self._pre_login_count -= 1
+            if session.sid in self._sessions:
+                self._drop(session)
 
     def cookie_value(self, session: Session) -> str:
         """The signed cookie value for one session:

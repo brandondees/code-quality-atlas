@@ -396,10 +396,7 @@ def test_a_session_without_identity_is_not_signed_in() -> None:
     store = _store(clock)
     session, _value = store.start_login("s", "v")
     assert not session.signed_in
-    assert (
-        Session(sid="x", created=clock.now(), last_used=clock.now(), csrf="c").signed_in
-        is False
-    )
+    assert Session(sid="x", created=clock.now(), csrf="c").signed_in is False
 
 
 def test_the_default_clock_is_the_real_utc_now() -> None:
@@ -469,7 +466,6 @@ def test_destroying_an_already_gone_session_is_a_no_op() -> None:
         type(session)(
             sid="never-existed",
             created=clock.now(),
-            last_used=clock.now(),
             csrf="c",
         )
     )
