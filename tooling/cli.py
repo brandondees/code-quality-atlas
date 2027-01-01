@@ -97,15 +97,15 @@ def _run_generate(args: argparse.Namespace) -> int:
             owners=owners,
         )
         print(f"generated {out}")
-    if manifest.router is not None:
-        out = generate_router(manifest, skills_root=args.skills_root)
-        print(f"generated {out}")
-    if manifest.prepass is not None:
-        out = generate_prepass(manifest, skills_root=args.skills_root)
-        print(f"generated {out}")
-    if manifest.synthesizer is not None:
-        out = generate_synthesizer(manifest, skills_root=args.skills_root)
-        print(f"generated {out}")
+    # The skills composed from the manifest alone, each if it declares one.
+    for section, build in (
+        (manifest.router, generate_router),
+        (manifest.prepass, generate_prepass),
+        (manifest.synthesizer, generate_synthesizer),
+    ):
+        if section is not None:
+            out = build(manifest, skills_root=args.skills_root)
+            print(f"generated {out}")
     if manifest.entrypoints:
         # generate_collapsed refuses when its prune target would overlap the
         # standalone skills tree; report that cleanly instead of leaking a
