@@ -27,7 +27,7 @@ from typing import Any
 from atlas_reviewer.bridge_staging import COLLECT_TAG
 from atlas_reviewer.delta import DECISION_TARGET_PREFIX
 from atlas_reviewer.interpreter import PYENV_VERSIONS, PYTHON_TAG
-from atlas_reviewer.lens_loop import FinalReply, ModelTurn, TurnRequest, opens_with
+from atlas_reviewer.lens_model import FinalReply, ModelTurn, TurnRequest, opens_with
 from atlas_reviewer.ports import BoundaryError, Json, NotFoundError, RefusedError
 from atlas_reviewer.runner import (
     DENY_ALL,

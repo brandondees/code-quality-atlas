@@ -76,7 +76,7 @@ An operator-set `--max-calls`, `--reservation-usd` or
 (`AgenticLimits.explicit` records which), and the ceiling clamps the
 reservation even then. The per-lens values stay the knobs. Every stop
 the derived limits produce names the derived values, the ceiling, the
-observed value and the knob (`lens_loop.Derivation`).
+observed value and the knob (`lens_limits.Derivation`).
 """
 
 from __future__ import annotations
@@ -87,7 +87,7 @@ from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 from atlas_reviewer.budget import positive_dollars
-from atlas_reviewer.lens_loop import (
+from atlas_reviewer.lens_limits import (
     DEFAULT_MAX_CALLS,
     DEFAULT_RESERVATION_USD,
     AgenticLimits,

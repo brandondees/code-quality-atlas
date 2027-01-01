@@ -194,7 +194,7 @@ from atlas_reviewer.completions import (
     retry_wait as _retry_wait,
 )
 from atlas_reviewer.http import HttpResponse, Transport, answered, safe_url
-from atlas_reviewer.lens_loop import ReasoningSetting
+from atlas_reviewer.lens_limits import ReasoningSetting
 from atlas_reviewer.model_ids import MODEL_ID_PATTERN, PROVIDER_SLUG_PATTERN
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,

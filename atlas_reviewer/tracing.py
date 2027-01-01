@@ -80,7 +80,7 @@ from atlas_reviewer.call_facts import (
     usage_sink,
 )
 from atlas_reviewer.http import UNSENDABLE
-from atlas_reviewer.lens_loop import (
+from atlas_reviewer.lens_model import (
     FinalReply,
     LensModel,
     ToolCalls,
