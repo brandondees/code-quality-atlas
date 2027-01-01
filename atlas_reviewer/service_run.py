@@ -875,14 +875,8 @@ def child_env(
     capped = _deadline_wall_cap(env)
     if capped:
         cleaned[ENV_REVIEW_WALL_MAX_S] = capped
-    if installation is not None and installation.ceiling is not None:
-        cleaned[ENV_INSTALLATION_CEILING_USD] = format(installation.ceiling, "f")
-    if installation is not None and installation.wall_s is not None:
-        cleaned[ENV_INSTALLATION_WALL_S] = format(installation.wall_s, "f")
-    if installation is not None and installation.tier_floor is not None:
-        cleaned[ENV_INSTALLATION_TIER_FLOOR] = installation.tier_floor
-    if installation is not None and installation.mode_cap is not None:
-        cleaned[ENV_INSTALLATION_MODE_CAP] = installation.mode_cap
+    if installation is not None:
+        cleaned.update(_installation_env(installation))
     # The image starts as root, so HOME can still be /root after the
     # uid drop. The child must not inherit a home it cannot write.
     if cleaned.get("HOME") == "/root":
@@ -891,29 +885,57 @@ def child_env(
         cleaned[READ_TOKEN_ENV] = token
         if token_file is not None:
             cleaned[READ_TOKEN_FILE_ENV] = str(token_file)
-    if tenant is not None:
-        cleaned[ENV_TENANT_MODEL_KEY] = tenant.key
-        cleaned[ENV_TENANT_BASE_URL] = tenant.base_url
-        cleaned[ENV_TENANT_MODEL] = tenant.model
-        if tenant.wire_model:
-            cleaned[ENV_TENANT_WIRE_MODEL] = tenant.wire_model
-        if tenant.session_header:
-            cleaned[ENV_TENANT_SESSION_HEADER] = "true"
-        cleaned.pop(MODEL_KEY_ENV, None)
-        cleaned.pop(ENV_FUNDING_SOURCE, None)
-        cleaned.pop(ENV_FUNDING_BYOK, None)
-        return cleaned
-    if funding is not None:
-        cleaned[MODEL_KEY_ENV] = funding.key
-        cleaned[ENV_PROVIDERS] = ",".join(funding.providers)
-        cleaned[ENV_REQUIRE_ZDR] = "true" if funding.require_zdr else "false"
-        cleaned[ENV_KEY_CEILING_USD] = format(funding.key_ceiling_usd, "f")
-        cleaned[ENV_FUNDING_SOURCE] = funding.name
-        cleaned[ENV_FUNDING_BYOK] = "true" if funding.byok else "false"
-        return cleaned
+    # Only an operator funding choice below names a source.
     cleaned.pop(ENV_FUNDING_SOURCE, None)
     cleaned.pop(ENV_FUNDING_BYOK, None)
+    if tenant is not None:
+        cleaned.pop(MODEL_KEY_ENV, None)
+        cleaned.update(_tenant_env(tenant))
+    elif funding is not None:
+        cleaned.update(_funding_env(funding))
     return cleaned
+
+
+def _installation_env(installation: InstallationLimits) -> dict[str, str]:
+    """The names for the limits the installation set (D1169). An unset
+    limit has no name."""
+    ceiling, wall_s = installation.ceiling, installation.wall_s
+    values = {
+        ENV_INSTALLATION_CEILING_USD: (
+            None if ceiling is None else format(ceiling, "f")
+        ),
+        ENV_INSTALLATION_WALL_S: None if wall_s is None else format(wall_s, "f"),
+        ENV_INSTALLATION_TIER_FLOOR: installation.tier_floor,
+        ENV_INSTALLATION_MODE_CAP: installation.mode_cap,
+    }
+    return {name: value for name, value in values.items() if value is not None}
+
+
+def _tenant_env(tenant: TenantCredentials) -> dict[str, str]:
+    """The installation's own endpoint, as the child reads it."""
+    env = {
+        ENV_TENANT_MODEL_KEY: tenant.key,
+        ENV_TENANT_BASE_URL: tenant.base_url,
+        ENV_TENANT_MODEL: tenant.model,
+    }
+    if tenant.wire_model:
+        env[ENV_TENANT_WIRE_MODEL] = tenant.wire_model
+    if tenant.session_header:
+        env[ENV_TENANT_SESSION_HEADER] = "true"
+    return env
+
+
+def _funding_env(funding: FundingChoice) -> dict[str, str]:
+    """The operator source the review was pinned to, as the child reads
+    it (D94)."""
+    return {
+        MODEL_KEY_ENV: funding.key,
+        ENV_PROVIDERS: ",".join(funding.providers),
+        ENV_REQUIRE_ZDR: "true" if funding.require_zdr else "false",
+        ENV_KEY_CEILING_USD: format(funding.key_ceiling_usd, "f"),
+        ENV_FUNDING_SOURCE: funding.name,
+        ENV_FUNDING_BYOK: "true" if funding.byok else "false",
+    }
 
 
 def sent_settings(env: Mapping[str, str]) -> dict[str, str]:
