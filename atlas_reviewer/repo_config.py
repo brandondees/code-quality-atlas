@@ -227,9 +227,10 @@ from __future__ import annotations
 
 import fnmatch
 import io
+import math
 import re
 import tarfile
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import cached_property
@@ -450,6 +451,39 @@ _MAX_COMMAND_TOKENS = 8
 _MAX_RUN_PROPOSALS = 8
 
 
+class _ListLine[T]:
+    """One comma-list key's read: at most one line. An unusable value (`parse`
+    answers None or raises `_CommandError`) or a second line makes the key
+    `bad`. `value` is the first line that parsed, bad or not, `lines` counts
+    every line the key carried and `problem` is the first `_CommandError`."""
+
+    def __init__(
+        self, pattern: re.Pattern[str], parse: Callable[[str | None], T | None]
+    ) -> None:
+        self.pattern = pattern
+        self.parse = parse
+        self.value: T | None = None
+        self.bad = False
+        self.lines = 0
+        self.problem = ""
+
+    def read(self, line: str) -> None:
+        """Take `line` if it is this key's; any other line is ignored."""
+        match = self.pattern.match(line)
+        if match is None:
+            return
+        self.lines += 1
+        try:
+            parsed = self.parse(match.group(1))
+        except _CommandError as exc:
+            self.problem = self.problem or str(exc)
+            parsed = None
+        if parsed is None or self.value is not None:
+            self.bad = True
+        if self.value is None:
+            self.value = parsed
+
+
 def _test_commands(raw: str | None) -> tuple[CommandProposal, ...] | None:
     """The comma-separated declared commands of one line's value, or None
     when the value is unusable: empty, a token outside its grammar, a
@@ -547,28 +581,16 @@ def parse_run_proposals(text: str | None) -> RunProposalsRead:
     own parsers read."""
     if text is None:
         return DEFAULT_RUN_PROPOSALS
-    proposals: tuple[CommandProposal, ...] | None = None
-    unusable = False
-    matched = 0
+    proposals = _ListLine(TEST_COMMANDS_LINE, _test_commands)
     for line in setting_lines(text):
-        match = TEST_COMMANDS_LINE.match(line)
-        if match is None:
-            continue
-        matched += 1
-        parsed = _test_commands(match.group(1))
-        if parsed is None or proposals is not None:
-            # An unusable value, or a second line for the one-line-per-key
-            # key: the whole read fails open to deny.
-            unusable = True
-            continue
-        proposals = parsed
-    if unusable:
-        # The note counts every line the key carried, and never echoes a
-        # rejected value.
-        return RunProposalsRead((), (_unusable_commands_note(matched),))
-    if proposals is None:
+        proposals.read(line)
+    if proposals.bad:
+        # The whole read fails open to deny. The note counts every line
+        # the key carried, and never echoes a rejected value.
+        return RunProposalsRead((), (_unusable_commands_note(proposals.lines),))
+    if proposals.value is None:
         return DEFAULT_RUN_PROPOSALS
-    return RunProposalsRead(proposals, ())
+    return RunProposalsRead(proposals.value, ())
 
 
 # The default-branch line that declares the repo's setup commands (issue
@@ -881,60 +903,25 @@ def parse_setup_commands(text: str | None) -> SetupRead:
     known keys' parsers are."""
     if text is None:
         return DEFAULT_SETUP
-    commands: tuple[tuple[str, ...], ...] | None = None
-    files: tuple[str, ...] | None = None
-    outputs: tuple[str, ...] | None = None
-    commands_unusable = False
-    commands_problem = ""
-    files_unusable = False
-    outputs_unusable = False
-    commands_lines = 0
-    files_lines = 0
-    outputs_lines = 0
+    commands = _ListLine(SETUP_COMMANDS_LINE, _setup_commands)
+    files = _ListLine(SETUP_FILES_LINE, _setup_files)
+    outputs = _ListLine(SETUP_OUTPUTS_LINE, _setup_outputs)
     for line in setting_lines(text):
-        match = SETUP_COMMANDS_LINE.match(line)
-        if match is not None:
-            commands_lines += 1
-            try:
-                parsed_commands = _setup_commands(match.group(1))
-            except _CommandError as exc:
-                commands_problem = commands_problem or str(exc)
-                commands_unusable = True
-                continue
-            if commands is not None:
-                commands_unusable = True
-            else:
-                commands = parsed_commands
-            continue
-        match = SETUP_FILES_LINE.match(line)
-        if match is not None:
-            files_lines += 1
-            parsed_files = _setup_files(match.group(1))
-            if parsed_files is None or files is not None:
-                files_unusable = True
-            else:
-                files = parsed_files
-            continue
-        match = SETUP_OUTPUTS_LINE.match(line)
-        if match is not None:
-            outputs_lines += 1
-            parsed_outputs = _setup_outputs(match.group(1))
-            if parsed_outputs is None or outputs is not None:
-                outputs_unusable = True
-            else:
-                outputs = parsed_outputs
+        commands.read(line)
+        files.read(line)
+        outputs.read(line)
     notes: list[str] = []
-    if commands_unusable:
-        notes.append(_unusable_setup_note(commands_lines, commands_problem))
-    if files_unusable or (files is not None and commands is None):
-        notes.append(_unusable_setup_files_note(files_lines))
-    if outputs_unusable or (outputs is not None and commands is None):
-        notes.append(_unusable_setup_outputs_note(outputs_lines))
+    if commands.bad:
+        notes.append(_unusable_setup_note(commands.lines, commands.problem))
+    if files.bad or (files.value is not None and commands.value is None):
+        notes.append(_unusable_setup_files_note(files.lines))
+    if outputs.bad or (outputs.value is not None and commands.value is None):
+        notes.append(_unusable_setup_outputs_note(outputs.lines))
     if notes:
         return SetupRead((), (), tuple(notes))
-    if commands is None and files is None:
+    if commands.value is None and files.value is None:
         return DEFAULT_SETUP
-    return SetupRead(commands or (), files or (), (), outputs or ())
+    return SetupRead(commands.value or (), files.value or (), (), outputs.value or ())
 
 
 # `review_verify_commands:` (D1208) -- the commands that must pass inside
@@ -996,30 +983,15 @@ def parse_verify_commands(text: str | None) -> VerifyRead:
     exactly as the other known keys' parsers are."""
     if text is None:
         return DEFAULT_VERIFY
-    commands: tuple[tuple[str, ...], ...] | None = None
-    unusable = False
-    problem = ""
-    lines = 0
+    commands = _ListLine(VERIFY_COMMANDS_LINE, _setup_commands)
     for line in setting_lines(text):
-        match = VERIFY_COMMANDS_LINE.match(line)
-        if match is None:
-            continue
-        lines += 1
-        try:
-            parsed = _setup_commands(match.group(1))
-        except _CommandError as exc:
-            problem = problem or str(exc)
-            unusable = True
-            continue
-        if commands is not None:
-            unusable = True
-        else:
-            commands = parsed
-    if unusable:
-        return VerifyRead((), (_unusable_verify_note(lines, problem),))
-    if commands is None:
+        commands.read(line)
+    if commands.bad:
+        note = _unusable_verify_note(commands.lines, commands.problem)
+        return VerifyRead((), (note,))
+    if commands.value is None:
         return DEFAULT_VERIFY
-    return VerifyRead(commands)
+    return VerifyRead(commands.value)
 
 
 def parse_post_config(text: str | None) -> PostConfigRead:
@@ -1168,22 +1140,35 @@ def _ceiling_value(text: str) -> CeilingRead:
     return CeilingRead(found, "")
 
 
+def _whole_seconds(
+    text: str, pattern: re.Pattern[str], most: float = math.inf
+) -> tuple[float | None, bool]:
+    """One whole-seconds key's value, and whether its lines are unusable: a
+    value that is not a whole number from 1 to `most`, or a second line."""
+    found: float | None = None
+    for line in setting_lines(text):
+        match = pattern.match(line)
+        if match is None:
+            continue
+        raw = (match.group(1) or "").strip()
+        if (
+            found is not None
+            or not _WALL_VALUE.fullmatch(raw)
+            or not 1 <= int(raw) <= most
+        ):
+            return None, True
+        found = float(int(raw))
+    return found, False
+
+
 def _wall_value(text: str) -> WallRead:
     """The `review_wall_seconds:` line's value (D1165). One line, one
     value; no line reads as absent (empty note); a line that is present
     but not a whole number of seconds in range -- or more than one line
     -- reads as unusable, with the note that says so. Fence-blind, as
     the ceiling line is."""
-    found: float | None = None
-    for line in setting_lines(text):
-        match = WALL_LINE.match(line)
-        if match is None:
-            continue
-        raw = (match.group(1) or "").strip()
-        if found is not None or not _WALL_VALUE.fullmatch(raw) or int(raw) < 1:
-            return WallRead(None, _UNUSABLE_WALL_NOTE)
-        found = float(int(raw))
-    return WallRead(found, "")
+    found, unusable = _whole_seconds(text, WALL_LINE)
+    return WallRead(found, _UNUSABLE_WALL_NOTE if unusable else "")
 
 
 def _grounding_budget_value(text: str) -> GroundingBudgetRead:
@@ -1193,20 +1178,12 @@ def _grounding_budget_value(text: str) -> GroundingBudgetRead:
     `GROUNDING_BUDGET_MAX_S` -- or more than one line -- reads as
     unusable, with the note that says so. Fence-blind, as the wall line
     is."""
-    found: float | None = None
-    for line in setting_lines(text):
-        match = GROUNDING_BUDGET_LINE.match(line)
-        if match is None:
-            continue
-        raw = (match.group(1) or "").strip()
-        if (
-            found is not None
-            or not _WALL_VALUE.fullmatch(raw)
-            or not 1 <= int(raw) <= GROUNDING_BUDGET_MAX_S
-        ):
-            return GroundingBudgetRead(None, _UNUSABLE_GROUNDING_BUDGET_NOTE)
-        found = float(int(raw))
-    return GroundingBudgetRead(found, "")
+    found, unusable = _whole_seconds(
+        text, GROUNDING_BUDGET_LINE, GROUNDING_BUDGET_MAX_S
+    )
+    return GroundingBudgetRead(
+        found, _UNUSABLE_GROUNDING_BUDGET_NOTE if unusable else ""
+    )
 
 
 _UNUSABLE_TIER_NOTE = (
