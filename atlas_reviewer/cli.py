@@ -2869,34 +2869,54 @@ def _agentic_limits(args: argparse.Namespace, env: Mapping[str, str]) -> Agentic
     return limits
 
 
+def _dollar_ceiling(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    *,
+    attr: str,
+    env_name: str,
+    what: str,
+    when_omitted: str,
+) -> Decimal | None:
+    """A positive dollar amount from the flag `attr` names, else from
+    `env_name`, or None when neither is set. An empty flag or an unusable
+    value is a usage error."""
+    flag = "--" + attr.replace("_", "-")
+    raw = getattr(args, attr, None)
+    if raw == "":
+        raise UsageError(
+            f"{flag} was given an empty value; set a positive number "
+            f"of dollars, or omit it to {when_omitted}"
+        )
+    if raw is None:
+        raw = env.get(env_name)
+    if raw is None or raw == "":
+        return None
+    unusable = (
+        f"the {what} ceiling must be a positive number of dollars "
+        f"({flag} or {env_name}), not {raw!r}"
+    )
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        raise UsageError(unusable) from None
+    if not value.is_finite() or value <= 0:
+        raise UsageError(unusable)
+    return value
+
+
 def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal | None:
     """The opt-in key ceiling: ``--key-ceiling-usd`` over the env, and
     ``None`` -- no ceiling, the key's own limit is not checked -- when
     neither is set. The per-review budgets remain the spend control."""
-    raw = getattr(args, "key_ceiling_usd", None)
-    if raw == "":
-        raise UsageError(
-            "--key-ceiling-usd was given an empty value; set a positive number "
-            "of dollars, or omit it to leave the key's own credit limit unchecked"
-        )
-    if raw is None:
-        raw = env.get(ENV_KEY_CEILING_USD)
-    if raw is None or raw == "":
-        return None
-    try:
-        value = Decimal(raw)
-    except InvalidOperation:
-        raise UsageError(
-            "the key ceiling must be a positive number of dollars "
-            "(--key-ceiling-usd or ATLAS_KEY_CEILING_USD), "
-            f"not {raw!r}"
-        ) from None
-    if not value.is_finite() or value <= 0:
-        raise UsageError(
-            "the key ceiling must be a positive number of dollars "
-            f"(--key-ceiling-usd or ATLAS_KEY_CEILING_USD), not {raw!r}"
-        )
-    return value
+    return _dollar_ceiling(
+        args,
+        env,
+        attr="key_ceiling_usd",
+        env_name=ENV_KEY_CEILING_USD,
+        what="key",
+        when_omitted="leave the key's own credit limit unchecked",
+    )
 
 
 def _probe_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
@@ -2905,29 +2925,15 @@ def _probe_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
     the decided default. Unlike the key ceiling, this one is never
     unset: it is the spend control on the probe's own model calls, so an
     unusable value is a usage error and an unset one takes the default."""
-    raw = getattr(args, "probe_ceiling_usd", None)
-    if raw == "":
-        raise UsageError(
-            "--probe-ceiling-usd was given an empty value; set a positive "
-            "number of dollars, or omit it to take the default ceiling"
-        )
-    if raw is None:
-        raw = env.get(ENV_PROBE_CEILING_USD)
-    if raw is None or raw == "":
-        return DEFAULT_PROBE_CEILING_USD
-    try:
-        value = Decimal(raw)
-    except InvalidOperation:
-        raise UsageError(
-            "the probe ceiling must be a positive number of dollars "
-            f"(--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}), not {raw!r}"
-        ) from None
-    if not value.is_finite() or value <= 0:
-        raise UsageError(
-            "the probe ceiling must be a positive number of dollars "
-            f"(--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}), not {raw!r}"
-        )
-    return value
+    value = _dollar_ceiling(
+        args,
+        env,
+        attr="probe_ceiling_usd",
+        env_name=ENV_PROBE_CEILING_USD,
+        what="probe",
+        when_omitted="take the default ceiling",
+    )
+    return DEFAULT_PROBE_CEILING_USD if value is None else value
 
 
 def review_exit(verdict: Verdict) -> int:
