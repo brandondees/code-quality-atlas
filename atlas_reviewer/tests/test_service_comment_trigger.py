@@ -3,6 +3,7 @@
 the usual review of the pull request's current head; every other
 ``issue_comment`` delivery is ignored with a fixed reason."""
 
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -17,6 +18,7 @@ from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.service import (
     HEAD_READ_REASON,
+    NO_ADMISSION_DEPS,
     CommentHead,
     ServiceConfig,
     _comment_head_reader,
@@ -127,9 +129,12 @@ def _deliver(
         body,
         config,
         board,
-        comment_head_reader=head_reader,
-        telemetry=telemetry,
-        spend=spend,
+        deps=dataclasses.replace(
+            NO_ADMISSION_DEPS,
+            comment_head_reader=head_reader,
+            telemetry=telemetry,
+            spend=spend,
+        ),
     )
 
 
@@ -738,7 +743,9 @@ def test_an_issue_event_is_still_plain_ignored(tmp_path):
     body = _comment_body()
     headers = _headers(body)
     headers["X-GitHub-Event"] = "issues"
-    result = handle_delivery("POST", "/webhook", headers, body, config, board)
+    result = handle_delivery(
+        "POST", "/webhook", headers, body, config, board, deps=NO_ADMISSION_DEPS
+    )
     assert result.detail == "ignored:event"
     assert board.states() == ()
 

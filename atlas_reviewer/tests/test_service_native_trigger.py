@@ -14,6 +14,7 @@ Members: read). The requester is the ``sender`` -- who clicked
 Request or Assign -- and it passes the same requester policy the comment
 trigger checks. Every lookup is faked: the tests carry no GitHub call."""
 
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -25,6 +26,7 @@ import pytest
 from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.ports import TransportTimeoutError
 from atlas_reviewer.service import (
+    NO_ADMISSION_DEPS,
     CommentHead,
     ServiceConfig,
     ServiceError,
@@ -164,11 +166,14 @@ def _deliver(
         body,
         config,
         board,
-        comment_head_reader=head_reader,
-        admission_reader=admission_reader,
-        permission_reader=permission_reader,
-        telemetry=telemetry,
-        spend=spend,
+        deps=dataclasses.replace(
+            NO_ADMISSION_DEPS,
+            comment_head_reader=head_reader,
+            admission_reader=admission_reader,
+            permission_reader=permission_reader,
+            telemetry=telemetry,
+            spend=spend,
+        ),
     )
 
 
@@ -367,9 +372,12 @@ def test_a_request_dedupes_with_the_comment_trigger_on_the_same_head(tmp_path):
         comment,
         config,
         board,
-        comment_head_reader=head,
-        admission_reader=_reader(POLICY_MD),
-        permission_reader=_permissions(),
+        deps=dataclasses.replace(
+            NO_ADMISSION_DEPS,
+            comment_head_reader=head,
+            admission_reader=_reader(POLICY_MD),
+            permission_reader=_permissions(),
+        ),
     )
     assert first.body == b"queued\n"
     second = _deliver(

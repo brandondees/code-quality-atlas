@@ -1992,7 +1992,6 @@ def test_the_service_log_scrubs_the_sprites_and_openrouter_secrets(
         self.config = config
         self.board = board
         self.log = log
-        self.worker = None
 
     sprite = "org/1/sprites-secret-value"
     model = "sk-or-v1-secret-value"
@@ -2000,7 +1999,7 @@ def test_the_service_log_scrubs_the_sprites_and_openrouter_secrets(
     def plant(self):
         # Stands in for the serving loop: the sink is open only while
         # `serve` is inside it.
-        self.telemetry.record(
+        self.deps.telemetry.record(
             "service",
             "planted",
             {"reason": f"field {sprite} {model}"},

@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import hmac
 
@@ -21,6 +22,7 @@ from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.service import (
+    NO_ADMISSION_DEPS,
     CommentHead,
     PostAuthError,
     ServiceConfig,
@@ -160,10 +162,15 @@ def _deliver_native(
         body,
         config,
         board,
-        worker=worker,
-        comment_head_reader=lambda repo, number: CommentHead(SHA, "open", False),
-        admission_reader=lambda repo, branch: b"review_requesters: user:maintainer-1\n",
-        telemetry=telemetry,
+        deps=dataclasses.replace(
+            NO_ADMISSION_DEPS,
+            worker=worker,
+            comment_head_reader=lambda repo, number: CommentHead(SHA, "open", False),
+            admission_reader=lambda repo, branch: (
+                b"review_requesters: user:maintainer-1\n"
+            ),
+            telemetry=telemetry,
+        ),
     )
 
 

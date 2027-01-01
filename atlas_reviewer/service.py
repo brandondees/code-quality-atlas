@@ -38,6 +38,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from dataclasses import fields as dataclass_fields
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -559,6 +560,30 @@ class CommentHead:
     draft: object
 
 
+@dataclass(frozen=True, kw_only=True)
+class AdmissionDeps:
+    """The collaborators admission works with (#1386). None turns the
+    feature behind that collaborator off, so no field has a default:
+    a construction that leaves one out is an error, not a check or a
+    trigger silently switched off."""
+
+    worker: Worker | None
+    classifier: PushClassifier | None
+    telemetry: Telemetry | None
+    admission_reader: AdmissionReader | None
+    comment_head_reader: CommentHeadReader | None
+    permission_reader: PermissionReader | None
+    spend: DailySpend | None
+    installations: InstallationStore | None
+    self_test: SelfTest | None
+
+
+# Every collaborator off: what a ``ReviewServer`` holds until ``serve``
+# gives it the real set, and the base a caller replaces fields on.
+NO_ADMISSION_DEPS = AdmissionDeps(
+    **{field.name: None for field in dataclass_fields(AdmissionDeps)}
+)
+
 # The fixed reason a comment trigger's head resolution failed under.
 HEAD_READ_REASON = "head"
 # A request refused only because a read behind the decision failed in a
@@ -666,7 +691,7 @@ def admit_entry(
     entry: Entry,
     config: ServiceConfig,
     board: Board,
-    **deps: Any,
+    deps: AdmissionDeps,
 ) -> Outcome:
     """Admit one inbox entry with ``handle_delivery``, under the intake
     read budget. The stored signature is checked again, as on any
@@ -674,7 +699,7 @@ def admit_entry(
     token = _read_budget_override.set(INTAKE_READ_BUDGET_S)
     try:
         result = handle_delivery(
-            "POST", "/webhook", entry.headers, entry.body, config, board, **deps
+            "POST", "/webhook", entry.headers, entry.body, config, board, deps=deps
         )
     finally:
         _read_budget_override.reset(token)
@@ -695,15 +720,7 @@ def handle_delivery(
     config: ServiceConfig,
     board: Board,
     *,
-    worker: Worker | None = None,
-    classifier: PushClassifier | None = None,
-    telemetry: Telemetry | None = None,
-    admission_reader: AdmissionReader | None = None,
-    comment_head_reader: CommentHeadReader | None = None,
-    permission_reader: PermissionReader | None = None,
-    spend: DailySpend | None = None,
-    installations: InstallationStore | None = None,
-    self_test: SelfTest | None = None,
+    deps: AdmissionDeps,
     inbox: Inbox | None = None,
 ) -> HttpResult:
     """One HTTP request. A bad signature is refused. Everything else that
@@ -716,7 +733,7 @@ def handle_delivery(
     if method == "GET" and route == "/health":
         return HttpResult(200, b"ok\n")
     if method == "GET" and route == STATUS_ROUTE:
-        return HttpResult(200, status_body(board, worker, self_test, inbox))
+        return HttpResult(200, status_body(board, deps.worker, deps.self_test, inbox))
     if method != "POST" or route != "/webhook":
         return HttpResult(404, b"not found\n")
     if len(body) > config.max_body_bytes:
@@ -725,20 +742,7 @@ def handle_delivery(
         return HttpResult(401, b"bad signature\n", "bad signature")
     context = _log_context(headers, body)
     return replace(
-        _verified_delivery(
-            _header(headers, EVENT_HEADER),
-            body,
-            config,
-            board,
-            worker=worker,
-            classifier=classifier,
-            telemetry=telemetry,
-            admission_reader=admission_reader,
-            comment_head_reader=comment_head_reader,
-            permission_reader=permission_reader,
-            spend=spend,
-            installations=installations,
-        ),
+        _verified_delivery(_header(headers, EVENT_HEADER), body, config, board, deps),
         context=context,
     )
 
@@ -801,15 +805,7 @@ def _verified_delivery(
     body: bytes,
     config: ServiceConfig,
     board: Board,
-    *,
-    worker: Worker | None,
-    classifier: PushClassifier | None,
-    telemetry: Telemetry | None,
-    admission_reader: AdmissionReader | None,
-    comment_head_reader: CommentHeadReader | None,
-    permission_reader: PermissionReader | None,
-    spend: DailySpend | None,
-    installations: InstallationStore | None,
+    deps: AdmissionDeps,
 ) -> HttpResult:
     """The dispatch of a delivery whose signature already matched."""
     if event_name == "ping":
@@ -819,48 +815,19 @@ def _verified_delivery(
         # the installation's stored state -- credentials, cap and
         # consent -- is deleted here. The delivery was already
         # signature-verified above.
-        return _installation_delivery(body, installations, telemetry)
+        return _installation_delivery(body, deps.installations, deps.telemetry)
     if event_name == COMMENT_EVENT:
-        return _comment_delivery(
-            body,
-            config,
-            board,
-            worker=worker,
-            classifier=classifier,
-            telemetry=telemetry,
-            head_reader=comment_head_reader,
-            admission_reader=admission_reader,
-            permission_reader=permission_reader,
-            spend=spend,
-        )
+        return _comment_delivery(body, config, board, deps)
     if event_name != "pull_request":
         return HttpResult(202, b"ignored\n", "ignored:event")
-    return _pull_request_delivery(
-        body,
-        config,
-        board,
-        worker=worker,
-        classifier=classifier,
-        telemetry=telemetry,
-        head_reader=comment_head_reader,
-        admission_reader=admission_reader,
-        permission_reader=permission_reader,
-        spend=spend,
-    )
+    return _pull_request_delivery(body, config, board, deps)
 
 
 def _pull_request_delivery(
     body: bytes,
     config: ServiceConfig,
     board: Board,
-    *,
-    worker: Worker | None,
-    classifier: PushClassifier | None,
-    telemetry: Telemetry | None,
-    head_reader: CommentHeadReader | None,
-    admission_reader: AdmissionReader | None,
-    permission_reader: PermissionReader | None,
-    spend: DailySpend | None,
+    deps: AdmissionDeps,
 ) -> HttpResult:
     """The ``pull_request`` delivery's dispatch: parse, then route -- the
     native trigger's two actions to their own path, everything else
@@ -869,18 +836,7 @@ def _pull_request_delivery(
     if payload is None:
         return HttpResult(202, b"ignored\n", "ignored:body")
     if _is_native_request(payload):
-        return _native_request(
-            payload,
-            config,
-            board,
-            worker=worker,
-            classifier=classifier,
-            telemetry=telemetry,
-            head_reader=head_reader,
-            admission_reader=admission_reader,
-            permission_reader=permission_reader,
-            spend=spend,
-        )
+        return _native_request(payload, config, board, deps)
     # The ordinary path has no requester to guard: the self-loop guard
     # belongs to the requester-driven triggers, which route above.
     decision = admit(payload, config.allowlist, blocked_logins=frozenset())
@@ -891,13 +847,13 @@ def _pull_request_delivery(
         # read and no review, and the refusal is recorded, never silent.
         # The check runs again at preflight, inside the worker, because a
         # delivery can sit queued while the day's total is spent.
-        if spend is not None:
-            refusal, gap = spend.refusal(
+        if deps.spend is not None:
+            refusal, gap = deps.spend.refusal(
                 decision.event.repo, _delivery_installation(payload)
             )
             if refusal:
                 _record(
-                    telemetry,
+                    deps.telemetry,
                     "review skipped",
                     {**_fields(decision.event), "reason": skip_reason(refusal)},
                     error=f"{refusal} ({gap})" if gap else refusal,
@@ -909,22 +865,22 @@ def _pull_request_delivery(
         # past GitHub's response window (round-1 review of #756, Minor
         # 2: two full budgets stacked to ~16 s).
         read_started = _monotonic()
-        if admission_reader is not None:
+        if deps.admission_reader is not None:
             # The repo's own narrowing is read after the operator's
             # envelope has passed, so a fetch happens only for a
             # delivery that would otherwise be queued, and a repo can
             # only ever narrow what the operator already admits.
             admission = _repo_admission(
-                admission_reader,
+                deps.admission_reader,
                 decision.event.repo,
                 default_branch(payload),
                 _fields(decision.event),
-                telemetry,
+                deps.telemetry,
             )
             skipped = narrow(payload, admission)
             if isinstance(skipped, Ignored):
                 _record(
-                    telemetry,
+                    deps.telemetry,
                     "review skipped",
                     {**_fields(decision.event), "reason": skipped.reason},
                 )
@@ -933,9 +889,9 @@ def _pull_request_delivery(
             decision,
             config,
             board,
-            worker=worker,
-            classifier=classifier,
-            telemetry=telemetry,
+            worker=deps.worker,
+            classifier=deps.classifier,
+            telemetry=deps.telemetry,
             read_started=read_started,
         )
     return HttpResult(202, b"ignored\n", f"ignored:{decision.reason}")
@@ -945,46 +901,21 @@ def _comment_delivery(
     body: bytes,
     config: ServiceConfig,
     board: Board,
-    *,
-    worker: Worker | None,
-    classifier: PushClassifier | None,
-    telemetry: Telemetry | None,
-    head_reader: CommentHeadReader | None,
-    admission_reader: AdmissionReader | None,
-    permission_reader: PermissionReader | None,
-    spend: DailySpend | None,
+    deps: AdmissionDeps,
 ) -> HttpResult:
     """The comment trigger's dispatch: parse, then decide. An
     unparseable body is acknowledged and ignored, like any other."""
     payload = parse_delivery(body)
     if payload is None:
         return HttpResult(202, b"ignored\n", "ignored:body")
-    return _comment_command(
-        payload,
-        config,
-        board,
-        worker=worker,
-        classifier=classifier,
-        telemetry=telemetry,
-        head_reader=head_reader,
-        admission_reader=admission_reader,
-        permission_reader=permission_reader,
-        spend=spend,
-    )
+    return _comment_command(payload, config, board, deps)
 
 
 def _comment_command(
     payload: Mapping[str, Any],
     config: ServiceConfig,
     board: Board,
-    *,
-    worker: Worker | None,
-    classifier: PushClassifier | None,
-    telemetry: Telemetry | None,
-    head_reader: CommentHeadReader | None,
-    admission_reader: AdmissionReader | None,
-    permission_reader: PermissionReader | None,
-    spend: DailySpend | None,
+    deps: AdmissionDeps,
 ) -> HttpResult:
     """The comment trigger (D105): one admitted `/atlas review` comment
     queues the usual review of the pull request's current head.
@@ -1019,16 +950,16 @@ def _comment_command(
     comment is a request and not a redelivered event. The comment's id
     names the re-review, and a redelivery of a comment the queue already
     acted on stays a duplicate."""
-    started = telemetry.elapsed() if telemetry is not None else 0.0
+    started = deps.telemetry.elapsed() if deps.telemetry is not None else 0.0
     trigger = admit_comment(payload, config.allowlist, _bot_logins(config))
     if isinstance(trigger, Ignored):
         return HttpResult(202, b"ignored\n", f"ignored:{trigger.reason}")
     fields: dict[str, str | int] = {"repo": trigger.repo, "pr": trigger.pr_number}
-    if spend is not None:
-        refusal, gap = spend.refusal(trigger.repo, _delivery_installation(payload))
+    if deps.spend is not None:
+        refusal, gap = deps.spend.refusal(trigger.repo, _delivery_installation(payload))
         if refusal:
             _record(
-                telemetry,
+                deps.telemetry,
                 "review skipped",
                 {**fields, "reason": skip_reason(refusal)},
                 start_s=started,
@@ -1037,11 +968,11 @@ def _comment_command(
             return HttpResult(202, b"ignored\n", f"ignored:{skip_reason(refusal)}")
     read_started = _monotonic()
     admission = _repo_admission(
-        admission_reader,
+        deps.admission_reader,
         trigger.repo,
         default_branch(payload),
         fields,
-        telemetry,
+        deps.telemetry,
     )
     denied = _requester_gate(
         config,
@@ -1050,21 +981,21 @@ def _comment_command(
         trigger.requester,
         fields,
         admission,
-        permission_reader=permission_reader,
-        telemetry=telemetry,
+        permission_reader=deps.permission_reader,
+        telemetry=deps.telemetry,
         read_started=read_started,
     )
     if denied is not None:
         return HttpResult(202, b"ignored\n", f"ignored:{denied.reason}")
     head = _read_open_head(
-        head_reader,
+        deps.comment_head_reader,
         trigger.repo,
         trigger.pr_number,
         fields,
         unread="head cannot be resolved",
         started=started,
         read_started=read_started,
-        telemetry=telemetry,
+        telemetry=deps.telemetry,
     )
     if isinstance(head, HttpResult):
         return head
@@ -1074,7 +1005,7 @@ def _comment_command(
         )
     except InvalidEventError as exc:
         _record(
-            telemetry,
+            deps.telemetry,
             "review skipped",
             {**fields, "reason": "event"},
             start_s=started,
@@ -1085,9 +1016,9 @@ def _comment_command(
         Admitted(event, trigger.updated_at),
         config,
         board,
-        worker=worker,
-        classifier=classifier,
-        telemetry=telemetry,
+        worker=deps.worker,
+        classifier=deps.classifier,
+        telemetry=deps.telemetry,
         read_started=read_started,
         request_id=trigger.comment_id,
     )
@@ -1104,14 +1035,7 @@ def _native_request(
     payload: Mapping[str, Any],
     config: ServiceConfig,
     board: Board,
-    *,
-    worker: Worker | None,
-    classifier: PushClassifier | None,
-    telemetry: Telemetry | None,
-    head_reader: CommentHeadReader | None,
-    admission_reader: AdmissionReader | None,
-    permission_reader: PermissionReader | None,
-    spend: DailySpend | None,
+    deps: AdmissionDeps,
 ) -> HttpResult:
     """The native trigger's dispatch (issue #1052): a ``review_requested``
     or ``assigned`` delivery naming a configured reviewer identity queues
@@ -1143,7 +1067,7 @@ def _native_request(
     repo = repository.get("full_name") if isinstance(repository, dict) else None
     if not isinstance(repo, str) or repo not in config.allowlist:
         return HttpResult(202, b"ignored\n", "ignored:allowlist")
-    started = telemetry.elapsed() if telemetry is not None else 0.0
+    started = deps.telemetry.elapsed() if deps.telemetry is not None else 0.0
     first = admit(
         payload,
         config.allowlist,
@@ -1156,11 +1080,11 @@ def _native_request(
         )
         if not team_possible:
             return HttpResult(202, b"ignored\n", f"ignored:{first.reason}")
-    if spend is not None:
-        refusal, gap = spend.refusal(repo, _delivery_installation(payload))
+    if deps.spend is not None:
+        refusal, gap = deps.spend.refusal(repo, _delivery_installation(payload))
         if refusal:
             _record(
-                telemetry,
+                deps.telemetry,
                 "review skipped",
                 {"repo": repo, "reason": skip_reason(refusal)},
                 start_s=started,
@@ -1175,9 +1099,14 @@ def _native_request(
     number = raw_number if isinstance(raw_number, int) else 0
     read_fields: dict[str, str | int] = {"repo": repo, "pr": number}
     admission = _repo_admission(
-        admission_reader, repo, default_branch(payload), read_fields, telemetry
+        deps.admission_reader,
+        repo,
+        default_branch(payload),
+        read_fields,
+        deps.telemetry,
     )
-    if isinstance(first, Ignored):
+    decision = first
+    if isinstance(decision, Ignored):
         # The first pass named no identity the deployment listens on and
         # carries a team: the repo's own team identities are what can
         # still admit it, and they live in the config just read.
@@ -1191,37 +1120,18 @@ def _native_request(
         if isinstance(second, Ignored):
             reason = ADMISSION_READ_REASON if admission.unread else second.reason
             return HttpResult(202, b"ignored\n", f"ignored:{reason}")
-        return _queue_native(
-            second,
-            payload,
-            action,
-            admission,
-            config,
-            board,
-            repo=repo,
-            started=started,
-            read_started=read_started,
-            worker=worker,
-            classifier=classifier,
-            telemetry=telemetry,
-            head_reader=head_reader,
-            permission_reader=permission_reader,
-        )
+        decision = second
     return _queue_native(
-        first,
+        decision,
         payload,
         action,
         admission,
         config,
         board,
+        deps,
         repo=repo,
         started=started,
         read_started=read_started,
-        worker=worker,
-        classifier=classifier,
-        telemetry=telemetry,
-        head_reader=head_reader,
-        permission_reader=permission_reader,
     )
 
 
@@ -1232,15 +1142,11 @@ def _queue_native(
     admission: RepoAdmission,
     config: ServiceConfig,
     board: Board,
+    deps: AdmissionDeps,
     *,
     repo: str,
     started: float,
     read_started: float,
-    worker: Worker | None,
-    classifier: PushClassifier | None,
-    telemetry: Telemetry | None,
-    head_reader: CommentHeadReader | None,
-    permission_reader: PermissionReader | None,
 ) -> HttpResult:
     """The admitted native request's narrowing and queueing: which
     actions the repo allows, the base-branch narrowing (no event skips
@@ -1254,7 +1160,7 @@ def _queue_native(
     skipped = narrow_base(payload, admission)
     if isinstance(skipped, Ignored):
         _record(
-            telemetry,
+            deps.telemetry,
             "review skipped",
             {**fields, "reason": skipped.reason},
         )
@@ -1266,21 +1172,21 @@ def _queue_native(
         decision.requester,
         fields,
         admission,
-        permission_reader=permission_reader,
-        telemetry=telemetry,
+        permission_reader=deps.permission_reader,
+        telemetry=deps.telemetry,
         read_started=read_started,
     )
     if denied is not None:
         return HttpResult(202, b"ignored\n", f"ignored:{denied.reason}")
     head = _read_open_head(
-        head_reader,
+        deps.comment_head_reader,
         repo,
         decision.event.pr_number,
         fields,
         unread="state cannot be re-read",
         started=started,
         read_started=read_started,
-        telemetry=telemetry,
+        telemetry=deps.telemetry,
     )
     if isinstance(head, HttpResult):
         return head
@@ -1288,9 +1194,9 @@ def _queue_native(
         decision,
         config,
         board,
-        worker=worker,
-        classifier=classifier,
-        telemetry=telemetry,
+        worker=deps.worker,
+        classifier=deps.classifier,
+        telemetry=deps.telemetry,
         read_started=read_started,
         requested_reviewer=decision.cleanup,
     )
@@ -3621,7 +3527,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         route = self.path.split("?", 1)[0]
-        worker = getattr(self.server, "worker", None)
+        worker = self.server.deps.worker
         intake = getattr(self.server, "intake", None)
         if route == "/health" and (
             (worker is not None and not worker.healthy())
@@ -3764,15 +3670,7 @@ class _Handler(BaseHTTPRequestHandler):
             body,
             self.server.config,
             self.server.board,
-            worker=getattr(self.server, "worker", None),
-            classifier=getattr(self.server, "classifier", None),
-            telemetry=getattr(self.server, "telemetry", None),
-            admission_reader=getattr(self.server, "admission_reader", None),
-            comment_head_reader=getattr(self.server, "comment_head_reader", None),
-            permission_reader=getattr(self.server, "permission_reader", None),
-            spend=getattr(self.server, "spend", None),
-            installations=getattr(self.server, "installations", None),
-            self_test=getattr(self.server, "self_test", None),
+            deps=self.server.deps,
             inbox=inbox,
         )
         self._send(result.status, result.body)
@@ -3898,15 +3796,7 @@ class ReviewServer(ThreadingHTTPServer):
     # Connections the kernel holds until the accept loop takes them. The
     # standard library's 5 makes a burst wait out a TCP retry.
     request_queue_size = _MAX_HTTP_HANDLERS
-    worker: Worker | None = None
-    classifier: PushClassifier | None = None
-    telemetry: Telemetry | None = None
-    admission_reader: AdmissionReader | None = None
-    comment_head_reader: CommentHeadReader | None = None
-    permission_reader: PermissionReader | None = None
-    spend: DailySpend | None = None
-    installations: InstallationStore | None = None
-    self_test: SelfTest | None = None
+    deps: AdmissionDeps = NO_ADMISSION_DEPS
     inbox: Inbox | None = None
     intake: IntakeLoop | None = None
 
@@ -4614,14 +4504,6 @@ def serve(
             post_fallback=post_fallback,
         )
         server = ReviewServer(config, board, log)
-        server.worker = worker
-        server.classifier = classifier
-        server.telemetry = telemetry
-        server.admission_reader = admission_reader
-        server.comment_head_reader = comment_head_reader
-        server.permission_reader = permission_reader
-        server.spend = spend
-        server.installations = store
         self_test = SelfTest(
             config.state_dir / "self-test",
             self_test_env(env),
@@ -4630,7 +4512,17 @@ def serve(
             interval_s=config.self_test_interval_s,
             first_delay_s=config.self_test_first_delay_s,
         )
-        server.self_test = self_test
+        server.deps = AdmissionDeps(
+            worker=worker,
+            classifier=classifier,
+            telemetry=telemetry,
+            admission_reader=admission_reader,
+            comment_head_reader=comment_head_reader,
+            permission_reader=permission_reader,
+            spend=spend,
+            installations=store,
+            self_test=self_test,
+        )
         intake = _intake(server, config, log)
         # A pending head stranded by a crash or a failed save (round-1
         # review of #747, F7) is queued here at boot, before any worker
@@ -4766,20 +4658,7 @@ def _intake(
     server.inbox = inbox
     server.intake = IntakeLoop(
         inbox,
-        lambda entry: admit_entry(
-            entry,
-            config,
-            server.board,
-            worker=server.worker,
-            classifier=server.classifier,
-            telemetry=server.telemetry,
-            admission_reader=server.admission_reader,
-            comment_head_reader=server.comment_head_reader,
-            permission_reader=server.permission_reader,
-            spend=server.spend,
-            installations=server.installations,
-            self_test=server.self_test,
-        ),
+        lambda entry: admit_entry(entry, config, server.board, server.deps),
         log,
     )
     return server.intake
