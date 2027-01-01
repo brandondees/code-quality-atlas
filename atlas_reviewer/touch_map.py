@@ -383,6 +383,24 @@ def build(
     `unread` are the changed code files the head tree has but `files` does
     not: what they define is unknown."""
     added, removed = _diff_lines(diff)
+    symbols = _definitions(added, files)
+    cut = max(0, len(symbols) - MAX_SYMBOLS)
+    symbols = symbols[:MAX_SYMBOLS]
+    gone = _gone(removed, added, files, unread)
+    cut += max(0, len(gone) - MAX_SYMBOLS)
+    gone = gone[:MAX_SYMBOLS]
+    users_of = _users_of([name for _, name in (*symbols, *gone)], files)
+    # Every file the diff touches counts as changed, including one whose
+    # hunks only remove lines; `added` stays the symbol source.
+    links, neighbors = _links_and_neighbors(symbols, users_of, changed_paths(diff))
+    return TouchMap(links, neighbors, cut, _stale(gone, users_of))
+
+
+def _definitions(
+    added: Mapping[str, frozenset[int]], files: Mapping[str, str]
+) -> list[tuple[str, str]]:
+    """(file, name) for each symbol the added lines of a code file change,
+    in diff order."""
     symbols: list[tuple[str, str]] = []
     for path, lines in added.items():
         text = files.get(path)
@@ -396,27 +414,38 @@ def build(
             for name in changed_symbols(path, text, lines)
             if not (path.endswith(".py") and name.startswith("_"))
         ]
-    cut = max(0, len(symbols) - MAX_SYMBOLS)
-    symbols = symbols[:MAX_SYMBOLS]
-    gone = _gone(removed, added, files, unread)
-    cut += max(0, len(gone) - MAX_SYMBOLS)
-    gone = gone[:MAX_SYMBOLS]
-    # Every file the diff touches counts as changed, including one whose
-    # hunks only remove lines; `added` stays the symbol source.
-    changed = changed_paths(diff)
-    users_of: dict[str, list[str]] = {name: [] for _, name in (*symbols, *gone)}
-    if users_of:
-        names = sorted(users_of, key=len, reverse=True)
-        pattern = re.compile(
-            r"(?<![A-Za-z0-9_])("
-            + "|".join(map(re.escape, names))
-            + r")(?![A-Za-z0-9_])"
-        )
-        for path, text in files.items():
-            if _is_data(path):
-                continue
-            for name in set(pattern.findall(text)):
-                users_of[name].append(path)
+    return symbols
+
+
+def _users_of(names: list[str], files: Mapping[str, str]) -> dict[str, list[str]]:
+    """Each name with the files that name it as a whole word, data files
+    left out."""
+    users_of: dict[str, list[str]] = {name: [] for name in names}
+    if not users_of:
+        return users_of
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_])("
+        + "|".join(map(re.escape, sorted(users_of, key=len, reverse=True)))
+        + r")(?![A-Za-z0-9_])"
+    )
+    for path, text in files.items():
+        if _is_data(path):
+            continue
+        for name in set(pattern.findall(text)):
+            users_of[name].append(path)
+    return users_of
+
+
+def _links_and_neighbors(
+    symbols: list[tuple[str, str]],
+    users_of: Mapping[str, list[str]],
+    changed: Collection[str],
+) -> tuple[
+    tuple[tuple[str, str, tuple[str, ...]], ...],
+    tuple[tuple[str, tuple[str, ...]], ...],
+]:
+    """`TouchMap.links` and `TouchMap.neighbors`: each changed symbol's
+    other users, split by whether the diff touches the using file."""
     pairs: dict[tuple[str, str], list[str]] = {}
     uses: dict[str, list[str]] = {}
     for owner, name in symbols:
@@ -428,11 +457,8 @@ def build(
                 pairs.setdefault((owner, user), []).append(name)
             else:
                 uses.setdefault(user, []).append(name)
-    links = tuple(
-        (owner, user, tuple(dict.fromkeys(names)))
-        for (owner, user), names in sorted(
-            pairs.items(), key=lambda item: (_kind(item[0][1]), -len(item[1]))
-        )
+    links = _triples(
+        sorted(pairs.items(), key=lambda item: (_kind(item[0][1]), -len(item[1])))
     )
     ranked = sorted(
         uses.items(), key=lambda item: (-len(set(item[1])), _kind(item[0]), item[0])
@@ -440,20 +466,33 @@ def build(
     neighbors = tuple(
         (path, tuple(dict.fromkeys(names))) for path, names in ranked[:MAX_NEIGHBORS]
     )
-    stale_pairs: dict[tuple[str, str], list[str]] = {}
+    return links, neighbors
+
+
+def _stale(
+    gone: list[tuple[str, str]], users_of: Mapping[str, list[str]]
+) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    """`TouchMap.stale`: who still names each removed name. The file that
+    removed it counts: it may still call what it no longer defines."""
+    pairs: dict[tuple[str, str], list[str]] = {}
     for owner, name in gone:
         users = users_of[name]
         if len(users) > MAX_USERS:
             continue
         for user in users:
-            stale_pairs.setdefault((owner, user), []).append(name)
-    stale = tuple(
-        (owner, user, tuple(dict.fromkeys(names)))
-        for (owner, user), names in sorted(
-            stale_pairs.items(), key=lambda item: (_kind(item[0][1]), item[0])
-        )
+            pairs.setdefault((owner, user), []).append(name)
+    return _triples(
+        sorted(pairs.items(), key=lambda item: (_kind(item[0][1]), item[0]))
     )
-    return TouchMap(links, neighbors, cut, stale)
+
+
+def _triples(
+    ranked: list[tuple[tuple[str, str], list[str]]],
+) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    """(owner, user, names) rows, each name once."""
+    return tuple(
+        (owner, user, tuple(dict.fromkeys(names))) for (owner, user), names in ranked
+    )
 
 
 def _gone(
