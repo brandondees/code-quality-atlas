@@ -962,6 +962,19 @@ def parse_reply(text: str) -> _Reply | None:
     return _Reply(code, view_code, total, lines, shown, content, stderr)
 
 
+def _intact_reply(code: int | None, text: str) -> _Reply:
+    """The reply of a read or history exec, whose output arrived whole."""
+    reply = parse_reply(text) if code == 0 else None
+    if reply is None:
+        raise BoundaryError(
+            f"no bridge reply (exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    problem = reply.problem()
+    if problem is not None:
+        raise _LostOutputError(problem)
+    return reply
+
+
 _REFUSED_EXIT = 99
 _CODE_STATUS = {
     0: Status.OK,
@@ -2028,6 +2041,30 @@ def parse_run_blocks(
         else:
             return None
     return tuple(blocks) or None
+
+
+def _required_run_blocks(
+    code: int | None, text: str
+) -> tuple[_RunBlock | _MutBlock | _StageBlock, ...]:
+    """The blocks of a run exec's reply; an exec without one is a boundary
+    error."""
+    blocks = parse_run_blocks(text) if code == 0 else None
+    if blocks is None:
+        raise BoundaryError(
+            f"no run reply (exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    return blocks
+
+
+def _intact_run_blocks(
+    code: int | None, text: str
+) -> tuple[_RunBlock | _MutBlock | _StageBlock, ...]:
+    """`_required_run_blocks`, with every run's output arrived whole."""
+    blocks = _required_run_blocks(code, text)
+    for block in blocks:
+        if isinstance(block, _RunBlock) and (problem := block.problem()):
+            raise _LostOutputError(problem)
+    return blocks
 
 
 def parse_summary(text: str) -> TestSummary | None:
@@ -3228,11 +3265,7 @@ class Bridge:
                 stage="bridge",
                 budget_s=per_command,
             )
-            blocks = parse_run_blocks(text) if code == 0 else None
-            if blocks is None:
-                raise BoundaryError(
-                    f"no run reply (exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
-                )
+            blocks = _required_run_blocks(code, text)
             stage, run = _single_run(blocks)
         except (StreamTimeoutError, BoundaryError) as exc:
             return GroundingResult(command, note=f"the exec failed: {exc}")
@@ -3616,14 +3649,7 @@ class Bridge:
                 stage="bridge",
                 budget_s=budget,
             )
-            blocks = parse_run_blocks(text) if code == 0 else None
-            if blocks is None:
-                raise BoundaryError(
-                    f"no run reply (exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
-                )
-            for block in blocks:
-                if isinstance(block, _RunBlock) and (problem := block.problem()):
-                    raise _LostOutputError(problem)
+            blocks = _intact_run_blocks(code, text)
             if call.tool == "mutate":
                 mut = next((b for b in blocks if isinstance(b, _MutBlock)), None)
                 if mut is not None:
@@ -3943,15 +3969,7 @@ class Bridge:
             stage="bridge",
             budget_s=limits.timeout_s + EXEC_SLACK_S,
         )
-        reply = parse_reply(text) if code == 0 else None
-        if reply is None:
-            raise BoundaryError(
-                f"no bridge reply (exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
-            )
-        problem = reply.problem()
-        if problem is not None:
-            raise _LostOutputError(problem)
-        return reply
+        return _intact_reply(code, text)
 
     def _history_gap(self, call: Call, started: float) -> BridgeResult:
         """The named no-history gap: the run staged no history (or the
@@ -4023,14 +4041,7 @@ class Bridge:
                 stage="bridge",
                 budget_s=limits.timeout_s + EXEC_SLACK_S + MUTATE_STAGE_SLACK_S,
             )
-            blocks = parse_run_blocks(text) if code == 0 else None
-            if blocks is None:
-                raise BoundaryError(
-                    f"no run reply (exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
-                )
-            for block in blocks:
-                if isinstance(block, _RunBlock) and (problem := block.problem()):
-                    raise _LostOutputError(problem)
+            blocks = _intact_run_blocks(code, text)
             stage, run = _single_run(blocks)
         except BoundaryError as exc:
             return self._failed_exec(call, exc, started)
@@ -4080,15 +4091,7 @@ class Bridge:
                 stage="bridge",
                 budget_s=limits.timeout_s + EXEC_SLACK_S,
             )
-            reply = parse_reply(text) if code == 0 else None
-            if reply is None:
-                raise BoundaryError(
-                    f"no bridge reply (exit {code}): "
-                    f"{guest_text(text, GUEST_TAIL_CHARS)}"
-                )
-            problem = reply.problem()
-            if problem is not None:
-                raise _LostOutputError(problem)
+            reply = _intact_reply(code, text)
         except BoundaryError as exc:
             return self._failed_exec(call, exc, started)
         return self._result(call, reply, (), self.clock.monotonic() - started)
