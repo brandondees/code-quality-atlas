@@ -4075,3 +4075,34 @@ def test_a_relocated_finding_gets_no_suggestion_block(tmp_path):
     poster.post(EVENT, _inline_report(relocated))
     (comment,) = _posted_body(github)["comments"]
     assert "suggestion" not in comment["body"]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ATLAS_GITHUB_INSTALLATION_ID", "zero"),
+        ("ATLAS_GITHUB_INSTALLATION_ID", "0"),
+        ("ATLAS_GITHUB_APP_SLUG", "not a slug!"),
+    ],
+)
+def test_the_poster_factory_refuses_a_bad_installation_id_or_slug(
+    name, value, tmp_path
+):
+    from atlas_reviewer.clock import SystemClock
+    from atlas_reviewer.service_post import publisher_from_env
+
+    env = {
+        "ATLAS_GITHUB_APP_ID": "1",
+        "ATLAS_GITHUB_APP_PRIVATE_KEY": "k",
+        "ATLAS_GITHUB_INSTALLATION_ID": "1",
+        "ATLAS_GITHUB_APP_SLUG": "code-quality-atlas",
+        name: value,
+    }
+    with pytest.raises(ValueError, match=name):
+        publisher_from_env(
+            env,
+            frozenset({REPO}),
+            tmp_path,
+            transport=GitHub(),
+            clock=SystemClock(),
+        )
