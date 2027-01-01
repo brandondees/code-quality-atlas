@@ -6927,6 +6927,8 @@ def _lens_record(r: LensResult) -> dict[str, str | int]:
                 f"{t.tool}:{t.status.lower()}"
                 for t in o.tools
                 if t.status in _GAP_STATUS_NAMES
+                # Noted on the lens line, never a gap (D1692).
+                and not (t.tool in o.unrunnable_tools and t.status == "UNAVAILABLE")
             ),
             "nudges": ",".join(o.nudges),
             "limit": o.limit_hit.limit if o.limit_hit is not None else "",

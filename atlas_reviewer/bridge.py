@@ -3537,7 +3537,9 @@ class Bridge:
                 "no pytest-capable interpreter was staged for the runner",
                 started,
             )
-            return replace(result, never_runnable=True)
+            # With no interpreter at all the runner itself is broken (no
+            # shim either), which stays a gap.
+            return replace(result, never_runnable=self.staged.shim_python is not None)
         if self.staged.shim_python is None:
             return self._failed(
                 call,

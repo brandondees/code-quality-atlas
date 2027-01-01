@@ -1271,8 +1271,8 @@ source the S7 proposals take, never the PR head and never the merge-base,
 because a PR that could carry its own setup commands would name installs
 into its own review's runner while the network is open.
 
-With no such interpreter, a lens that calls `run_tests`, `mutate` or
-`run_probe` gets that refusal and is not marked partial for it: its line in
+When an interpreter runs but none is pytest-capable, a lens that calls
+the built-in `run_tests` entry, `mutate` or `run_probe` gets that refusal and is not marked partial for it: its line in
 the draft says the tool was not run and there is no test evidence (D1692). A
 declared setup that failed (D1203) still holds the lens partial.
 

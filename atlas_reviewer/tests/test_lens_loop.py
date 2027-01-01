@@ -5,6 +5,7 @@ exec here) with a scripted model. No model, Sprite or GitHub call is made."""
 import sys
 import threading
 import time
+import venv
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
@@ -5642,19 +5643,31 @@ def test_a_probe_timeout_is_noted_and_never_partial(tmp_path):
     assert outcome.noted_tools == ("run_probe",)
 
 
-def test_a_run_tool_with_no_interpreter_is_noted_and_never_partial(tmp_path):
-    """D1692: a repository the runner cannot run tests for (no
-    pytest-capable interpreter) is noted, and the lens stays CLEAN."""
+def _run_tests_attempt(tmp_path, candidates):
     source, the_job = exec_source(CALC_ROUND)
     outcome, _, _ = attempt(
         tmp_path,
         [READ_ALL, tools(("run_tests", {})), final()],
-        the_job=the_job, source=source, pytest_candidates=(),
+        the_job=the_job, source=source, pytest_candidates=candidates,
     )  # fmt: skip
+    return outcome
+
+
+def test_a_run_tool_with_no_pytest_is_noted_and_never_partial(tmp_path):
+    """D1692: an interpreter runs but cannot import pytest, so the
+    repository cannot be tested here. Noted, and the lens stays CLEAN."""
+    venv.create(tmp_path / "bare", with_pip=False)
+    outcome = _run_tests_attempt(tmp_path, (str(tmp_path / "bare/bin/python"),))
     assert outcome.state is LensState.CLEAN
     assert Cause.TOOL_GAP not in outcome.causes
     assert outcome.unrunnable_tools == ("run_tests",)
     assert outcome.test_runs == 0
+
+
+def test_a_runner_with_no_interpreter_at_all_stays_a_gap(tmp_path):
+    outcome = _run_tests_attempt(tmp_path, ())
+    assert Cause.TOOL_GAP in outcome.causes
+    assert outcome.unrunnable_tools == ()
 
 
 def test_the_draft_renders_exactly_what_the_loop_counted(tmp_path):
