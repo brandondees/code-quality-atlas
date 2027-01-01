@@ -755,6 +755,33 @@ def release(
     return 0
 
 
+def _leave_live_release(
+    choice: str,
+    fly: Fly,
+    git: Git,
+    before: dict[str, AppState],
+    waits: Waits,
+    report: Report,
+    health: Callable[[str], bool],
+) -> int:
+    """Finish a run that deploys nothing (SKIP, LIVE or HELD): 1 if the live
+    release is unhealthy or the choice is HELD, else 0."""
+    # Nothing to deploy, but this run is also the only look at the apps from
+    # outside. A run that failed and could not roll back leaves a bad release
+    # live, and a docs-only commit on top of it (SKIP) must not make the next
+    # run green any more than the same commit (LIVE).
+    if not live_release_healthy(fly, before, waits, report, health):
+        report.outcome = "failed: the live release is unhealthy"
+        return 1
+    report.healthy = live_commit(before, git)
+    if choice == HELD:
+        report.outcome = "blocked: this release failed before"
+        return 1
+    if choice == LIVE:
+        report.outcome = "skipped: already live"
+    return 0
+
+
 def deploy_target(
     target: str,
     fly: Fly,
@@ -775,15 +802,17 @@ def deploy_target(
     before = {app: fly.state(app) for app in (SERVICE_APP, WORKERS_APP)}
     choice = decide(target, before, git, patterns, report, force=force)
     if choice == DEPLOY and not force:
-        for failed in failed_before:
-            if same_release(failed, target, git, patterns):
-                choice = HELD
-                report.log(
-                    f"{label} builds the release that failed at {failed[:8]}; not"
-                    " deploying it again. Change the image on main, or run the"
-                    " workflow with force to try it once more."
-                )
-                break
+        failed = next(
+            (sha for sha in failed_before if same_release(sha, target, git, patterns)),
+            None,
+        )
+        if failed is not None:
+            choice = HELD
+            report.log(
+                f"{label} builds the release that failed at {failed[:8]}; not"
+                " deploying it again. Change the image on main, or run the"
+                " workflow with force to try it once more."
+            )
     unrestorable = [app for app, st in before.items() if st.image() is None]
     if unrestorable:
         report.outcome = "blocked: no single image to roll back to"
@@ -793,20 +822,7 @@ def deploy_target(
         )
         return 1
     if choice in (SKIP, LIVE, HELD):
-        # Nothing to deploy, but this run is also the only look at the apps
-        # from outside. A run that failed and could not roll back leaves a
-        # bad release live, and a docs-only commit on top of it (SKIP) must
-        # not make the next run green any more than the same commit (LIVE).
-        if not live_release_healthy(fly, before, waits, report, health):
-            report.outcome = "failed: the live release is unhealthy"
-            return 1
-        report.healthy = live_commit(before, git)
-        if choice == HELD:
-            report.outcome = "blocked: this release failed before"
-            return 1
-        if choice == LIVE:
-            report.outcome = "skipped: already live"
-        return 0
+        return _leave_live_release(choice, fly, git, before, waits, report, health)
     if not wait_idle(fly, waits, report, status):
         report.outcome = "deferred: reviews kept running"
         report.log("reviews are still running; the next catch-up run tries again")
