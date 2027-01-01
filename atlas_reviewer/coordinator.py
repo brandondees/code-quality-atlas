@@ -1442,6 +1442,7 @@ def review_lenses(
     contract: str | None = None,
     task_socket: str = SOCKET_PATH,
     model_for: Callable[[], LensModel] | None = None,
+    lens_models: Mapping[str, Callable[[], LensModel]] | None = None,
     picker_spend: PickerSpend = (0, Decimal(0)),
     trace: ReviewTrace | None = None,
     evidence_digest: str | None = None,
@@ -1738,6 +1739,7 @@ def review_lenses(
             contract=contract,
             task_socket=task_socket,
             model_for=model_for,
+            lens_models=lens_models or {},
             resolved=derived,
             derivation=derivation,
             picker_spend=picker_spend,
@@ -2377,6 +2379,7 @@ def _review_lenses(
     contract: str | None,
     task_socket: str,
     model_for: Callable[[], LensModel] | None,
+    lens_models: Mapping[str, Callable[[], LensModel]],
     resolved: Limits,
     derivation: Derivation,
     picker_spend: PickerSpend,
@@ -2596,6 +2599,10 @@ def _review_lenses(
         index: int,
         resume: tuple[tuple[str, int], ...],
     ) -> _LensRun:
+        # A lens with a model of its own (D-NEW) cannot read or write the
+        # others' prompt cache, so it stays out of the first-write barrier.
+        own = lens_models.get(lens)
+        factory = own or model_for
         return _traced_lens(
             trace,
             event,
@@ -2603,7 +2610,7 @@ def _review_lenses(
             diff,
             trees,
             library=library,
-            model=model if model_for is None else model_for(),
+            model=model if factory is None else factory(),
             limits=limits,
             ledger=ledger,
             sprites=sprites,
@@ -2638,7 +2645,7 @@ def _review_lenses(
             tool_log=tool_log,
             shared_sweep=shared_sweep,
             shared_grounding=shared_grounding,
-            shared_cache_write=shared_cache_write,
+            shared_cache_write=None if own else shared_cache_write,
             ci_backing=ci_backing,
             resume=resume,
             unpack=unpack,

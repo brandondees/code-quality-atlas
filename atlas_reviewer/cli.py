@@ -283,6 +283,7 @@ from atlas_reviewer.parity_key import (
     score_parity,
 )
 from atlas_reviewer.picker import (
+    GENERALIST_LENS,
     ISSUE_LENS,
     Depth,
     LensPreferences,
@@ -466,6 +467,8 @@ ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
 # phase exactly as before.
 ENV_TOOLCHAIN_ARCHIVE = "ATLAS_TOOLCHAIN_ARCHIVE"
 DEFAULT_STATE_DIR = Path(".atlas-reviewer-state")
+# D-NEW: a model for the line-reading lens alone. Unset or empty is off.
+ENV_READING_PASS_MODEL = "ATLAS_READING_PASS_MODEL"
 PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
 # The probe's own dollar ceiling on the judge's and the verify step's
 # spend: --probe-ceiling-usd over the env over the decided default. The
@@ -1496,6 +1499,65 @@ def _refuse_mixed_modes(args: argparse.Namespace) -> None:
         )
 
 
+def _reading_pass(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    tier: TierChoice,
+    tier_provider: OpenRouterProvider | None,
+    limits: AgenticLimits,
+    telemetry: Telemetry,
+    event: PrEvent,
+    live_models: list[OpenRouterLensModel | TenantLensModel],
+) -> tuple[dict[str, Callable[[], LensModel]], TierChoice]:
+    """D-NEW: the line-reading lens on a model of its own, when the
+    operator sets one, and the tier choice with the note that says so.
+    Only over the standard model: a tier or a --model choice already says
+    what every lens runs on. A preflight that fails costs the override,
+    never the review."""
+    wanted = env.get(ENV_READING_PASS_MODEL, "").strip()
+    if (
+        not wanted
+        or wanted == (env.get("ATLAS_MODEL") or MODEL_ID)
+        or tier_provider is None
+        or tier.model is not None
+        or args.model is not None
+    ):
+        return {}, tier
+    models: dict[str, Callable[[], LensModel]] = {}
+    try:
+        provider = _select_provider(
+            argparse.Namespace(**{**vars(args), "model": wanted}),
+            env,
+            args.openrouter_factory,
+            telemetry,
+            _picker_limits(limits),
+            event,
+        )
+        assert isinstance(provider, OpenRouterProvider)
+    except Exception as exc:  # noqa: BLE001 -- the optional override (see above)
+        telemetry.record(
+            "model preflight",
+            "reading pass",
+            {"reason": type(exc).__name__},
+            status=ERROR,
+        )
+        note = (
+            f"the {GENERALIST_LENS} lens could not use its own model, so it "
+            "ran on the review's model"
+        )
+    else:
+
+        def reading_model() -> LensModel:
+            adapter = _live_lens_model(provider, limits)
+            live_models.append(adapter)
+            return adapter
+
+        models[GENERALIST_LENS] = reading_model
+        note = f"the {GENERALIST_LENS} lens runs on {wanted}"
+    notes = "; ".join(n for n in (tier.note, note) if n)
+    return models, replace(tier, note=notes)
+
+
 def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
     """Every selected lens, concurrently up to the pool, then one draft.
 
@@ -1670,6 +1732,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         limits = _issue_requirements(limits, config)
         # A dry run has no provider, so its tier choice moved no model.
         run.tier_model = None if tier_provider is None else tier.model
+        reading_models, tier = _reading_pass(
+            args, env, tier, tier_provider, limits, telemetry, event, live_models
+        )
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
         # REVIEW.md -- proposals that only ever become operator-approval
@@ -2005,6 +2070,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     clock=clock,
                     telemetry=telemetry,
                     model_for=model_factory,
+                    lens_models=reading_models,
                     picker_spend=picker_spend,
                     task_socket=task_socket,
                     bridge_root=bridge_root,

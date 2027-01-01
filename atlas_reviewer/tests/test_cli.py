@@ -7444,3 +7444,46 @@ def test_off_keeps_the_linked_issue_lens_from_running(tmp_path):
     assert code == cli.EXIT_OK, err
     assert "rounded on its own" not in out
     assert "Verdict: approve." in out
+
+
+@pytest.mark.parametrize(
+    "value,tier_model,preflight_ok,overridden",
+    [
+        ("", None, True, False),
+        ("anthropic/claude-sonnet-5.6", None, True, True),
+        ("anthropic/claude-sonnet-5.6", "some/tier-model", True, False),
+        ("anthropic/claude-sonnet-5.6", None, False, False),
+    ],
+)
+def test_the_reading_pass_model_is_off_by_default_and_never_fails_a_review(
+    monkeypatch, value, tier_model, preflight_ok, overridden
+):
+    """D-NEW: unset or under a model tier, nothing changes; a refused
+    preflight keeps the review's model and says so."""
+    asked = []
+
+    def select(args, *rest):
+        asked.append(args.model)
+        if not preflight_ok:
+            raise BoundaryError("no endpoint")
+        return object.__new__(cli.OpenRouterProvider)
+
+    monkeypatch.setattr(cli, "_select_provider", select)
+    monkeypatch.setattr(cli, "_picker_limits", lambda limits: None)
+    tier = cli.TierChoice("standard", tier_model, "")
+    models, chosen = cli._reading_pass(
+        argparse.Namespace(model=None, openrouter_factory=None),
+        {cli.ENV_READING_PASS_MODEL: value},
+        tier,
+        object.__new__(cli.OpenRouterProvider),
+        None,
+        SimpleNamespace(record=lambda *a, **k: None),
+        None,
+        [],
+    )
+    assert list(models) == ([cli.GENERALIST_LENS] if overridden else [])
+    assert bool(asked) == bool(value and tier_model is None)
+    if not value or tier_model:
+        assert chosen is tier
+    else:
+        assert ("runs on" if overridden else "could not use") in chosen.note
