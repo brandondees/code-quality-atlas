@@ -84,12 +84,24 @@ def _string(value: Any) -> str:
     return value
 
 
-def _path(value: Any, _revs: frozenset[Rev]) -> str:
+def _bounded_text(
+    value: Any,
+    limit: int,
+    allowed: frozenset[str] = frozenset(),
+    unit: str = "bytes",
+) -> str:
+    """A string of at most `limit` UTF-8 bytes holding no control character
+    outside `allowed`. `unit` is only the word the refusal uses."""
     text = _string(value)
-    if _utf8_byte_length(text) > MAX_PATH_BYTES:
-        raise RejectedError(INVALID, f"is over {MAX_PATH_BYTES} bytes")
-    if _has_control(text):
+    if _utf8_byte_length(text) > limit:
+        raise RejectedError(INVALID, f"is over {limit} {unit}")
+    if _has_control(text, allowed):
         raise RejectedError(INVALID, "contains a control character")
+    return text
+
+
+def _path(value: Any, _revs: frozenset[Rev]) -> str:
+    text = _bounded_text(value, MAX_PATH_BYTES)
     if text.startswith(("-", "/")):
         raise RejectedError(INVALID, "may not start with '-' or '/'")
     if any(part in ("", ".", "..") for part in text.split("/")):
@@ -183,12 +195,7 @@ def _has_control(text: str, allowed: frozenset[str] = frozenset()) -> bool:
 
 
 def _command(value: Any, _revs: frozenset[Rev]) -> str:
-    text = _string(value)
-    if _utf8_byte_length(text) > MAX_COMMAND_CHARS:
-        raise RejectedError(INVALID, f"is over {MAX_COMMAND_CHARS} characters")
-    if _has_control(text):
-        raise RejectedError(INVALID, "contains a control character")
-    return text
+    return _bounded_text(value, MAX_COMMAND_CHARS, unit="characters")
 
 
 # The closed set of single-operator mutants `mutate` applies (D80): one
@@ -238,12 +245,7 @@ def _bash_command(value: Any, _revs: frozenset[Rev]) -> str:
     tab and carriage return. The command is model-written code the guard
     runs as the non-root user inside the copy -- the same trust level as
     the PR's own tests -- and nothing it writes survives the copy."""
-    text = _string(value)
-    if _utf8_byte_length(text) > MAX_BASH_CHARS:
-        raise RejectedError(INVALID, f"is over {MAX_BASH_CHARS} bytes")
-    if _has_control(text, SCRIPT_ALLOWED_CONTROLS):
-        raise RejectedError(INVALID, "contains a control character")
-    return text
+    return _bounded_text(value, MAX_BASH_CHARS, SCRIPT_ALLOWED_CONTROLS)
 
 
 def _sha(value: Any, _revs: frozenset[Rev]) -> str:
@@ -262,12 +264,7 @@ def _probe_content(value: Any, _revs: frozenset[Rev]) -> str:
     return. The content is code the guard runs -- the same trust level as
     the PR's own tests -- and it is never written back: it dies with the
     disposable copy it ran in."""
-    text = _string(value)
-    if _utf8_byte_length(text) > MAX_PROBE_CHARS:
-        raise RejectedError(INVALID, f"is over {MAX_PROBE_CHARS} bytes")
-    if _has_control(text, SCRIPT_ALLOWED_CONTROLS):
-        raise RejectedError(INVALID, "contains a control character")
-    return text
+    return _bounded_text(value, MAX_PROBE_CHARS, SCRIPT_ALLOWED_CONTROLS)
 
 
 _PROBE_SELECTOR = re.compile(r"::[A-Za-z0-9_.:\[\]/-]{1,200}")

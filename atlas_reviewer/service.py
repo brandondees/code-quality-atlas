@@ -4976,18 +4976,26 @@ def _repo_admission_reader(
         return None, reason
 
     def read(repo: str, default_branch: str) -> bytes | None:
-        # Only the file read catches NotFoundError: no REVIEW.md on the
-        # default branch is the ordinary unconfigured repo. The fallback
-        # lookup's own 404 propagates -- a repository the delivery named
-        # but the API cannot find is a gap the telemetry records, not a
-        # silent stand-down (round-2 nit on #756).
-        ref = default_branch or _default_branch_via_api(client, repo)
-        try:
-            return client.get_file(repo, ref, REVIEW_MD, MAX_ADMISSION_BYTES)
-        except NotFoundError:
-            return None
+        return _read_default_review_md(client, repo, default_branch)
 
     return read, ""
+
+
+def _read_default_review_md(
+    client: GitHubClient, repo: str, default_branch: str = ""
+) -> bytes | None:
+    """The default branch's ``REVIEW.md``, or None for a repo with none.
+    The branch is looked up when the caller has no name for it."""
+    # Only the file read catches NotFoundError: no REVIEW.md on the
+    # default branch is the ordinary unconfigured repo. The branch
+    # lookup's own 404 propagates -- a repository the delivery named but
+    # the API cannot find is a gap the telemetry records, not a silent
+    # stand-down (round-2 nit on #756).
+    ref = default_branch or _default_branch_via_api(client, repo)
+    try:
+        return client.get_file(repo, ref, REVIEW_MD, MAX_ADMISSION_BYTES)
+    except NotFoundError:
+        return None
 
 
 def _default_branch_via_api(client: GitHubClient, repo: str) -> str:
@@ -5101,15 +5109,7 @@ def _post_config_fetcher(
         return None, reason
 
     def read(repo: str) -> bytes | None:
-        # Like the admission read: only the file read catches
-        # NotFoundError -- no REVIEW.md on the default branch is the
-        # ordinary unconfigured repo -- and the fallback lookup's own
-        # 404 propagates as the gap, not a silent stand-down.
-        ref = _default_branch_via_api(client, repo)
-        try:
-            return client.get_file(repo, ref, REVIEW_MD, MAX_ADMISSION_BYTES)
-        except NotFoundError:
-            return None
+        return _read_default_review_md(client, repo)
 
     return read, ""
 
