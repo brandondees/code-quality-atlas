@@ -5642,6 +5642,21 @@ def test_a_probe_timeout_is_noted_and_never_partial(tmp_path):
     assert outcome.noted_tools == ("run_probe",)
 
 
+def test_a_run_tool_with_no_interpreter_is_noted_and_never_partial(tmp_path):
+    """D-NEW: a repository the runner cannot run tests for (no
+    pytest-capable interpreter) is noted, and the lens stays CLEAN."""
+    source, the_job = exec_source(CALC_ROUND)
+    outcome, _, _ = attempt(
+        tmp_path,
+        [READ_ALL, tools(("run_tests", {})), final()],
+        the_job=the_job, source=source, pytest_candidates=(),
+    )  # fmt: skip
+    assert outcome.state is LensState.CLEAN
+    assert Cause.TOOL_GAP not in outcome.causes
+    assert outcome.unrunnable_tools == ("run_tests",)
+    assert outcome.test_runs == 0
+
+
 def test_the_draft_renders_exactly_what_the_loop_counted(tmp_path):
     """The pin round 1 of #867 asked for: the draft renders the
     loop-produced outcome's own `noted_tools` -- one source of truth,

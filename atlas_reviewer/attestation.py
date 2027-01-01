@@ -294,6 +294,9 @@ class AttemptOutcome:
     # and the lens summary read it (D1203's follow-up slice). False on a
     # ledger line from before it was recorded.
     setup_failed: bool = False
+    # Run tools the runner had no way to run at all (no pytest-capable
+    # interpreter): noted in the draft, never a partial lens (D-NEW).
+    unrunnable_tools: tuple[str, ...] = ()
 
     @property
     def state(self) -> LensState:
@@ -590,6 +593,7 @@ def _outcome_json(
         "nudges": [scrub(nudge) for nudge in outcome.nudges],
         "noted_tools": [scrub(name) for name in outcome.noted_tools],
         "timed_out_tools": [scrub(name) for name in outcome.timed_out_tools],
+        "unrunnable_tools": [scrub(name) for name in outcome.unrunnable_tools],
         "diff_prefix": scrub(outcome.diff_prefix),
         "page_masks": scrub(outcome.page_masks),
         "withdrawn": [
@@ -654,6 +658,7 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
     nudges = _strings_from(data.get("nudges", []), "nudges")
     noted_tools = _names_from(data.get("noted_tools", []), "noted_tools")
     timed_out_tools = _names_from(data.get("timed_out_tools", []), "timed_out_tools")
+    unrunnable_tools = _names_from(data.get("unrunnable_tools", []), "unrunnable_tools")
     diff_prefix = _text_from(data.get("diff_prefix", ""), "diff_prefix")
     page_masks = _text_from(data.get("page_masks", ""), "page_masks")
     setup_failed = data.get("setup_failed", False)
@@ -681,6 +686,7 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         page_masks,
         tuple((path, offset) for path, offset in resume),
         setup_failed,
+        unrunnable_tools,
     )
 
 

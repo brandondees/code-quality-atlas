@@ -1271,6 +1271,11 @@ source the S7 proposals take, never the PR head and never the merge-base,
 because a PR that could carry its own setup commands would name installs
 into its own review's runner while the network is open.
 
+With no such interpreter, a lens that calls `run_tests`, `mutate` or
+`run_probe` gets that refusal and is not marked partial for it: its line in
+the draft says the tool was not run and there is no test evidence (D-NEW). A
+declared setup that failed (D1203) still holds the lens partial.
+
 **The order is the guarantee.** A runner given a setup spec provisions in
 a different order: create, resolve the trusted interpreter, run each
 declared command bounded (from the neutral directory, still before any PR
