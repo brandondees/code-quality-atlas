@@ -14,9 +14,6 @@ from atlas_reviewer.repo_config import (
     MAX_CHECKED_BYTES,
     ModelTierRead,
     read_repo_config,
-    review_md_ceiling,
-    review_md_lens_preferences,
-    review_md_path_ranks,
 )
 
 from .helpers import source_tarball
@@ -31,7 +28,7 @@ def _tarball(files: dict[str, bytes]) -> bytes:
 
 def test_the_reviewed_repos_review_md_sets_the_ceiling():
     tarball = _tarball({"REVIEW.md": b"# policy\n\nreview_ceiling_usd: 15\n"})
-    read = review_md_ceiling(tarball)
+    read = read_repo_config(tarball).ceiling
     assert read.value == Decimal(15)
     assert read.note == ""
 
@@ -40,7 +37,7 @@ def test_a_commented_or_spaced_ceiling_line_is_honored():
     tarball = _tarball(
         {"REVIEW.md": b"review_ceiling_usd:  7.25  # room for two big lenses\n"}
     )
-    assert review_md_ceiling(tarball).value == Decimal("7.25")
+    assert read_repo_config(tarball).ceiling.value == Decimal("7.25")
 
 
 def test_a_no_space_ceiling_line_is_honored():
@@ -48,21 +45,23 @@ def test_a_no_space_ceiling_line_is_honored():
     that hand-writes `review_ceiling_usd:15` gets its ceiling, not a
     silent fall-back to the default."""
     tarball = _tarball({"REVIEW.md": b"review_ceiling_usd:15\n"})
-    read = review_md_ceiling(tarball)
+    read = read_repo_config(tarball).ceiling
     assert read.value == Decimal(15)
     assert read.note == ""
 
 
 def test_no_review_md_or_no_line_leaves_the_default_standing():
-    assert review_md_ceiling(_tarball({})).value is None
+    assert read_repo_config(_tarball({})).ceiling.value is None
     assert (
-        review_md_ceiling(_tarball({"README.md": b"review_ceiling_usd: 15"})).value
+        read_repo_config(
+            _tarball({"README.md": b"review_ceiling_usd: 15"})
+        ).ceiling.value
         is None
     )
-    absent = review_md_ceiling(_tarball({"REVIEW.md": b"no setting here"}))
+    absent = read_repo_config(_tarball({"REVIEW.md": b"no setting here"})).ceiling
     assert absent.value is None
     assert absent.note == ""  # no line: silent, like no override at all
-    assert review_md_ceiling(b"").value is None
+    assert read_repo_config(b"").ceiling.value is None
 
 
 def test_an_unusable_ceiling_value_is_ignored_not_refused():
@@ -76,7 +75,7 @@ def test_an_unusable_ceiling_value_is_ignored_not_refused():
         b"review_ceiling_usd:\n",
         b"review_ceiling_usd: 5\nreview_ceiling_usd: 9\n",
     ):
-        read = review_md_ceiling(_tarball({"REVIEW.md": raw}))
+        read = read_repo_config(_tarball({"REVIEW.md": raw})).ceiling
         assert read.value is None, raw
         assert "review_ceiling_usd" in read.note
         assert "ignored" in read.note
@@ -96,15 +95,15 @@ def test_only_a_plain_dollar_amount_is_a_ceiling():
         ".",
         "NaN",
     ):
-        read = review_md_ceiling(
+        read = read_repo_config(
             _tarball({"REVIEW.md": f"review_ceiling_usd: {raw}\n".encode()})
-        )
+        ).ceiling
         assert read.value is None, raw
         assert "not a positive dollar amount" in read.note, raw
     for raw in ("25", "25.5", "0.50", ".50", ".5", "5.", "10.000"):
-        read = review_md_ceiling(
+        read = read_repo_config(
             _tarball({"REVIEW.md": f"review_ceiling_usd: {raw}\n".encode()})
-        )
+        ).ceiling
         assert (read.value, read.note) == (Decimal(raw), "")
 
 
@@ -112,7 +111,7 @@ def test_an_oversized_review_md_is_not_parsed_cut():
     """A REVIEW.md over the read bound is unparseable, not truncated
     text: a cut inside the value could read as a number it is not."""
     big = b"# policy\n\nreview_ceiling_usd: 15\n\n" + b"# " + b"x" * (80 * 1024)
-    read = review_md_ceiling(_tarball({"REVIEW.md": big}))
+    read = read_repo_config(_tarball({"REVIEW.md": big})).ceiling
     assert read.value is None
     assert "read bound" in read.note
 
@@ -128,9 +127,9 @@ def test_this_repos_own_review_md_parses_to_the_decided_25():
     clamp never bites it."""
     root = Path(__file__).resolve().parents[2]
     text = (root / "REVIEW.md").read_text(encoding="utf-8")
-    read = review_md_ceiling(
+    read = read_repo_config(
         source_tarball({"REVIEW.md": text.encode("utf-8")}, top="code-quality-atlas")
-    )
+    ).ceiling
     assert read.value == Decimal(25)
     assert read.note == ""
 
@@ -172,7 +171,7 @@ def test_the_reviewed_repos_review_md_overrides_the_lens_guideline():
             )
         }
     )
-    read = review_md_lens_preferences(tarball)
+    read = read_repo_config(tarball).lenses
     assert read.preferences == LensPreferences(
         include=("reviewing-threat-model", "reviewing-test-quality"),
         exclude=("checking-restraint",),
@@ -182,22 +181,22 @@ def test_the_reviewed_repos_review_md_overrides_the_lens_guideline():
 
 def test_a_no_space_lens_preference_line_is_honored():
     tarball = _tarball({"REVIEW.md": b"review_lens_exclude:checking-restraint\n"})
-    read = review_md_lens_preferences(tarball)
+    read = read_repo_config(tarball).lenses
     assert read.preferences == LensPreferences(exclude=("checking-restraint",))
 
 
 def test_no_review_md_or_no_lens_line_leaves_the_guideline_standing():
-    assert review_md_lens_preferences(_tarball({})).preferences is None
+    assert read_repo_config(_tarball({})).lenses.preferences is None
     assert (
-        review_md_lens_preferences(
+        read_repo_config(
             _tarball({"README.md": b"review_lens_exclude: checking-restraint"})
-        ).preferences
+        ).lenses.preferences
         is None
     )
-    absent = review_md_lens_preferences(_tarball({"REVIEW.md": b"no setting here"}))
+    absent = read_repo_config(_tarball({"REVIEW.md": b"no setting here"})).lenses
     assert absent.preferences is None
     assert absent.note == ""
-    assert review_md_lens_preferences(b"").preferences is None
+    assert read_repo_config(b"").lenses.preferences is None
 
 
 def test_an_unusable_lens_preference_line_is_ignored_not_refused():
@@ -213,7 +212,7 @@ def test_an_unusable_lens_preference_line_is_ignored_not_refused():
         b"review_lens_exclude: a\nreview_lens_exclude: b\n",
         b"review_lens_include: a\nreview_lens_include: a, b\n",
     ):
-        read = review_md_lens_preferences(_tarball({"REVIEW.md": raw}))
+        read = read_repo_config(_tarball({"REVIEW.md": raw})).lenses
         assert read.preferences is None, raw
         assert "review_lens_include" in read.note
         assert "ignored" in read.note
@@ -228,14 +227,14 @@ def test_a_repeated_exclude_key_fails_open_even_with_a_valid_first_line():
             )
         }
     )
-    read = review_md_lens_preferences(tarball)
+    read = read_repo_config(tarball).lenses
     assert read.preferences is None
     assert "ignored" in read.note
 
 
 def test_an_oversized_review_md_is_not_parsed_cut_for_lens_lines_either():
     big = b"review_lens_exclude: checking-restraint\n" + b"x" * (80 * 1024)
-    read = review_md_lens_preferences(_tarball({"REVIEW.md": big}))
+    read = read_repo_config(_tarball({"REVIEW.md": big})).lenses
     assert read.preferences is None
     assert "read bound" in read.note
 
@@ -249,7 +248,7 @@ def test_lens_preference_names_never_carry_markup():
         b"review_lens_include: x`y\n",
         b"review_lens_exclude: A\n",
     ):
-        read = review_md_lens_preferences(_tarball({"REVIEW.md": raw}))
+        read = read_repo_config(_tarball({"REVIEW.md": raw})).lenses
         assert read.preferences is None, raw
 
 
@@ -267,8 +266,6 @@ def test_the_combined_read_is_the_two_line_reads_and_nothing_else():
         )
     }
     config = read_repo_config(_tarball(files))
-    assert config.ceiling == review_md_ceiling(_tarball(files))
-    assert config.lenses == review_md_lens_preferences(_tarball(files))
     assert config.ceiling.value == Decimal(15)
     assert config.lenses.preferences == LensPreferences(exclude=("checking-restraint",))
     assert config.unsupported_notes == ()
@@ -404,9 +401,9 @@ def test_fixed_words_are_read_without_regard_to_case():
         "review_severity_floor: Major\nreview_post_verbosity: Brief\n"
     )
     assert (read.floor, read.verbosity, read.notes) == (Severity.MAJOR, "brief", ())
-    ranks = review_md_path_ranks(
+    ranks = read_repo_config(
         _tarball({"REVIEW.md": b"review_generated_files: Deprioritize\n"})
-    )
+    ).ranks
     assert ranks == type(ranks)(PathRanks(generated=True), "")
 
 
@@ -838,7 +835,7 @@ def test_the_reviewed_repos_review_md_ranks_paths():
             )
         }
     )
-    read = review_md_path_ranks(tarball)
+    read = read_repo_config(tarball).ranks
     assert read.ranks == PathRanks(
         include=("src/**", "auth/*"),
         exclude=("dist/**", "*.min.js"),
@@ -848,24 +845,24 @@ def test_the_reviewed_repos_review_md_ranks_paths():
 
 
 def test_a_tight_or_normal_generated_value_parses_to_its_setting():
-    read = review_md_path_ranks(
+    read = read_repo_config(
         _tarball({"REVIEW.md": b"review_generated_files:deprioritize\n"})
-    )
+    ).ranks
     assert read.ranks == PathRanks(generated=True)
 
-    normal = review_md_path_ranks(
+    normal = read_repo_config(
         _tarball({"REVIEW.md": b"review_generated_files: normal  # keep\n"})
-    )
+    ).ranks
     assert normal.ranks == PathRanks()
     assert normal.note == ""
 
 
 def test_no_review_md_or_no_ranking_line_leaves_the_risk_order_standing():
-    assert review_md_path_ranks(_tarball({})).ranks is None
-    absent = review_md_path_ranks(_tarball({"REVIEW.md": b"no setting here"}))
+    assert read_repo_config(_tarball({})).ranks.ranks is None
+    absent = read_repo_config(_tarball({"REVIEW.md": b"no setting here"})).ranks
     assert absent.ranks is None
     assert absent.note == ""  # no line: silent, like no setting at all
-    assert review_md_path_ranks(b"").ranks is None
+    assert read_repo_config(b"").ranks.ranks is None
 
 
 def test_an_unusable_ranking_line_is_ignored_not_refused():
@@ -884,7 +881,7 @@ def test_an_unusable_ranking_line_is_ignored_not_refused():
         b"review_path_include: a\nreview_path_include: b\n",
         b"review_generated_files: deprioritize\nreview_generated_files: normal\n",
     ):
-        read = review_md_path_ranks(_tarball({"REVIEW.md": raw}))
+        read = read_repo_config(_tarball({"REVIEW.md": raw})).ranks
         assert read.ranks is None, raw
         assert "ignored" in read.note, raw
         assert "the risk order stands" in read.note, raw
@@ -896,7 +893,7 @@ def test_an_unusable_ranking_note_names_each_offending_key_and_its_condition():
     """Two keys fail in one file: the note names each with its own
     condition, and the rejected values stay out of it."""
     files = b"review_path_include: src/[a-z]\nreview_generated_files: sometimes\n"
-    read = review_md_path_ranks(_tarball({"REVIEW.md": files}))
+    read = read_repo_config(_tarball({"REVIEW.md": files})).ranks
     assert read.ranks is None
     assert "review_path_include:" in read.note
     assert "path patterns" in read.note
@@ -910,13 +907,13 @@ def test_a_pattern_past_the_grammar_or_the_cap_is_unusable():
     patterns, is unusable fail-open rather than silently truncated; a
     list at the cap parses whole."""
     long_pattern = "a" * 201
-    over = review_md_path_ranks(
+    over = read_repo_config(
         _tarball({"REVIEW.md": f"review_path_include: {long_pattern}\n".encode()})
-    )
+    ).ranks
     assert over.ranks is None
     assert "ignored" in over.note
 
-    at_cap = review_md_path_ranks(
+    at_cap = read_repo_config(
         _tarball(
             {
                 "REVIEW.md": (
@@ -926,11 +923,11 @@ def test_a_pattern_past_the_grammar_or_the_cap_is_unusable():
                 ).encode()
             }
         )
-    )
+    ).ranks
     assert at_cap.ranks is not None
     assert len(at_cap.ranks.include) == 32
 
-    over_cap = review_md_path_ranks(
+    over_cap = read_repo_config(
         _tarball(
             {
                 "REVIEW.md": (
@@ -940,7 +937,7 @@ def test_a_pattern_past_the_grammar_or_the_cap_is_unusable():
                 ).encode()
             }
         )
-    )
+    ).ranks
     assert over_cap.ranks is None
 
 
@@ -949,7 +946,6 @@ def test_the_combined_read_carries_the_rank_read_too():
         "REVIEW.md": b"review_path_include: src/**\nreview_generated_files: normal\n"
     }
     config = read_repo_config(_tarball(files))
-    assert config.ranks == review_md_path_ranks(_tarball(files))
     assert config.ranks.ranks == PathRanks(include=("src/**",))
 
 
@@ -971,16 +967,16 @@ def test_the_ranking_keys_never_read_as_unsupported():
 
 def test_an_oversized_review_md_names_the_bound_on_the_rank_read_too():
     big = b"review_path_include: src/**\n" + b"x" * (80 * 1024)
-    read = review_md_path_ranks(_tarball({"REVIEW.md": big}))
+    read = read_repo_config(_tarball({"REVIEW.md": big})).ranks
     assert read.ranks is None
     assert "read bound" in read.note
     assert "review_path_include" in read.note
 
 
 def test_repeated_patterns_deduplicate_in_file_order():
-    read = review_md_path_ranks(
+    read = read_repo_config(
         _tarball({"REVIEW.md": b"review_path_include: src/**, src/**, docs/\n"})
-    )
+    ).ranks
     assert read.ranks == PathRanks(include=("src/**", "docs/"))
 
 

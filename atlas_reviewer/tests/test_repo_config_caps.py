@@ -13,9 +13,6 @@ from __future__ import annotations
 
 from atlas_reviewer.repo_config import (
     read_repo_config,
-    review_md_ceiling,
-    review_md_lens_preferences,
-    review_md_path_ranks,
 )
 from atlas_reviewer.source_archive import UnpackLimits
 
@@ -37,13 +34,6 @@ def test_a_tarball_the_configured_cap_refuses_reads_as_no_config():
     assert config.ceiling.value is None
     assert config.lenses.preferences is None
     assert config.ranks.ranks is None
-
-
-def test_the_configured_wrappers_thread_the_limits():
-    tarball = source_tarball({"REVIEW.md": REVIEW_MD.encode()})
-    assert review_md_ceiling(tarball, unpack=LOWERED).value is None
-    assert review_md_lens_preferences(tarball, unpack=LOWERED).preferences is None
-    assert review_md_path_ranks(tarball, unpack=LOWERED).ranks is None
 
 
 def test_the_default_limits_still_read_the_config():
