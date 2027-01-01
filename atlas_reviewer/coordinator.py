@@ -2599,7 +2599,7 @@ def _review_lenses(
         index: int,
         resume: tuple[tuple[str, int], ...],
     ) -> _LensRun:
-        # A lens with a model of its own (D-NEW) cannot read or write the
+        # A lens with a model of its own (D1694) cannot read or write the
         # others' prompt cache, so it stays out of the first-write barrier.
         own = lens_models.get(lens)
         factory = own or model_for

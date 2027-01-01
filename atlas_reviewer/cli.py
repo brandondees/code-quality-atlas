@@ -467,7 +467,7 @@ ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
 # phase exactly as before.
 ENV_TOOLCHAIN_ARCHIVE = "ATLAS_TOOLCHAIN_ARCHIVE"
 DEFAULT_STATE_DIR = Path(".atlas-reviewer-state")
-# D-NEW: a model for the line-reading lens alone. Unset or empty is off.
+# D1694: a model for the line-reading lens alone. Unset or empty is off.
 ENV_READING_PASS_MODEL = "ATLAS_READING_PASS_MODEL"
 PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
 # The probe's own dollar ceiling on the judge's and the verify step's
@@ -1509,7 +1509,7 @@ def _reading_pass(
     event: PrEvent,
     live_models: list[OpenRouterLensModel | TenantLensModel],
 ) -> tuple[dict[str, Callable[[], LensModel]], TierChoice]:
-    """D-NEW: the line-reading lens on a model of its own, when the
+    """D1694: the line-reading lens on a model of its own, when the
     operator sets one, and the tier choice with the note that says so.
     Only over the standard model: a tier or a --model choice already says
     what every lens runs on. A preflight that fails costs the override,

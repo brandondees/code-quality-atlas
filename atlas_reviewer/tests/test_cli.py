@@ -7458,7 +7458,7 @@ def test_off_keeps_the_linked_issue_lens_from_running(tmp_path):
 def test_the_reading_pass_model_is_off_by_default_and_never_fails_a_review(
     monkeypatch, value, tier_model, preflight_ok, overridden
 ):
-    """D-NEW: unset or under a model tier, nothing changes; a refused
+    """D1694: unset or under a model tier, nothing changes; a refused
     preflight keeps the review's model and says so."""
     asked = []
 

@@ -1276,7 +1276,7 @@ the built-in `run_tests` entry, `mutate` or `run_probe` gets that refusal and is
 the draft says the tool was not run and there is no test evidence (D1692). A
 declared setup that failed (D1203) still holds the lens partial.
 
-**A second model for one lens (D-NEW, off by default).**
+**A second model for one lens (D1694, off by default).**
 `ATLAS_READING_PASS_MODEL` names an OpenRouter model for the
 `reading-every-changed-line` lens alone; every other lens and the merge
 keep the review's model. It applies only when the review would otherwise

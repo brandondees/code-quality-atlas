@@ -291,7 +291,7 @@ CHILD_SETTINGS = frozenset(
         "ATLAS_DOC_CLAIMS_PASS_BYTES",
         # The merge step's tool-turn budget.
         "ATLAS_MERGE_TOOL_TURNS",
-        # The line-reading lens's own model (D-NEW); unset is off.
+        # The line-reading lens's own model (D1694); unset is off.
         "ATLAS_READING_PASS_MODEL",
         # The opt-in diff link map (D1280).
         "ATLAS_TOUCH_MAP",
