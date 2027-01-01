@@ -219,8 +219,8 @@ schema's side: the scan knows them by name too, so a repo whose
 note in the merge-base read either.
 
 The reads are pure functions of the merge-base tarball. `read_repo_config`
-parses the whole file once; the per-line reads are the consumers'
-windows over it.
+parses the whole file once; each consumer takes the field it needs from
+the `RepoConfig` it returns.
 """
 
 from __future__ import annotations
@@ -1062,7 +1062,11 @@ class CeilingRead:
     ceiling: `value` is the override, None when there is none; `note` is
     controller text, non-empty only when a ceiling line was seen and
     ignored, so "line present but unusable" can be told apart from "no
-    line" (round-1 review of #717, m-5)."""
+    line" (round-1 review of #717, m-5). The line is read from the
+    merge-base tree, not the base-ref tip: a ceiling changed on the base
+    tip takes effect for pull requests branched after it, and a PR cannot
+    raise or lower its own. Not a positive dollar amount, or more than one
+    line, fails open to the default with the note."""
 
     value: Decimal | None
     note: str
@@ -1096,7 +1100,10 @@ class LensPreferencesRead:
     selection (D69): `preferences` is the override of the picker's
     guideline, None when there is none; `note` is controller text,
     non-empty only when preference lines were seen and ignored, so "lines
-    present but unusable" can be told apart from "no lines"."""
+    present but unusable" can be told apart from "no lines". A name that is
+    lens-shaped but matches no bundle lens is kept: an include shows up as
+    its own NOT RUN line and an exclude as the recorded override, never
+    silently guessed or dropped."""
 
     preferences: LensPreferences | None
     note: str
@@ -2017,7 +2024,9 @@ class PathRanksRead:
     non-empty only when a ranking line was seen and ignored, or an entry of
     a usable one can match no file, so "lines present but unusable" can be
     told apart from "no lines". The value the note never carries is the
-    rejected one: the risk order stands."""
+    rejected one: the risk order stands. Ordering only, never exclusion:
+    whatever `ranks` carries, `diffs.rank_files` only re-orders, and no
+    file ever leaves the review (Q25 untouched)."""
 
     ranks: PathRanks | None
     note: str
@@ -2111,55 +2120,3 @@ def read_repo_config(
         _grounding_budget_value(text),
         _risk(text, tree),
     )
-
-
-def review_md_ceiling(
-    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
-) -> CeilingRead:
-    """The reviewed repo's `review_ceiling_usd:` line in its **merge-base**
-    `REVIEW.md` (D68) -- the base tarball the review already fetches, the
-    tree the PR branched from, not the base-ref tip; a ceiling the repo
-    changes on the base tip takes effect for pull requests branched after
-    it, and a PR cannot raise or lower its own ceiling either way. A
-    tarball that fails the fail-closed archive check, a missing file, or
-    no ceiling line read as `CeilingRead(None, "")` -- the default stands,
-    silently, exactly as no override at all. A line that is present but
-    not a positive dollar amount, more than one, or a file over the read
-    bound read as `CeilingRead(None, note)`: the default still stands,
-    fail-open, and the note says the line was seen and ignored."""
-    return read_repo_config(base_tarball, unpack).ceiling
-
-
-def review_md_lens_preferences(
-    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
-) -> LensPreferencesRead:
-    """The reviewed repo's `review_lens_include:` and
-    `review_lens_exclude:` lines in its **merge-base** `REVIEW.md` (D69) --
-    the same tree the ceiling is read from, so a PR cannot move its own
-    override either. No lines read as `LensPreferencesRead(None, "")`: the
-    guideline stands, exactly as no override at all. Lines that are
-    present but not comma-separated lists of lens-shaped names, a key
-    repeated, or a file over the read bound read as
-    `LensPreferencesRead(None, note)`: the guideline still stands,
-    fail-open, and the note says the lines were seen and ignored. A name
-    that is lens-shaped but matches no bundle lens is kept: an include
-    shows up as its own NOT RUN line and an exclude as the recorded
-    override, never silently guessed or dropped."""
-    return read_repo_config(base_tarball, unpack).lenses
-
-
-def review_md_path_ranks(
-    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
-) -> PathRanksRead:
-    """The reviewed repo's path-ranking lines in its **merge-base**
-    `REVIEW.md` (config slice S5, D81 Q6) -- the same tree the ceiling and
-    the lens preference are read from, so a PR cannot move its own
-    ranking either. No line reads as `PathRanksRead(None, "")`: the risk
-    order stands, exactly as no setting at all. A line that is present
-    but outside its key's grammar, a key repeated, or a file over the
-    read bound reads as `PathRanksRead(None, note)`: the risk order still
-    stands, fail-open, and the note names the key, the condition and the
-    default -- never the rejected value. Ordering only, never exclusion:
-    whatever the parsed `PathRanks` carries, `diffs.rank_files` only
-    re-orders, and no file ever leaves the review (Q25 untouched)."""
-    return read_repo_config(base_tarball, unpack).ranks

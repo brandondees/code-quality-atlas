@@ -33,7 +33,7 @@ review cheaper than thoroughness needs. The default ceiling is $10
 (`DEFAULT_REVIEW_CEILING_USD`); `ATLAS_REVIEW_CEILING_USD` or
 `--review-ceiling-usd` sets it for the deployment, and the reviewed
 repo's own `REVIEW.md` overrides both with a `review_ceiling_usd:` line,
-read from the merge-base tree by `repo_config.review_md_ceiling` (D81's
+read from the merge-base tree by `repo_config.read_repo_config` (D81's
 S1 moved the `REVIEW.md` reads there, beside the lens-preference lines'
 D69 read). A line that is present but not a positive dollar amount fails
 open to the default, with a note the draft carries so it can be told
