@@ -273,6 +273,7 @@ from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
     MODEL_ID,
     OpenRouterProvider,
+    _is_configured_model,
     model_route,
 )
 from atlas_reviewer.parity_key import (
@@ -6608,11 +6609,15 @@ def _usage_log_sink(
             entry["provider"] = facts.provider
             entry["provider_endpoint"] = facts.provider_endpoint
         served = str(entry["provider"] or "")
-        # A run can hold providers for more than one model (D1694), on
-        # the one pin: a response any of their endpoint lists names is on
-        # it, and a provider whose preflight failed has no list.
-        allowed = providers[-1].route_slugs() if providers else ()
-        if providers and served and not any(p.served_slugs(served) for p in providers):
+        # A run can hold providers for more than one model (D1694), and
+        # the default pin differs by model family, so a call is held to
+        # the route of the model that answered it.
+        model = "" if facts is None else facts.model
+        routes = [
+            p for p in providers if _is_configured_model(model, p.model_id)
+        ] or list(providers)
+        allowed = routes[-1].route_slugs() if routes else ()
+        if routes and served and not any(p.served_slugs(served) for p in routes):
             # The served text names no endpoint the route selected: the
             # selected rows are the pin's own slugs and their children,
             # so a response from anywhere else -- or one this run's

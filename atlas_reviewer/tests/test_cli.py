@@ -7583,15 +7583,16 @@ def test_shared_context_fits_the_smallest_model_that_gets_it(monkeypatch, rooms,
     assert cli._shared_context_room(None, rooms, None, None, "") == fit
 
 
-def test_the_usage_guard_accepts_a_call_any_run_provider_names(tmp_path):
-    """D1694: a second provider that loaded no endpoints, made after the
-    one that served the call, must not mark it off the pin."""
+def test_the_usage_guard_holds_a_call_to_its_own_models_route(tmp_path):
+    """D1694: two models can be pinned differently, and a provider made
+    later (even one whose preflight failed) must not decide for both."""
     from atlas_reviewer.call_facts import CallFacts, ServedCall
 
-    def provider(names):
+    def provider(model, names):
         return SimpleNamespace(
-            route_slugs=lambda: ("anthropic",),
-            served_slugs=lambda served: ("anthropic",) if served in names else (),
+            model_id=model,
+            route_slugs=lambda: (model,),
+            served_slugs=lambda served: ("x",) if served in names else (),
         )
 
     run = SimpleNamespace(
@@ -7600,14 +7601,16 @@ def test_the_usage_guard_accepts_a_call_any_run_provider_names(tmp_path):
     sink = cli._usage_log_sink(
         argparse.Namespace(usage_log=str(tmp_path / "calls.jsonl")),
         run,
-        [provider({"Anthropic"}), provider(set())],
+        [provider("v/standard", {"Google"}), provider("v/reading", {"Bedrock"})],
     )
 
-    def call(served):
-        facts = CallFacts(provider=served)
+    def call(model, served):
+        facts = CallFacts(model=model, provider=served)
         return ServedCall("merge", 0, 1.0, Decimal("0.01"), None, facts)
 
-    sink(call("Anthropic"))
+    sink(call("v/standard", "Google"))
+    sink(call("v/reading", "Bedrock"))
     assert run.off_route == []
-    sink(call("Elsewhere"))
-    assert len(run.off_route) == 1
+    sink(call("v/standard", "Bedrock"))
+    sink(call("v/reading", "Google"))
+    assert len(run.off_route) == 2
