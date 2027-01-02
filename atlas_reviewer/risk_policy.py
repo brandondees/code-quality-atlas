@@ -209,7 +209,7 @@ class RiskAssessment:
 
 # Files that read like documentation but steer behaviour: the review
 # policy, agent prompts and agent instructions. Never "docs".
-_POLICY_NAMES = (
+POLICY_NAMES = (
     "review.md",
     "preferences.md",
     "skill.md",
@@ -221,7 +221,7 @@ _POLICY_NAMES = (
 def _is_policy(path: str) -> bool:
     low = path.lower()
     return (
-        _base(low) in _POLICY_NAMES
+        _base(low) in POLICY_NAMES
         or low.startswith(("commands/", ".claude/", ".code-quality-atlas/"))
         or "/commands/" in low
     )
