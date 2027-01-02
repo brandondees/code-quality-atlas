@@ -12,7 +12,8 @@ The check is deliberately narrow and mechanical: the two CI filters that
 name the key's fixtures — the parity-key `liveness` job's and the pins
 job's — must both still list the same fixture glob, and the pins filter
 must still name the two modules the pins exercise (`bridge.py` and
-`diffs.py`, which the `liveness` filter deliberately does not). Dropping
+`diffs.py`, which the `liveness` filter deliberately does not) and the
+helper they read their anchors through (`anchor_git.py`). Dropping
 any of those lines — by drift or by deletion — fails here instead of
 silencing the pins on the pull request that needs them."""
 
@@ -40,6 +41,14 @@ def test_the_liveness_filter_keeps_covering_the_key():
         "the liveness filter no longer lists the parity key's fixtures: "
         "the anchor-suite checks the pins do not run would not fire on a "
         "key change"
+    )
+
+
+def test_the_pins_filter_fires_on_an_anchor_helper_change():
+    filters = load_filter_globs()
+    assert "atlas_reviewer/liveness/anchor_git.py" in filters["sweep_plan_pins"], (
+        "the sweep_plan_pins filter no longer lists the pins' git helpers: "
+        "a change to how anchors are fetched would skip the pins"
     )
 
 

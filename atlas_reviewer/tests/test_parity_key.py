@@ -726,7 +726,7 @@ def test_a_shallow_checkout_fetches_a_missing_anchor_before_reading_it(
     disk, but not in <commit>' -- exactly what #846's first green-bound
     run died on, in the two 661-m2 quote specs that ran before any
     mutant spec had fetched their anchor. Every reader goes through
-    `_ensure_commit`, which fetches a missing commit from origin first.
+    `anchor_git.ensure_commit`, which fetches a missing commit from origin first.
 
     The fixture is self-contained (the round-5 review's Major on #842):
     a small origin built in tmp_path whose anchor commit is reachable
@@ -738,6 +738,8 @@ def test_a_shallow_checkout_fetches_a_missing_anchor_before_reading_it(
     import importlib.util
     import os
     import subprocess
+
+    from atlas_reviewer.liveness import anchor_git
 
     spec = importlib.util.spec_from_file_location(
         "liveness_test",
@@ -804,7 +806,7 @@ def test_a_shallow_checkout_fetches_a_missing_anchor_before_reading_it(
         check=False,
     )
     assert missing.returncode != 0, "the fixture clone holds the anchor already"
-    monkeypatch.setattr(liveness, "_REPO", shallow)
+    monkeypatch.setattr(anchor_git, "REPO", shallow)
     content = liveness._anchored_text(anchor, "atlas_reviewer/coordinator.py")
     assert "verify its output and synthesize the draft" in content
 

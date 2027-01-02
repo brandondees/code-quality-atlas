@@ -21,12 +21,11 @@ it lives beside the liveness checks in their own CI step."""
 from __future__ import annotations
 
 import os
-import subprocess
-from pathlib import Path
 
 import pytest
 
 from atlas_reviewer.bridge import SWEEP_CAP, SweepSpec, sweep_specs
+from atlas_reviewer.liveness.anchor_git import ensure_commit, git
 from atlas_reviewer.parity_key import KEY_DIR, load_key
 
 pytestmark = pytest.mark.skipif(
@@ -38,44 +37,15 @@ pytestmark = pytest.mark.skipif(
     ),
 )
 
-_REPO = Path(__file__).resolve().parents[2]
 _TREES: dict[str, dict[str, bytes]] = {}
 _DIFFS: dict[tuple[str, str], str] = {}
 
 
-def _git(*args: str) -> str:
-    done = subprocess.run(
-        ["git", *args],
-        cwd=_REPO,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if done.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
-    return done.stdout
-
-
-def _ensure_commit(commit: str) -> None:
-    """The anchor commit's objects are read from the local object store:
-    CI's checkout is shallow (`fetch-depth: 2`), so a commit the store
-    lacks is fetched from origin by SHA before anything reads against it,
-    the same shape the parity-key liveness checks fetch theirs with."""
-    missing = subprocess.run(
-        ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
-        cwd=_REPO,
-        capture_output=True,
-        check=False,
-    )
-    if missing.returncode != 0:
-        _git("fetch", "origin", commit)
-
-
 def _tree(commit: str) -> dict[str, bytes]:
     if commit not in _TREES:
-        files = _git("ls-tree", "-r", "--name-only", commit).splitlines()
+        files = git("ls-tree", "-r", "--name-only", commit).splitlines()
         _TREES[commit] = {
-            path: _git("show", f"{commit}:{path}").encode()
+            path: git("show", f"{commit}:{path}").encode()
             for path in files
             if path.endswith(".py")
         }
@@ -85,7 +55,7 @@ def _tree(commit: str) -> dict[str, bytes]:
 def _diff(base: str, head: str) -> str:
     key = (base, head)
     if key not in _DIFFS:
-        _DIFFS[key] = _git("diff", "--find-renames", base, head)
+        _DIFFS[key] = git("diff", "--find-renames", base, head)
     return _DIFFS[key]
 
 
@@ -126,9 +96,9 @@ def test_the_sweep_plan_names_the_key_mutant_at_its_anchor(finding_id: str) -> N
     )
     anchor = finding.reviewed_commit
     base = _BASES[finding.pr]
-    _ensure_commit(anchor)
-    _ensure_commit(base)
-    assert _git("merge-base", "--is-ancestor", base, anchor) == ""
+    ensure_commit(anchor)
+    ensure_commit(base)
+    assert git("merge-base", "--is-ancestor", base, anchor) == ""
     specs = sweep_specs(_diff(base, anchor), _tree(anchor), cap=SWEEP_CAP)
     pinned = SweepSpec(path, line, operator, operand)
     assert pinned in specs, (

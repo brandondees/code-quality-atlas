@@ -34,6 +34,7 @@ from atlas_reviewer.risk_policy import (
     BINARY_SECTION,
     CRITICAL,
     ELEVATED,
+    POLICY_NAMES,
     RiskAssessment,
 )
 
@@ -114,11 +115,7 @@ _SENSITIVE_NAME_GLOBS = (
     "go.sum",
     "requirements*.txt",
     "*.sql",
-    "review.md",
-    "preferences.md",
-    "skill.md",
-    "agents.md",
-    "claude.md",
+    *POLICY_NAMES,
 )
 
 
