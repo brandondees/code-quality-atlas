@@ -7570,4 +7570,44 @@ def test_a_live_review_hands_the_reading_lens_its_model(tmp_path, monkeypatch, s
             openrouter_factory=lambda key, limits: Live(fake, key, limits=limits),
         )  # fmt: skip
     assert list(seen["lens_models"]) == ([cli.GENERALIST_LENS] if served else [])
-    assert built.count(wanted) == (1 if served else 0)
+    assert (wanted in built) is served
+
+
+@pytest.mark.parametrize(
+    ("rooms", "fit"),
+    [((900, 400), 400), ((400, 900), 400), ((None, 400), 400), ((None, None), None)],
+)
+def test_shared_context_fits_the_smallest_model_that_gets_it(monkeypatch, rooms, fit):
+    """D1694: the reading-pass model is sent the same blocks as the rest."""
+    monkeypatch.setattr(cli, "_input_room_chars", lambda _limits, model, *a: model)
+    assert cli._shared_context_room(None, rooms, None, None, "") == fit
+
+
+def test_the_usage_guard_accepts_a_call_any_run_provider_names(tmp_path):
+    """D1694: a second provider that loaded no endpoints, made after the
+    one that served the call, must not mark it off the pin."""
+    from atlas_reviewer.call_facts import CallFacts, ServedCall
+
+    def provider(names):
+        return SimpleNamespace(
+            route_slugs=lambda: ("anthropic",),
+            served_slugs=lambda served: ("anthropic",) if served in names else (),
+        )
+
+    run = SimpleNamespace(
+        off_route=[], credentials=SimpleNamespace(scrub=lambda text: text)
+    )
+    sink = cli._usage_log_sink(
+        argparse.Namespace(usage_log=str(tmp_path / "calls.jsonl")),
+        run,
+        [provider({"Anthropic"}), provider(set())],
+    )
+
+    def call(served):
+        facts = CallFacts(provider=served)
+        return ServedCall("merge", 0, 1.0, Decimal("0.01"), None, facts)
+
+    sink(call("Anthropic"))
+    assert run.off_route == []
+    sink(call("Elsewhere"))
+    assert len(run.off_route) == 1

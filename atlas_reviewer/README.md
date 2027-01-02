@@ -1281,7 +1281,8 @@ declared setup that failed (D1203) still holds the lens partial.
 `reading-every-changed-line` lens alone; every other lens and the merge
 keep the review's model. It applies only when the review would otherwise
 run on the standard model (no `--model`, no model tier), adds a model
-preflight (key, catalog and endpoints) when the lens is planned, and the
+preflight (key, catalog and endpoints) when the lens is planned, sizes the
+shared context to the smaller of the two models' input rooms, and the
 review's notes say which model the lens ran on. If that preflight fails, the
 lens runs on the review's model and the notes say so. A tenant endpoint
 (`--provider tenant`, including an OpenCode Go source) ignores the setting.

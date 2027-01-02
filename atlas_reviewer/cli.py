@@ -1247,6 +1247,25 @@ def _input_room_chars(
     return int(room - share * room) - skill - scaffold - CONTEXT_RESERVE_CHARS
 
 
+def _shared_context_room(
+    limits: AgenticLimits,
+    models: Sequence[LensModel],
+    plan: LensPlan,
+    event: PrEvent,
+    diff: str,
+    ranks: PathRanks | None = None,
+) -> int | None:
+    """`_input_room_chars` for blocks that every one of `models` is sent
+    (D1694): the smallest room among those that name one."""
+    rooms = [
+        room
+        for model in models
+        if (room := _input_room_chars(limits, model, plan, event, diff, ranks))
+        is not None
+    ]
+    return min(rooms, default=None)
+
+
 def _conversation_block(
     event: PrEvent,
     github: GitHubReader,
@@ -1895,8 +1914,13 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 ledger = AttemptLedger(
                     _attestation_ledger_path(args, env, scratch), clock
                 )
-                fit = _input_room_chars(
-                    limits, lens_model, plan, event, diff, path_ranks
+                fit = _shared_context_room(
+                    limits,
+                    (lens_model, *(make() for make in reading_models.values())),
+                    plan,
+                    event,
+                    diff,
+                    path_ranks,
                 )
                 # The remarks are gathered here, before the block is
                 # built, so a review whose conversation block is omitted
@@ -6584,9 +6608,11 @@ def _usage_log_sink(
             entry["provider"] = facts.provider
             entry["provider_endpoint"] = facts.provider_endpoint
         served = str(entry["provider"] or "")
-        provider = providers[-1] if providers else None
-        allowed = provider.route_slugs() if provider is not None else ()
-        if provider is not None and served and not provider.served_slugs(served):
+        # A run can hold providers for more than one model (D1694), on
+        # the one pin: a response any of their endpoint lists names is on
+        # it, and a provider whose preflight failed has no list.
+        allowed = providers[-1].route_slugs() if providers else ()
+        if providers and served and not any(p.served_slugs(served) for p in providers):
             # The served text names no endpoint the route selected: the
             # selected rows are the pin's own slugs and their children,
             # so a response from anywhere else -- or one this run's
