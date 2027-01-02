@@ -4205,6 +4205,14 @@ def test_a_failed_lens_blocks_approval_after_every_file_was_read(tmp_path):
     assert Cause.UNPARSED in result.lenses[0].outcome.causes
 
 
+def test_a_lens_with_its_own_model_runs_on_it_and_the_others_do_not(tmp_path):
+    shared = ScriptedLensModel([final()] * 4)
+    own = ScriptedLensModel([final()] * 4)
+    _lenses(tmp_path, [LENS, OTHER], shared, lens_models={OTHER: lambda: own})
+    assert own.requests and shared.requests
+    assert all(OTHER_BODY not in str(r) for r in shared.requests)
+
+
 def test_the_tool_log_sink_reaches_the_lenses_through_the_entry_point(tmp_path):
     """The eval driver's diagnostic sink must survive the entry point:
     `review_lenses` takes the sink but (the validation run's blocker 3)

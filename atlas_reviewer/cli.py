@@ -259,6 +259,7 @@ from atlas_reviewer.merge_verdict import Check, has_binary_section
 from atlas_reviewer.merge_verdict import decide as decide_merge
 from atlas_reviewer.merge_verdict import gather as gather_merge_checks
 from atlas_reviewer.model_tier import (
+    ENV_READING_PASS_MODEL,
     TIER_WALL_ENV,
     ChangedFile,
     TierChoice,
@@ -272,6 +273,7 @@ from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
     MODEL_ID,
     OpenRouterProvider,
+    _is_configured_model,
     model_route,
 )
 from atlas_reviewer.parity_key import (
@@ -283,6 +285,7 @@ from atlas_reviewer.parity_key import (
     score_parity,
 )
 from atlas_reviewer.picker import (
+    GENERALIST_LENS,
     ISSUE_LENS,
     Depth,
     LensPreferences,
@@ -1245,6 +1248,25 @@ def _input_room_chars(
     return int(room - share * room) - skill - scaffold - CONTEXT_RESERVE_CHARS
 
 
+def _shared_context_room(
+    limits: AgenticLimits,
+    models: Sequence[LensModel],
+    plan: LensPlan,
+    event: PrEvent,
+    diff: str,
+    ranks: PathRanks | None = None,
+) -> int | None:
+    """`_input_room_chars` for blocks that every one of `models` is sent
+    (D1694): the smallest room among those that name one."""
+    rooms = [
+        room
+        for model in models
+        if (room := _input_room_chars(limits, model, plan, event, diff, ranks))
+        is not None
+    ]
+    return min(rooms, default=None)
+
+
 def _conversation_block(
     event: PrEvent,
     github: GitHubReader,
@@ -1494,6 +1516,71 @@ def _refuse_mixed_modes(args: argparse.Namespace) -> None:
             "--allow-live-inference and --provider openrouter or --provider "
             "tenant together, or drop those two"
         )
+
+
+def _reading_pass(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    tier: TierChoice,
+    tier_provider: OpenRouterProvider | None,
+    limits: AgenticLimits,
+    telemetry: Telemetry,
+    event: PrEvent,
+    live_models: list[OpenRouterLensModel | TenantLensModel],
+    planned: Sequence[str],
+) -> tuple[dict[str, Callable[[], LensModel]], TierChoice]:
+    """D1694: the line-reading lens on a model of its own, when the
+    operator sets one, and the tier choice with the note that says so.
+    Only over the standard model: a tier or a --model choice already says
+    what every lens runs on. A preflight that fails costs the override,
+    never the review."""
+    wanted = env.get(ENV_READING_PASS_MODEL, "").strip()
+    if (
+        not wanted
+        or GENERALIST_LENS not in planned
+        or wanted == (env.get("ATLAS_MODEL") or MODEL_ID)
+        or tier_provider is None
+        or tier.model is not None
+        or args.model is not None
+    ):
+        return {}, tier
+    models: dict[str, Callable[[], LensModel]] = {}
+    try:
+        provider = _select_provider(
+            argparse.Namespace(**{**vars(args), "model": wanted}),
+            env,
+            args.openrouter_factory,
+            telemetry,
+            _picker_limits(limits),
+            event,
+        )
+        assert isinstance(provider, OpenRouterProvider)
+        # The key check above does not look at the model: read its
+        # catalog entry and endpoints now, so a model no route serves
+        # falls back here and not at the lens's first call.
+        telemetry.span("model preflight", "price table", provider.load_terms)
+    except Exception as exc:  # noqa: BLE001 -- the optional override (see above)
+        telemetry.record(
+            "model preflight",
+            "reading pass",
+            {"reason": type(exc).__name__},
+            status=ERROR,
+        )
+        note = (
+            f"the {GENERALIST_LENS} lens could not use its own model, so it "
+            "ran on the review's model"
+        )
+    else:
+
+        def reading_model() -> LensModel:
+            adapter = _live_lens_model(provider, limits)
+            live_models.append(adapter)
+            return adapter
+
+        models[GENERALIST_LENS] = reading_model
+        note = f"the {GENERALIST_LENS} lens runs on {wanted}"
+    notes = "; ".join(n for n in (tier.note, note) if n)
+    return models, replace(tier, note=notes)
 
 
 def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
@@ -1806,6 +1893,10 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     args, depth, run_picker, library, scrub, pr_text,
                     lens_preferences.preferences, shapes, event, auto_includes,
                 )  # fmt: skip
+                reading_models, tier = _reading_pass(
+                    args, env, tier, tier_provider, limits, telemetry, event,
+                    live_models, tuple(loaded.name for loaded in plan.loaded),
+                )  # fmt: skip
                 settings_notes = _settings_notes(
                     config,
                     (
@@ -1824,8 +1915,13 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 ledger = AttemptLedger(
                     _attestation_ledger_path(args, env, scratch), clock
                 )
-                fit = _input_room_chars(
-                    limits, lens_model, plan, event, diff, path_ranks
+                fit = _shared_context_room(
+                    limits,
+                    (lens_model, *(make() for make in reading_models.values())),
+                    plan,
+                    event,
+                    diff,
+                    path_ranks,
                 )
                 # The remarks are gathered here, before the block is
                 # built, so a review whose conversation block is omitted
@@ -2005,6 +2101,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     clock=clock,
                     telemetry=telemetry,
                     model_for=model_factory,
+                    lens_models=reading_models,
                     picker_spend=picker_spend,
                     task_socket=task_socket,
                     bridge_root=bridge_root,
@@ -6512,9 +6609,15 @@ def _usage_log_sink(
             entry["provider"] = facts.provider
             entry["provider_endpoint"] = facts.provider_endpoint
         served = str(entry["provider"] or "")
-        provider = providers[-1] if providers else None
-        allowed = provider.route_slugs() if provider is not None else ()
-        if provider is not None and served and not provider.served_slugs(served):
+        # A run can hold providers for more than one model (D1694), and
+        # the default pin differs by model family, so a call is held to
+        # the route of the model that answered it.
+        model = "" if facts is None else facts.model
+        routes = [
+            p for p in providers if _is_configured_model(model, p.model_id)
+        ] or list(providers)
+        allowed = routes[-1].route_slugs() if routes else ()
+        if routes and served and not any(p.served_slugs(served) for p in routes):
             # The served text names no endpoint the route selected: the
             # selected rows are the pin's own slugs and their children,
             # so a response from anywhere else -- or one this run's

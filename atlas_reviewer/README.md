@@ -1276,6 +1276,19 @@ the built-in `run_tests` entry, `mutate` or `run_probe` gets that refusal and is
 the draft says the tool was not run and there is no test evidence (D1692). A
 declared setup that failed (D1203) still holds the lens partial.
 
+**A second model for one lens (D1694, off by default).**
+`ATLAS_READING_PASS_MODEL` names an OpenRouter model for the
+`reading-every-changed-line` lens alone; every other lens and the merge
+keep the review's model. It applies only when the review would otherwise
+run on the standard model (no `--model`, no model tier), adds a model
+preflight (key, catalog and endpoints) when the lens is planned, sizes the
+shared context to the smaller of the two models' input rooms, and the
+review's notes say which model the lens ran on. If that preflight fails, the
+lens runs on the review's model and the notes say so. A tenant endpoint
+(`--provider tenant`, including an OpenCode Go source) ignores the setting.
+The service refuses to boot on a value that is not an OpenRouter model id,
+or that a funding source serving the standard model does not allow.
+
 **The order is the guarantee.** A runner given a setup spec provisions in
 a different order: create, resolve the trusted interpreter, run each
 declared command bounded (from the neutral directory, still before any PR

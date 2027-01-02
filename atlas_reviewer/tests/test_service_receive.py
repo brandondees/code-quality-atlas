@@ -9704,3 +9704,38 @@ def test_giving_up_on_a_crashing_head_books_the_last_crashed_runs_spend(tmp_path
     total, gap = spend.committed(REPO)
     assert gap == "" and total == Decimal("1.10")
     assert not run.exists()
+
+
+@pytest.mark.parametrize(
+    ("model", "filtered", "refused"),
+    [
+        ("anthropic/claude-sonnet-5.6", True, "does not allow"),
+        ("not a model id", False, "not an OpenRouter model id"),
+    ],
+)
+def test_boot_refuses_a_reading_pass_model_it_cannot_use(model, filtered, refused):
+    """D1694, through `config_from_env`: a source limited to the standard
+    model, and a malformed value with no sources."""
+    from atlas_reviewer.openrouter import MODEL_ID
+
+    env = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": "s" * 32,
+        "ATLAS_READING_PASS_MODEL": model,
+        "ATLAS_SERVICE_PROVIDER": "offline",
+    }
+    if filtered:
+        source = {
+            "name": "subs-a",
+            "key_env": "ATLAS_FUNDING_SUBS_A",
+            "providers": ["anthropic"],
+            "require_zdr": False,
+            "model_filter": MODEL_ID,
+            "key_ceiling_usd": "195",
+            "byok": True,
+        }
+        env["ATLAS_FUNDING_SOURCES"] = json.dumps([source])
+        env["ATLAS_FUNDING_SUBS_A"] = "sk-or-v1-subs-a"
+    with pytest.raises(ServiceError, match=refused):
+        config_from_env(env)
+    del env["ATLAS_READING_PASS_MODEL"]
+    config_from_env(env)

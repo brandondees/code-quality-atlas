@@ -106,6 +106,7 @@ from atlas_reviewer.ledger import (
     make_private_dirs,
 )
 from atlas_reviewer.model_tier import (
+    reading_pass_model,
     tier_models,
     tier_wall_factors,
     tiers_fit_sources,
@@ -3884,6 +3885,8 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         tier_wall_factors(env)
         # D1303: a mistyped maximum review mode stops the service at boot.
         operator_mode_cap(env)
+        # D1694: a mistyped reading-pass model stops the service at boot.
+        reading_pass_model(env, configured_model(env, MODEL_ID), ())
         self_test_interval = self_test_interval_from(env)
         self_test_delay = self_test_first_delay_from(env)
         sources = load_funding_sources(env)
@@ -3899,15 +3902,11 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
             # An OpenCode Go source serves one model and its child keeps
             # that model (a tenant-endpoint run applies no tier), so it
             # cannot be asked to allow a tier's model.
-            tiers_fit_sources(
-                standard,
-                tiers,
-                tuple(
-                    source.allows
-                    for source in sources
-                    if source.kind == KIND_OPENROUTER
-                ),
+            allows = tuple(
+                source.allows for source in sources if source.kind == KIND_OPENROUTER
             )
+            tiers_fit_sources(standard, tiers, allows)
+            reading_pass_model(env, standard, allows)
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
     return ServiceConfig(

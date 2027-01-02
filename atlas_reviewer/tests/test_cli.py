@@ -7444,3 +7444,173 @@ def test_off_keeps_the_linked_issue_lens_from_running(tmp_path):
     assert code == cli.EXIT_OK, err
     assert "rounded on its own" not in out
     assert "Verdict: approve." in out
+
+
+@pytest.mark.parametrize(
+    "value,tier_model,preflight_ok,overridden",
+    [
+        ("", None, True, False),
+        ("anthropic/claude-sonnet-5.6", None, True, True),
+        ("anthropic/claude-sonnet-5.6", "some/tier-model", True, False),
+        ("anthropic/claude-sonnet-5.6", None, False, False),
+    ],
+)
+def test_the_reading_pass_model_is_off_by_default_and_never_fails_a_review(
+    monkeypatch, value, tier_model, preflight_ok, overridden
+):
+    """D1694: unset or under a model tier, nothing changes; a refused
+    preflight keeps the review's model and says so."""
+    asked = []
+
+    def select(args, *rest):
+        asked.append(args.model)
+        if not preflight_ok:
+            raise BoundaryError("no endpoint")
+        made = object.__new__(cli.OpenRouterProvider)
+        made.load_terms = lambda: None
+        return made
+
+    monkeypatch.setattr(cli, "_select_provider", select)
+    monkeypatch.setattr(cli, "_picker_limits", lambda limits: None)
+    tier = cli.TierChoice("standard", tier_model, "")
+    models, chosen = cli._reading_pass(
+        argparse.Namespace(model=None, openrouter_factory=None),
+        {cli.ENV_READING_PASS_MODEL: value},
+        tier,
+        object.__new__(cli.OpenRouterProvider),
+        None,
+        SimpleNamespace(
+            record=lambda *a, **k: None, span=lambda _name, _label, call: call()
+        ),
+        None,
+        [],
+        (cli.GENERALIST_LENS,),
+    )
+    assert list(models) == ([cli.GENERALIST_LENS] if overridden else [])
+    assert bool(asked) == bool(value and tier_model is None)
+    if not value or tier_model:
+        assert chosen is tier
+    else:
+        assert ("runs on" if overridden else "could not use") in chosen.note
+
+
+def test_a_lens_not_planned_costs_no_preflight_and_gets_no_note(monkeypatch):
+    """D1694: a documentation-only change plans no line-reading lens."""
+    monkeypatch.setattr(cli, "_select_provider", pytest.fail)
+    tier = cli.TierChoice("standard", None, "")
+    models, chosen = cli._reading_pass(
+        argparse.Namespace(model=None),
+        {cli.ENV_READING_PASS_MODEL: "anthropic/claude-sonnet-5.6"},
+        tier,
+        object.__new__(cli.OpenRouterProvider),
+        None,
+        None,
+        None,
+        [],
+        ("checking-doc-claims-against-code",),
+    )
+    assert models == {} and chosen is tier
+
+
+@pytest.mark.parametrize("served", [True, False])
+def test_a_live_review_hands_the_reading_lens_its_model(tmp_path, monkeypatch, served):
+    """D1694, through the command: a served model reaches `review_lenses`;
+    one the catalog answers 404 for passes the key check and is dropped."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import OpenRouterFake, reply
+
+    wanted = "anthropic/claude-typo-9"
+
+    class Live(OpenRouterProvider):
+        def load_terms(self):
+            if served:
+                return None
+            return super().load_terms()
+
+        def complete(self, prompt):
+            return '{"lenses": ["reviewing-test-quality"]}'
+
+    class Reached(BaseException):
+        pass
+
+    seen = {}
+
+    def review_lenses(*args, **kwargs):
+        seen.update(kwargs)
+        for lens, factory in kwargs["lens_models"].items():
+            seen[lens] = factory()
+        raise Reached
+
+    built = []
+
+    def lens_model(provider, limits):
+        built.append(provider.model_id)
+        return object()
+
+    monkeypatch.setattr(
+        cli, "AppInstallationTokens",
+        lambda transport, clock, **kw: type("T", (), {"secrets": lambda self: ()})(),
+    )  # fmt: skip
+    monkeypatch.setattr(
+        cli, "GitHubClient", lambda transport, t: FixtureGitHub(FIXTURE)
+    )
+    monkeypatch.setattr(cli, "review_lenses", review_lenses)
+    monkeypatch.setattr(cli, "_live_lens_model", lens_model)
+    fake = OpenRouterFake(model=reply({}, status=404))
+    with pytest.raises(Reached):
+        cli.main(
+            ["--state-dir", str(tmp_path), "agentic-review", "--event", EVENT,
+             "--provider", "openrouter", "--allow-live-inference", "--depth",
+             "review"],
+            env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x",
+                 cli.ENV_READING_PASS_MODEL: wanted},
+            out=io.StringIO(), err=io.StringIO(),
+            sprites_factory=scripted_sprites,
+            openrouter_factory=lambda key, limits: Live(fake, key, limits=limits),
+        )  # fmt: skip
+    assert list(seen["lens_models"]) == ([cli.GENERALIST_LENS] if served else [])
+    assert (wanted in built) is served
+
+
+@pytest.mark.parametrize(
+    ("rooms", "fit"),
+    [((900, 400), 400), ((400, 900), 400), ((None, 400), 400), ((None, None), None)],
+)
+def test_shared_context_fits_the_smallest_model_that_gets_it(monkeypatch, rooms, fit):
+    """D1694: the reading-pass model is sent the same blocks as the rest."""
+    monkeypatch.setattr(cli, "_input_room_chars", lambda _limits, model, *a: model)
+    assert cli._shared_context_room(None, rooms, None, None, "") == fit
+
+
+def test_the_usage_guard_holds_a_call_to_its_own_models_route(tmp_path):
+    """D1694: two models can be pinned differently, and a provider made
+    later (even one whose preflight failed) must not decide for both."""
+    from atlas_reviewer.call_facts import CallFacts, ServedCall
+
+    def provider(model, names):
+        return SimpleNamespace(
+            model_id=model,
+            route_slugs=lambda: (model,),
+            served_slugs=lambda served: ("x",) if served in names else (),
+        )
+
+    run = SimpleNamespace(
+        off_route=[], credentials=SimpleNamespace(scrub=lambda text: text)
+    )
+    sink = cli._usage_log_sink(
+        argparse.Namespace(usage_log=str(tmp_path / "calls.jsonl")),
+        run,
+        [provider("v/standard", {"Google"}), provider("v/reading", {"Bedrock"})],
+    )
+
+    def call(model, served):
+        facts = CallFacts(model=model, provider=served)
+        return ServedCall("merge", 0, 1.0, Decimal("0.01"), None, facts)
+
+    sink(call("v/standard", "Google"))
+    sink(call("v/reading", "Bedrock"))
+    assert run.off_route == []
+    sink(call("v/standard", "Bedrock"))
+    sink(call("v/reading", "Google"))
+    assert len(run.off_route) == 2
