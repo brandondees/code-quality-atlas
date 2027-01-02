@@ -400,6 +400,7 @@ jobs:
               - "atlas_reviewer/bridge.py"
               - "atlas_reviewer/diffs.py"
               - "atlas_reviewer/fixtures/parity-key/**"
+              - "atlas_reviewer/liveness/anchor_git.py"
               - "atlas_reviewer/liveness/test_sweep_plan_anchors.py"
               - "conftest.py"
               - "pyproject.toml"

@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+from atlas_reviewer.liveness.anchor_git import REPO, ensure_commit, git
 from atlas_reviewer.liveness.sharding import (
     SHARD_ENV_VAR,
     all_pairs,
@@ -37,43 +38,10 @@ from atlas_reviewer.liveness.sharding import (
 )
 from atlas_reviewer.parity_key import BODY, KeyFinding
 
-_REPO = Path(__file__).resolve().parents[2]
 _FAILURE = re.compile(r"^(?:FAILED|ERROR) (.+)$", re.MULTILINE)
 _SUITE_TIMEOUT_S = 1200
 _BASELINES: dict[str, frozenset[str]] = {}
 _WORKTREES: dict[str, Path] = {}
-
-
-def _git(*args: str, cwd: Path | None = None) -> str:
-    done = subprocess.run(
-        ["git", *args],
-        cwd=_REPO if cwd is None else cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if done.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
-    return done.stdout
-
-
-def _ensure_commit(commit: str) -> None:
-    """The anchor commit's objects are in the local object store: CI's
-    checkout is shallow (`fetch-depth: 2`), so a commit the store lacks
-    is fetched from origin by SHA before anything reads against it. The
-    mutant specs did this inside `_worktree`; the quote and absent specs
-    read the commit directly through `_anchored_text`, and a quote that
-    ran before the first mutant spec had fetched its anchor died on the
-    shallow checkout's missing object (round-4 CI on #846, the two
-    661-m2 quote specs) -- so every reader goes through here."""
-    missing = subprocess.run(
-        ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
-        cwd=_REPO,
-        capture_output=True,
-        check=False,
-    )
-    if missing.returncode != 0:
-        _git("fetch", "origin", commit)
 
 
 def _isolate_pytest_config(worktree: Path) -> None:
@@ -110,10 +78,10 @@ def _isolate_pytest_config(worktree: Path) -> None:
 def _worktree(commit: str) -> Path:
     if commit in _WORKTREES:
         return _WORKTREES[commit]
-    _ensure_commit(commit)
-    target = _REPO / ".git" / "liveness-worktrees" / commit[:12]
+    ensure_commit(commit)
+    target = REPO / ".git" / "liveness-worktrees" / commit[:12]
     target.parent.mkdir(parents=True, exist_ok=True)
-    _git("worktree", "add", "--quiet", str(target), commit, "--detach")
+    git("worktree", "add", "--quiet", str(target), commit, "--detach")
     _isolate_pytest_config(target)
     _WORKTREES[commit] = target
     return target
@@ -156,13 +124,13 @@ def _baseline(commit: str) -> frozenset[str]:
 
 
 def _anchored_text(commit: str, path: str) -> str:
-    _ensure_commit(commit)
-    return _git("show", f"{commit}:{path}")
+    ensure_commit(commit)
+    return git("show", f"{commit}:{path}")
 
 
 def _live_file(finding: KeyFinding, spec_file: str) -> Path:
     if finding.spans[0].path == BODY:
-        return _REPO / spec_file
+        return REPO / spec_file
     return _worktree(finding.reviewed_commit) / spec_file
 
 
@@ -204,7 +172,7 @@ def test_the_key_finding_is_still_live_at_its_anchor(
             target.write_text(current.replace(spec.old, spec.new), encoding="utf-8")
             failures = _suite(worktree)
         finally:
-            _git("checkout", "--", spec.file, cwd=worktree)
+            git("checkout", "--", spec.file, cwd=worktree)
         introduced = failures - _baseline(finding.reviewed_commit)
         assert not introduced, (
             f"{finding.id}: the liveness mutant was killed at "
@@ -234,12 +202,12 @@ def teardown_module() -> None:
     for target in _WORKTREES.values():
         subprocess.run(
             ["git", "worktree", "remove", "--force", str(target)],
-            cwd=_REPO,
+            cwd=REPO,
             capture_output=True,
             check=False,
         )
     subprocess.run(
-        ["git", "worktree", "prune"], cwd=_REPO, capture_output=True, check=False
+        ["git", "worktree", "prune"], cwd=REPO, capture_output=True, check=False
     )
     _WORKTREES.clear()
     _BASELINES.clear()
