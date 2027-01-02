@@ -2257,9 +2257,7 @@ def _egress_check(run: _Run) -> str:
     for attempt in range(EGRESS_SETTLE_ATTEMPTS):
         if not verdict.startswith("OPEN"):
             return verdict
-        run.deadline.check("egress recheck")
-        _sleep(min(EGRESS_SETTLE_S, max(run.deadline.remaining(), 0.0)))
-        run.deadline.check("egress recheck")
+        _sleep_in_deadline(run, EGRESS_SETTLE_S, "egress recheck")
         verdict = _egress_once(run)
         run.telemetry.record(
             "egress",
@@ -2392,9 +2390,7 @@ def _retry_losses[T](
     fail-closed."""
 
     def pause(delay: float) -> bool:
-        run.deadline.check(f"{purpose} retry")
-        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-        run.deadline.check(f"{purpose} retry")
+        _sleep_in_deadline(run, delay, f"{purpose} retry")
         return True
 
     return _retrying(
@@ -2507,9 +2503,7 @@ def rate_limit_retries[T](
     def pause(delay: float) -> bool:
         if delay >= ends - clock.monotonic():
             return False
-        run.deadline.check(f"{purpose} retry")
-        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-        run.deadline.check(f"{purpose} retry")
+        _sleep_in_deadline(run, delay, f"{purpose} retry")
         return clock.monotonic() < ends  # the sleep can overrun
 
     return _retrying(
@@ -2599,10 +2593,13 @@ def _create_gave_up(
     )  # fmt: skip
 
 
-def _wait_out_create(run: _Run, delay: float, stage: str = "create") -> None:
-    run.deadline.check(f"{stage} retry")
-    _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-    run.deadline.check(f"{stage} retry")
+def _sleep_in_deadline(run: _Run, seconds: float, step: str) -> None:
+    """Sleep `seconds`, cut to what is left of the run's deadline, which is
+    checked before and after: a wait that reaches it raises and names
+    `step`."""
+    run.deadline.check(step)
+    _sleep(min(seconds, max(run.deadline.remaining(), 0.0)))
+    run.deadline.check(step)
 
 
 def _clean_the_name(run: _Run) -> str | None:
@@ -2646,7 +2643,7 @@ def _after_the_cleanup(
             **failure_evidence(exc),
         },
     )  # fmt: skip
-    _wait_out_create(run, delay)
+    _sleep_in_deadline(run, delay, "create retry")
     return True
 
 
@@ -2710,7 +2707,7 @@ def _create_attempts(run: _Run) -> None:
                     **failure_evidence(exc),
                 },
             )  # fmt: skip
-            _wait_out_create(run, delay)
+            _sleep_in_deadline(run, delay, "create retry")
             waits_done += 1
         except (RefusedError, NotFoundError):
             # A 4xx answer -- a refusal or a 404 -- is definitive in the
@@ -3114,7 +3111,7 @@ def _fork_with_backoff(run: _Run, base_name: str, checkpoint_id: str) -> None:
                     **failure_evidence(exc),
                 },
             )  # fmt: skip
-            _wait_out_create(run, delay, stage="fork")
+            _sleep_in_deadline(run, delay, "fork retry")
             done += 1
 
 
@@ -4634,14 +4631,7 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
             )  # fmt: skip
             if attempt >= UPLOAD_WRITE_RETRIES:
                 break
-            run.deadline.check(f"{purpose} retry")
-            _sleep(
-                min(
-                    CONTROL_BACKOFF.wait(attempt),
-                    max(run.deadline.remaining(), 0.0),
-                )
-            )
-            run.deadline.check(f"{purpose} retry")
+            _sleep_in_deadline(run, CONTROL_BACKOFF.wait(attempt), f"{purpose} retry")
             continue
         if digest == expected:
             return reported
@@ -4658,9 +4648,7 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
         )  # fmt: skip
         if attempt >= UPLOAD_WRITE_RETRIES:
             break
-        run.deadline.check(f"{purpose} retry")
-        _sleep(min(CONTROL_BACKOFF.wait(attempt), max(run.deadline.remaining(), 0.0)))
-        run.deadline.check(f"{purpose} retry")
+        _sleep_in_deadline(run, CONTROL_BACKOFF.wait(attempt), f"{purpose} retry")
     tail = (
         f"; the last digest read: {last_read_failure}"
         if last_read_failure is not None
@@ -4688,9 +4676,7 @@ def _retry_the_write(
         },
         status=ERROR, error=str(error),
     )  # fmt: skip
-    run.deadline.check(f"{purpose} retry")
-    _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-    run.deadline.check(f"{purpose} retry")
+    _sleep_in_deadline(run, delay, f"{purpose} retry")
 
 
 class _DigestReadFailed(BoundaryError):
@@ -4907,11 +4893,8 @@ def _carry_chunk(
             # may not have run: wait the schedule's wait, wait out the
             # settle, and read once what the Sprite received.
             delay = CONTROL_BACKOFF.wait(attempt)
-            run.deadline.check(f"{purpose} retry")
-            _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-            run.deadline.check(f"{purpose} retry")
-            _sleep(min(UPLOAD_SETTLE_S, max(run.deadline.remaining(), 0.0)))
-            run.deadline.check(f"{purpose} retry")
+            _sleep_in_deadline(run, delay, f"{purpose} retry")
+            _sleep_in_deadline(run, UPLOAD_SETTLE_S, f"{purpose} retry")
             settled = _received_total(run, path, purpose)
             if settled == expected:
                 # The whole chunk landed and its writer is done -- a

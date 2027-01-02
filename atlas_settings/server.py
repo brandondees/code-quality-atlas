@@ -206,6 +206,12 @@ class SettingsServer(ThreadingHTTPServer):
             self.shutdown_request(request)
 
 
+def _bare(status: int, text: str) -> Response:
+    """An error answered by this layer itself, without the app's page render.
+    `text` is fixed, never request-derived: it is not escaped."""
+    return Response(status, f"<html><body><p>{text}</p></body></html>".encode("ascii"))
+
+
 class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds every read
     """One request. The `app`, `log_sink`, and the deadline settings are
     class attributes set by `serve`; the handler holds no per-request
@@ -265,10 +271,9 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
                 f"internal error handling {method}: {type(exc).__name__} "
                 f"at {frame.f_code.co_filename}:{line}"
             )
-            # The one bare inline body in the layer, deliberately: the
-            # app is failing, so building the error through a full page
-            # render could fail again; fixed text, nothing echoed.
-            response = Response(500, b"<html><body><p>internal error</p></body></html>")
+            # A bare body, deliberately: the app is failing, so building
+            # the error through a full page render could fail again.
+            response = _bare(500, "internal error")
         self._send(response)
 
     def _dispatch(self, method: str) -> Response:
@@ -320,30 +325,26 @@ class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds
     def _read_form_error(self) -> Response | None:
         content_type = self.headers.get("Content-Type", "").split(";")[0].strip()
         if content_type != _FORM_CONTENT_TYPE:
-            return Response(
-                415, b"<html><body><p>unsupported content type</p></body></html>"
-            )
+            return _bare(415, "unsupported content type")
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
-            return Response(411, b"<html><body><p>length required</p></body></html>")
+            return _bare(411, "length required")
         try:
             length = int(raw_length)
         except ValueError:
-            return Response(400, b"<html><body><p>bad request</p></body></html>")
+            return _bare(400, "bad request")
         if length < 0:
             # A negative length is a malformed request, not an oversized
             # body — it answers 400, the honest status.
-            return Response(400, b"<html><body><p>bad request</p></body></html>")
+            return _bare(400, "bad request")
         if length > MAX_BODY_BYTES:
-            return Response(
-                413, b"<html><body><p>request body too large</p></body></html>"
-            )
+            return _bare(413, "request body too large")
         body = self._read_exactly(length)
         if body is None:
             # The body ended before its promised length: a malformed
             # request, and never a form to parse — a truncated body must
             # not be processed as if it were whole.
-            return Response(400, b"<html><body><p>bad request</p></body></html>")
+            return _bare(400, "bad request")
         self._body = body
         return None
 
